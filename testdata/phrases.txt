@@ -1,0 +1,37 @@
+# Phrases de test (une par ligne). Lues par la synthèse vocale Windows pour le banc automatique.
+# Pas de nom de client ici : ce fichier est versionné.
+Bonjour, je voudrais réserver une table pour ce soir.
+Le rendez-vous est déplacé à jeudi prochain.
+Peux-tu m'envoyer le devis avant la fin de la semaine ?
+J'ai relu le contrat et tout me semble correct.
+Il faut prévoir une réunion avec l'équipe technique.
+La livraison arrivera demain matin à l'entrepôt.
+Nous avons reçu ta facture, merci beaucoup.
+Est-ce que la mise à jour du serveur est terminée ?
+Je préfère qu'on en discute de vive voix.
+Le projet avance bien, mais le budget est serré.
+Pense à sauvegarder les fichiers avant de partir.
+L'hôtel se trouve à deux pas de la gare.
+Elle a été très efficace pendant toute la réunion.
+On se retrouve au café après le déjeuner.
+Merci de confirmer votre présence par retour de courriel.
+Le développeur a corrigé le bogue de connexion.
+Je t'appelle dès que j'ai des nouvelles.
+Les températures vont baisser cette nuit.
+Il manque encore deux pièces pour terminer la moto.
+Nous allons ouvrir un nouveau bureau à Antananarivo.
+Sooatek développe des applications sur mesure.
+Le client souhaite une démonstration la semaine prochaine.
+Ça fait plaisir de te revoir après tout ce temps.
+Où as-tu rangé les clés de la voiture ?
+Je n'ai pas encore eu le temps de lire ton message.
+Il faudrait vérifier la configuration du pare-feu.
+La présentation commence à neuf heures précises.
+Le train a été annulé à cause de la grève.
+Tu peux ajouter ce point à l'ordre du jour ?
+Nous avons signé le partenariat hier après-midi.
+Comme convenu lors de notre dernier échange, je vous transmets le compte rendu de la réunion de lundi.
+Si la météo le permet, nous partirons à moto vers le sud dès le lever du soleil.
+Pouvez-vous me rappeler quand vous aurez terminé l'analyse des résultats du trimestre ?
+Le nouvel outil permettra à chaque collaborateur de suivre l'avancement de ses tâches en temps réel.
+J'aimerais qu'on prenne le temps de relire ensemble la proposition avant de l'envoyer au client.

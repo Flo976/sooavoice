@@ -1,0 +1,22 @@
+[package]
+name = "sooavoice"
+version = "0.1.0"
+edition = "2024"
+description = "Dictée vocale locale pour Windows (Whisper via whisper.cpp)"
+license = "UNLICENSED"
+publish = false
+
+[features]
+default = ["cuda"]
+# Backend GPU NVIDIA (whisper.cpp compilé avec CUDA)
+cuda = ["whisper-rs/cuda"]
+
+[dependencies]
+whisper-rs = { version = "0.16.0", features = ["raw-api"] }
+hound = "3.5"
+rubato = "0.16"
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+
+[profile.release]
+debug = false

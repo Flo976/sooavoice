@@ -1,0 +1,11 @@
+/target
+# Modèles (téléchargés dans %LOCALAPPDATA%\Sooavoice\models, jamais versionnés)
+*.bin
+*.gguf
+models/
+# Audio de test et enregistrements
+*.wav
+/testdata/out/
+/testdata/tts/
+# Résultats de mesures locales
+/bench-results/

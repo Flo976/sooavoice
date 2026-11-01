@@ -1,0 +1,54 @@
+﻿<#
+.SYNOPSIS
+  Pose l'environnement de compilation complet (MSVC, CMake/Ninja, LLVM, CUDA, cargo).
+  À dot-sourcer : . "$PSScriptRoot\env.ps1" [-Cpu]
+  Tous les chemins sont explicites : les processus Windows lancés depuis WSL
+  n'héritent pas toujours du PATH Windows à jour.
+#>
+param([switch]$Cpu)
+$ErrorActionPreference = 'Stop'
+
+# --- Chemins des outils (à ajuster ici si une version change) ---
+$vcvars    = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+$cudaPath  = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1'
+$llvmBin   = 'C:\Program Files\LLVM\bin'
+$cargoBin  = Join-Path $env:USERPROFILE '.cargo\bin'
+$vsCmake   = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
+$vsNinja   = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+$cmakeBin  = if (Test-Path 'C:\Program Files\CMake\bin\cmake.exe') { 'C:\Program Files\CMake\bin' } else { $vsCmake }
+
+foreach ($p in @($vcvars, $llvmBin, $cargoBin, $cmakeBin, $vsNinja)) {
+    if (-not (Test-Path $p)) { throw "Outil introuvable : $p" }
+}
+
+# --- Import de l'environnement MSVC (vcvars64) dans ce processus PowerShell ---
+$envDump = & cmd.exe /c "`"$vcvars`" >nul 2>&1 && set"
+if ($LASTEXITCODE -ne 0) { throw "vcvars64.bat a échoué" }
+foreach ($line in $envDump) {
+    if ($line -match '^([^=]+)=(.*)$') {
+        [Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+    }
+}
+
+$prepend = @($cargoBin, $cmakeBin, $vsNinja, $llvmBin)
+if (-not $Cpu) {
+    if (-not (Test-Path $cudaPath)) { throw "CUDA introuvable : $cudaPath" }
+    $env:CUDA_PATH = $cudaPath
+    $env:CUDA_TOOLKIT_ROOT_DIR = $cudaPath
+    $env:CudaToolkitDir = $cudaPath
+    # RTX 5070 Ti = Blackwell grand public, sm_120
+    $env:CMAKE_CUDA_ARCHITECTURES = '120'
+    $prepend += @("$cudaPath\bin", "$cudaPath\bin\x64")
+}
+$env:PATH = (($prepend + @($env:PATH)) -join ';')
+$env:LIBCLANG_PATH = $llvmBin
+# nvcc (CUDA 13.1) passe le chemin de TEMP SANS guillemets à cl.exe : avec
+# « C:\Users\Florent Didelot\... » la compilation échoue en silence (code 2).
+# On impose donc un dossier temporaire sans espace.
+$buildTmp = 'C:\ProgramData\sooavoice-build\tmp'
+New-Item -ItemType Directory -Force -Path $buildTmp | Out-Null
+$env:TEMP = $buildTmp
+$env:TMP = $buildTmp
+# Ninja : pas besoin de l'intégration CUDA de MSBuild (absente des Build Tools)
+$env:CMAKE_GENERATOR = 'Ninja'
+
