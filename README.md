@@ -4,9 +4,10 @@ Dictée vocale locale pour Windows, en Rust : on parle, le texte est tapé au cu
 l'application active. Reconnaissance par Whisper (whisper.cpp via `whisper-rs`) sur GPU
 NVIDIA (CUDA), avec repli automatique sur un modèle plus petit sur CPU. Rien ne sort du PC.
 
-> État : **socle technique** (moteur de transcription + banc d'essai en ligne de commande).
-> L'interface (icône de notification, bouton flottant, raccourci global, saisie au curseur,
-> VAD en continu) n'est pas encore écrite.
+> État : **MVP dictée intégré** (icône de notification, bouton flottant, raccourcis globaux,
+> écoute continue avec détection de voix, saisie au curseur, vocabulaire, remplacements,
+> historique, banc de mesure). Guide : [docs/UTILISATION.md](docs/UTILISATION.md).
+> Mesures : [docs/MESURES.md](docs/MESURES.md). Architecture : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Prérequis (poste de développement)
 
@@ -45,12 +46,19 @@ Téléchargés dans `%LOCALAPPDATA%\Sooavoice\models` (taille et SHA-256 vérifi
 | CPU de secours | `ggml-small-q5_1.bin` | 181 Mo |
 | VAD | `ggml-silero-v6.2.0.bin` | 0,9 Mo |
 
-## Utilisation (ligne de commande)
+## Utilisation
+
+Sans argument, `sooavoice.exe` lance l'application (voir [docs/UTILISATION.md](docs/UTILISATION.md)).
+Sous-commandes en console :
 
 ```text
-sooavoice devices                                   # périphériques ggml et VRAM libre
-sooavoice transcribe a.wav [b.wav…] [--cpu] [--prompt "Sooatek, …"] [--beam 5]
-sooavoice bench testdata\tts\refs.tsv [--cpu] [--repeat 3] [--quiet]
+sooavoice bench [--perso | --textes F] [--cpu] [--no-prompt] [--beam N]   # banc : lecture au micro
+sooavoice bench --replay DOSSIER [--rapide] [...]  # rejeu d'une session enregistrée
+sooavoice quitter                                  # arrêt propre de l'instance en cours
+sooavoice micros                                   # micros vus par Windows
+sooavoice devices                                  # périphériques ggml et VRAM libre
+sooavoice transcribe a.wav [b.wav…] [--cpu] [--prompt "Sooatek, …"] [--beam 5] [--vocab]
+sooavoice bench-fichiers testdata\tts\refs.tsv [--cpu] [--repeat 3] [--quiet]   # moteur seul
 ```
 
 Options communes : `--model <fichier>`, `--threads N`, `--flash-attn on|off`,
@@ -61,7 +69,9 @@ Banc de test synthétique : `scripts\make-test-wavs.ps1` lit `testdata\phrases.t
 voix françaises de Windows (Hortense en SAPI, Julie et Paul en OneCore) et produit
 `testdata\tts\*.wav` + `refs.tsv` (non versionnés).
 
-## Mesures (1er novembre 2026, RTX 5070 Ti, Core Ultra 7 265K)
+## Mesures du socle (moteur seul, 1er novembre 2026, RTX 5070 Ti, Core Ultra 7 265K)
+
+Mesures de la chaîne complète : [docs/MESURES.md](docs/MESURES.md).
 
 Banc : 105 phrases synthétiques (35 phrases × 3 voix, 2,3 à 5,8 s, 384 s d'audio, 1044 mots).
 Latence = durée de `whisper_full` pour une phrase, modèle déjà chargé, après échauffement.
@@ -103,11 +113,10 @@ Constats :
 - `CMAKE_CUDA_ARCHITECTURES=120` : ggml compile alors pour `sm_120a`.
 - Fichiers PowerShell enregistrés en UTF-8 avec BOM (sinon PowerShell 5.1 abîme les accents).
 
-## Architecture prévue
+## Architecture
 
-- `engine` : chargement du modèle (GPU/CPU, repli), transcription d'un segment.
-- `audio` : lecture WAV, rééchantillonnage (rubato).
-- `wer` : banc d'essai.
-- À venir : capture micro + VAD (Silero), saisie au curseur (SendInput Unicode),
-  vocabulaire et remplacements (`%APPDATA%\Sooavoice\`), historique, interface
-  (zone de notification + bouton flottant). Mode réunion prévu en v2.
+Voir [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) et [docs/NOTES-MODULES.md](docs/NOTES-MODULES.md).
+Threads : `sv-audio` (cpal → 16 kHz → Silero VAD → phrases) → `sv-engine` (Whisper GPU/CPU,
+nettoyage, remplacements) → `sv-output` (frappe SendInput Unicode, historique) ; le thread
+principal porte la boucle de messages Win32 (icône, bouton, raccourcis, dialogues).
+Le mode réunion (v2) est prévu dans l'architecture, pas implémenté.
