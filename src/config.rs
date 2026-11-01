@@ -17,9 +17,19 @@ pub const APP_DIR_NAME: &str = "Sooavoice";
 /// Nom du fichier de configuration dans `data_dir()`.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+/// Version courante du format de configuration (migrations dans `migrate`).
+pub const CONFIG_VERSION: u32 = 2;
+
+fn legacy_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Absent dans les fichiers écrits avant la version 2 (valeur 1).
+    #[serde(default = "legacy_version")]
+    pub version: u32,
     pub hotkeys: HotkeySettings,
     pub audio: AudioSettings,
     pub vad: VadSettings,
@@ -28,6 +38,26 @@ pub struct Config {
     pub ui: UiSettings,
     pub history: HistorySettings,
     pub log: LogSettings,
+    /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
+    #[serde(skip)]
+    pub migrated: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            hotkeys: Default::default(),
+            audio: Default::default(),
+            vad: Default::default(),
+            engine: Default::default(),
+            injection: Default::default(),
+            ui: Default::default(),
+            history: Default::default(),
+            log: Default::default(),
+            migrated: false,
+        }
+    }
 }
 
 // ------------------------------------------------------------------ dossiers
@@ -65,6 +95,50 @@ fn ensure_dir(p: PathBuf) -> Result<PathBuf> {
 /// %APPDATA%\Sooavoice (créé si absent).
 pub fn data_dir() -> Result<PathBuf> {
     ensure_dir(roaming_base()?.join(APP_DIR_NAME))
+}
+
+/// %LOCALAPPDATA%\Sooavoice (créé si absent) : historique, banc personnel, journaux, modèles.
+/// Données locales au PC, jamais synchronisées avec un profil itinérant.
+pub fn local_data_dir() -> Result<PathBuf> {
+    ensure_dir(local_base()?.join(APP_DIR_NAME))
+}
+
+/// Textes personnels du banc (avec les vrais noms) : %LOCALAPPDATA%\Sooavoice\banc-perso.txt.
+/// Un ancien fichier dans %APPDATA%\Sooavoice est déplacé ici au premier appel.
+pub fn perso_bench_path() -> Result<PathBuf> {
+    let new = local_data_dir()?.join("banc-perso.txt");
+    let old = roaming_base()?.join(APP_DIR_NAME).join("banc-perso.txt");
+    if !new.exists() && old.is_file() {
+        std::fs::rename(&old, &new).or_else(|_| std::fs::copy(&old, &new).map(|_| ()).and_then(|_| std::fs::remove_file(&old)))
+            .with_context(|| format!("déplacement de {} vers {}", old.display(), new.display()))?;
+    }
+    Ok(new)
+}
+
+/// Déplace l'historique de %APPDATA% (ancien emplacement) vers %LOCALAPPDATA%. Renvoie le nombre
+/// de fichiers déplacés.
+pub fn migrate_history_to_local(subdir: &str) -> Result<usize> {
+    let old = roaming_base()?.join(APP_DIR_NAME).join(subdir);
+    if !old.is_dir() {
+        return Ok(0);
+    }
+    let new = ensure_dir(local_data_dir()?.join(subdir))?;
+    let mut n = 0;
+    for e in std::fs::read_dir(&old)?.flatten() {
+        let dest = new.join(e.file_name());
+        if dest.exists() {
+            // Même jour des deux côtés : on ajoute l'ancien contenu à la fin.
+            let data = std::fs::read(e.path())?;
+            std::fs::OpenOptions::new().append(true).open(&dest)?.write_all(&data)?;
+            std::fs::remove_file(e.path())?;
+        } else {
+            std::fs::rename(e.path(), &dest)
+                .or_else(|_| std::fs::copy(e.path(), &dest).map(|_| ()).and_then(|_| std::fs::remove_file(e.path())))?;
+        }
+        n += 1;
+    }
+    let _ = std::fs::remove_dir(&old);
+    Ok(n)
 }
 
 /// %LOCALAPPDATA%\Sooavoice\models (créé si absent).
@@ -127,7 +201,9 @@ impl Config {
         // Le Bloc-notes peut enregistrer avec un BOM UTF-8, que le parseur TOML refuse.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut cfg: Config = toml::from_str(text).context("TOML invalide")?;
-        let warnings = cfg.sanitize();
+        let mut warnings = cfg.migrate();
+        cfg.migrated = !warnings.is_empty();
+        warnings.extend(cfg.sanitize());
         Ok((cfg, warnings))
     }
 
@@ -149,6 +225,28 @@ impl Config {
                 .with_context(|| format!("création du dossier {}", parent.display()))?;
         }
         write_atomic(path, text.as_bytes())
+    }
+
+    /// Mises à jour du format (fichiers écrits par une version précédente). Renvoie un message
+    /// par changement ; la configuration doit alors être réenregistrée.
+    pub fn migrate(&mut self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.version < 2 {
+            // v2 : la casse des phrases jointes devient « smart » par défaut (pas de majuscule
+            // parasite après une pause d'hésitation). L'ancien défaut « keep » est mis à jour.
+            if self.injection.continuation_case == "keep" {
+                self.injection.continuation_case = "smart".into();
+                w.push(
+                    "Configuration mise à jour : injection.continuation_case passe de \"keep\" à \"smart\" \
+                     (nouveau défaut ; remettre \"keep\" dans config.toml pour l'ancien comportement)."
+                        .to_string(),
+                );
+            }
+        }
+        if self.version != CONFIG_VERSION {
+            self.version = CONFIG_VERSION;
+        }
+        w
     }
 
     /// Ramène les valeurs hors bornes à une valeur sûre. Renvoie un message par correction.
@@ -182,9 +280,11 @@ impl Config {
         clamp_u32(&mut v.context_frames, 1, 64, "vad.context_frames", &mut w);
 
         let e = &mut self.engine;
-        if e.language.trim().is_empty() {
+        // MVP : langue forcée en français (« auto » ou « en » donneraient une autre langue).
+        if e.language.trim() != "fr" {
+            let was = e.language.clone();
             e.language = d.engine.language.clone();
-            w.push(fix("engine.language", "vide", &e.language));
+            w.push(fix("engine.language", &format!("doit être \"fr\" (trouvé « {was} »)"), &e.language));
         }
         clamp_u32(&mut e.gpu_beam_size, 1, 8, "engine.gpu_beam_size", &mut w);
         clamp_u32(&mut e.max_prompt_chars, 0, 2_000, "engine.max_prompt_chars", &mut w);
@@ -200,7 +300,8 @@ impl Config {
         }
 
         clamp_u32(&mut self.ui.float_size, 24, 256, "ui.float_size", &mut w);
-        clamp_u32(&mut self.history.retention_days, 1, 3_650, "history.retention_days", &mut w);
+        // MVP : 30 jours au plus (un config.toml modifié ne doit pas garder le texte dicté des années).
+        clamp_u32(&mut self.history.retention_days, 1, 30, "history.retention_days", &mut w);
 
         let lvl = self.log.level.to_ascii_lowercase();
         if !["error", "warn", "info", "debug", "trace"].contains(&lvl.as_str()) {
@@ -317,6 +418,23 @@ mod tests {
         assert_eq!(c.history.retention_days, 30);
         assert_eq!(c.vad, VadSettings::default());
         assert_eq!(c.engine, EngineSettings::default());
+    }
+
+    #[test]
+    fn mvp_limits_and_migration() {
+        let text = "[engine]\nlanguage = \"auto\"\n\n[history]\nretention_days = 365\n\n[injection]\ncontinuation_case = \"keep\"\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.engine.language, "fr");
+        assert_eq!(c.history.retention_days, 30);
+        assert_eq!(c.injection.continuation_case, "smart");
+        assert!(c.migrated);
+        assert_eq!(c.version, CONFIG_VERSION);
+        assert_eq!(w.len(), 3, "{w:?}");
+        // Fichier déjà en version 2 : « keep » choisi par l'utilisateur est respecté.
+        let text = "version = 2\n\n[injection]\ncontinuation_case = \"keep\"\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.injection.continuation_case, "keep");
+        assert!(!c.migrated && w.is_empty(), "{w:?}");
     }
 
     #[test]

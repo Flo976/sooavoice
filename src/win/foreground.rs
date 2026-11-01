@@ -11,10 +11,126 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GUI_INMENUMODE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GetClassNameW, GetForegroundWindow,
+    GetGUIThreadInfo, GetWindowThreadProcessId,
+};
+use windows::Win32::Foundation::HWND;
 use windows::core::PWSTR;
 
-use crate::types::WindowInfo;
+use crate::types::{NotTypedReason, WindowInfo};
+
+/// Vrai pour les fenêtres du shell où il ne faut jamais taper.
+pub fn is_shell_class(class: &str) -> bool {
+    SHELL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
+}
+
+/// Classes de fenêtres du shell où il ne faut jamais taper (barre des tâches, zone de
+/// notification, bureau).
+const SHELL_CLASSES: &[&str] = &[
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Progman",
+    "WorkerW",
+];
+/// Fenêtres de Sooavoice où l'on peut dicter : ses dialogues (ex. un mot à ajouter), et les zones
+/// de texte de premier niveau créées par les essais (`essai-saisie`, tests). Toutes les autres
+/// (bouton flottant, fenêtre cachée de l'icône et de ses menus…) sont refusées.
+const OWN_EDITABLE_CLASSES: &[&str] = &["SooavoiceDialog", "Edit"];
+
+/// État de la cible au moment de taper, au-delà de `WindowInfo`.
+#[derive(Debug, Clone, Default)]
+pub struct TargetDetails {
+    /// Classe de la fenêtre au premier plan.
+    pub class: String,
+    /// Contrôle qui a le focus clavier dans le thread de la cible (0 = inconnu).
+    pub focus: isize,
+    /// Un menu (contextuel, barre de menus, menu système) est ouvert dans ce thread.
+    pub in_menu: bool,
+}
+
+/// Classe Win32 d'une fenêtre.
+pub fn class_name(hwnd: isize) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY : tampon local de taille connue.
+    let n = unsafe { GetClassNameW(HWND(hwnd as *mut core::ffi::c_void), &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// Classe, focus et mode menu du thread de la fenêtre au premier plan.
+pub fn target_details(w: &WindowInfo) -> TargetDetails {
+    let class = class_name(w.hwnd);
+    // SAFETY : structure locale de la taille annoncée.
+    unsafe {
+        let tid = GetWindowThreadProcessId(HWND(w.hwnd as *mut core::ffi::c_void), None);
+        let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if tid != 0 && GetGUIThreadInfo(tid, &mut gui).is_ok() {
+            let menu = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+            return TargetDetails {
+                class,
+                focus: gui.hwndFocus.0 as isize,
+                in_menu: gui.flags.0 & menu.0 != 0,
+            };
+        }
+    }
+    TargetDetails { class, focus: 0, in_menu: false }
+}
+
+/// Faux si l'entrée clavier va à un autre bureau que « Default » : écran verrouillé, invite UAC
+/// (bureau sécurisé), Ctrl+Alt+Suppr. Dans ce cas, rien de ce qu'on tape n'arriverait.
+pub fn input_desktop_is_default() -> bool {
+    // SAFETY : handle fermé avant de sortir ; tampon local.
+    unsafe {
+        let Ok(desk) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_ACCESS_FLAGS(0x0001 /* DESKTOP_READOBJECTS */))
+        else {
+            return false;
+        };
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            windows::Win32::Foundation::HANDLE(desk.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            (buf.len() * 2) as u32,
+            Some(&mut needed),
+        );
+        let _ = CloseDesktop(desk);
+        if ok.is_err() {
+            return false;
+        }
+        let name: String = String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string();
+        name.eq_ignore_ascii_case("Default")
+    }
+}
+
+/// Raison de NE PAS taper dans cette fenêtre (règles pures, testables) ; None = on peut taper.
+/// `own_pid` : processus de Sooavoice ; `current_elevated` : Sooavoice tourne-t-il en admin ?
+pub fn refuse_reason(w: &WindowInfo, d: &TargetDetails, own_pid: u32, current_elevated: bool) -> Option<NotTypedReason> {
+    if d.in_menu {
+        return Some(NotTypedReason::MenuOpen);
+    }
+    if w.pid == own_pid {
+        let editable = OWN_EDITABLE_CLASSES.iter().any(|c| d.class.eq_ignore_ascii_case(c));
+        return (!editable).then_some(NotTypedReason::OwnWindow);
+    }
+    if is_shell_class(&d.class) {
+        return Some(NotTypedReason::Shell);
+    }
+    if !current_elevated {
+        match w.elevated {
+            Some(true) => return Some(NotTypedReason::Elevated),
+            // Jeton illisible (processus protégé) : UIPI jetterait probablement les frappes.
+            None if w.pid != 0 => return Some(NotTypedReason::ElevationUnknown),
+            _ => {}
+        }
+    }
+    None
+}
 
 /// Fenêtre au premier plan maintenant (GetForegroundWindow + processus + élévation).
 pub fn foreground_window() -> Option<WindowInfo> {
@@ -131,6 +247,35 @@ mod tests {
         assert_eq!(exe_file_name(r"C:\Program Files\Microsoft Office\WINWORD.EXE"), "WINWORD.EXE");
         assert_eq!(exe_file_name("notepad.exe"), "notepad.exe");
         assert_eq!(exe_file_name(""), "");
+    }
+
+    fn win(pid: u32, elevated: Option<bool>) -> WindowInfo {
+        WindowInfo { hwnd: 1, pid, process_name: "x.exe".into(), elevated }
+    }
+
+    fn det(class: &str, in_menu: bool) -> TargetDetails {
+        TargetDetails { class: class.into(), focus: 0, in_menu }
+    }
+
+    #[test]
+    fn regles_de_refus() {
+        let me = 100;
+        // Appli ordinaire : on tape.
+        assert_eq!(refuse_reason(&win(5, Some(false)), &det("Chrome_WidgetWin_1", false), me, false), None);
+        // Menu ouvert, quel que soit le processus.
+        assert_eq!(refuse_reason(&win(5, Some(false)), &det("Notepad", true), me, false), Some(NotTypedReason::MenuOpen));
+        // Fenêtres de Sooavoice : refus, sauf ses dialogues de saisie.
+        assert_eq!(refuse_reason(&win(me, Some(false)), &det("SooavoiceFloat", false), me, false), Some(NotTypedReason::OwnWindow));
+        assert_eq!(refuse_reason(&win(me, Some(false)), &det("tray_icon_app", false), me, false), Some(NotTypedReason::OwnWindow));
+        assert_eq!(refuse_reason(&win(me, Some(false)), &det("SooavoiceDialog", false), me, false), None);
+        assert_eq!(refuse_reason(&win(me, Some(false)), &det("Edit", false), me, false), None);
+        // Barre des tâches et bureau.
+        assert_eq!(refuse_reason(&win(7, Some(false)), &det("Shell_TrayWnd", false), me, false), Some(NotTypedReason::Shell));
+        assert_eq!(refuse_reason(&win(7, Some(false)), &det("Progman", false), me, false), Some(NotTypedReason::Shell));
+        // Élévation.
+        assert_eq!(refuse_reason(&win(8, Some(true)), &det("X", false), me, false), Some(NotTypedReason::Elevated));
+        assert_eq!(refuse_reason(&win(8, None), &det("X", false), me, false), Some(NotTypedReason::ElevationUnknown));
+        assert_eq!(refuse_reason(&win(8, Some(true)), &det("X", false), me, true), None);
     }
 
     #[test]

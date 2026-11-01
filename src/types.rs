@@ -66,8 +66,12 @@ pub enum AudioEvent {
     Stopped,
     /// Micro débranché / plus de données ; le thread audio retente seul.
     DeviceLost { reason: String },
-    /// Échec d'ouverture (accès refusé, format…), pas de nouvelle tentative automatique.
+    /// Échec FATAL (accès refusé, format, flux fermé) : la source est déjà arrêtée,
+    /// pas de nouvelle tentative automatique.
     Error(String),
+    /// Erreur passagère (VAD, rééchantillonnage, blocs perdus) : la capture CONTINUE.
+    /// Émis au plus une fois toutes les quelques secondes par le thread audio.
+    Warning(String),
     /// Début / fin de parole détectés (pour l'animation du bouton, facultatif).
     Speech(bool),
 }
@@ -88,6 +92,18 @@ pub enum BackendState {
     Unavailable { reason: String },
 }
 
+impl BackendState {
+    /// Libellé français pour les bulles et le journal (jamais le format de débogage).
+    pub fn label(&self) -> String {
+        match self {
+            BackendState::Loading => "chargement du modèle en cours".into(),
+            BackendState::Gpu { device_name } => format!("GPU ({})", device_name.trim()),
+            BackendState::CpuFallback { reason } => format!("CPU de secours ({})", reason.trim()),
+            BackendState::Unavailable { reason } => format!("moteur indisponible ({})", reason.trim()),
+        }
+    }
+}
+
 /// Résultat final d'un segment, après nettoyage et remplacements, SANS espace de jonction.
 #[derive(Debug, Clone)]
 pub struct Transcript {
@@ -103,6 +119,9 @@ pub struct Transcript {
     pub audio_ms: u32,
     pub inference_ms: u32,
     pub backend: BackendKind,
+    /// Vrai si le segment a été coupé de force (parole continue > max_segment_ms) : la phrase
+    /// continue dans le segment suivant.
+    pub forced_cut: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -156,19 +175,122 @@ pub struct LastInjection {
     pub hwnd: isize,
     pub at: Instant,
     pub last_char: Option<char>,
+    /// Contrôle qui avait le focus clavier dans la fenêtre cible (GetGUIThreadInfo) ; 0 = inconnu.
+    pub focus: isize,
+    /// Compteur de saisies de l'utilisateur (touches, clics) relevé juste après l'injection.
+    pub input_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InjectOutcome {
     /// Tapé par SendInput Unicode.
     Typed { utf16_units: usize },
-    /// Collé via le presse-papiers.
+    /// Collé via le presse-papiers (lecture par la cible confirmée).
     Pasted,
-    /// Cible élevée (UIPI) : texte laissé dans le presse-papiers.
-    BlockedElevated,
-    /// Modificateurs toujours enfoncés : texte laissé dans le presse-papiers.
+    /// Pas tapé, ou seulement en partie : voir le détail.
+    NotTyped(NotTyped),
+}
+
+impl InjectOutcome {
+    pub fn delivered(&self) -> bool {
+        matches!(self, InjectOutcome::Typed { .. } | InjectOutcome::Pasted)
+    }
+    /// Vrai si le texte (ou ce qui n'a pas été tapé) est dans le presse-papiers.
+    pub fn in_clipboard(&self) -> bool {
+        matches!(self, InjectOutcome::NotTyped(n) if n.in_clipboard)
+    }
+    /// Raccourci de construction.
+    pub fn not_typed(reason: NotTypedReason, in_clipboard: bool) -> Self {
+        InjectOutcome::NotTyped(NotTyped { reason, typed_chars: 0, total_chars: 0, in_clipboard })
+    }
+}
+
+/// Phrase non tapée (ou tapée en partie).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotTyped {
+    pub reason: NotTypedReason,
+    /// Caractères déjà tapés avant l'interruption (0 = rien n'a été tapé).
+    pub typed_chars: usize,
+    /// Nombre total de caractères de la phrase (0 = non renseigné).
+    pub total_chars: usize,
+    /// Vrai si le texte (ou la partie non tapée) a été mis dans le presse-papiers,
+    /// ce qui REMPLACE le contenu précédent du presse-papiers de l'utilisateur.
+    pub in_clipboard: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotTypedReason {
+    /// Fenêtre administrateur : Windows (UIPI) jetterait les frappes.
+    Elevated,
+    /// Élévation de la cible illisible (processus protégé) : frappe probablement jetée.
+    ElevationUnknown,
+    /// Ctrl / Alt / Maj / Win enfoncé.
     ModifiersHeld,
-    Failed(String),
+    /// Aucune fenêtre au premier plan.
+    NoWindow,
+    /// Le premier plan est une fenêtre de Sooavoice (menu, icône, bouton).
+    OwnWindow,
+    /// Le premier plan est la barre des tâches ou le bureau.
+    Shell,
+    /// Un menu est ouvert : les lettres choisiraient des entrées du menu.
+    MenuOpen,
+    /// Écran verrouillé, bureau sécurisé (UAC) : pas de bureau de saisie.
+    SecureDesktop,
+    /// SendInput a refusé des frappes.
+    SendInputRefused(String),
+    /// Collage non confirmé : la cible n'a pas lu le presse-papiers dans le délai.
+    PasteUnconfirmed,
+    /// Presse-papiers inaccessible (collage impossible).
+    Clipboard(String),
+    /// Banc d'essai : la fenêtre de test n'est plus au premier plan.
+    TestWindowLost,
+}
+
+impl NotTypedReason {
+    /// Explication courte, en français, pour la bulle.
+    pub fn describe(&self) -> String {
+        match self {
+            NotTypedReason::Elevated => "fenêtre administrateur".into(),
+            NotTypedReason::ElevationUnknown => "fenêtre protégée (droits illisibles)".into(),
+            NotTypedReason::ModifiersHeld => "touche Ctrl, Alt, Maj ou Win enfoncée".into(),
+            NotTypedReason::NoWindow => "aucune fenêtre active".into(),
+            NotTypedReason::OwnWindow => "la fenêtre active est celle de Sooavoice (menu ou icône)".into(),
+            NotTypedReason::Shell => "la fenêtre active est la barre des tâches ou le bureau".into(),
+            NotTypedReason::MenuOpen => "un menu est ouvert".into(),
+            NotTypedReason::SecureDesktop => "écran verrouillé ou fenêtre de sécurité Windows".into(),
+            NotTypedReason::SendInputRefused(why) => format!("Windows a refusé la frappe ({why})"),
+            NotTypedReason::PasteUnconfirmed => "collage non confirmé par l'application".into(),
+            NotTypedReason::Clipboard(why) => format!("presse-papiers inaccessible ({why})"),
+            NotTypedReason::TestWindowLost => "fenêtre de test plus au premier plan".into(),
+        }
+    }
+}
+
+impl NotTyped {
+    /// Message complet pour la bulle, selon ce qui s'est réellement passé.
+    pub fn message(&self) -> String {
+        let why = self.reason.describe();
+        let partial = self.typed_chars > 0;
+        let head = if partial {
+            format!(
+                "Phrase tapée en partie ({} caractères sur {}) : {why}.",
+                self.typed_chars,
+                self.total_chars.max(self.typed_chars)
+            )
+        } else {
+            format!("Texte non tapé : {why}.")
+        };
+        let what = if partial { "La suite" } else { "Le texte" };
+        let tail = if self.in_clipboard {
+            format!(
+                " {what} est dans le presse-papiers (Ctrl+V pour coller) ; son contenu précédent est remplacé. \
+                 Les phrases précédentes restent dans l'historique."
+            )
+        } else {
+            format!(" {what} n'a pas pu être mis dans le presse-papiers : retrouvez-le dans l'historique.")
+        };
+        head + &tail
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -191,8 +313,11 @@ pub struct HistoryEntry {
     /// Exécutable cible, ex. "chrome.exe".
     pub app: String,
     pub text: String,
-    /// Vrai si le texte a bien été tapé/collé (faux : bloqué, laissé dans le presse-papiers).
+    /// Vrai si le texte a bien été tapé/collé (faux : bloqué ou tapé en partie).
     pub delivered: bool,
+    /// Non tapé : vrai si le texte a été laissé dans le presse-papiers.
+    #[serde(default)]
+    pub in_clipboard: bool,
     pub latency_ms: u32,
     pub backend: BackendKind,
 }
@@ -261,6 +386,7 @@ pub enum FloatEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DialogResult {
     AddWord(String),
+    /// Retrait d'un mot du vocabulaire personnel (dialogue « Ajouter un mot… »).
     RemoveWord(String),
     AddReplacement(Replacement),
     RemoveReplacement { from: String },
@@ -293,6 +419,10 @@ pub enum AppEvent {
     /// Message à afficher en bulle, envoyé par un thread de travail (ex. capture de la sélection).
     /// Ajout de l'intégrateur au §4.1.
     Notify { text: String, kind: ToastKind },
+    /// Texte sélectionné capturé par le raccourci : à confirmer dans le dialogue du vocabulaire.
+    SelectionCaptured(String),
+    /// Session verrouillée / déconnectée (true) ou rouverte (false).
+    SessionLocked(bool),
 }
 
 /// Envoi d'événements vers le thread principal + réveil de sa boucle de messages.
@@ -357,6 +487,7 @@ pub struct EngineSettings {
     pub prefer_gpu: bool,         // true
     pub min_free_vram_mb: u32,    // 3000
     pub gpu_slow_ms: u32,         // 2000
+    /// Toujours "fr" au MVP (toute autre valeur est ramenée à "fr" par `Config::sanitize`).
     pub language: String,         // "fr"
     pub gpu_beam_size: u32,       // 5 (1 = greedy)
     pub cpu_threads: u32,         // 0 = nombre de cœurs physiques - 1
@@ -385,7 +516,7 @@ pub struct InjectionSettings {
     /// Fenêtre de temps pendant laquelle une phrase suivante dans la même fenêtre est jointe par une espace.
     pub join_window_s: u32,           // 120
     /// "keep" = casse de Whisper ; "smart" = minuscule initiale si la phrase précédente ne finit pas par . ! ? …
-    pub continuation_case: String,    // "keep"
+    pub continuation_case: String,    // "smart"
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -400,6 +531,7 @@ pub struct UiSettings {
 #[serde(default)]
 pub struct HistorySettings {
     pub enabled: bool,        // true
+    /// Bornée à [1, 30] (décision du MVP : 30 jours au plus).
     pub retention_days: u32,  // 30
 }
 
@@ -474,7 +606,7 @@ impl Default for InjectionSettings {
             modifier_wait_ms: 1500,
             paste_restore_delay_ms: 300,
             join_window_s: 120,
-            continuation_case: "keep".into(),
+            continuation_case: "smart".into(),
         }
     }
 }

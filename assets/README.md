@@ -1,20 +1,23 @@
 # Vocabulaire, remplacements et textes de test
 
 Ce dossier contient la partie **générique** (publiable) du vocabulaire de Sooavoice. Tout ce qui
-nomme un client, un collaborateur ou un contact vit **hors du dépôt**, dans `%APPDATA%\Sooavoice\`.
+nomme un client, un collaborateur ou un contact vit **hors du dépôt**, dans `%APPDATA%\Sooavoice\`
+(et `%LOCALAPPDATA%\Sooavoice\` pour les textes de test personnels et l'historique).
+Les textes de test génériques ne reprennent aucun fait réel (montants, incidents, accès) : ils
+sont inventés.
 
 ## Fichiers
 
 | Fichier | Rôle | Où |
 |---|---|---|
-| `assets/vocabulaire-base.txt` | Liste complète générique : Sooatek et ses produits, technologies, outils, IA, réglementation, sigles, lieux de Madagascar (222 termes) | dépôt |
+| `assets/vocabulaire-base.txt` | Liste complète générique : Sooatek et ses produits, technologies, outils, IA, réglementation, sigles, lieux de Madagascar (221 termes) | dépôt |
 | `assets/vocabulaire-prompt.txt` | Version courte priorisée de la liste générique, pour le prompt Whisper (32 termes, ~117 jetons) | dépôt |
 | `assets/remplacements-base.tsv` | Remplacements génériques sûrs (82 entrées), modèle de la table personnelle | dépôt |
 | `assets/banc/textes.txt` | Textes de test sans nom de client (55 lignes, ~1 380 mots) | dépôt |
 | `vocabulaire.txt` | Liste personnelle : équipe, clients, partenaires, contacts (95 termes) | `%APPDATA%\Sooavoice\` |
 | `vocabulaire-prompt.txt` | Version courte personnelle pour le prompt (24 termes, ~93 jetons) | `%APPDATA%\Sooavoice\` |
 | `remplacements.tsv` | Table de remplacements utilisée (générique + personnelle, 131 entrées) | `%APPDATA%\Sooavoice\` |
-| `banc-perso.txt` | Textes de test avec les vrais noms (55 lignes, ~1 430 mots) | `%APPDATA%\Sooavoice\` |
+| `banc-perso.txt` | Textes de test avec les vrais noms (55 lignes, ~1 430 mots) | `%LOCALAPPDATA%\Sooavoice\` |
 
 Format commun des `.txt` : un terme (ou une phrase de test) par ligne, encodage UTF-8 ;
 les lignes vides et celles qui commencent par `#` sont ignorées. **L'ordre compte** : du plus
@@ -47,8 +50,11 @@ transcription (hallucinations, répétitions).
 
 Format : `mal transcrit<TAB>bonne forme`, une entrée par ligne, `#` pour les commentaires.
 
-- correspondance sur **mots entiers** (lettres, chiffres, apostrophe et tiret sont « dans le mot ») ;
-- colonne de gauche comparée **sans tenir compte de la casse** ; la bonne forme est écrite telle quelle ;
+- correspondance sur **mots entiers** (lettres, chiffres, apostrophe et tiret sont « dans le mot »,
+  sauf après une élision : `l'`, `d'`, `qu'`… : « l'api platform » → « l'API Platform ») ;
+- colonne de gauche comparée **sans tenir compte de la casse** ; la bonne forme est écrite telle quelle,
+  avec une majuscule initiale si le mot remplacé en avait une et la forme est en minuscules
+  (« Bug » en début de phrase → « Bogue ») ;
 - un espace à gauche accepte un ou plusieurs blancs ;
 - **plus longue correspondance d'abord**, en une seule passe (pas de remplacement en cascade).
 
@@ -63,7 +69,7 @@ encore été observée** dans une vraie sortie Whisper. Le banc dira lesquelles 
 
 ## Textes de test (banc WER)
 
-`assets/banc/textes.txt` et `%APPDATA%\Sooavoice\banc-perso.txt` : 55 lignes chacun (e-mails
+`assets/banc/textes.txt` et `%LOCALAPPDATA%\Sooavoice\banc-perso.txt` : 55 lignes chacun (e-mails
 clients, messages Google Chat, notes de projet, tickets, devis), soit environ 10 minutes de
 lecture. Les deux suivent la même trame ; la version personnelle contient les noms de clients et
 de l'équipe (148 occurrences de termes des listes, 89 termes distincts), la version générique en
@@ -72,7 +78,8 @@ contient 86 occurrences (64 termes distincts), sans aucun nom de client ni de pe
 Mode d'emploi : lire chaque ligne d'un trait, faire une pause entre deux lignes ; le banc aligne
 la transcription sur la référence ligne par ligne puis calcule le WER global.
 
-Normalisation conseillée avant le calcul du WER (des deux côtés) :
+Le banc (`sooavoice.exe bench`) calcule trois WER (voir `src/wer.rs`) ; le verdict < 5 % porte sur
+le WER « chiffres rapprochés », qui suit la normalisation ci-dessous. Normalisation (des deux côtés) :
 
 - minuscules, apostrophes typographiques `’` ramenées à `'`, puis `'` et `-` remplacés par un espace ;
 - ponctuation supprimée sauf à l'intérieur des nombres et des noms techniques (`Next.js`, `8.3`) ;

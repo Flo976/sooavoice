@@ -8,6 +8,25 @@ Date : 1er novembre 2026. Toolchain cible : `stable-x86_64-pc-windows-msvc`, **r
 > (whisper.cpp 1.8.3), `cpal 0.18.2`, `tray-icon 0.24.2`, `global-hotkey 0.9.0` et `voice_activity_detector 0.2.1`
 > ont été vérifiées dans leurs sources. Les latences citées sont des **estimations à mesurer**, pas des mesures.
 
+> **Écarts après la revue de code (1er novembre 2026, soir).** Ce document décrit la conception
+> initiale ; le code fait foi. Principaux changements :
+> - `InjectOutcome` : `Typed`, `Pasted`, `NotTyped(NotTyped)` (raison, caractères déjà tapés,
+>   texte laissé ou non dans le presse-papiers) ; refus de taper dans la barre des tâches, dans les
+>   fenêtres de Sooavoice, dans un menu ouvert, sur le bureau sécurisé, ou si l'élévation de la
+>   cible est illisible ; arrêt propre entre deux paquets (modificateur enfoncé, fenêtre changée).
+> - Collage : rendu différé (`WM_RENDERFORMAT`) = preuve de lecture avant toute restauration.
+> - `AudioEvent::Warning` (erreurs passagères, limitées en fréquence) distinct de `Error` (fatal).
+> - Verrouillage de session (`WTSRegisterSessionNotification`) et fermeture de session
+>   (`WM_ENDSESSION`) sur une fenêtre cachée de premier niveau (`win/session.rs`) ; segments en
+>   cours jetés via `vad::discard_all_pending`.
+> - Processus surveillant (`supervisor.rs`) : relance après un `abort()` de ggml-cuda ; marqueur
+>   GPU par PID ; cuBLAS chargé en différé (`/DELAYLOAD`).
+> - Fin de segment inachevée (`vocab::soften_unfinished_end`), coupe forcée sur micro-pause,
+>   hallucinations « faibles » filtrées seulement sur segment suspect.
+> - Jonction : même contrôle focalisé et aucune frappe / aucun clic de l'utilisateur depuis
+>   (`win/userinput.rs`, crochets bas niveau qui ne font que compter).
+> - Historique et `banc-perso.txt` dans `%LOCALAPPDATA%`.
+
 ---
 
 ## 1. Vue d'ensemble

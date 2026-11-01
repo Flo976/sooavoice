@@ -11,7 +11,12 @@
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\essai-appli.ps1 -Seconds 15
 #>
-param([int]$Seconds = 15)
+param(
+    [int]$Seconds = 15,
+    # Essai du surveillant : l'appli simule un arrêt brutal pendant une inférence GPU après N s,
+    # doit être relancée seule en CPU de secours, puis est arrêtée proprement.
+    [int]$Plantage = 0
+)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $run = Join-Path $PSScriptRoot 'run-interactive.ps1'
@@ -21,20 +26,35 @@ if (Get-Process -Name sooavoice -ErrorAction SilentlyContinue | Where-Object { $
 }
 $start = Get-Date
 $vramBefore = [int](& nvidia-smi.exe --query-gpu=memory.used --format=csv,noheader,nounits)
-$info = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $run -Detach -TimeoutSec ($Seconds + 120)
+$runArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $run, '-Detach', '-TimeoutSec', ($Seconds + 120))
+if ($Plantage -gt 0) { $runArgs += @('-Env', "SOOAVOICE_ESSAI_PLANTAGE_S=$Plantage") }
+$info = & powershell.exe @runArgs
 $id = ($info | Where-Object { $_ -like 'id=*' }) -replace '^id=', ''
 $done = ($info | Where-Object { $_ -like 'done=*' }) -replace '^done=', ''
 Write-Host "Application lancée (tâche $id)"
 try {
-    # Attente du processus dans la session de l'utilisateur.
-    $p = $null
-    for ($i = 0; $i -lt 50 -and -not $p; $i++) {
+    # Deux processus : le surveillant (léger) et l'application qu'il a lancée.
+    $procs = @()
+    for ($i = 0; $i -lt 50 -and $procs.Count -lt 2; $i++) {
         Start-Sleep -Milliseconds 200
-        $p = Get-Process -Name sooavoice -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 } | Select-Object -First 1
+        $procs = @(Get-Process -Name sooavoice -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 })
     }
-    if (-not $p) { throw "le processus n'est pas apparu" }
-    Write-Host "Processus $($p.Id), session $($p.SessionId)"
+    if ($procs.Count -lt 1) { throw "le processus n'est pas apparu" }
+    if ($Plantage -gt 0) {
+        $first = $procs | Sort-Object StartTime | Select-Object -Last 1
+        Write-Host "Attente de l'arrêt brutal simulé (processus $($first.Id)) puis de la relance…"
+        $first.WaitForExit(($Plantage + 30) * 1000) | Out-Null
+        Write-Host ("Processus {0} terminé, code 0x{1:X8}" -f $first.Id, $first.ExitCode)
+        Start-Sleep -Seconds 4
+        $procs = @(Get-Process -Name sooavoice -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 })
+        if ($procs.Count -lt 2) { throw "l'application n'a pas été relancée par le surveillant" }
+    }
     Start-Sleep -Seconds 5   # chargement du modèle
+    $procs = @(Get-Process -Name sooavoice -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -ne 0 })
+    $p = $procs | Sort-Object WorkingSet64 | Select-Object -Last 1
+    $sup = $procs | Where-Object { $_.Id -ne $p.Id } | Select-Object -First 1
+    Write-Host "Application : processus $($p.Id), session $($p.SessionId)"
+    if ($sup) { Write-Host ("Surveillant : processus {0}, mémoire {1:N1} Mo" -f $sup.Id, ($sup.WorkingSet64 / 1MB)) }
     $samples = @()
     $prevCpu = $p.TotalProcessorTime.TotalSeconds; $prevT = Get-Date
     for ($i = 0; $i -lt [Math]::Max($Seconds - 5, 3); $i++) {

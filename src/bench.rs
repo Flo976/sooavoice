@@ -7,8 +7,12 @@
 //!   réaliste) pour comparer modèle, faisceau, prompt, CPU… sans relire.
 //! - `essai-saisie` : bout en bout jusqu'à la frappe, dans une zone de texte créée pour l'essai.
 //!
-//! Critères : WER corpus = Σ erreurs / Σ mots de référence (après `wer::normalize`), et latence
-//! par segment = `transcribed_at − detected_at` (pause détectée → texte prêt).
+//! Critères : WER corpus = Σ erreurs / Σ mots de référence. Le verdict (< 5 %) porte sur le WER
+//! « chiffres rapprochés » (`wer::normalize_numbers` : « 9h » = « neuf heures ») ; le WER normalisé
+//! simple et le WER avec ponctuation et casse sont donnés à côté.
+//! Latence du banc = `transcribed_at − detected_at` : pause détectée → texte PRÊT, frappe exclue.
+//! La latence jusqu'au texte TAPÉ (le critère du MVP) est mesurée par `essai-saisie`, qui passe par
+//! `app::deliver` ; la frappe y ajoute quelques millisecondes.
 
 use crate::app::{self, OutputCtx, SharedVocab};
 use crate::audio::{self, AudioHandle};
@@ -46,6 +50,8 @@ pub struct BenchOpts {
     pub model: Option<PathBuf>,
     /// Nombre maximal de phrases.
     pub limite: Option<usize>,
+    /// Attente (s) après le chargement du modèle, avant le rejeu : mesure après inactivité du GPU.
+    pub attente_s: Option<u64>,
 }
 
 // ======================================================================= session sur disque
@@ -107,6 +113,8 @@ struct Pipeline {
     vram_free_before_mb: Option<u64>,
     vram_free_after_mb: Option<u64>,
     load_ms: u32,
+    /// Casse « smart » des phrases jointes (config), pour reconstituer le texte tapé.
+    smart_case: bool,
 }
 
 fn engine_settings(cfg: &Config, opts: &BenchOpts) -> EngineSettings {
@@ -195,6 +203,7 @@ impl Pipeline {
             vram_free_before_mb,
             vram_free_after_mb,
             load_ms,
+            smart_case: cfg.injection.continuation_case.eq_ignore_ascii_case("smart"),
         })
     }
 
@@ -346,6 +355,12 @@ pub struct ItemReport {
     pub errors: usize,
     pub raw_errors: usize,
     pub wer: f64,
+    /// WER « chiffres rapprochés » (verdict).
+    pub num_ref_words: usize,
+    pub num_errors: usize,
+    /// WER avec ponctuation et casse.
+    pub punct_ref_tokens: usize,
+    pub punct_errors: usize,
     pub has_digits: bool,
     pub segments: Vec<SegmentReport>,
     pub discarded: Vec<String>,
@@ -401,8 +416,18 @@ pub struct Report {
     pub wer_ci95: (f64, f64),
     pub raw_errors: usize,
     pub wer_raw: f64,
+    /// WER « chiffres rapprochés » : celui du verdict < 5 %.
+    pub num_ref_words: usize,
+    pub num_errors: usize,
+    pub wer_numbers: f64,
+    pub wer_numbers_ci95: (f64, f64),
+    /// WER avec ponctuation et casse (points parasites, majuscules).
+    pub punct_errors: usize,
+    pub wer_punct: f64,
     pub segments: usize,
     pub discarded: usize,
+    /// Segments jetés par motif (sans texte).
+    pub discard_motives: std::collections::BTreeMap<String, usize>,
     pub latency_ms: Stats,
     pub inference_ms: Stats,
     pub under_1s_percent: f64,
@@ -415,12 +440,30 @@ fn raw_words(s: &str) -> Vec<String> {
     s.split_whitespace().map(|w| w.to_lowercase()).collect()
 }
 
-fn item_report(index: usize, reference: &str, c: &Collected) -> ItemReport {
-    let hypothesis = c.transcripts.iter().map(|t| t.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+/// Hypothèse telle que la dictée la taperait dans un même champ : jonction par
+/// `vocab::join_with_previous` (espace, et casse « smart » si configurée).
+fn joined_hypothesis(c: &Collected, smart: bool, words: &[String]) -> String {
+    let mut out = String::new();
+    let mut last: Option<LastInjection> = None;
+    let now = Instant::now();
+    for t in c.transcripts.iter().filter(|t| !t.text.trim().is_empty()) {
+        let piece = crate::vocab::join_with_previous(t.text.trim(), last.as_ref(), 1, now, Duration::from_secs(120), smart, words);
+        out.push_str(&piece);
+        last = Some(LastInjection { hwnd: 1, at: now, last_char: piece.chars().last(), focus: 0, input_seq: 0 });
+    }
+    out
+}
+
+fn item_report(index: usize, reference: &str, c: &Collected, smart: bool, words: &[String]) -> ItemReport {
+    let hypothesis = joined_hypothesis(c, smart, words);
     let r = wer::normalize(reference);
     let h = wer::normalize(&hypothesis);
     let errors = wer::word_errors(&r, &h);
     let raw_errors = wer::word_errors(&raw_words(reference), &raw_words(&hypothesis));
+    let rn = wer::normalize_numbers(reference);
+    let num_errors = wer::word_errors(&rn, &wer::normalize_numbers(&hypothesis));
+    let rp = wer::punct_tokens(reference);
+    let punct_errors = wer::word_errors(&rp, &wer::punct_tokens(&hypothesis));
     ItemReport {
         index,
         reference: reference.to_string(),
@@ -429,6 +472,10 @@ fn item_report(index: usize, reference: &str, c: &Collected) -> ItemReport {
         errors,
         raw_errors,
         wer: if r.is_empty() { 0.0 } else { errors as f64 / r.len() as f64 },
+        num_ref_words: rn.len(),
+        num_errors,
+        punct_ref_tokens: rp.len(),
+        punct_errors,
         has_digits: reference.chars().any(|c| c.is_ascii_digit()),
         segments: c
             .transcripts
@@ -484,6 +531,18 @@ fn build_report(p: &Pipeline, mode: &str, realtime: bool, source: &str, details:
     let lat: Vec<u32> = details.iter().flat_map(|d| d.segments.iter().map(|s| s.latency_ms)).collect();
     let inf: Vec<u32> = details.iter().flat_map(|d| d.segments.iter().map(|s| s.inference_ms)).collect();
     let pairs: Vec<(usize, usize)> = details.iter().map(|d| (d.errors, d.ref_words)).collect();
+    let num_pairs: Vec<(usize, usize)> = details.iter().map(|d| (d.num_errors, d.num_ref_words)).collect();
+    let num_ref_words: usize = details.iter().map(|d| d.num_ref_words).sum();
+    let num_errors: usize = details.iter().map(|d| d.num_errors).sum();
+    let punct_ref: usize = details.iter().map(|d| d.punct_ref_tokens).sum();
+    let punct_errors: usize = details.iter().map(|d| d.punct_errors).sum();
+    let mut discard_motives = std::collections::BTreeMap::new();
+    for d in &details {
+        for m in &d.discarded {
+            let motive = m.split(" (").next().unwrap_or(m).to_string();
+            *discard_motives.entry(motive).or_insert(0usize) += 1;
+        }
+    }
     Report {
         date: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
         mode: mode.into(),
@@ -504,8 +563,15 @@ fn build_report(p: &Pipeline, mode: &str, realtime: bool, source: &str, details:
         wer_ci95: bootstrap_ci(&pairs, 2000),
         raw_errors,
         wer_raw: if raw_ref == 0 { 0.0 } else { raw_errors as f64 / raw_ref as f64 },
+        num_ref_words,
+        num_errors,
+        wer_numbers: if num_ref_words == 0 { 0.0 } else { num_errors as f64 / num_ref_words as f64 },
+        wer_numbers_ci95: bootstrap_ci(&num_pairs, 2000),
+        punct_errors,
+        wer_punct: if punct_ref == 0 { 0.0 } else { punct_errors as f64 / punct_ref as f64 },
         segments: lat.len(),
         discarded: details.iter().map(|d| d.discarded.len()).sum(),
+        discard_motives,
         latency_ms: Stats::of(&lat),
         inference_ms: Stats::of(&inf),
         under_1s_percent: if lat.is_empty() {
@@ -530,24 +596,24 @@ fn verdict(ok: bool) -> &'static str {
 pub fn report_markdown(r: &Report) -> String {
     let mut s = String::new();
     let lat_ok = r.latency_ms.n > 0 && r.latency_ms.p95 < 1000;
-    let wer_ok = r.ref_words > 0 && r.wer < 0.05;
+    let wer_ok = r.num_ref_words > 0 && r.wer_numbers < 0.05;
     s.push_str(&format!("# Banc Sooavoice — {} ({})\n\n", r.date, r.mode));
     s.push_str("## Résultat\n\n");
     s.push_str("| Critère | Mesure | Objectif | Verdict |\n|---|---|---|---|\n");
     s.push_str(&format!(
-        "| Erreurs de mots (WER) | **{}** ({} erreurs / {} mots ; IC 95 % : {} – {}) | < 5 % | {} |\n",
-        pct(r.wer),
-        r.errors,
-        r.ref_words,
-        pct(r.wer_ci95.0),
-        pct(r.wer_ci95.1),
+        "| Erreurs de mots (WER, chiffres rapprochés) | **{}** ({} erreurs / {} mots ; IC 95 % : {} – {}) | < 5 % | {} |\n",
+        pct(r.wer_numbers),
+        r.num_errors,
+        r.num_ref_words,
+        pct(r.wer_numbers_ci95.0),
+        pct(r.wer_numbers_ci95.1),
         verdict(wer_ok)
     ));
     if !r.realtime {
-        s.push_str("| Latence pause → texte prêt | non mesurée (rejeu au plus vite : les segments s'accumulent) | < 1 s | — |\n\n");
+        s.push_str("| Latence pause → texte prêt (frappe exclue) | non mesurée (rejeu au plus vite : les segments s'accumulent) | < 1 s | — |\n\n");
     } else {
     s.push_str(&format!(
-        "| Latence pause → texte prêt | médiane **{} ms**, p95 **{} ms**, max {} ms ; {:.0} % des segments < 1 s | < 1 s | {} |\n\n",
+        "| Latence pause → texte prêt (frappe exclue) | médiane **{} ms**, p95 **{} ms**, max {} ms ; {:.0} % des segments < 1 s | < 1 s | {} |\n\n",
         r.latency_ms.median,
         r.latency_ms.p95,
         r.latency_ms.max,
@@ -555,7 +621,15 @@ pub fn report_markdown(r: &Report) -> String {
         verdict(lat_ok)
     ));
     }
-    s.push_str("La latence mesurée ici s'arrête au texte prêt ; la frappe ajoute quelques millisecondes à quelques dizaines (mesurée en usage réel dans le journal, « latence_totale_ms »).\n\n");
+    s.push_str("La latence mesurée ici s'arrête au texte prêt ; la frappe ajoute quelques millisecondes à quelques dizaines (mesurée jusqu'au texte tapé par `essai-saisie`, et en usage réel dans le journal, « latence_totale_ms »).\n\n");
+    s.push_str(&format!(
+        "Autres mesures d'exactitude : WER normalisé simple (« 9h » ≠ « neuf heures ») **{}** ({} / {} mots) ; WER avec ponctuation et casse **{}** ({} erreurs, points parasites et majuscules compris).\n\n",
+        pct(r.wer),
+        r.errors,
+        r.ref_words,
+        pct(r.wer_punct),
+        r.punct_errors
+    ));
     s.push_str("## Contexte\n\n");
     s.push_str(&format!("- Source : {}\n", r.source));
     s.push_str(&format!("- Moteur : {} — modèle `{}`, faisceau {}, prompt de vocabulaire : {}\n", r.backend, r.model, r.beam, if r.prompt { "oui" } else { "non" }));
@@ -568,18 +642,23 @@ pub fn report_markdown(r: &Report) -> String {
         r.items, r.segments, r.discarded, r.inference_ms.median, r.inference_ms.p95
     ));
     s.push_str(&format!("- WER brut (sans normalisation, pour mémoire) : {}\n", pct(r.wer_raw)));
+    if !r.discard_motives.is_empty() {
+        let m: Vec<String> = r.discard_motives.iter().map(|(k, v)| format!("{k} : {v}")).collect();
+        s.push_str(&format!("- Segments jetés par motif : {}\n", m.join(" ; ")));
+    }
     let digits = r.details.iter().filter(|d| d.has_digits).count();
     if digits > 0 {
         s.push_str(&format!(
             "- {digits} phrase(s) contiennent des chiffres : Whisper peut écrire « 10 » ou « dix », écart compté comme une erreur.\n"
         ));
     }
-    let mut worst: Vec<&ItemReport> = r.details.iter().filter(|d| d.errors > 0).collect();
-    worst.sort_by(|a, b| b.wer.partial_cmp(&a.wer).unwrap().then(b.errors.cmp(&a.errors)));
+    let mut worst: Vec<&ItemReport> = r.details.iter().filter(|d| d.num_errors > 0).collect();
+    let w = |d: &ItemReport| d.num_errors as f64 / d.num_ref_words.max(1) as f64;
+    worst.sort_by(|a, b| w(b).partial_cmp(&w(a)).unwrap().then(b.num_errors.cmp(&a.num_errors)));
     if !worst.is_empty() {
         s.push_str("\n## Phrases les plus fautives\n\n");
         for d in worst.iter().take(10) {
-            s.push_str(&format!("**{}.** {} erreur(s) / {} mots ({})\n\n", d.index, d.errors, d.ref_words, pct(d.wer)));
+            s.push_str(&format!("**{}.** {} erreur(s) / {} mots ({})\n\n", d.index, d.num_errors, d.num_ref_words, pct(w(d))));
             s.push_str(&format!("- référence : {}\n- obtenu : {}\n\n", d.reference, d.hypothesis));
         }
     }
@@ -616,7 +695,7 @@ fn read_textes(opts: &BenchOpts) -> Result<(String, Vec<String>)> {
     let (source, text) = if let Some(p) = &opts.textes {
         (p.display().to_string(), std::fs::read_to_string(p).with_context(|| format!("lecture de {}", p.display()))?)
     } else if opts.perso {
-        let p = config::data_dir()?.join("banc-perso.txt");
+        let p = config::perso_bench_path()?;
         (p.display().to_string(), std::fs::read_to_string(&p).with_context(|| format!("lecture de {}", p.display()))?)
     } else {
         ("assets/banc/textes.txt (intégré)".to_string(), DEFAULT_TEXTES.to_string())
@@ -707,7 +786,7 @@ fn record(cfg: &Config, opts: &BenchOpts) -> Result<()> {
             if let Err(e) = audio::write_wav_16k_mono(&dir.join(&wav), &samples) {
                 eprintln!("  écriture de {wav} : {e:#}");
             }
-            let rep = item_report(index, text, &c);
+            let rep = item_report(index, text, &c, p.smart_case, &p.snapshot.words);
             let lat: Vec<u32> = rep.segments.iter().map(|s| s.latency_ms).collect();
             println!("  → {}", if rep.hypothesis.is_empty() { "(rien)" } else { &rep.hypothesis });
             println!(
@@ -774,9 +853,17 @@ fn replay(cfg: &Config, opts: &BenchOpts, dir: &Path) -> Result<()> {
     if opts.rapide {
         tag.push("rapide".into());
     }
+    if let Some(s) = opts.attente_s {
+        tag.push(format!("apres-{s}s"));
+    }
     let out = dir.join(format!("rejeu-{}", tag.join("-")));
     println!("Rejeu de {} ({} passages, {})", dir.display(), items.len(), if opts.rapide { "au plus vite" } else { "au rythme réel" });
     let mut p = Pipeline::new(cfg, opts, false)?;
+    if let Some(s) = opts.attente_s {
+        // Mesure après inactivité : la carte redescend en fréquence de repos (P-state).
+        println!("Attente de {s} s avant le rejeu (GPU inactif)…");
+        std::thread::sleep(Duration::from_secs(s));
+    }
     println!(
         "Moteur : {} — modèle {}, faisceau {}, prompt : {} (chargé en {:.1} s)",
         p.backend_label(),
@@ -796,7 +883,7 @@ fn replay(cfg: &Config, opts: &BenchOpts, dir: &Path) -> Result<()> {
         let dur = audio::load_wav_16k_mono(&wav).map(|s| s.len() as f64 / SAMPLE_RATE as f64).unwrap_or(30.0);
         p.audio().start(CaptureSource::WavFile { path: wav.clone(), realtime: !opts.rapide });
         let c = p.collect(Duration::from_secs_f64(dur + 90.0), &mut || {});
-        let rep = item_report(it.index, &it.reference, &c);
+        let rep = item_report(it.index, &it.reference, &c, p.smart_case, &p.snapshot.words);
         let lat = rep.segments.iter().map(|s| s.latency_ms).max().unwrap_or(0);
         println!(
             "[{}] {} err / {} mots · {} seg · latence max {} ms · {}",
@@ -834,7 +921,7 @@ fn finish(p: &mut Pipeline, mode: &str, realtime: bool, source: &str, details: V
 /// zone de texte créée pour l'occasion (fermée ensuite). Vérifie que le texte reçu par la fenêtre
 /// est exactement celui envoyé (accents compris) et mesure pause → texte tapé.
 /// À lancer dans la session de l'utilisateur (pas en session 0).
-pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts) -> Result<bool> {
+pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, collage: bool) -> Result<bool> {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -843,9 +930,29 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts) -> Re
     if crate::win::in_service_session() {
         bail!("session 0 (lancé depuis WSL ou un service) : pas de bureau, essai impossible");
     }
-    let (cfg, _) = Config::load_or_default(&config::config_path()?);
+    // Le presse-papiers de l'utilisateur est rendu à la fin, quoi qu'il arrive (une phrase non
+    // tapée y serait laissée).
+    struct Rendre(Option<crate::win::clipboard::ClipboardBackup>);
+    impl Drop for Rendre {
+        fn drop(&mut self) {
+            if let Some(b) = self.0.take() {
+                let _ = crate::win::clipboard::restore(b, None);
+            }
+        }
+    }
+    let _rendre = Rendre(crate::win::clipboard::backup().ok());
+    let (mut cfg, _) = Config::load_or_default(&config::config_path()?);
+    if collage {
+        cfg.injection.mode = InjectMode::Clipboard;
+    }
     let mut p = Pipeline::new(&cfg, opts, false)?;
-    println!("Moteur : {} — modèle {}, faisceau {}", p.backend_label(), p.model_label(), p.beam());
+    println!(
+        "Moteur : {} — modèle {}, faisceau {} — sortie : {}",
+        p.backend_label(),
+        p.model_label(),
+        p.beam(),
+        if collage { "collage (presse-papiers, rendu différé)" } else { "frappe Unicode" }
+    );
 
     // Zone de texte de l'essai, au premier plan.
     let hwnd = unsafe {
@@ -929,6 +1036,14 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts) -> Re
         pump();
         std::thread::sleep(Duration::from_millis(10));
     }
+    if !ours() {
+        let fg = crate::win::foreground::foreground_window();
+        println!(
+            "  ! la fenêtre d'essai n'est plus au premier plan : {} ({})",
+            fg.as_ref().map(|f| f.process_name.clone()).unwrap_or_default(),
+            fg.as_ref().map(|f| crate::win::foreground::class_name(f.hwnd)).unwrap_or_default()
+        );
+    }
     let received = unsafe {
         let n = GetWindowTextLengthW(hwnd).max(0) as usize;
         let mut buf = vec![0u16; n + 1];
@@ -1008,9 +1123,10 @@ mod tests {
             audio_ms: 2000,
             inference_ms: 100,
             backend: BackendKind::Gpu,
+            forced_cut: false,
         };
         let c = Collected { transcripts: vec![t(1, "Bonjour à tous."), t(2, "On commence ?")], ..Default::default() };
-        let r = item_report(1, "Bonjour à tous, on commence ?", &c);
+        let r = item_report(1, "Bonjour à tous, on commence ?", &c, true, &[]);
         assert_eq!(r.hypothesis, "Bonjour à tous. On commence ?");
         assert_eq!(r.errors, 0);
         assert_eq!(r.segments[0].latency_ms, 120);

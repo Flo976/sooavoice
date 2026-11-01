@@ -29,7 +29,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Test    #
 Depuis WSL : `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Users\...\sooavoice\scripts\build.ps1"`.
 
 Le script copie `cublas64_13.dll` et `cublasLt64_13.dll` (~500 Mo) à côté du `.exe`
-(cudart est lié statiquement).
+(cudart est lié statiquement ; cuBLAS est chargé en différé : sans ces DLL, l'appli démarre en CPU).
+
+Copie dans un dossier stable (`%LOCALAPPDATA%\Programs\Sooavoice`), d'où lancer l'appli :
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+```
 
 ## Modèles
 
@@ -53,7 +59,8 @@ Sous-commandes en console :
 
 ```text
 sooavoice bench [--perso | --textes F] [--cpu] [--no-prompt] [--beam N]   # banc : lecture au micro
-sooavoice bench --replay DOSSIER [--rapide] [...]  # rejeu d'une session enregistrée
+sooavoice bench --replay DOSSIER [--rapide] [--attente S] [...]  # rejeu d'une session enregistrée
+sooavoice essai-saisie FICHIER.wav [--collage]     # bout en bout jusqu'au texte tapé (fenêtre d'essai)
 sooavoice quitter                                  # arrêt propre de l'instance en cours
 sooavoice micros                                   # micros vus par Windows
 sooavoice devices                                  # périphériques ggml et VRAM libre
@@ -107,7 +114,8 @@ Constats :
 
 - **nvcc échoue en silence (code 2)** quand `TEMP` contient un espace
   (`C:\Users\Florent Didelot\...`) : nvcc passe ce chemin sans guillemets à `cl.exe`.
-  `env.ps1` impose `TEMP=C:\ProgramData\sooavoice-build\tmp`.
+  `env.ps1` impose `TEMP=C:\ProgramData\sooavoice-build\tmp` (dossier réservé à l'utilisateur
+  courant, SYSTEM et Administrateurs : `C:\ProgramData` est lisible par tous par défaut).
 - Les Build Tools n'ont pas l'intégration CUDA de MSBuild : générateur **Ninja** imposé
   (`CMAKE_GENERATOR=Ninja`).
 - `CMAKE_CUDA_ARCHITECTURES=120` : ggml compile alors pour `sm_120a`.

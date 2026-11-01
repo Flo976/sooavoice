@@ -4,7 +4,7 @@
 //! accents, apostrophe typographique, guillemets et emojis passent sans dépendre de la disposition
 //! du clavier). Mode presse-papiers : écriture privée + Ctrl+V simulé + restauration.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -13,33 +13,57 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::{clipboard, foreground};
-use crate::types::{InjectMode, InjectOutcome, InjectionSettings};
+use crate::types::{InjectMode, InjectOutcome, InjectionSettings, NotTyped, NotTypedReason, WindowInfo};
+
+/// Délai maximal d'attente de la lecture du presse-papiers par la cible après Ctrl+V.
+const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Tape `text` dans la fenêtre au premier plan (bloquant, à appeler depuis "sv-output").
-/// Gère : attente des modificateurs, détection UIPI, découpage, \n → VK_RETURN, mode presse-papiers.
+/// Gère : bureau sécurisé, attente des modificateurs, fenêtres où il ne faut pas taper (Sooavoice,
+/// barre des tâches, menu ouvert, cible administrateur), découpage, \n → VK_RETURN, collage.
 pub fn inject_text(text: &str, settings: &InjectionSettings) -> InjectOutcome {
     if text.is_empty() {
         return InjectOutcome::Typed { utf16_units: 0 };
     }
-
-    // 1. Ctrl / Alt / Maj / Win enfoncés : les caractères deviendraient des raccourcis.
-    if !foreground::wait_modifiers_released(ms(settings.modifier_wait_ms)) {
-        return leave_in_clipboard(text, InjectOutcome::ModifiersHeld);
-    }
-
-    // 2. Cible élevée (UIPI) : SendInput échouerait en silence.
     let Some(target) = foreground::foreground_window() else {
-        return leave_in_clipboard(text, InjectOutcome::Failed("aucune fenêtre au premier plan".into()));
+        return leave_in_clipboard(text, NotTypedReason::NoWindow, 0, 0);
     };
-    if target.elevated == Some(true) && !foreground::current_process_elevated() {
-        return leave_in_clipboard(text, InjectOutcome::BlockedElevated);
-    }
+    let details = foreground::target_details(&target);
+    inject_into(text, settings, &target, &details)
+}
 
-    // 3. Frappe ou collage.
+/// Comme `inject_text`, pour une cible déjà relevée par l'appelant (`app::deliver`).
+pub fn inject_into(
+    text: &str,
+    settings: &InjectionSettings,
+    target: &WindowInfo,
+    details: &foreground::TargetDetails,
+) -> InjectOutcome {
+    if text.is_empty() {
+        return InjectOutcome::Typed { utf16_units: 0 };
+    }
+    // 1. Écran verrouillé, invite UAC : rien n'arriverait.
+    if !foreground::input_desktop_is_default() {
+        return leave_in_clipboard(text, NotTypedReason::SecureDesktop, 0, 0);
+    }
+    // 2. Ctrl / Alt / Maj / Win enfoncés : les caractères deviendraient des raccourcis.
+    if !foreground::wait_modifiers_released(ms(settings.modifier_wait_ms)) {
+        return leave_in_clipboard(text, NotTypedReason::ModifiersHeld, 0, 0);
+    }
+    // 3. Fenêtres où il ne faut pas taper (Sooavoice, barre des tâches, menu, administrateur).
+    if let Some(r) = foreground::refuse_reason(
+        target,
+        details,
+        std::process::id(),
+        foreground::current_process_elevated(),
+    ) {
+        return leave_in_clipboard(text, r, 0, 0);
+    }
+    // 4. Frappe ou collage.
     if use_clipboard(text, settings) {
         paste(text, settings)
     } else {
-        type_unicode(text, settings)
+        type_unicode(text, settings, target.hwnd)
     }
 }
 
@@ -60,11 +84,27 @@ pub fn build_inputs(text: &str) -> Vec<INPUT> {
 /// Découpe en paquets d'au plus `chunk_chars` caractères ; un caractère (et donc une paire de
 /// substitution, ou une frappe bas/haut) n'est jamais coupé entre deux paquets.
 pub(crate) fn plan_chunks(text: &str, chunk_chars: usize) -> Vec<Vec<INPUT>> {
+    plan_chunks_pos(text, chunk_chars).into_iter().map(|c| c.inputs).collect()
+}
+
+/// Paquet de frappes avec sa position dans le texte.
+pub(crate) struct Chunk {
+    pub inputs: Vec<INPUT>,
+    /// Octet de `text` où commence le paquet.
+    pub start: usize,
+    /// Nombre de caractères du texte couverts par le paquet.
+    pub chars: usize,
+}
+
+pub(crate) fn plan_chunks_pos(text: &str, chunk_chars: usize) -> Vec<Chunk> {
     let chunk_chars = chunk_chars.max(1);
     let mut chunks = Vec::new();
     let mut cur = Vec::new();
+    let mut start = 0usize;
+    let mut covered = 0usize;
     let mut n = 0usize;
-    for c in text.chars() {
+    for (pos, c) in text.char_indices() {
+        covered += 1;
         match c {
             '\r' => continue,
             '\n' => push_vk(&mut cur, VK_RETURN),
@@ -81,12 +121,14 @@ pub(crate) fn plan_chunks(text: &str, chunk_chars: usize) -> Vec<Vec<INPUT>> {
         }
         n += 1;
         if n >= chunk_chars {
-            chunks.push(std::mem::take(&mut cur));
+            chunks.push(Chunk { inputs: std::mem::take(&mut cur), start, chars: covered });
+            start = pos + c.len_utf8();
+            covered = 0;
             n = 0;
         }
     }
     if !cur.is_empty() {
-        chunks.push(cur);
+        chunks.push(Chunk { inputs: cur, start, chars: covered });
     }
     chunks
 }
@@ -132,20 +174,38 @@ pub(crate) fn send(inputs: &[INPUT]) -> u32 {
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
 }
 
-fn type_unicode(text: &str, settings: &InjectionSettings) -> InjectOutcome {
-    let chunks = plan_chunks(text, settings.chunk_chars as usize);
+fn type_unicode(text: &str, settings: &InjectionSettings, target_hwnd: isize) -> InjectOutcome {
+    let chunks = plan_chunks_pos(text, settings.chunk_chars as usize);
     let total = chunks.len();
+    let total_chars = text.chars().count();
+    let mut typed = 0usize;
     for (i, chunk) in chunks.iter().enumerate() {
-        let sent = send(chunk);
-        if sent as usize != chunk.len() {
+        if i > 0 {
+            // Entre deux paquets : l'utilisateur a pu appuyer sur Ctrl/Alt (les lettres suivantes
+            // deviendraient des raccourcis) ou changer de fenêtre. On s'arrête proprement.
+            if foreground::modifiers_down() {
+                return leave_in_clipboard(&text[chunk.start..], NotTypedReason::ModifiersHeld, typed, total_chars);
+            }
+            let fg = foreground::foreground_window().map(|w| w.hwnd);
+            if fg != Some(target_hwnd) {
+                return leave_in_clipboard(
+                    &text[chunk.start..],
+                    NotTypedReason::SendInputRefused("la fenêtre active a changé pendant la frappe".into()),
+                    typed,
+                    total_chars,
+                );
+            }
+        }
+        let sent = send(&chunk.inputs);
+        if sent as usize != chunk.inputs.len() {
             // SendInput renvoie 0 si l'entrée est bloquée (écran verrouillé, bureau sécurisé).
             let err = windows::core::Error::from_thread();
-            return InjectOutcome::Failed(format!(
-                "SendInput : {sent}/{} événements acceptés (paquet {}/{total}) : {err}",
-                chunk.len(),
-                i + 1
-            ));
+            let why = format!("{sent}/{} frappes acceptées, paquet {}/{total} : {}", chunk.inputs.len(), i + 1, err.message());
+            // Un paquet accepté en partie : on ne sait pas exactement où la frappe s'est arrêtée,
+            // on remet tout le paquet dans le presse-papiers.
+            return leave_in_clipboard(&text[chunk.start..], NotTypedReason::SendInputRefused(why), typed, total_chars);
         }
+        typed += chunk.chars;
         if i + 1 < total && settings.chunk_delay_ms > 0 {
             std::thread::sleep(ms(settings.chunk_delay_ms));
         }
@@ -158,33 +218,66 @@ fn type_unicode(text: &str, settings: &InjectionSettings) -> InjectOutcome {
     InjectOutcome::Typed { utf16_units }
 }
 
+/// Collage : le texte est proposé en « rendu différé » (WM_RENDERFORMAT), ce qui prouve que la
+/// cible l'a lu ; le presse-papiers d'origine n'est restauré qu'APRÈS cette preuve. Sans preuve
+/// dans le délai, le texte reste dans le presse-papiers (rien n'est restauré : jamais de risque de
+/// coller l'ancien contenu, par exemple un mot de passe, à la place de la phrase).
 fn paste(text: &str, settings: &InjectionSettings) -> InjectOutcome {
+    let total = text.chars().count();
     // Sauvegarde best effort : si elle échoue on colle quand même, sans restaurer.
     let saved = clipboard::backup().ok();
-    let seq = match clipboard::set_text_private(text) {
-        Ok(s) => s,
-        Err(e) => return InjectOutcome::Failed(format!("presse-papiers : {e:#}")),
+    let owner = match clipboard::DelayedText::offer(text) {
+        Ok(o) => o,
+        Err(e) => {
+            return InjectOutcome::NotTyped(NotTyped {
+                reason: NotTypedReason::Clipboard(format!("{e:#}")),
+                typed_chars: 0,
+                total_chars: total,
+                in_clipboard: false,
+            });
+        }
     };
     let combo = ctrl_combo(VIRTUAL_KEY(b'V' as u16));
+    owner.arm();
     if send(&combo) as usize != combo.len() {
-        // Le texte reste dans le presse-papiers : l'utilisateur peut coller lui-même.
-        return InjectOutcome::Failed("SendInput a refusé Ctrl+V (texte laissé dans le presse-papiers)".into());
+        let err = windows::core::Error::from_thread();
+        let in_clipboard = owner.render_now();
+        return InjectOutcome::NotTyped(NotTyped {
+            reason: NotTypedReason::SendInputRefused(format!("Ctrl+V refusé : {}", err.message())),
+            typed_chars: 0,
+            total_chars: total,
+            in_clipboard,
+        });
     }
-    // L'appli lit le presse-papiers en asynchrone après Ctrl+V.
-    std::thread::sleep(ms(settings.paste_restore_delay_ms));
+    // Attente de la lecture par la cible (messages pompés sur ce thread).
+    let deadline = Instant::now() + PASTE_CONFIRM_TIMEOUT;
+    let read = owner.wait_rendered(deadline);
+    if !read {
+        let in_clipboard = owner.render_now();
+        return InjectOutcome::NotTyped(NotTyped {
+            reason: NotTypedReason::PasteUnconfirmed,
+            typed_chars: 0,
+            total_chars: total,
+            in_clipboard,
+        });
+    }
+    // La cible a lu : on lui laisse le temps de finir (lectures multiples), puis on restaure,
+    // sauf si quelqu'un a écrit dans le presse-papiers entre-temps.
+    let seq = clipboard::sequence_number();
+    owner.pump_for(ms(settings.paste_restore_delay_ms));
+    drop(owner);
     if let Some(saved) = saved {
         let _ = clipboard::restore(saved, Some(seq));
     }
     InjectOutcome::Pasted
 }
 
-/// Laisse le texte dans le presse-papiers (sans restauration) et renvoie `outcome`,
-/// ou `Failed` si même le presse-papiers est inaccessible.
-fn leave_in_clipboard(text: &str, outcome: InjectOutcome) -> InjectOutcome {
-    match clipboard::set_text_private(text) {
-        Ok(_) => outcome,
-        Err(e) => InjectOutcome::Failed(format!("{outcome:?}, et presse-papiers inaccessible : {e:#}")),
-    }
+/// Laisse `text` (la phrase, ou ce qui n'a pas été tapé) dans le presse-papiers, sans
+/// restauration : le contenu précédent est remplacé, ce que dit le message de la bulle.
+fn leave_in_clipboard(text: &str, reason: NotTypedReason, typed_chars: usize, total_chars: usize) -> InjectOutcome {
+    let in_clipboard = clipboard::set_text_private(text).is_ok();
+    let total_chars = if total_chars == 0 { text.chars().count() } else { total_chars };
+    InjectOutcome::NotTyped(NotTyped { reason, typed_chars, total_chars, in_clipboard })
 }
 
 fn ms(v: u32) -> Duration {
@@ -291,6 +384,17 @@ mod tests {
             eprintln!("session 0 : pas de bureau d'entrée, test ignoré");
             return;
         }
+        // Le presse-papiers de l'utilisateur est sauvegardé et rendu à la fin, quoi qu'il arrive
+        // (un échec de frappe y laisserait le texte du test).
+        struct Rendre(Option<clipboard::ClipboardBackup>);
+        impl Drop for Rendre {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() {
+                    let _ = clipboard::restore(b, None);
+                }
+            }
+        }
+        let _rendre = Rendre(clipboard::backup().ok());
         unsafe {
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST, w!("EDIT"), w!(""),

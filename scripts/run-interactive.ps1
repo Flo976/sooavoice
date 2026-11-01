@@ -12,20 +12,32 @@
   -Detach : lance sans attendre (pour l'application elle-même) ; affiche le nom de la tâche et le
   fichier « .done » à surveiller ; le nettoyage se fait avec -Cleanup <id>.
 
+  Les arguments sont vérifiés (lettres, chiffres, espaces, . - _ \ / : = , et accents seulement) :
+  ils sont recopiés dans un .cmd, où & | < > ^ % " permettraient d'injecter des commandes.
+  Les fichiers de travail (.cmd, .vbs, .log : la sortie peut contenir du texte transcrit) sont
+  dans %LOCALAPPDATA%\Sooavoice\interactive, lisible par l'utilisateur seul.
+
 .EXAMPLE
   scripts\run-interactive.ps1 -Arguments 'essai-saisie testdata\banc-tts\001.wav'
   scripts\run-interactive.ps1 -Arguments 'quitter'
+  scripts\run-interactive.ps1 -Detach -Env 'SOOAVOICE_ESSAI_PLANTAGE_S=8'
 #>
 param(
     [string]$Arguments = '',
     [int]$TimeoutSec = 180,
     [switch]$Detach,
-    [string]$Cleanup = ''
+    [string]$Cleanup = '',
+    # Variables d'environnement NOM=valeur (essais), même contrôle que les arguments.
+    [string[]]$Env = @()
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$work = 'C:\ProgramData\sooavoice-build\interactive'
+$work = Join-Path $env:LOCALAPPDATA 'Sooavoice\interactive'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+$safe = '^[\p{L}\p{N} ._\-\\/:=,]*$'
+if ($Arguments -notmatch $safe) { throw "Arguments refusés (caractères spéciaux) : $Arguments" }
+foreach ($e in $Env) { if ($e -notmatch '^[A-Za-z_][A-Za-z0-9_]*=[\p{L}\p{N} ._\-\\/:,]*$') { throw "Variable refusée : $e" } }
+if ($Cleanup -and $Cleanup -notmatch '^[0-9\-]+$') { throw "Identifiant invalide : $Cleanup" }
 
 function Remove-Run([string]$id) {
     Unregister-ScheduledTask -TaskName "Sooavoice-run-$id" -Confirm:$false -ErrorAction SilentlyContinue
@@ -48,9 +60,11 @@ $log = Join-Path $work "run-$id.log"
 $done = Join-Path $work "run-$id.done"
 $cmdFile = Join-Path $work "run-$id.cmd"
 $vbsFile = Join-Path $work "run-$id.vbs"
+$envLines = ($Env | ForEach-Object { "set `"$_`"" }) -join "`r`n"
 @"
 @echo off
 chcp 65001 >nul
+$envLines
 cd /d "$repo"
 "$exe" $Arguments > "$log" 2>&1
 echo %ERRORLEVEL% > "$done"

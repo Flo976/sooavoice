@@ -454,11 +454,12 @@ const STRONG_HALLUCINATIONS: &[&str] = &[
     "sous-titrage société radio-canada",
 ];
 
-/// Hallucinations « faibles » : retirées seulement si la phrase entière est exactement celle-ci.
+/// Hallucinations « faibles » : retirées seulement si la phrase entière est exactement celle-ci ET
+/// que le segment est suspect (probabilité « pas de parole » notable ou parole très courte).
+/// « Merci de votre attention. » n'y figure plus : c'est une vraie formule de fin de mail.
 const WEAK_HALLUCINATIONS: &[&str] = &[
     "merci d'avoir regardé",
     "merci d'avoir regardé cette vidéo",
-    "merci de votre attention",
     "abonnez-vous",
     "abonnez-vous à la chaîne",
     "n'oubliez pas de vous abonner",
@@ -567,11 +568,44 @@ fn collapse_loops(text: &str) -> String {
     out.join(" ")
 }
 
+/// Motif de rejet d'un segment par le nettoyage (journalisé sans le texte).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanReject {
+    /// Rien de lisible après nettoyage (balises, ponctuation).
+    Empty,
+    /// Hallucination connue (« Sous-titres réalisés par… », « Merci d'avoir regardé »…).
+    Hallucination,
+    /// Le texte ne fait que recopier le prompt de vocabulaire.
+    PromptCopy,
+}
+
+impl CleanReject {
+    pub fn label(self) -> &'static str {
+        match self {
+            CleanReject::Empty => "vide après nettoyage",
+            CleanReject::Hallucination => "hallucination connue",
+            CleanReject::PromptCopy => "recopie du prompt",
+        }
+    }
+}
+
+/// Recopie du prompt : à partir de ce nombre de mots, rejetée même si le segment n'est pas suspect.
+const PROMPT_COPY_ALWAYS_WORDS: usize = 8;
+
 /// Nettoyage de la sortie brute : trim, suppression des balises [Musique] (rires) ♪, des « ... » de
 /// tête, des hallucinations connues (Amara.org, « Merci d'avoir regardé »…), des boucles de
 /// répétition, et du texte qui ne fait que recopier le prompt. `None` = segment à jeter.
+/// (Forme historique, segment considéré comme suspect : voir `clean_transcript_ex`.)
 pub fn clean_transcript(raw: &str, prompt: &str) -> Option<String> {
+    clean_transcript_ex(raw, prompt, true).ok()
+}
+
+/// Nettoyage avec le motif de rejet. `suspect` : segment douteux (no_speech notable, parole très
+/// courte) ; les hallucinations « faibles » et les courtes recopies du prompt ne sont rejetées que
+/// dans ce cas, pour ne jamais jeter une vraie phrase dictée qui leur ressemble.
+pub fn clean_transcript_ex(raw: &str, prompt: &str, suspect: bool) -> Result<String, CleanReject> {
     let text = strip_annotations(raw.trim());
+    let mut dropped_hallucination = false;
 
     let mut kept: Vec<String> = Vec::new();
     for sentence in split_sentences(&text) {
@@ -580,9 +614,11 @@ pub fn clean_transcript(raw: &str, prompt: &str) -> Option<String> {
             continue;
         }
         if STRONG_HALLUCINATIONS.iter().any(|h| s.contains(h)) {
+            dropped_hallucination = true;
             continue;
         }
-        if WEAK_HALLUCINATIONS.contains(&s.as_str()) {
+        if suspect && WEAK_HALLUCINATIONS.contains(&s.as_str()) {
+            dropped_hallucination = true;
             continue;
         }
         kept.push(sentence.trim().to_string());
@@ -599,16 +635,62 @@ pub fn clean_transcript(raw: &str, prompt: &str) -> Option<String> {
         .to_string();
 
     if !text.chars().any(|c| c.is_alphanumeric()) {
-        return None;
+        return Err(if dropped_hallucination { CleanReject::Hallucination } else { CleanReject::Empty });
     }
 
-    // Recopie du prompt : au moins 4 mots qui forment une suite contiguë des mots du prompt.
+    // Recopie du prompt : au moins 4 mots (8 si le segment n'est pas suspect) qui forment une suite
+    // contiguë des mots du prompt.
     let tw = plain_words(&text);
     let pw = plain_words(prompt);
-    if tw.len() >= 4 && pw.len() >= tw.len() && pw.windows(tw.len()).any(|w| w == tw.as_slice()) {
-        return None;
+    let min_words = if suspect { 4 } else { PROMPT_COPY_ALWAYS_WORDS };
+    if tw.len() >= min_words && pw.len() >= tw.len() && pw.windows(tw.len()).any(|w| w == tw.as_slice()) {
+        return Err(CleanReject::PromptCopy);
     }
-    Some(text)
+    Ok(text)
+}
+
+// ------------------------------------------------------------------ fin de phrase inachevée
+
+/// Mots qui ne terminent jamais une phrase française : déterminants, prépositions, conjonctions,
+/// pronoms sujets. Volontairement prudent (pas « un », « pour », « avec », « donc », « où »…, qui
+/// peuvent finir une phrase).
+const UNFINISHED_END_WORDS: &[&str] = &[
+    "le", "la", "les", "l", "des", "du", "de", "d", "au", "aux", "à", "en", "dans", "sur", "sous", "par",
+    "chez", "vers", "entre", "et", "ou", "mais", "que", "qu", "car", "ni", "parce", "puisque", "lorsque",
+    "dont", "je", "j", "tu", "il", "ils", "on", "me", "m", "te", "t", "se", "s", "ne", "n", "ce", "c",
+    "cet", "cette", "ces", "mon", "ma", "mes", "ton", "ta", "tes", "son", "sa", "ses", "notre", "nos",
+    "votre", "vos",
+];
+
+/// Retire la ponctuation finale d'un segment qui ne se termine visiblement pas comme une phrase :
+/// Whisper en met une à chaque segment, y compris quand la pause n'était qu'une hésitation
+/// (« Je pense que. », « Je pense que... », « Il faut envoyer le devis à ? »).
+/// Retirée seulement si le dernier mot ne peut pas finir une phrase (et le segment a plus d'un
+/// mot : « Et ? » reste une vraie question). `forced_cut` : segment coupé de force en pleine
+/// parole, « . » ou « … » final toujours retiré. « ! » n'est jamais retiré.
+pub fn soften_unfinished_end(text: &str, forced_cut: bool) -> String {
+    let t = text.trim_end();
+    let body = t.trim_end_matches(['.', '…', '?']).trim_end();
+    if body.len() == t.len() || body.is_empty() {
+        return text.to_string();
+    }
+    let ending = &t[body.len()..];
+    if forced_cut && !ending.contains('?') {
+        return body.to_string();
+    }
+    let words = body.split_whitespace().count();
+    let last = body
+        .split_whitespace()
+        .next_back()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .to_lowercase();
+    let last = last.trim_end_matches(['\'', '’']);
+    if words > 1 && UNFINISHED_END_WORDS.contains(&last) {
+        body.to_string()
+    } else {
+        text.to_string()
+    }
 }
 
 // ------------------------------------------------------------------ remplacements
@@ -616,6 +698,30 @@ pub fn clean_transcript(raw: &str, prompt: &str) -> Option<String> {
 /// Caractère « intérieur de mot » : lettres, chiffres, apostrophes, tiret.
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '\'' | '’' | '-' | '_')
+}
+
+/// Vrai si `out` se termine par une élision française (« l' », « d’ », « qu' », « jusqu' »…) :
+/// le mot suivant commence alors une frontière de mot malgré l'apostrophe.
+fn after_elision(out: &str) -> bool {
+    let Some(stripped) = out.strip_suffix('\'').or_else(|| out.strip_suffix('’')) else {
+        return false;
+    };
+    let word: String = stripped
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphabetic())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let before = &stripped[..stripped.len() - word.len()];
+    if before.chars().next_back().is_some_and(is_word_char) {
+        return false;
+    }
+    matches!(
+        word.to_lowercase().as_str(),
+        "l" | "d" | "j" | "m" | "n" | "s" | "t" | "c" | "qu" | "jusqu" | "lorsqu" | "puisqu" | "quoiqu"
+    )
 }
 
 fn eq_ci(a: char, b: char) -> bool {
@@ -677,7 +783,7 @@ pub fn apply_replacements(text: &str, rules: &[Replacement]) -> String {
         for (pat, to) in &pats {
             let first = pat[0];
             let last = pat[pat.len() - 1];
-            if is_word_char(first) && prev.is_some_and(is_word_char) {
+            if is_word_char(first) && prev.is_some_and(is_word_char) && !after_elision(&out) {
                 continue;
             }
             if let Some(len) = match_at(rest, pat) {
@@ -685,7 +791,14 @@ pub fn apply_replacements(text: &str, rules: &[Replacement]) -> String {
                 if is_word_char(last) && next.is_some_and(is_word_char) {
                     continue;
                 }
-                out.push_str(to);
+                // Casse : « Bug » en début de phrase devient « Bogue », pas « bogue ».
+                let src_upper = rest.chars().next().is_some_and(char::is_uppercase);
+                let to_lower = to.chars().next().is_some_and(char::is_lowercase);
+                if src_upper && to_lower {
+                    out.push_str(&upper_first(to));
+                } else {
+                    out.push_str(to);
+                }
                 prev = rest[..len].chars().last();
                 i += len;
                 continue 'scan;
@@ -750,8 +863,14 @@ pub fn join_with_previous(
         } else if first.is_uppercase() {
             let letters: Vec<char> = bare.chars().filter(|c| c.is_alphabetic()).collect();
             let is_acronym = letters.len() > 1 && letters.iter().all(|c| c.is_uppercase());
+            // Terme du vocabulaire : le mot seul, un terme de plusieurs mots écrit en entier, ou le
+            // premier mot d'un tel terme s'il n'est pas un mot-outil (« Claude » de « Claude Code »
+            // est protégé ; « La » de « La Réunion » ne l'est que suivi de « Réunion »).
+            let tool_word = UNFINISHED_END_WORDS.contains(&bare.to_lowercase().as_str());
             let in_vocab = vocab_words.iter().any(|w| {
-                w == bare || w.split_whitespace().next() == Some(bare)
+                w == bare
+                    || (w.contains(' ') && text.starts_with(w.as_str()))
+                    || (!tool_word && w.split_whitespace().next() == Some(bare))
             });
             if !is_acronym && !in_vocab && bare != "I" {
                 body = lower_first(text);
@@ -816,8 +935,9 @@ mod tests {
         let rules = vec![r("soatek", "Sooatek")];
         assert_eq!(apply_replacements("soateks soatekement", &rules), "soateks soatekement");
         assert_eq!(apply_replacements("xsoatek", &rules), "xsoatek");
-        // apostrophe et tiret sont intérieurs au mot
-        assert_eq!(apply_replacements("soatek-like d'soatek", &rules), "soatek-like d'soatek");
+        // tiret et apostrophe sont intérieurs au mot, sauf après une élision française (d', l', qu'…)
+        assert_eq!(apply_replacements("soatek-like d'soatek", &rules), "soatek-like d'Sooatek");
+        assert_eq!(apply_replacements("aujourd'soatek", &rules), "aujourd'soatek");
         // ponctuation = frontière
         assert_eq!(apply_replacements("(soatek)", &rules), "(Sooatek)");
     }
@@ -928,8 +1048,58 @@ mod tests {
 
     // ---- jonction
 
+    #[test]
+    fn remplacement_apres_elision_et_casse() {
+        let rules = vec![r("api platform", "API Platform"), r("bug", "bogue"), r("soatek", "Sooatek")];
+        assert_eq!(apply_replacements("l'api platform répond", &rules), "l'API Platform répond");
+        assert_eq!(apply_replacements("d’api platform", &rules), "d’API Platform");
+        assert_eq!(apply_replacements("qu'soatek", &rules), "qu'Sooatek");
+        // pas une élision : « aujourd'hui » reste un mot entier
+        assert_eq!(apply_replacements("aujourd'bug", &rules), "aujourd'bug");
+        // casse du début conservée
+        assert_eq!(apply_replacements("Bug corrigé, un bug de moins.", &rules), "Bogue corrigé, un bogue de moins.");
+        // cible déjà en majuscule : inchangée
+        assert_eq!(apply_replacements("Soatek et soatek", &rules), "Sooatek et Sooatek");
+    }
+
+    #[test]
+    fn fin_de_phrase_inachevee() {
+        assert_eq!(soften_unfinished_end("Je pense que.", false), "Je pense que");
+        assert_eq!(soften_unfinished_end("Il faut envoyer le devis à.", false), "Il faut envoyer le devis à");
+        assert_eq!(soften_unfinished_end("On parle de l'.", false), "On parle de l'");
+        assert_eq!(soften_unfinished_end("C'est terminé.", false), "C'est terminé.");
+        assert_eq!(soften_unfinished_end("Il en reste un.", false), "Il en reste un.");
+        assert_eq!(soften_unfinished_end("Je pense que...", false), "Je pense que");
+        assert_eq!(soften_unfinished_end("Il faut envoyer le devis à ?", false), "Il faut envoyer le devis à");
+        assert_eq!(soften_unfinished_end("Et ?", false), "Et ?");
+        assert_eq!(soften_unfinished_end("Tu viens ?", false), "Tu viens ?");
+        assert_eq!(soften_unfinished_end("Donc euh...", false), "Donc euh...");
+        assert_eq!(soften_unfinished_end("Et alors !", false), "Et alors !");
+        assert_eq!(soften_unfinished_end("Bonjour.", true), "Bonjour");
+        assert_eq!(soften_unfinished_end("", false), "");
+    }
+
+    #[test]
+    fn hallucinations_faibles_seulement_si_suspect() {
+        assert_eq!(clean_transcript_ex("Merci de votre attention.", "", false), Ok("Merci de votre attention.".into()));
+        assert_eq!(clean_transcript_ex("Merci de votre attention.", "", true), Ok("Merci de votre attention.".into()));
+        assert_eq!(clean_transcript_ex("Abonnez-vous !", "", false), Ok("Abonnez-vous !".into()));
+        assert_eq!(clean_transcript_ex("Abonnez-vous !", "", true), Err(CleanReject::Hallucination));
+        // hallucination forte : toujours
+        assert_eq!(
+            clean_transcript_ex("Sous-titres réalisés par la communauté d'Amara.org", "", false),
+            Err(CleanReject::Hallucination)
+        );
+        // recopie courte du prompt : seulement si suspect ; longue : toujours
+        let prompt = "Sooatek, Symfony, Drupal, WordPress, Joomla, PrestaShop, PHP, Composer, Doctrine.";
+        assert_eq!(clean_transcript_ex("Symfony, Drupal, WordPress, Joomla.", prompt, false), Ok("Symfony, Drupal, WordPress, Joomla.".into()));
+        assert_eq!(clean_transcript_ex("Symfony, Drupal, WordPress, Joomla.", prompt, true), Err(CleanReject::PromptCopy));
+        assert_eq!(clean_transcript_ex(prompt, prompt, false), Err(CleanReject::PromptCopy));
+        assert_eq!(clean_transcript_ex("[Musique]", "", false), Err(CleanReject::Empty));
+    }
+
     fn last(hwnd: isize, at: Instant, c: char) -> LastInjection {
-        LastInjection { hwnd, at, last_char: Some(c) }
+        LastInjection { hwnd, at, last_char: Some(c), focus: 0, input_seq: 0 }
     }
 
     #[test]
@@ -973,6 +1143,9 @@ mod tests {
         assert_eq!(join_with_previous("Sooatek gagne.", Some(&p), 1, now, w, true, &vocab), " Sooatek gagne.");
         assert_eq!(join_with_previous("Claude répond.", Some(&p), 1, now, w, true, &vocab), " Claude répond.");
         assert_eq!(join_with_previous("PHP est là.", Some(&p), 1, now, w, true, &vocab), " PHP est là.");
+        let v2 = vec!["La Réunion".to_string()];
+        assert_eq!(join_with_previous("La nouvelle offre.", Some(&p), 1, now, w, true, &v2), " la nouvelle offre.");
+        assert_eq!(join_with_previous("La Réunion attend.", Some(&p), 1, now, w, true, &v2), " La Réunion attend.");
         // casse conservée si smart_case désactivé
         assert_eq!(join_with_previous("Et puis.", Some(&p), 1, now, w, false, &vocab), " Et puis.");
         // après une phrase terminée : majuscule

@@ -6,7 +6,7 @@ d'audio conservé (sauf pendant le banc de mesure, à votre demande).
 
 ## 1. Installation
 
-Pas d'installeur : on compile l'exe sur le PC.
+Pas d'installeur : on compile l'exe sur le PC, puis on le copie dans un dossier stable.
 
 ### Prérequis
 
@@ -27,8 +27,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Test    #
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1 -Cpu     # sans CUDA
 ```
 
-Résultat : `target\release\sooavoice.exe`. Le script copie à côté les deux DLL cuBLAS (~500 Mo) :
-l'exe doit rester dans ce dossier, ou être copié **avec** `cublas64_13.dll` et `cublasLt64_13.dll`.
+Résultat : `target\release\sooavoice.exe`, avec à côté les deux DLL cuBLAS (~500 Mo) copiées par
+le script.
+
+### Copier dans un dossier stable
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+Copie l'exe et les DLL dans `%LOCALAPPDATA%\Programs\Sooavoice\`. **Lancez Sooavoice depuis ce
+dossier** : un `cargo clean` ou une recompilation ne touche alors ni l'appli en cours d'usage ni le
+démarrage avec Windows. Pour mettre à jour : menu **Quitter**, relancer `install.ps1`, relancer.
+
+cuBLAS est chargé « en différé » : si les DLL manquent, l'appli démarre quand même, en CPU de
+secours (anneau orange, raison affichée dans le menu).
 
 ### Télécharger les modèles
 
@@ -39,11 +52,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
 Les modèles vont dans `%LOCALAPPDATA%\Sooavoice\models` (taille et SHA-256 vérifiés) :
 `ggml-large-v3-turbo.bin` (GPU, 1,5 Go), `ggml-small-q5_1.bin` (CPU de secours, 181 Mo),
 `ggml-silero-v6.2.0.bin` (détection de voix, 0,9 Mo). `-Candidates` ajoute les variantes de
-comparaison (q8_0, q5_0, base).
+comparaison (q8_0, q5_0, base). Si le modèle de détection de voix manquait au lancement, il est
+rechargé à la prochaine activation de l'écoute : pas besoin de relancer l'appli.
 
 ## 2. Premier lancement
 
-Double-cliquez sur `target\release\sooavoice.exe` (ou créez-lui un raccourci).
+Double-cliquez sur `%LOCALAPPDATA%\Programs\Sooavoice\sooavoice.exe` (ou créez-lui un raccourci).
 
 - Une icône apparaît dans la zone de notification, à côté de l'horloge (si elle est rangée sous
   la flèche « ^ », faites-la glisser dans la barre pour la garder visible).
@@ -52,6 +66,12 @@ Double-cliquez sur `target\release\sooavoice.exe` (ou créez-lui un raccourci).
 - Au premier lancement, `%APPDATA%\Sooavoice\config.toml` est créé avec les réglages par défaut.
 
 L'appli ne s'ouvre qu'une fois : la relancer affiche « Sooavoice tourne déjà ».
+
+Le Gestionnaire des tâches montre **deux** processus `sooavoice.exe` : un petit surveillant
+(quelques Mo) et l'appli elle-même. Si l'appli s'arrête brutalement (erreur du pilote NVIDIA,
+VRAM reprise par un jeu pendant une transcription), le surveillant la relance seule, en CPU de
+secours, avec une bulle d'explication (au plus 3 fois en 10 minutes). Quitter l'appli arrête aussi
+le surveillant.
 
 ### Couleurs de l'icône et du bouton
 
@@ -66,8 +86,10 @@ L'appli ne s'ouvre qu'une fois : la relancer affiche « Sooavoice tourne déjà 
 
 ### Dicter
 
-1. Placez le curseur là où le texte doit aller (Word, Gmail, Teams, VS Code…).
-2. Activez l'écoute : **Ctrl+Alt+Espace**, ou clic sur le bouton flottant, ou clic gauche sur l'icône.
+1. Cliquez là où le texte doit aller (Word, Gmail, Teams, VS Code…).
+2. Activez l'écoute : **Ctrl+Alt+Espace** ou clic sur le bouton flottant (les deux gestes les plus
+   sûrs : le curseur ne bouge pas). Le menu « Écoute active » et le clic gauche sur l'icône
+   marchent aussi, voir plus bas.
 3. Parlez normalement. À chaque pause d'environ une demi-seconde, la phrase est tapée.
 4. Coupez l'écoute de la même façon. La phrase en cours n'est pas perdue : elle est tapée.
 
@@ -75,28 +97,62 @@ Bon à savoir :
 
 - Le texte va dans la fenêtre active **au moment où la phrase est prête**. Si vous changez de
   fenêtre en parlant, la suite arrive dans la nouvelle fenêtre.
-- Deux phrases successives dans la même fenêtre sont séparées par une espace.
+- Deux phrases successives dans le même champ sont séparées par une espace. Si vous avez tapé,
+  cliqué ou appuyé sur Entrée entre-temps, ou changé de champ, la phrase suivante arrive sans
+  espace devant (le curseur a pu bouger).
+- Une pause d'hésitation au milieu d'une phrase (« Je pense que… nous devrions ») la coupe en
+  deux. Sooavoice retire alors le point que Whisper ajoute à la fin d'un morceau qui se termine
+  visiblement au milieu d'une phrase (« que », « de », « le », « et »…) et met la suite en
+  minuscule : « Je pense que nous devrions… ». Pour les autres fins de morceau, le point reste.
+- **Clic gauche sur l'icône** : cliquer dans la zone de notification met la barre des tâches au
+  premier plan. Sooavoice ne tape jamais dans la barre des tâches ni dans ses propres fenêtres :
+  la phrase est mise dans le presse-papiers avec une bulle. Cliquez dans votre fenêtre avant de
+  parler. Un double-clic sur l'icône ne bascule qu'une fois.
+- **Menu** (« Écoute active », « Bouton flottant »…) : après le choix, Sooavoice rend le premier
+  plan à la fenêtre où vous travailliez. Si vous fermez le menu sans rien choisir (Échap, clic
+  ailleurs), recliquez dans votre fenêtre.
+- Sooavoice ne tape **jamais** pendant qu'un menu est ouvert (les lettres choisiraient des
+  entrées du menu) : la phrase va au presse-papiers.
 - Le bouton flottant ne prend jamais le focus : cliquer dessus ne fait pas perdre le curseur.
   Clic droit dessus : même menu que l'icône. Glisser : le déplacer (la position est retenue).
-- Fenêtre lancée « en tant qu'administrateur » : Windows interdit la frappe simulée. Le texte est
-  mis dans le presse-papiers et une bulle vous demande de coller avec Ctrl+V.
-- Si vous tenez Ctrl, Alt, Maj ou Win au moment où la phrase arrive, l'appli attend 1,5 s que vous
-  relâchiez, puis à défaut met le texte dans le presse-papiers.
+- **Verrouillage de la session** (Win+L), déconnexion du Bureau à distance : l'écoute est coupée
+  aussitôt, et ce qui était en cours de transcription est **jeté** (rien n'est tapé ni inscrit
+  dans l'historique). Au retour, l'écoute reste coupée et une bulle le rappelle.
 - Aucune commande vocale : « point à la ligne » est tapé tel quel.
+
+### Quand le texte n'est pas tapé
+
+Dans certains cas Sooavoice ne peut pas taper, ou s'arrête en cours de phrase :
+
+| Cas | Ce qui se passe |
+|---|---|
+| Fenêtre lancée « en tant qu'administrateur » (ou fenêtre protégée) | Windows jetterait les frappes : rien n'est tapé |
+| Ctrl, Alt, Maj ou Win tenu quand la phrase arrive | attente de 1,5 s, puis rien n'est tapé |
+| Ctrl, Alt ou Win enfoncé **pendant** la frappe d'une longue phrase, ou changement de fenêtre | la frappe s'arrête proprement |
+| Barre des tâches, fenêtre de Sooavoice, menu ouvert | rien n'est tapé |
+| Écran verrouillé, fenêtre de sécurité Windows (UAC) | rien n'est tapé |
+
+Dans tous ces cas, le texte (ou **la partie non tapée**) est mis dans le presse-papiers et une
+bulle dit exactement ce qui s'est passé (« Phrase tapée en partie (40 caractères sur 95)… »).
+Collez avec Ctrl+V. Attention : **le contenu précédent du presse-papiers est remplacé** (et si
+plusieurs phrases ne sont pas tapées de suite, seule la dernière y est). Toutes les phrases restent
+dans l'**historique** (menu Historique…, marquées « non tapé »). Si même le presse-papiers est
+inaccessible, la bulle le dit et la phrase n'est que dans l'historique.
 
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
-- **Écoute active** : marche / arrêt.
-- **Ajouter un mot…** : ajoute un mot ou un nom propre au vocabulaire (voir § 4).
+- **Écoute active** : marche / arrêt (le raccourci actif est affiché à droite).
+- **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
+  un mot (voir § 4).
 - **Remplacements…** : corrige automatiquement une transcription récurrente (voir § 5).
 - **Historique…** : les 200 dernières dictées (date, heure, application, texte).
 - **Micro** : par défaut celui de Windows (suivi s'il change), ou un micro précis.
 - **Raccourcis…** : changer les deux raccourcis.
 - **Bouton flottant** : l'afficher ou le masquer.
 - **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
-- **Réessayer le GPU** : visible seulement en mode CPU de secours.
+- **Réessayer le GPU** : visible en mode CPU de secours ou si la transcription est indisponible.
 - **Ouvrir le dossier des données** : `%APPDATA%\Sooavoice`.
-- **Quitter**.
+- **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées.
 
 ## 3. Raccourcis
 
@@ -108,39 +164,45 @@ Bon à savoir :
 Pour les changer : menu **Raccourcis…**. Format : `Ctrl+Alt+Space`, `Ctrl+Shift+F9`, `Win+Alt+D`…
 (les noms français « Espace », « Maj », « Entrée » sont acceptés).
 
-Si un raccourci par défaut est déjà pris par une autre application au démarrage, Sooavoice en
-prend un de repli pour la session (Ctrl+Alt+Maj+M pour l'ajout de mot, Ctrl+Alt+Maj+Espace pour
-l'écoute) et l'annonce dans une bulle ; le menu affiche le raccourci réellement actif. Sur le PC
-de Florent, **Ctrl+Alt+M est déjà pris** (essai du 1er novembre) : l'ajout de mot est donc sur
-**Ctrl+Alt+Maj+M**, sauf à choisir autre chose dans **Raccourcis…**.
+Si un raccourci **par défaut** est déjà pris par une autre application (ou produit un caractère
+AltGr sur ce clavier), Sooavoice en prend un de repli (Ctrl+Alt+Maj+M pour l'ajout de mot,
+Ctrl+Alt+Maj+Espace pour l'écoute), **l'enregistre dans la configuration** et le dit une fois
+dans une bulle. Si c'est un raccourci que vous aviez choisi vous-même, votre choix est gardé dans
+la configuration et le repli ne vaut que pour la session (bulle à chaque démarrage, jusqu'à ce
+que vous en choisissiez un autre). En dernier recours, seule la bascule de l'écoute est
+enregistrée. Le menu affiche toujours le raccourci réellement actif.
+
+Sur le PC de Florent, **Ctrl+Alt+M est déjà pris** : l'ajout de mot passe donc sur
+**Ctrl+Alt+Maj+M** (enregistré dans `config.toml` au premier lancement de cette version).
 
 Attention au clavier AZERTY : Ctrl+Alt équivaut à AltGr. Un raccourci comme Ctrl+Alt+E volerait
-le « € » et Ctrl+Alt+0 le « @ » : le dialogue les refuse et dit pourquoi. Si un raccourci est déjà
-pris par une autre application, l'ancien reste actif et une bulle le signale.
+le « € » et Ctrl+Alt+0 le « @ » : le dialogue les refuse et dit pourquoi. Si un raccourci choisi
+dans le dialogue est déjà pris par une autre application, l'ancien reste actif et une bulle le
+signale.
 
-## 4. Ajouter un mot au vocabulaire
+## 4. Vocabulaire (ajouter, retirer un mot)
 
 Le vocabulaire aide Whisper à écrire correctement les noms propres et termes techniques (il lui
 est passé comme contexte).
 
-- **N'importe où** : sélectionnez le mot (dans un mail, un document…) et faites **Ctrl+Alt+M**.
-  Une bulle confirme « Ajouté au vocabulaire : … ». L'appli copie la sélection par un Ctrl+C
-  simulé puis remet votre presse-papiers comme il était.
+- **N'importe où** : sélectionnez le mot (dans un mail, un document…) et faites **Ctrl+Alt+M**
+  (Ctrl+Alt+Maj+M sur le PC de Florent). Le dialogue du vocabulaire s'ouvre avec la sélection
+  déjà saisie : **Entrée** pour l'ajouter, **Échap** pour annuler (une sélection prise par erreur
+  n'entre donc pas dans le contexte de Whisper). L'appli copie la sélection par un Ctrl+C simulé
+  puis remet votre presse-papiers comme il était, y compris si l'appli source copie en retard.
   Limite : dans un terminal, sans sélection, ce Ctrl+C interromprait le programme en cours.
-- (Sur le PC de Florent : **Ctrl+Alt+Maj+M**, voir § 3.)
 - **Par le menu** : **Ajouter un mot…**, tapez-le, Entrée.
+- **Retirer** : dans le même dialogue, choisissez le mot dans la liste puis **Retirer**.
 
 Un mot = 1 à 5 mots, 60 caractères au plus. Il est pris en compte dès la phrase suivante.
 
-Fichiers (modifiables au Bloc-notes, un terme par ligne, `#` = commentaire, l'ordre compte) :
+Fichiers (modifiables au Bloc-notes, appli fermée, un terme par ligne, `#` = commentaire, l'ordre
+compte) :
 
 - `%APPDATA%\Sooavoice\vocabulaire-prompt.txt` : liste courte, **réellement envoyée** à Whisper
   (en tête : les mots ajoutés en dernier). Whisper n'accepte qu'environ 200 jetons de contexte :
   au-delà, la fin de la liste est coupée.
 - `%APPDATA%\Sooavoice\vocabulaire.txt` : liste complète (référence, et casse des noms).
-
-Pour retirer un mot : ouvrez ces fichiers (menu **Ouvrir le dossier des données**) et supprimez la
-ligne ; relancez l'appli pour la prise en compte.
 
 ## 5. Remplacements
 
@@ -148,9 +210,11 @@ Quand Whisper écrit toujours la même chose de travers (« soatek » au lieu de
 un remplacement : menu **Remplacements…**, « Mal transcrit » = `soatek`, « Bonne forme » =
 `Sooatek`, **Ajouter**. La règle s'applique dès la phrase suivante.
 
-Règles : mots entiers seulement, sans tenir compte de la casse ; la bonne forme est écrite telle
-quelle ; la règle la plus longue passe en premier. Ne mettez jamais un mot français courant à
-gauche (il serait remplacé partout).
+Règles : mots entiers seulement, sans tenir compte de la casse, y compris après une élision
+(« l'api platform » → « l'API Platform ») ; la bonne forme est écrite telle quelle, avec une
+majuscule si le mot remplacé en avait une (« Bug » en début de phrase → « Bogue ») ; la règle la
+plus longue passe en premier. Ne mettez jamais un mot français courant à gauche (il serait
+remplacé partout).
 
 Fichier : `%APPDATA%\Sooavoice\remplacements.tsv` (`mal transcrit<TAB>bonne forme`).
 
@@ -162,10 +226,10 @@ entre la fin de la phrase et le texte.
 
 ### Lire les textes
 
-Dans un PowerShell ouvert dans le dossier du dépôt :
+Dans un PowerShell :
 
 ```powershell
-.\target\release\sooavoice.exe bench
+& "$env:LOCALAPPDATA\Programs\Sooavoice\sooavoice.exe" bench
 ```
 
 Une fenêtre console s'ouvre (comptez ~10 min pour les 55 textes de `assets\banc\textes.txt`) :
@@ -179,13 +243,14 @@ Une fenêtre console s'ouvre (comptez ~10 min pour les 55 textes de `assets\banc
   Entrée = suivante · r = recommencer · q = terminer >
 ```
 
-- Lisez d'une voix naturelle, comme en dictée : les pauses découpent les phrases comme en usage
-  réel. Lisez les chiffres comme ils viennent (« douze novembre ») ; Whisper peut écrire « 12 » ou
-  « douze », le rapport signale ces lignes.
+- Lisez d'une voix naturelle, comme en dictée, **hésitations comprises** : les pauses découpent
+  les phrases comme en usage réel, et le banc mesure aussi la ponctuation.
+- Lisez les chiffres comme ils viennent (« douze novembre ») : le WER du verdict ne compte pas
+  « 12 » contre « douze » comme une erreur.
 - `r` recommence la phrase (bafouillage, bruit), `s` la passe, `q` arrête et produit le rapport
   avec ce qui a été lu.
 - Avec vos vrais noms de clients : `sooavoice.exe bench --perso` (lit
-  `%APPDATA%\Sooavoice\banc-perso.txt`, hors du dépôt). Autre fichier : `--textes FICHIER`.
+  `%LOCALAPPDATA%\Sooavoice\banc-perso.txt`, hors du dépôt). Autre fichier : `--textes FICHIER`.
 
 Tout est enregistré dans `%LOCALAPPDATA%\Sooavoice\banc\<date>\` : un WAV par phrase,
 `session.json` (les références), `rapport.md` et `rapport.json`. C'est le seul cas où de l'audio
@@ -197,12 +262,20 @@ est conservé ; supprimez le dossier quand vous n'en avez plus besoin.
 
 | Ligne | Ce qu'elle veut dire |
 |---|---|
-| Erreurs de mots (WER) | (substitutions + oublis + ajouts) / mots de référence, sur tout le corpus, après normalisation (casse, ponctuation, apostrophes). L'intervalle IC 95 % donne la marge d'incertitude. Objectif < 5 %. |
-| Latence pause → texte prêt | mesurée pour chaque segment, de la pause détectée (500 ms de silence) au texte prêt. Médiane, p95 (95 % des phrases font mieux), max. Objectif < 1 s. La frappe elle-même ajoute quelques ms. |
+| Erreurs de mots (WER, chiffres rapprochés) | (substitutions + oublis + ajouts) / mots de référence, sur tout le corpus, après normalisation : casse, ponctuation, apostrophes, et nombres rapprochés (« neuf heures » = « 9h », « 3 500 » = « 3500 »). L'intervalle IC 95 % donne la marge d'incertitude. **C'est lui qui sert au verdict < 5 %.** |
+| Latence pause → texte prêt (frappe exclue) | mesurée pour chaque segment, de la pause détectée (500 ms de silence) au texte prêt à taper. Médiane, p95 (95 % des phrases font mieux), max. Objectif < 1 s. |
 
-Suivent le contexte (modèle, GPU ou CPU, faisceau, prompt, VRAM) et les 10 phrases les plus
-fautives, référence et texte obtenu l'une sous l'autre : c'est là qu'on repère les mots à ajouter
-au vocabulaire ou aux remplacements.
+Juste en dessous : le WER normalisé simple (où « 9h » ≠ « neuf heures ») et le **WER avec
+ponctuation et casse**, qui compte les points et majuscules parasites (« Je pense que. Nous… »).
+Suivent le contexte (modèle, GPU ou CPU, faisceau, prompt, VRAM), les segments jetés par motif
+(silence, hallucination, recopie du prompt) et les 10 phrases les plus fautives, référence et
+texte obtenu l'une sous l'autre : c'est là qu'on repère les mots à ajouter au vocabulaire ou aux
+remplacements.
+
+La latence jusqu'au texte **tapé** (le vrai critère « apparition du texte ») est mesurée par
+l'essai de saisie, qui passe par le même code de frappe que la dictée :
+`sooavoice.exe essai-saisie <fichier.wav>` (une zone de texte s'ouvre ~15 s puis se ferme ;
+`--collage` pour tester le collage). La frappe ajoute quelques millisecondes.
 
 ### Comparer des réglages sans relire
 
@@ -210,49 +283,70 @@ Une session enregistrée se rejoue au rythme réel (latence réaliste) avec d'au
 
 ```powershell
 $s = "$env:LOCALAPPDATA\Sooavoice\banc\2026-11-02_09h30"
-.\target\release\sooavoice.exe bench --replay $s                 # réglages actuels
-.\target\release\sooavoice.exe bench --replay $s --no-prompt     # sans vocabulaire dans le prompt
-.\target\release\sooavoice.exe bench --replay $s --beam 1        # décodage glouton (plus rapide)
-.\target\release\sooavoice.exe bench --replay $s --cpu           # mode CPU de secours
-.\target\release\sooavoice.exe bench --replay $s --model ggml-large-v3-turbo-q8_0.bin
+.\sooavoice.exe bench --replay $s                 # réglages actuels
+.\sooavoice.exe bench --replay $s --no-prompt     # sans vocabulaire dans le prompt
+.\sooavoice.exe bench --replay $s --beam 1        # décodage glouton (plus rapide)
+.\sooavoice.exe bench --replay $s --cpu           # mode CPU de secours
+.\sooavoice.exe bench --replay $s --attente 1800  # après 30 min d'inactivité du GPU
+.\sooavoice.exe bench --replay $s --model ggml-large-v3-turbo-q8_0.bin
 ```
 
 Chaque rejeu écrit son rapport dans un sous-dossier `rejeu-<date>-<réglages>`. `--rapide` rejoue
 au plus vite (WER seul, latence non significative). Les réglages retenus se reportent ensuite dans
 `config.toml` (section `[engine]` : `gpu_beam_size`, `use_prompt`, `gpu_model`).
 
-Sans micro, une session de test en voix de synthèse se fabrique avec
-`scripts\make-bench-tts.ps1` (dans `testdata\banc-tts`, non versionné).
+Sans micro, des sessions de test en voix de synthèse se fabriquent avec
+`scripts\make-bench-tts.ps1` (phrases séparées par de vraies pauses, `testdata\banc-tts`) et
+`scripts\make-bench-long.ps1` (phrase continue de 25 s et pauses d'hésitation,
+`testdata\banc-long`), non versionnés.
 
 ## 7. Réglages (`%APPDATA%\Sooavoice\config.toml`)
 
 Modifiable au Bloc-notes, appli fermée. Un réglage absent reprend sa valeur par défaut ; un
-fichier illisible est mis de côté (`config.toml.invalide-<date>`) et une bulle le signale.
-Les principaux :
+fichier illisible est mis de côté (`config.toml.invalide-<date>`) et une bulle le signale ; une
+valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principaux :
 
 | Section | Clé | Défaut | Rôle |
 |---|---|---|---|
 | `[hotkeys]` | `toggle`, `add_selection` | `Ctrl+Alt+Space`, `Ctrl+Alt+M` | raccourcis |
-| `[vad]` | `min_silence_ms` | 500 | pause qui termine une phrase |
+| `[vad]` | `min_silence_ms` | 500 | pause qui termine une phrase (monter à 700-800 si vous hésitez souvent) |
 | `[vad]` | `threshold` | 0.5 | sensibilité de la détection de voix (plus haut = moins sensible au bruit) |
-| `[engine]` | `gpu_beam_size` | 5 | 1 = glouton (plus rapide), 5 = faisceau (un peu plus précis) |
+| `[engine]` | `gpu_beam_size` | 5 | 1 = glouton (plus rapide), 5 = faisceau |
 | `[engine]` | `use_prompt` | true | vocabulaire passé à Whisper |
 | `[engine]` | `prefer_gpu` | true | false = toujours le CPU |
 | `[engine]` | `min_free_vram_mb` | 3000 | VRAM libre exigée pour le GPU |
-| `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères |
-| `[injection]` | `continuation_case` | `keep` | `smart` = minuscule quand une pause coupe une phrase en deux |
-| `[history]` | `enabled`, `retention_days` | true, 30 | historique local (texte seul) |
+| `[engine]` | `language` | `fr` | **toujours `fr`** : toute autre valeur est ramenée à `fr` |
+| `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères (voir ci-dessous) |
+| `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
+| `[history]` | `enabled`, `retention_days` | true, 30 | historique local (texte seul) ; 30 jours **au plus** |
 | `[log]` | `level`, `log_text` | `info`, false | journaux ; le texte dicté n'y est jamais écrit sauf `log_text = true` |
+
+Une configuration écrite par une version précédente avec `continuation_case = "keep"` (l'ancien
+défaut) passe à `"smart"` au premier lancement, avec une bulle ; remettre `"keep"` à la main est
+respecté ensuite.
+
+Mode collage (`clipboard` / `auto`) : le texte est proposé dans le presse-papiers « à la demande »,
+ce qui permet de savoir quand l'application cible l'a vraiment lu ; votre presse-papiers n'est
+restauré **qu'après** cette lecture. Si l'appli ne le lit pas dans les 3 s (appli figée, Bureau à
+distance lent), rien n'est restauré : le texte reste à coller (bulle), votre ancien contenu est
+perdu mais jamais collé à la place de la phrase. Limite : après un collage, un contenu copié
+depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 
 ## 8. Où sont les fichiers
 
 | Quoi | Où |
 |---|---|
 | Réglages, vocabulaire, remplacements | `%APPDATA%\Sooavoice\` |
-| Historique (un fichier par jour, purgé après 30 jours) | `%APPDATA%\Sooavoice\historique\` |
+| Historique (un fichier par jour, purgé après 30 jours) | `%LOCALAPPDATA%\Sooavoice\historique\` |
+| Textes de test personnels (`banc-perso.txt`) | `%LOCALAPPDATA%\Sooavoice\` |
 | Modèles | `%LOCALAPPDATA%\Sooavoice\models\` |
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |
 | Enregistrements du banc | `%LOCALAPPDATA%\Sooavoice\banc\` |
+| Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |
+
+L'historique et les textes personnels sont dans `%LOCALAPPDATA%` (« Local ») : ils ne suivent pas
+un profil itinérant ni une synchronisation du profil. Ils ne sont pas chiffrés. L'ancien
+historique de `%APPDATA%` est déplacé automatiquement au premier lancement de cette version.
 
 Rien de personnel n'est écrit dans le dépôt.
 
@@ -260,20 +354,48 @@ Rien de personnel n'est écrit dans le dépôt.
 
 | Symptôme | Cause probable et solution |
 |---|---|
-| Rien ne se passe au double-clic, ou boîte « n'a pas pu démarrer » | Lire le message ; vérifier que `cublas64_13.dll` et `cublasLt64_13.dll` sont à côté de l'exe (relancer `build.ps1`). |
-| Icône rouge, « modèle VAD introuvable » | Lancer `scripts\fetch-models.ps1`. |
-| Anneau orange « CPU de secours : VRAM insuffisante » | Un autre programme (ComfyUI, jeu…) occupe la carte. Libérer la VRAM puis menu **Réessayer le GPU** ; l'appli réessaie aussi seule après 10 min sans dictée. |
-| Anneau orange « arrêt brutal pendant une inférence GPU » | Le lancement précédent a planté pendant un calcul GPU (erreur CUDA). L'appli démarre une fois en CPU par prudence ; **Réessayer le GPU**. |
+| Rien ne se passe au double-clic, ou boîte « n'a pas pu démarrer » | Lire le message ; relancer `scripts\install.ps1`. |
+| Anneau orange « … cublas64_13.dll introuvable » | Les DLL cuBLAS manquent à côté de l'exe : relancer `scripts\install.ps1`. |
+| Icône rouge, « modèle VAD introuvable » | Lancer `scripts\fetch-models.ps1`, puis réactiver l'écoute. |
+| Anneau orange « CPU de secours : VRAM insuffisante » | Un autre programme (ComfyUI, jeu…) occupe la carte. Libérer la VRAM puis menu **Réessayer le GPU** ; l'appli réessaie aussi seule après 10 min sans dictée, écoute coupée. |
+| Anneau orange « GPU trop occupé » | Pas de retour automatique (il ferait des va-et-vient) : menu **Réessayer le GPU** quand la carte est libre. |
+| Bulle « Sooavoice s'est arrêté brutalement… relancé » | Erreur CUDA ou pilote réinitialisé pendant une transcription : l'appli a été relancée par le surveillant, en CPU par prudence. **Réessayer le GPU**. |
+| Anneau orange « … arrêté pendant une transcription GPU » | Le lancement précédent s'est arrêté pendant un calcul GPU (plantage, ou arrêt forcé du PC). Une fois en CPU par prudence ; **Réessayer le GPU**. |
+| Bulle « Transcription indisponible… Écoute coupée » | Ni GPU ni modèle CPU utilisables : vérifier les modèles, puis **Réessayer le GPU**. |
 | « Accès au micro refusé » | Paramètres Windows > Confidentialité > Microphone > autoriser les applications de bureau. |
 | « Micro débranché » | Rebrancher : l'appli réessaie toutes les 2 s tant que l'écoute est active. |
+| Bulle « Transcription en retard » ou « blocs audio perdus » | Le PC est saturé (souvent en CPU de secours) : les phrases arrivent en retard ou dégradées. |
 | Le raccourci ne fait rien | Il est peut-être pris par une autre appli (bulle au démarrage) : en choisir un autre dans **Raccourcis…**. |
+| Bulle « Texte non tapé : … » | Voir « Quand le texte n'est pas tapé » (§ 2) : Ctrl+V pour coller. |
 | Texte tapé dans la mauvaise fenêtre | Le texte va dans la fenêtre active quand la phrase est prête : rester dans la fenêtre cible jusqu'à l'apparition du texte. |
 | Caractères perdus dans une appli | Essayer `mode = "clipboard"` dans `[injection]`, ou augmenter `chunk_delay_ms`. |
 | Un nom propre toujours mal écrit | **Ajouter un mot** ; si ça ne suffit pas, un **remplacement**. |
 | Des mots inventés sur un bruit ou une toux | Monter `threshold` dans `[vad]` (0.6). |
-| Comprendre ce qui s'est passé | Journal du jour dans `%LOCALAPPDATA%\Sooavoice\logs\` (latences, application cible, erreurs ; jamais le texte). |
+| Une phrase dictée n'apparaît pas | Le journal note « segment jeté » avec le motif (pas de parole, hallucination connue, recopie du prompt), jamais le texte. Le signaler : les filtres sont réglés sans votre voix. |
+| Comprendre ce qui s'est passé | Journal du jour dans `%LOCALAPPDATA%\Sooavoice\logs\` (latences, résultat de la frappe, erreurs ; jamais le texte ; l'application cible seulement au niveau `debug`). |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 
 Lancé depuis WSL, l'exe tourne dans la session 0 de Windows (sans bureau) : ni icône, ni frappe,
 ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
 `scripts\essai-appli.ps1` le lancent dans la session de l'utilisateur.
+
+## 10. Limites connues
+
+- **Pas mesuré avec votre voix** : tous les chiffres de `docs/MESURES.md` viennent de voix de
+  synthèse. Faire le banc (§ 6), hésitations comprises.
+- **Ponctuation après une hésitation** : seul le point d'un morceau qui finit par un mot-outil
+  (« que », « de », « le »…) est retiré. « Je voudrais. Envoyer le devis » reste possible : le
+  WER avec ponctuation du banc le mesurera. Pistes : passer la fin de la phrase précédente en
+  contexte à Whisper, ou monter `min_silence_ms`.
+- **Phrase de plus de 18 s sans pause** : elle est coupée de force, de préférence sur une
+  micro-pause ; un mot peut quand même être coupé.
+- **Première phrase dans une nouvelle fenêtre** : pas d'espace ajoutée devant, même si le curseur
+  suit un mot (« fin.Début »).
+- **Arrêt brutal de ggml-cuda** : il n'est pas rattrapable dans le processus ; le surveillant
+  relance l'appli, mais la phrase en cours est perdue.
+- **Chemin des modèles avec accents** (profil Windows « Désiré ») : passé à whisper.cpp par son
+  nom court 8.3 ; si les noms courts sont désactivés sur le disque, le chargement échoue avec un
+  message clair (déplacer les modèles). Sans effet sur le PC de Florent.
+- **Historique non chiffré** (texte en clair dans `%LOCALAPPDATA%`).
+- **Couper l'écoute ne jette pas** la phrase en cours : elle est tapée (comportement voulu). Pour
+  que rien de ce qui vient d'être dit ne soit tapé, verrouiller la session (Win+L) le garantit.

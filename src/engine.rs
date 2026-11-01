@@ -36,14 +36,23 @@ const MIB: u64 = 1024 * 1024;
 /// le DÉBUT (les termes prioritaires) au-delà ; on coupe donc nous-mêmes par la fin, avec marge.
 pub const PROMPT_MAX_TOKENS: usize = 200;
 /// Rejet d'un segment : probabilité « pas de parole » au-dessus du seuil ET moins de 3 mots.
-const NO_SPEECH_REJECT: f32 = 0.6;
+/// Relevé de 0,6 à 0,8 : la probabilité de large-v3-turbo est peu fiable et un « Oui. » ou un
+/// « D'accord. » dicté ne doit pas disparaître (à vérifier sur le banc de Florent).
+const NO_SPEECH_REJECT: f32 = 0.8;
+/// Segment « suspect » (hallucinations faibles, courte recopie du prompt rejetées) : probabilité
+/// « pas de parole » au-dessus de ce seuil, ou audio plus court que `SUSPECT_MAX_AUDIO_MS`.
+const NO_SPEECH_SUSPECT: f32 = 0.3;
+const SUSPECT_MAX_AUDIO_MS: u32 = 900;
 const NO_SPEECH_MAX_WORDS: usize = 3;
 /// Nombre d'inférences GPU prises en compte pour détecter un GPU trop occupé.
 const SLOW_WINDOW: usize = 5;
 /// Tentative automatique de retour au GPU après ce délai d'inactivité en mode CPU.
 const AUTO_RETRY_IDLE: Duration = Duration::from_secs(600);
-/// Nom du marqueur posé autour de chaque inférence GPU (détection d'un abort de ggml).
+/// Préfixe du marqueur posé autour de chaque inférence GPU (détection d'un abort de ggml) ;
+/// le fichier est suffixé par le PID du processus (`gpu-en-cours-1234`) et contient ce PID.
 const GPU_MARKER: &str = "gpu-en-cours";
+/// DLL cuBLAS chargée en différé (/DELAYLOAD, voir build.rs) : vérifiée avant toute utilisation du GPU.
+const CUBLAS_DLL: &str = "cublas64_13.dll";
 
 /// Dossier des modèles : %LOCALAPPDATA%\Sooavoice\models.
 pub fn models_dir() -> PathBuf {
@@ -374,8 +383,23 @@ fn load_context(model: &Path, use_gpu: bool, flash_attn: bool) -> Result<Whisper
     }
     let mut params = WhisperContextParameters::default();
     params.use_gpu(use_gpu).flash_attn(flash_attn).gpu_device(0);
-    let path = model.to_str().context("chemin de modèle non UTF-8")?;
-    WhisperContext::new_with_params(path, params).map_err(|e| anyhow!("whisper_init : {e:?}"))
+    // whisper.cpp ouvre le fichier avec la page de code ANSI : nom court 8.3 si accents.
+    let path = crate::win::ansi_safe_path(model)?;
+    WhisperContext::new_with_params(&path, params).map_err(|e| anyhow!("échec du chargement du modèle ({e:?})"))
+}
+
+/// Vrai si la DLL cuBLAS est chargeable (elle est liée en différé : si elle manque, le GPU ne doit
+/// jamais être utilisé, sinon le premier appel cuBLAS ferait planter le processus).
+pub fn cublas_available() -> bool {
+    if !cfg!(feature = "cuda") {
+        return false;
+    }
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let w = crate::win::wide(CUBLAS_DLL);
+        // SAFETY : nom terminé par zéro ; la DLL reste chargée (c'est celle qu'utilisera ggml).
+        unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(w.as_ptr())).is_ok() }
+    })
 }
 
 /// VRAM nécessaire (Mo) : le maximum entre le réglage et taille du modèle + marge.
@@ -387,6 +411,9 @@ pub fn vram_needed_mb(model_bytes: u64, min_free_vram_mb: u32) -> u64 {
 fn gpu_check(model: &Path, min_free_vram_mb: u32) -> std::result::Result<GpuProbe, String> {
     if !cfg!(feature = "cuda") {
         return Err("binaire compilé sans CUDA".into());
+    }
+    if !cublas_available() {
+        return Err(format!("{CUBLAS_DLL} introuvable à côté de l'exécutable (copier les DLL CUDA, voir scripts\\install.ps1)"));
     }
     let size = std::fs::metadata(model)
         .map(|m| m.len())
@@ -505,6 +532,16 @@ pub struct CoreOutput {
     pub backend: BackendKind,
 }
 
+/// Pourquoi on est passé sur CPU : seul un manque de VRAM justifie un retour automatique au GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackKind {
+    /// VRAM insuffisante (jeu, autre appli) : retour automatique quand elle se libère.
+    Vram,
+    /// GPU trop lent (occupé), erreur CUDA, arrêt brutal précédent, GPU absent ou désactivé :
+    /// pas de retour automatique (menu « Réessayer le GPU »).
+    Other,
+}
+
 /// Logique commune au thread moteur et au moteur hors ligne : choix du backend, bascule,
 /// inférence, post-traitement.
 struct Core {
@@ -517,6 +554,11 @@ struct Core {
     /// Changement d'état à signaler à l'appelant (consommé par `take_state_change`).
     changed: bool,
     slow: SlowMonitor,
+    fallback_kind: Option<FallbackKind>,
+    /// Écoute en cours (l'App prévient) : pas de rechargement automatique pendant la dictée.
+    listening: bool,
+    /// Segments jetés par motif (journal et banc), sans jamais le texte.
+    pub discards: std::collections::BTreeMap<String, u32>,
 }
 
 impl Core {
@@ -531,6 +573,9 @@ impl Core {
             state: BackendState::Loading,
             changed: false,
             slow,
+            fallback_kind: None,
+            listening: false,
+            discards: Default::default(),
         }
     }
 
@@ -538,8 +583,27 @@ impl Core {
         if p.is_absolute() { p.to_path_buf() } else { self.models_dir.join(p) }
     }
 
+    /// Marqueur propre à CE processus : un banc lancé pendant que l'appli tourne n'interfère pas.
     fn marker_path(&self) -> Option<PathBuf> {
-        self.models_dir.parent().map(|d| d.join(GPU_MARKER))
+        self.models_dir.parent().map(|d| d.join(format!("{GPU_MARKER}-{}", std::process::id())))
+    }
+
+    /// Marqueurs laissés par un processus mort pendant une inférence GPU (arrêt brutal). Ceux d'un
+    /// processus encore vivant (autre instance, banc) sont ignorés. Les marqueurs trouvés sont retirés.
+    fn take_stale_markers(&self) -> usize {
+        let Some(dir) = self.models_dir.parent() else { return 0 };
+        let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+        let mut n = 0;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(pid) = marker_pid(&name) else { continue };
+            if pid == std::process::id() || process_alive(pid) {
+                continue;
+            }
+            let _ = std::fs::remove_file(e.path());
+            n += 1;
+        }
+        n
     }
 
     fn set_state(&mut self, s: BackendState) {
@@ -564,15 +628,18 @@ impl Core {
     /// Chargement initial (ou « Réessayer le GPU ») : GPU si possible, sinon CPU (§2.4).
     fn init(&mut self) {
         if let Some(reason) = self.why_not_gpu() {
-            self.to_cpu(reason);
+            self.to_cpu(reason, FallbackKind::Other);
             return;
         }
         match self.load_gpu() {
             Ok(name) => {
                 self.slow.reset();
+                self.fallback_kind = None;
+                // Retour stable au GPU : le modèle CPU de secours ne sert plus, on libère la RAM.
+                self.cpu = None;
                 self.set_state(BackendState::Gpu { device_name: name });
             }
-            Err(reason) => self.to_cpu(reason),
+            Err((reason, kind)) => self.to_cpu(reason, kind),
         }
     }
 
@@ -584,33 +651,40 @@ impl Core {
         if !self.settings.prefer_gpu {
             return Some("GPU désactivé dans la configuration".into());
         }
-        if let Some(m) = self.marker_path()
-            && m.exists()
-        {
+        if self.take_stale_markers() > 0 {
             // Une seule fois : le marqueur est retiré, le prochain démarrage retentera le GPU.
-            let _ = std::fs::remove_file(&m);
             return Some(
-                "arrêt brutal pendant une inférence GPU au lancement précédent (erreur CUDA probable)"
+                "Sooavoice s'est arrêté pendant une transcription GPU (plantage CUDA, pilote réinitialisé \
+                 ou arrêt forcé) : CPU par prudence"
                     .into(),
             );
         }
         None
     }
 
-    fn load_gpu(&mut self) -> std::result::Result<String, String> {
+    fn load_gpu(&mut self) -> std::result::Result<String, (String, FallbackKind)> {
         if let Some(m) = &self.gpu {
             return Ok(m.device_name.clone());
         }
         let path = self.model_path(&self.settings.gpu_model);
-        let probe = gpu_check(&path, self.settings.min_free_vram_mb)?;
+        let probe = gpu_check(&path, self.settings.min_free_vram_mb).map_err(|e| {
+            let kind = if e.starts_with("VRAM insuffisante") { FallbackKind::Vram } else { FallbackKind::Other };
+            (e, kind)
+        })?;
         let mut model = Model::load(&path, BackendKind::Gpu, &self.settings, probe.name.clone())
-            .map_err(|e| format!("échec init CUDA : {e:#}"))?;
+            .map_err(|e| (format!("échec de l'initialisation CUDA : {e:#}"), FallbackKind::Other))?;
         // Segment de chauffe (1 s de silence) : premier appel CUDA plus lent, et vérifie que tout marche.
         let silence = vec![0.0f32; SAMPLE_RATE as usize];
         let lang = self.settings.language.clone();
-        model
-            .run(&silence, "", &lang)
-            .map_err(|e| format!("échec de l'inférence de chauffe GPU : {e:#}"))?;
+        let marker = self.marker_path();
+        if let Some(m) = &marker {
+            let _ = std::fs::write(m, std::process::id().to_string());
+        }
+        let r = model.run(&silence, "", &lang);
+        if let Some(m) = &marker {
+            let _ = std::fs::remove_file(m);
+        }
+        r.map_err(|e| (format!("échec de l'inférence de chauffe GPU : {e:#}"), FallbackKind::Other))?;
         self.gpu = Some(model);
         Ok(probe.name)
     }
@@ -624,8 +698,9 @@ impl Core {
     }
 
     /// Passe sur CPU (modèle chargé paresseusement puis gardé) et libère la VRAM.
-    fn to_cpu(&mut self, reason: String) {
+    fn to_cpu(&mut self, reason: String, kind: FallbackKind) {
         self.gpu = None;
+        self.fallback_kind = Some(kind);
         match self.load_cpu() {
             Ok(()) => self.set_state(BackendState::CpuFallback { reason }),
             Err(e) => self.set_state(BackendState::Unavailable {
@@ -645,15 +720,22 @@ impl Core {
         }
         self.force_cpu = on;
         if on {
-            self.to_cpu("CPU demandé".into());
+            self.to_cpu("CPU demandé".into(), FallbackKind::Other);
         } else {
             self.init();
         }
     }
 
-    /// Mode CPU de secours, inactif depuis longtemps et VRAM disponible : retour au GPU.
+    /// Mode CPU de secours pour manque de VRAM, écoute coupée, inactif depuis longtemps et VRAM
+    /// de nouveau disponible : retour au GPU. Jamais après un repli « GPU trop lent », une erreur
+    /// CUDA ou un arrêt brutal (va-et-vient, plantage répété) : menu « Réessayer le GPU ».
     fn maybe_auto_retry(&mut self) {
-        if self.force_cpu || !self.settings.prefer_gpu || self.active() == Some(BackendKind::Gpu) {
+        if self.force_cpu
+            || !self.settings.prefer_gpu
+            || self.listening
+            || self.active() == Some(BackendKind::Gpu)
+            || self.fallback_kind != Some(FallbackKind::Vram)
+        {
             return;
         }
         let path = self.model_path(&self.settings.gpu_model);
@@ -671,7 +753,7 @@ impl Core {
         }
         .context("aucun modèle chargé")?;
         if let Some(m) = &marker {
-            let _ = std::fs::write(m, b"");
+            let _ = std::fs::write(m, std::process::id().to_string());
         }
         let r = model.run(samples, prompt, &lang);
         if let Some(m) = &marker {
@@ -682,10 +764,10 @@ impl Core {
 
     /// Transcrit un segment avec le backend actif ; erreur GPU → bascule CPU et nouvel essai ;
     /// GPU trop lent → bascule CPU pour les segments suivants.
-    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot) -> Result<CoreOutput> {
+    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool) -> Result<CoreOutput> {
         let prompt = if self.settings.use_prompt { vocab.prompt.clone() } else { String::new() };
         let Some(mut kind) = self.active() else {
-            bail!("moteur indisponible : {:?}", self.state);
+            bail!("{}", self.state.label());
         };
         let t0 = Instant::now();
         let mut res = self.run_model(kind, samples, &prompt);
@@ -693,7 +775,7 @@ impl Core {
             && kind == BackendKind::Gpu
         {
             let msg = format!("erreur GPU pendant la transcription : {e:#}");
-            self.to_cpu(msg);
+            self.to_cpu(msg, FallbackKind::Other);
             kind = BackendKind::Cpu;
             res = self.run_model(kind, samples, &prompt);
         }
@@ -703,11 +785,44 @@ impl Core {
         if kind == BackendKind::Gpu
             && let Some(med) = self.slow.push(inference_ms)
         {
-            self.to_cpu(format!("GPU trop occupé (médiane {med} ms sur {SLOW_WINDOW} phrases)"));
+            self.to_cpu(format!("GPU trop occupé (médiane {med} ms sur {SLOW_WINDOW} phrases)"), FallbackKind::Other);
         }
 
-        let (text, discard_reason) = postprocess(&raw.text, raw.no_speech, &fitted, vocab);
+        let suspect = raw.no_speech >= NO_SPEECH_SUSPECT || audio_ms(samples.len()) < SUSPECT_MAX_AUDIO_MS;
+        let (text, discard_reason) = postprocess(&raw.text, raw.no_speech, &fitted, vocab, suspect, forced_cut);
+        if let Some(r) = &discard_reason {
+            // Motif sans la valeur ni le texte (journal, compteurs du banc).
+            let motive = r.split(" (").next().unwrap_or(r).to_string();
+            *self.discards.entry(motive).or_default() += 1;
+        }
         Ok(CoreOutput { text, raw_text: raw.text, discard_reason, inference_ms, backend: kind })
+    }
+}
+
+/// PID d'un marqueur `gpu-en-cours-<pid>` (l'ancien marqueur sans PID compte comme mort : PID 0).
+fn marker_pid(file_name: &str) -> Option<u32> {
+    if file_name == GPU_MARKER {
+        return Some(0);
+    }
+    file_name.strip_prefix(GPU_MARKER)?.strip_prefix('-')?.parse().ok()
+}
+
+/// Vrai si un processus de ce PID existe encore.
+fn process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY : handle fermé avant de sortir.
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(h);
+        alive
     }
 }
 
@@ -718,13 +833,18 @@ pub fn postprocess(
     no_speech: f32,
     prompt: &str,
     vocab: &VocabSnapshot,
+    suspect: bool,
+    forced_cut: bool,
 ) -> (Option<String>, Option<String>) {
     if should_reject(no_speech, raw) {
         return (None, Some(format!("pas de parole (no_speech = {no_speech:.2})")));
     }
-    match vocab::clean_transcript(raw, prompt) {
-        None => (None, Some("vide ou hallucination après nettoyage".into())),
-        Some(clean) => (Some(vocab::apply_replacements(&clean, &vocab.replacements)), None),
+    match vocab::clean_transcript_ex(raw, prompt, suspect) {
+        Err(why) => (None, Some(why.label().to_string())),
+        Ok(clean) => {
+            let text = vocab::apply_replacements(&clean, &vocab.replacements);
+            (Some(vocab::soften_unfinished_end(&text, forced_cut)), None)
+        }
     }
 }
 
@@ -782,7 +902,7 @@ impl OfflineEngine {
     /// Texte final dans `text` ; segment jeté (silence, hallucination) → `text` vide.
     pub fn transcribe(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot) -> Result<Transcript> {
         let start = Instant::now();
-        let out = self.core.transcribe(samples_16k, vocab)?;
+        let out = self.core.transcribe(samples_16k, vocab, false)?;
         Ok(Transcript {
             segment_id: 0,
             origin: AudioOrigin::Microphone,
@@ -794,6 +914,7 @@ impl OfflineEngine {
             audio_ms: audio_ms(samples_16k.len()),
             inference_ms: out.inference_ms,
             backend: out.backend,
+            forced_cut: false,
         })
     }
 }
@@ -808,8 +929,13 @@ enum Cmd {
     UpdateVocab(Arc<VocabSnapshot>),
     RetryGpu,
     ForceCpu(bool),
+    SetListening(bool),
     Shutdown,
 }
+
+/// À l'arrêt, délai maximal pour transcrire les phrases encore en file (la dernière phrase dictée
+/// avant « Quitter » n'est pas perdue).
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(6);
 
 /// Thread "sv-engine". Charge le modèle (GPU puis repli CPU, §2.4) au démarrage du thread,
 /// sans bloquer l'appelant ; émet EngineEvent::Backend(Loading) puis Gpu/CpuFallback/Unavailable.
@@ -850,7 +976,13 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::ForceCpu(on));
     }
 
-    /// Arrête le thread (le segment en cours d'inférence est terminé, les suivants abandonnés).
+    /// L'écoute est-elle active ? (pas de rechargement automatique du GPU pendant la dictée)
+    pub fn set_listening(&self, on: bool) {
+        let _ = self.cmd.send(Cmd::SetListening(on));
+    }
+
+    /// Arrête le thread après avoir transcrit les segments encore en file (au plus
+    /// `SHUTDOWN_DRAIN`, jusqu'à la fermeture du canal par l'audio).
     pub fn shutdown(mut self) {
         let _ = self.cmd.send(Cmd::Shutdown);
         if let Some(t) = self.thread.take() {
@@ -897,15 +1029,77 @@ fn engine_thread(
                 core.changed = true;
             }
             Cmd::ForceCpu(on) => core.set_force_cpu(on),
+            Cmd::SetListening(on) => core.listening = on,
             Cmd::Shutdown => return false,
         }
         true
     };
 
+    // Transcrit un segment et envoie le résultat à la sortie.
+    let process = |core: &mut Core, vocab: &Arc<VocabSnapshot>, seg: SpeechSegment| {
+        if crate::vad::is_discarded(seg.id) {
+            tracing::debug!(segment = seg.id, "segment annulé (session verrouillée)");
+            return;
+        }
+        emit(EngineEvent::Busy { segment_id: seg.id });
+        match core.transcribe(&seg.samples, vocab, seg.forced_cut) {
+            Ok(o) => {
+                flush(core);
+                match o.text {
+                    Some(text) => {
+                        let _ = out.send(Transcript {
+                            segment_id: seg.id,
+                            origin: seg.origin,
+                            text,
+                            raw_text: o.raw_text,
+                            speech_end_at: seg.speech_end_at,
+                            detected_at: seg.detected_at,
+                            transcribed_at: Instant::now(),
+                            audio_ms: audio_ms(seg.samples.len()),
+                            inference_ms: o.inference_ms,
+                            backend: o.backend,
+                            forced_cut: seg.forced_cut,
+                        });
+                    }
+                    None => {
+                        let reason = o.discard_reason.unwrap_or_default();
+                        tracing::info!(segment = seg.id, audio_ms = audio_ms(seg.samples.len()), motif = %reason, "segment jeté");
+                        emit(EngineEvent::Discarded { segment_id: seg.id, reason });
+                    }
+                }
+            }
+            Err(e) => {
+                flush(core);
+                emit(EngineEvent::Error(format!("phrase {} non transcrite : {e:#}", seg.id)));
+            }
+        }
+    };
+
+    let drain = |core: &mut Core, vocab: &Arc<VocabSnapshot>| {
+        // Arrêt : les phrases déjà découpées (dont la dernière, vidée par l'arrêt de l'audio) sont
+        // transcrites ; on s'arrête quand l'audio a fermé son canal, ou au bout du délai.
+        let deadline = Instant::now() + SHUTDOWN_DRAIN;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match segments.recv_timeout(left) {
+                Ok(seg) => process(core, vocab, seg),
+                Err(_) => break,
+            }
+        }
+        if !core.discards.is_empty() {
+            tracing::info!(motifs = ?core.discards, "segments jetés depuis le lancement");
+        }
+    };
+
     loop {
         // Les commandes passent avant le segment suivant (vocabulaire à jour, arrêt).
         while let Ok(cmd) = cmd_rx.try_recv() {
+            if let Cmd::SetListening(on) = cmd {
+                core.listening = on;
+                continue;
+            }
             if !apply(&mut core, &mut vocab, cmd) {
+                drain(&mut core, &vocab);
                 return;
             }
             flush(&mut core);
@@ -913,8 +1107,10 @@ fn engine_thread(
 
         crossbeam_channel::select! {
             recv(cmd_rx) -> cmd => match cmd {
+                Ok(Cmd::SetListening(on)) => core.listening = on,
                 Ok(cmd) => {
                     if !apply(&mut core, &mut vocab, cmd) {
+                        drain(&mut core, &vocab);
                         return;
                     }
                     flush(&mut core);
@@ -924,36 +1120,7 @@ fn engine_thread(
             recv(segments) -> seg => {
                 let Ok(seg) = seg else { return };
                 last_activity = Instant::now();
-                emit(EngineEvent::Busy { segment_id: seg.id });
-                match core.transcribe(&seg.samples, &vocab) {
-                    Ok(o) => {
-                        flush(&mut core);
-                        match o.text {
-                            Some(text) => {
-                                let _ = out.send(Transcript {
-                                    segment_id: seg.id,
-                                    origin: seg.origin,
-                                    text,
-                                    raw_text: o.raw_text,
-                                    speech_end_at: seg.speech_end_at,
-                                    detected_at: seg.detected_at,
-                                    transcribed_at: Instant::now(),
-                                    audio_ms: audio_ms(seg.samples.len()),
-                                    inference_ms: o.inference_ms,
-                                    backend: o.backend,
-                                });
-                            }
-                            None => emit(EngineEvent::Discarded {
-                                segment_id: seg.id,
-                                reason: o.discard_reason.unwrap_or_default(),
-                            }),
-                        }
-                    }
-                    Err(e) => {
-                        flush(&mut core);
-                        emit(EngineEvent::Error(format!("segment {} : {e:#}", seg.id)));
-                    }
-                }
+                process(&mut core, &vocab, seg);
                 if segments.is_empty() {
                     emit(EngineEvent::Idle);
                 }
@@ -1005,7 +1172,8 @@ mod tests {
     #[test]
     fn reject_rule() {
         assert!(should_reject(0.9, "Merci."));
-        assert!(should_reject(0.61, "oui oui"));
+        assert!(should_reject(0.81, "oui oui"));
+        assert!(!should_reject(0.7, "Oui."));
         assert!(!should_reject(0.9, "Bonjour à tous les trois."));
         assert!(!should_reject(0.5, "Oui."));
     }
@@ -1046,13 +1214,22 @@ mod tests {
             words: vec![],
             replacements: vec![Replacement { from: "soatek".into(), to: "Sooatek".into() }],
         };
-        let (t, r) = postprocess(" Je travaille chez Soatek. ", 0.01, &vocab.prompt, &vocab);
+        let (t, r) = postprocess(" Je travaille chez Soatek. ", 0.01, &vocab.prompt, &vocab, false, false);
         assert_eq!(t.as_deref(), Some("Je travaille chez Sooatek."));
         assert!(r.is_none());
-        let (t, r) = postprocess("Merci.", 0.95, &vocab.prompt, &vocab);
+        let (t, r) = postprocess("Merci.", 0.95, &vocab.prompt, &vocab, true, false);
         assert!(t.is_none() && r.unwrap().contains("pas de parole"));
-        let (t, _) = postprocess("Sous-titres réalisés par la communauté d'Amara.org", 0.1, "", &vocab);
+        let (t, _) = postprocess("Sous-titres réalisés par la communauté d'Amara.org", 0.1, "", &vocab, false, false);
         assert!(t.is_none());
+        // Pause d'hésitation : le point final ajouté par Whisper est retiré.
+        let (t, _) = postprocess("Je pense que.", 0.01, "", &vocab, false, false);
+        assert_eq!(t.as_deref(), Some("Je pense que"));
+        // Coupe forcée : point retiré quel que soit le dernier mot.
+        let (t, _) = postprocess("Nous avons livré la version.", 0.01, "", &vocab, false, true);
+        assert_eq!(t.as_deref(), Some("Nous avons livré la version"));
+        // Vraie formule de fin de mail : jamais jetée.
+        let (t, _) = postprocess("Merci de votre attention.", 0.4, "", &vocab, true, false);
+        assert_eq!(t.as_deref(), Some("Merci de votre attention."));
     }
 
     #[test]
@@ -1067,12 +1244,42 @@ mod tests {
     #[test]
     fn crash_marker_forces_cpu_once() {
         let dir = tmp("engine-marker");
-        std::fs::write(dir.join(GPU_MARKER), b"").unwrap();
+        // Marqueur d'un processus mort (PID impossible) : détecté une fois puis retiré.
+        let dead = dir.join(format!("{GPU_MARKER}-4294967290"));
+        std::fs::write(&dead, b"4294967290").unwrap();
+        // Marqueur du processus courant (inférence en cours ici) : ignoré.
+        let mine = dir.join(format!("{GPU_MARKER}-{}", std::process::id()));
+        std::fs::write(&mine, b"").unwrap();
         let core = Core::new(EngineSettings::default(), dir.join("models"), false);
         let why = core.why_not_gpu().expect("marqueur détecté");
-        assert!(why.contains("arrêt brutal"));
-        assert!(!dir.join(GPU_MARKER).exists());
+        assert!(why.contains("arrêté pendant une transcription GPU"), "{why}");
+        assert!(!dead.exists());
+        assert!(mine.exists());
         assert!(core.why_not_gpu().is_none());
+        // Ancien format sans PID : traité comme un arrêt brutal.
+        std::fs::write(dir.join(GPU_MARKER), b"").unwrap();
+        assert!(core.why_not_gpu().is_some());
+        assert_eq!(marker_pid("gpu-en-cours-12"), Some(12));
+        assert_eq!(marker_pid("autre"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_retry_only_after_vram_fallback() {
+        let dir = tmp("engine-retry");
+        let settings = EngineSettings { cpu_model: "absent.bin".into(), ..Default::default() };
+        let mut core = Core::new(settings, dir.join("models"), false);
+        // Repli « GPU trop occupé » : pas de retour automatique (le modèle GPU absent le prouverait
+        // par un état Unavailable si une tentative avait lieu).
+        core.to_cpu("GPU trop occupé".into(), FallbackKind::Other);
+        let before = core.state.clone();
+        core.maybe_auto_retry();
+        assert_eq!(core.state, before);
+        // Repli VRAM mais écoute active : pas de tentative non plus.
+        core.fallback_kind = Some(FallbackKind::Vram);
+        core.listening = true;
+        core.maybe_auto_retry();
+        assert_eq!(core.state, before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

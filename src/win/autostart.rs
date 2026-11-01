@@ -34,9 +34,54 @@ pub fn set_enabled(on: bool) -> Result<()> {
 }
 
 /// Commande actuellement inscrite (pour détecter un exécutable déplacé), `None` si absente.
-#[allow(dead_code)]
 pub fn registered_command() -> Result<Option<String>> {
     read_command(&REAL)
+}
+
+/// Exécutable d'une commande `"C:\…\sooavoice.exe" --autostart` (guillemets facultatifs).
+pub(crate) fn command_exe(cmd: &str) -> Option<std::path::PathBuf> {
+    let c = cmd.trim();
+    let exe = if let Some(rest) = c.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        c.split_whitespace().next()?
+    };
+    (!exe.is_empty()).then(|| std::path::PathBuf::from(exe))
+}
+
+/// Que faire de la clé Run au lancement, l'option étant active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunKeyCheck {
+    /// Elle désigne l'exe en cours : rien à faire.
+    Current,
+    /// Elle désigne un autre exe qui existe (installation de référence) : on n'y touche pas.
+    OtherExisting(std::path::PathBuf),
+    /// Elle désigne un exe disparu (déplacé, `cargo clean`) : on la réécrit avec l'exe en cours.
+    Missing(std::path::PathBuf),
+}
+
+/// Décision pure (testée) à partir de la commande inscrite et de l'exe courant.
+pub(crate) fn check_run_command(registered: &str, current: &Path, exists: impl Fn(&Path) -> bool) -> RunKeyCheck {
+    match command_exe(registered) {
+        Some(p) if p.as_os_str().eq_ignore_ascii_case(current.as_os_str()) => RunKeyCheck::Current,
+        Some(p) if exists(&p) => RunKeyCheck::OtherExisting(p),
+        Some(p) => RunKeyCheck::Missing(p),
+        None => RunKeyCheck::Missing(std::path::PathBuf::new()),
+    }
+}
+
+/// Vérifie la clé Run au lancement : ne la réécrit QUE si l'exe inscrit n'existe plus.
+/// Renvoie la décision prise (pour le journal).
+pub fn refresh_if_missing() -> Result<Option<RunKeyCheck>> {
+    let Some(cmd) = registered_command()? else {
+        return Ok(None);
+    };
+    let exe = std::env::current_exe().context("chemin de l'exécutable")?;
+    let check = check_run_command(&cmd, &exe, |p| p.is_file());
+    if matches!(check, RunKeyCheck::Missing(_)) {
+        set_enabled(true)?;
+    }
+    Ok(Some(check))
 }
 
 /// Commande inscrite dans `Run`.
@@ -110,6 +155,26 @@ fn set_enabled_at(k: &Keys, command: &str, on: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exe_de_la_commande() {
+        assert_eq!(
+            command_exe(r#""C:\Program Files\Sooavoice\sooavoice.exe" --autostart"#),
+            Some(std::path::PathBuf::from(r"C:\Program Files\Sooavoice\sooavoice.exe"))
+        );
+        assert_eq!(command_exe(r"C:\x\s.exe --autostart"), Some(std::path::PathBuf::from(r"C:\x\s.exe")));
+        assert_eq!(command_exe("  "), None);
+        let cur = Path::new(r"C:\a\sooavoice.exe");
+        assert_eq!(check_run_command(r#""C:\A\SOOAVOICE.EXE" --autostart"#, cur, |_| true), RunKeyCheck::Current);
+        assert_eq!(
+            check_run_command(r#""C:\b\sooavoice.exe" --autostart"#, cur, |_| true),
+            RunKeyCheck::OtherExisting(r"C:\b\sooavoice.exe".into())
+        );
+        assert_eq!(
+            check_run_command(r#""C:\b\sooavoice.exe" --autostart"#, cur, |_| false),
+            RunKeyCheck::Missing(r"C:\b\sooavoice.exe".into())
+        );
+    }
     use winreg::RegValue;
     use winreg::enums::RegType;
 

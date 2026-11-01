@@ -45,7 +45,17 @@ $env:LIBCLANG_PATH = $llvmBin
 # nvcc (CUDA 13.1) passe le chemin de TEMP SANS guillemets à cl.exe : avec
 # « C:\Users\Florent Didelot\... » la compilation échoue en silence (code 2).
 # On impose donc un dossier temporaire sans espace.
-$buildTmp = 'C:\ProgramData\sooavoice-build\tmp'
+# C:\ProgramData est lisible par tous les comptes locaux : le dossier est réservé à
+# l'utilisateur courant (plus SYSTEM et Administrateurs) à sa création.
+$buildRoot = 'C:\ProgramData\sooavoice-build'
+$buildTmp = Join-Path $buildRoot 'tmp'
+if (-not (Test-Path $buildRoot)) {
+    New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
+}
+$acl = (& icacls.exe $buildRoot) -join ' '
+if ($acl -match 'BUILTIN\\(Users|Utilisateurs)') {
+    & icacls.exe $buildRoot /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+}
 New-Item -ItemType Directory -Force -Path $buildTmp | Out-Null
 $env:TEMP = $buildTmp
 $env:TMP = $buildTmp

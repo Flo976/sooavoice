@@ -45,8 +45,9 @@ if (-not ($exeLine -match '\((.+)\)')) { throw "binaire de test introuvable dans
 $testExe = Join-Path $repo $matches[1]
 
 # 2. Lanceur caché : cmd (PATH avec les DLL CUDA) piloté par wscript en fenêtre invisible.
-$work = 'C:\ProgramData\sooavoice-build\interactive'
+$work = Join-Path $env:LOCALAPPDATA 'Sooavoice\interactive'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+if ($Filter -notmatch '^[A-Za-z0-9_:]*$') { throw "Filtre refusé : $Filter" }
 $id = "$PID-$(Get-Date -Format 'HHmmss')"
 $log = Join-Path $work "test-$id.log"
 $done = Join-Path $work "test-$id.done"

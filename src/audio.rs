@@ -33,6 +33,10 @@ const WATCHDOG: Duration = Duration::from_secs(2);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// Vérification du périphérique par défaut de Windows (mode « par défaut »).
 const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// Au plus un avertissement (bulle) toutes les 30 s pour les erreurs passagères.
+const WARNING_EVERY: Duration = Duration::from_secs(30);
+/// File de segments en attente du moteur au-delà de laquelle on prévient (moteur en retard).
+const OUT_BACKLOG_WARN: usize = 6;
 /// Délai d'initialisation du flux WASAPI.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Silence ajouté après un WAV rejoué, pour que la dernière phrase se termine par une vraie pause.
@@ -223,6 +227,8 @@ pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>> {
 enum Cmd {
     Start(CaptureSource),
     Stop,
+    /// Arrêt SANS garder la phrase en cours ni les segments en attente (session verrouillée).
+    StopDiscard,
     SetVad(VadSettings),
     Shutdown,
 }
@@ -261,6 +267,9 @@ impl AudioHandle {
                     out: VecDeque::new(),
                     active: None,
                     speaking: false,
+                    warn: WarnLimiter::default(),
+                    warn_dropped: WarnLimiter::default(),
+                    dropped_total: 0,
                 };
                 w.run(cmd_rx);
             })
@@ -276,6 +285,13 @@ impl AudioHandle {
     /// Ferme le flux après `flush()` du segment en cours (la dernière phrase n'est pas perdue).
     pub fn stop(&self) {
         let _ = self.cmd.send(Cmd::Stop);
+    }
+
+    /// Ferme le flux en JETANT la phrase en cours et les segments pas encore transcrits
+    /// (verrouillage de la session : rien de ce qui a été capté ne doit être tapé ni gardé).
+    pub fn stop_discard(&self) {
+        crate::vad::discard_all_pending();
+        let _ = self.cmd.send(Cmd::StopDiscard);
     }
 
     pub fn set_vad(&self, vad: VadSettings) {
@@ -349,6 +365,31 @@ struct Worker {
     out: VecDeque<SpeechSegment>,
     active: Option<(CaptureSource, Active)>,
     speaking: bool,
+    warn: WarnLimiter,
+    warn_dropped: WarnLimiter,
+    /// Blocs audio perdus depuis le dernier compte rendu dans le journal.
+    dropped_total: u64,
+}
+
+/// Limite les avertissements (journal + bulle) des erreurs passagères qui peuvent se répéter à
+/// chaque bloc de 10 ms : un message, puis un résumé du nombre d'occurrences.
+#[derive(Default)]
+struct WarnLimiter {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+impl WarnLimiter {
+    /// Some(message à émettre) au plus une fois par `WARNING_EVERY`.
+    fn check(&mut self, msg: &str, now: Instant) -> Option<String> {
+        if self.last.is_some_and(|t| now.saturating_duration_since(t) < WARNING_EVERY) {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last = Some(now);
+        let n = std::mem::take(&mut self.suppressed);
+        Some(if n > 0 { format!("{msg} (+{n} autre(s) depuis le dernier avertissement)") } else { msg.to_string() })
+    }
 }
 
 /// Échec d'ouverture du micro, classé pour décider de la suite.
@@ -409,6 +450,14 @@ impl Worker {
         self.events.send(AppEvent::Audio(ev));
     }
 
+    /// Erreur passagère : journal et bulle limités, la capture continue.
+    fn warning(&mut self, msg: &str) {
+        if let Some(m) = self.warn.check(msg, Instant::now()) {
+            tracing::warn!("audio : {m}");
+            self.emit(AudioEvent::Warning(m));
+        }
+    }
+
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Start(src) => {
@@ -421,6 +470,16 @@ impl Worker {
                 self.start(src);
             }
             Cmd::Stop => self.stop_active(true),
+            Cmd::StopDiscard => {
+                if let Some((_, active)) = self.active.take() {
+                    drop(active);
+                    self.emit(AudioEvent::Stopped);
+                }
+                self.segmenter.reset();
+                self.out.clear();
+                crate::vad::discard_all_pending();
+                self.update_speaking();
+            }
             Cmd::SetVad(v) => self.set_vad(v),
             Cmd::Shutdown => {}
         }
@@ -437,7 +496,8 @@ impl Worker {
                     self.update_speaking();
                 }
                 Err(e) => {
-                    self.emit(AudioEvent::Error(format!("VAD : {e:#}")));
+                    // Les anciens réglages restent en place : la capture continue.
+                    self.warning(&format!("Réglages du VAD non appliqués : {e:#}"));
                     return;
                 }
             }
@@ -531,9 +591,14 @@ impl Worker {
         if samples.is_empty() {
             return;
         }
-        match self.segmenter.push(&samples, now) {
-            Ok(segs) => self.out.extend(segs),
-            Err(e) => self.emit(AudioEvent::Error(format!("VAD : {e:#}"))),
+        let (segs, err) = self.segmenter.push(&samples, now);
+        self.out.extend(segs);
+        if let Some(e) = err {
+            self.warning(&format!("Détection de voix en erreur (trame ignorée) : {e:#}"));
+        }
+        if self.out.len() >= OUT_BACKLOG_WARN {
+            let n = self.out.len();
+            self.warning(&format!("Transcription en retard : {n} phrases en attente (moteur trop lent ?)"));
         }
         if let Some(tap) = &self.tap {
             let _ = tap.try_send(samples);
@@ -564,7 +629,7 @@ impl Worker {
         // Instant de capture du dernier échantillon sorti du rééchantillonneur.
         let now = at.checked_sub(s.conv.latency()).unwrap_or(at);
         if let Some(e) = err {
-            self.emit(AudioEvent::Error(format!("rééchantillonnage : {e:#}")));
+            self.warning(&format!("Rééchantillonnage en erreur (bloc audio ignoré) : {e:#}"));
         }
         self.feed(out, now);
     }
@@ -580,6 +645,15 @@ impl Worker {
             self.tick_wav(now);
         } else if mic {
             self.tick_mic(now);
+        }
+        if self.dropped_total > 0 {
+            let d = self.dropped_total;
+            // Trous dans l'audio (thread audio en retard, CPU saturé) : phrases dégradées.
+            if let Some(m) = self.warn_dropped.check(&format!("{d} blocs audio perdus (traitement en retard)"), now) {
+                self.dropped_total = 0;
+                tracing::warn!("audio : {m}");
+                self.emit(AudioEvent::Warning(m));
+            }
         }
     }
 
@@ -633,7 +707,7 @@ impl Worker {
             }
             let d = s.dropped.swap(0, Ordering::Relaxed);
             if d > 0 {
-                eprintln!("sv-audio : {d} blocs audio perdus (file pleine)");
+                self.dropped_total += d;
             }
             // Mode « par défaut » : suivre le périphérique par défaut de Windows.
             if lost.is_none() && !reopen_silently && m.requested.is_none() && now >= m.next_default_check {

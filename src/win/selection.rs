@@ -12,6 +12,8 @@ use super::{clipboard, foreground, inject};
 
 /// Délai max d'attente du relâchement des touches du raccourci.
 const MODIFIER_WAIT: Duration = Duration::from_millis(1500);
+/// Après le délai sans copie, surveillance d'une copie tardive (appli lente, RDP) à annuler.
+const LATE_COPY_WATCH: Duration = Duration::from_millis(1500);
 
 /// Copie la sélection de la fenêtre active par Ctrl+C simulé, puis restaure le presse-papiers.
 /// Ok(None) si rien n'est sélectionné (le presse-papiers n'a pas changé dans `timeout`).
@@ -33,7 +35,18 @@ pub fn capture_selection(timeout: Duration) -> Result<Option<String>> {
     let deadline = Instant::now() + timeout;
     while clipboard::sequence_number() == seq0 {
         if Instant::now() >= deadline {
-            // Rien n'a été copié : le presse-papiers est intact, rien à restaurer.
+            // Rien copié dans le délai. Une appli lente (Word, RDP) peut encore écrire : on
+            // surveille un peu, et si la copie arrive, on rend son presse-papiers à l'utilisateur.
+            let watch_end = Instant::now() + LATE_COPY_WATCH;
+            while Instant::now() < watch_end {
+                std::thread::sleep(Duration::from_millis(20));
+                if clipboard::sequence_number() != seq0 {
+                    // Laisse l'appli finir d'écrire, puis restaure (sauf écriture encore plus récente).
+                    std::thread::sleep(Duration::from_millis(150));
+                    let _ = clipboard::restore(saved, Some(clipboard::sequence_number()));
+                    return Ok(None);
+                }
+            }
             return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -41,19 +54,21 @@ pub fn capture_selection(timeout: Duration) -> Result<Option<String>> {
 
     // L'appli peut vider puis remplir en deux temps (le numéro bouge dès EmptyClipboard) :
     // on relit jusqu'à obtenir du texte, dans la limite du délai (+ 200 ms de marge).
+    // Le numéro de séquence est relevé AVANT chaque lecture : si une autre appli écrit après notre
+    // lecture, il change et la restauration ne l'écrase pas.
     let read_deadline = deadline.max(Instant::now()) + Duration::from_millis(200);
-    let text = loop {
+    let (text, seq_read) = loop {
         std::thread::sleep(Duration::from_millis(15));
+        let seq = clipboard::sequence_number();
         match clipboard::get_text() {
-            Ok(Some(t)) => break Some(t),
-            _ if Instant::now() >= read_deadline => break None,
+            Ok(Some(t)) => break (Some(t), seq),
+            _ if Instant::now() >= read_deadline => break (None, seq),
             _ => {}
         }
     };
 
-    // On rend son presse-papiers à l'utilisateur. Le numéro relevé juste après la lecture
-    // protège une copie faite entre-temps par quelqu'un d'autre (vérifiée sous verrou).
-    let _ = clipboard::restore(saved, Some(clipboard::sequence_number()));
+    // On rend son presse-papiers à l'utilisateur, sauf si quelqu'un a écrit depuis la lecture.
+    let _ = clipboard::restore(saved, Some(seq_read));
 
     Ok(text.and_then(normalize_selection))
 }

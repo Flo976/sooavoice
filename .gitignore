@@ -10,3 +10,4 @@ models/
 # Résultats de mesures locales
 /bench-results/
 /testdata/banc-tts/
+/testdata/banc-long/

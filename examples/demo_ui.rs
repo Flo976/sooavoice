@@ -104,7 +104,7 @@ fn main() {
                 AppEvent::Menu(MenuAction::ToggleAutostart) => {
                     toast::show("Démo : le démarrage avec Windows n'est pas modifié.", ToastKind::Warning)
                 }
-                AppEvent::Menu(MenuAction::AddWord) => ui::dialogs::open_add_word(Some("Sooatek"), sink.clone()),
+                AppEvent::Menu(MenuAction::AddWord) => ui::dialogs::open_add_word(Some("Sooatek"), &["Tsiaro".to_string()], sink.clone()),
                 AppEvent::Menu(MenuAction::Replacements) => ui::dialogs::open_replacements(
                     &[Replacement { from: "soatek".into(), to: "Sooatek".into() }],
                     sink.clone(),

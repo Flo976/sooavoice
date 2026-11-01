@@ -4,15 +4,23 @@
 //! Implémenté directement sur l'API Win32 (crate `windows`) : on a besoin de tous les formats
 //! bruts pour la restauration, et de quelques formats enregistrés pour l'exclusion.
 
-use std::time::Duration;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassExW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS,
+    WM_RENDERFORMAT, WNDCLASSEXW,
+};
+use windows::core::w;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::core::PCWSTR;
 
@@ -44,6 +52,18 @@ impl ClipboardBackup {
     }
 }
 
+impl Drop for ClipboardBackup {
+    /// Le contenu sauvegardé peut être confidentiel (mot de passe copié) : effacé de la mémoire.
+    fn drop(&mut self) {
+        for (_, data) in &mut self.items {
+            for b in data.iter_mut() {
+                // SAFETY : écriture dans un tampon possédé ; volatile pour ne pas être optimisée.
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for ClipboardBackup {
     // Jamais le contenu (il peut être confidentiel) : seulement formats et tailles.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,16 +81,21 @@ struct Open;
 impl Open {
     /// Une autre appli peut le tenir ouvert quelques ms : on réessaie pendant ~500 ms.
     fn new() -> Result<Self> {
+        Self::with_owner(None)
+    }
+
+    /// Ouverture avec une fenêtre propriétaire (nécessaire au rendu différé).
+    fn with_owner(owner: Option<HWND>) -> Result<Self> {
         let mut last = None;
         for _ in 0..50 {
-            // SAFETY : pas de fenêtre propriétaire ; refermé au Drop.
-            match unsafe { OpenClipboard(None) } {
+            // SAFETY : refermé au Drop.
+            match unsafe { OpenClipboard(owner) } {
                 Ok(()) => return Ok(Open),
                 Err(e) => last = Some(e),
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        Err(anyhow!("presse-papiers occupé par une autre application : {:?}", last))
+        Err(anyhow!("presse-papiers occupé par une autre application ({})", last.map(|e| e.message()).unwrap_or_default()))
     }
 }
 
@@ -218,19 +243,15 @@ pub fn restore(backup: ClipboardBackup, written_seq: Option<u32>) -> Result<bool
             // Un format refusé n'empêche pas de restaurer les autres.
             let _ = put(*fmt, data);
         }
-        if !backup.items.is_empty() {
-            // Le contenu d'origine est déjà dans l'historique Win+V : pas de doublon.
-            put_privacy_formats();
-        }
+        // Pas de formats de confidentialité ajoutés : le contenu rendu est identique à l'original
+        // (s'ils y étaient, ils font partie de la sauvegarde et sont restaurés avec le reste).
     }
     Ok(true)
 }
 
 /// Écrit du texte, exclu de l'historique Win+V ; renvoie le numéro de séquence obtenu.
 pub fn set_text_private(text: &str) -> Result<u32> {
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    units.push(0);
-    let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let bytes = utf16_bytes(text);
     {
         let _open = Open::new()?;
         // SAFETY : presse-papiers ouvert.
@@ -259,6 +280,187 @@ pub fn get_text() -> Result<Option<String>> {
             return Ok(None);
         };
         Ok(Some(utf16le_to_string(&bytes)))
+    }
+}
+
+fn utf16_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16().chain(std::iter::once(0)).flat_map(|u| u.to_le_bytes()).collect()
+}
+
+// ------------------------------------------------------------------ rendu différé (collage)
+
+thread_local! {
+    /// Fenêtre propriétaire (HWND_MESSAGE) du thread qui colle, créée à la première utilisation.
+    static OWNER: Cell<isize> = const { Cell::new(0) };
+    /// Texte proposé, rendu à la demande de la cible (UTF-16 LE terminé par zéro).
+    static PENDING: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    /// Vrai après Ctrl+V : seule une lecture postérieure compte comme preuve.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static RENDERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn owner_window() -> Result<HWND> {
+    let h = OWNER.with(|o| o.get());
+    if h != 0 {
+        return Ok(HWND(h as *mut core::ffi::c_void));
+    }
+    // SAFETY : classe enregistrée une fois par processus (échec sans gravité ensuite) ; la fenêtre
+    // vit jusqu'à la fin du thread (détruite par Windows, WM_RENDERALLFORMATS rend alors le texte).
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(owner_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: w!("SooavoiceClipOwner"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("SooavoiceClipOwner"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinst.into()),
+            None,
+        )?;
+        OWNER.with(|o| o.set(hwnd.0 as isize));
+        Ok(hwnd)
+    }
+}
+
+unsafe extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        // Une application lit le texte : le presse-papiers est déjà ouvert par elle.
+        WM_RENDERFORMAT => {
+            if wparam.0 as u32 == CF_UNICODETEXT {
+                let data = PENDING.with(|p| p.borrow().clone());
+                if let Some(d) = data {
+                    // SAFETY : rendu demandé par Windows, presse-papiers ouvert par le demandeur.
+                    let _ = unsafe { put(CF_UNICODETEXT, &d) };
+                    if ARMED.with(|a| a.get()) {
+                        RENDERED.with(|r| r.set(true));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        // Fenêtre détruite alors qu'on est encore propriétaire : on rend tout.
+        WM_RENDERALLFORMATS => {
+            let data = PENDING.with(|p| p.borrow().clone());
+            if let (Some(d), Ok(_open)) = (data, Open::with_owner(Some(hwnd))) {
+                // SAFETY : presse-papiers ouvert ci-dessus.
+                unsafe {
+                    if GetClipboardOwner().ok() == Some(hwnd) {
+                        let _ = put(CF_UNICODETEXT, &d);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DESTROYCLIPBOARD => {
+            PENDING.with(|p| {
+                if let Some(mut v) = p.borrow_mut().take() {
+                    v.iter_mut().for_each(|b| *b = 0);
+                }
+            });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Pompe les messages du thread (WM_RENDERFORMAT est envoyé à la fenêtre propriétaire).
+fn pump() {
+    let mut msg = MSG::default();
+    // SAFETY : boucle de messages locale au thread.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Texte proposé en rendu différé : on sait quand une application le lit vraiment.
+/// À utiliser sur un seul thread (fenêtre propriétaire propre au thread).
+pub struct DelayedText {
+    hwnd: HWND,
+}
+
+impl DelayedText {
+    /// Vide le presse-papiers et y annonce `text` (rendu à la demande), exclu de l'historique Win+V.
+    pub fn offer(text: &str) -> Result<Self> {
+        let hwnd = owner_window()?;
+        PENDING.with(|p| *p.borrow_mut() = Some(utf16_bytes(text)));
+        ARMED.with(|a| a.set(false));
+        RENDERED.with(|r| r.set(false));
+        let _open = Open::with_owner(Some(hwnd))?;
+        // SAFETY : presse-papiers ouvert avec notre fenêtre : elle devient propriétaire.
+        unsafe {
+            EmptyClipboard().context("EmptyClipboard")?;
+            // Handle nul = rendu différé (WM_RENDERFORMAT).
+            let _ = SetClipboardData(CF_UNICODETEXT, None);
+            put_privacy_formats();
+        }
+        Ok(Self { hwnd })
+    }
+
+    /// À appeler juste avant Ctrl+V : seules les lectures suivantes valent preuve.
+    pub fn arm(&self) {
+        ARMED.with(|a| a.set(true));
+    }
+
+    /// Pompe les messages jusqu'à la lecture du texte par une application, ou `deadline`.
+    pub fn wait_rendered(&self, deadline: Instant) -> bool {
+        loop {
+            pump();
+            if RENDERED.with(|r| r.get()) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Pompe les messages pendant `d` (lectures supplémentaires de la cible).
+    pub fn pump_for(&self, d: Duration) {
+        let end = Instant::now() + d;
+        while Instant::now() < end {
+            pump();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pump();
+    }
+
+    /// Rend le texte tout de suite (aucune lecture confirmée) pour qu'il reste collable plus tard
+    /// sans dépendre de ce thread. Vrai si le texte est bien dans le presse-papiers.
+    pub fn render_now(&self) -> bool {
+        pump();
+        if RENDERED.with(|r| r.get()) {
+            return true;
+        }
+        let Some(data) = PENDING.with(|p| p.borrow().clone()) else {
+            return false; // quelqu'un a remplacé le contenu entre-temps
+        };
+        let Ok(_open) = Open::with_owner(Some(self.hwnd)) else {
+            return false;
+        };
+        // SAFETY : presse-papiers ouvert.
+        unsafe {
+            if GetClipboardOwner().ok() != Some(self.hwnd) {
+                return false;
+            }
+            put(CF_UNICODETEXT, &data).is_ok()
+        }
     }
 }
 

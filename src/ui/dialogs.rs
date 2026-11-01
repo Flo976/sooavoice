@@ -70,6 +70,8 @@ struct Open {
     font: HFONT,
     sink: Option<EventSink>,
     rules: Vec<Replacement>,
+    /// Mots du vocabulaire personnel (dialogue « Ajouter un mot »).
+    words: Vec<String>,
     validate: Option<HotkeyValidator>,
 }
 
@@ -144,7 +146,11 @@ pub fn replacement_line(r: &Replacement) -> String {
 pub fn history_line(e: &HistoryEntry) -> String {
     let text = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
     let app = if e.app.trim().is_empty() { "?" } else { e.app.trim() };
-    let flag = if e.delivered { "" } else { "  [non tapé, laissé dans le presse-papiers]" };
+    let flag = match (e.delivered, e.in_clipboard) {
+        (true, _) => "",
+        (false, true) => "  [non tapé, laissé dans le presse-papiers]",
+        (false, false) => "  [non tapé]",
+    };
     format!("{}  {}  {}{}", e.at.format("%d/%m/%Y %H:%M"), app, text, flag)
 }
 
@@ -159,22 +165,47 @@ pub fn history_text(entries: &[HistoryEntry]) -> String {
 // ------------------------------------------------------------------ API
 
 /// Tous non modaux, thread principal, un exemplaire max (réactivé s'il existe), résultats via sink.
-pub fn open_add_word(prefill: Option<&str>, sink: EventSink) {
+///
+/// « Ajouter un mot » : champ de saisie (pré-rempli par la sélection capturée au raccourci, à
+/// confirmer par Entrée) et liste du vocabulaire personnel avec « Retirer ».
+pub fn open_add_word(prefill: Option<&str>, words: &[String], sink: EventSink) {
     if let Some(h) = find(Kind::AddWord) {
+        refresh_words(words);
         if let Some(p) = prefill {
-            set_text(child(h, ID_EDIT1), p);
+            let e = child(h, ID_EDIT1);
+            set_text(e, p);
+            select_all(e);
+            set_status(h, "Sélection capturée : Entrée pour l'ajouter, Échap pour annuler.");
         }
         activate(h);
         return;
     }
-    let Some(d) = Builder::new(Kind::AddWord, "Sooavoice — ajouter un mot", 380) else { return };
+    let Some(d) = Builder::new(Kind::AddWord, "Sooavoice — vocabulaire", 420) else { return };
     let mut d = d;
     d.label("Mot ou nom propre à faire reconnaître (il sera passé à Whisper comme contexte) :", 32);
     let edit = d.edit(ID_EDIT1, prefill.unwrap_or(""), 0);
+    d.label("Votre vocabulaire (le plus récent en premier) :", 0);
+    let list = d.listbox(ID_LIST, 160);
     d.status();
-    d.buttons(&[(IDOK, "Ajouter"), (IDCANCEL, "Annuler")]);
-    d.finish(Some(sink), Vec::new(), None, Some(edit));
+    d.buttons(&[(IDOK, "Ajouter"), (ID_REMOVE, "Retirer"), (IDCANCEL, "Fermer")]);
+    let h = d.hwnd;
+    d.finish_with_words(Some(sink), words.to_vec(), Some(edit));
+    fill_words(list, words);
     select_all(edit);
+    if prefill.is_some() {
+        set_status(h, "Sélection capturée : Entrée pour l'ajouter, Échap pour annuler.");
+    }
+}
+
+/// Rafraîchit la liste des mots si le dialogue est ouvert (après ajout / retrait).
+pub fn refresh_words(words: &[String]) {
+    let Some(h) = find(Kind::AddWord) else { return };
+    OPEN.with(|o| {
+        if let Some(e) = o.borrow_mut().iter_mut().find(|e| e.kind == Kind::AddWord) {
+            e.words = words.to_vec();
+        }
+    });
+    fill_words(child(h, ID_LIST), words);
 }
 
 pub fn open_replacements(rules: &[Replacement], sink: EventSink) {
@@ -310,6 +341,16 @@ fn get_text(h: HWND) -> String {
 fn select_all(edit: HWND) {
     unsafe {
         SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    }
+}
+
+fn fill_words(list: HWND, words: &[String]) {
+    unsafe {
+        SendMessageW(list, LB_RESETCONTENT, None, None);
+        for w in words {
+            let ws = wide(w);
+            SendMessageW(list, LB_ADDSTRING, None, Some(LPARAM(ws.as_ptr() as isize)));
+        }
     }
 }
 
@@ -490,10 +531,25 @@ impl Builder {
         self.y += 28 + MARGIN;
     }
 
+    fn finish_with_words(self, sink: Option<EventSink>, words: Vec<String>, focus: Option<HWND>) {
+        self.finish_all(sink, Vec::new(), words, None, focus);
+    }
+
     fn finish(
         self,
         sink: Option<EventSink>,
         rules: Vec<Replacement>,
+        validate: Option<HotkeyValidator>,
+        focus: Option<HWND>,
+    ) {
+        self.finish_all(sink, rules, Vec::new(), validate, focus);
+    }
+
+    fn finish_all(
+        self,
+        sink: Option<EventSink>,
+        rules: Vec<Replacement>,
+        words: Vec<String>,
         validate: Option<HotkeyValidator>,
         focus: Option<HWND>,
     ) {
@@ -514,7 +570,7 @@ impl Builder {
             let y = work.top + ((work.bottom - work.top) - h).max(0) / 2;
             let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER);
             OPEN.with(|o| {
-                o.borrow_mut().push(Open { kind: self.kind, hwnd: self.hwnd, font: self.font, sink, rules, validate })
+                o.borrow_mut().push(Open { kind: self.kind, hwnd: self.hwnd, font: self.font, sink, rules, words, validate })
             });
             let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(self.hwnd);
@@ -544,21 +600,42 @@ fn close(h: HWND) {
 }
 
 /// Copie des données utiles hors du RefCell (la procédure peut être réentrée).
-fn snapshot(h: HWND) -> Option<(Option<EventSink>, Vec<Replacement>, Option<HotkeyValidator>)> {
-    OPEN.with(|o| o.borrow().iter().find(|e| e.hwnd == h).map(|e| (e.sink.clone(), e.rules.clone(), e.validate)))
+#[allow(clippy::type_complexity)]
+fn snapshot(h: HWND) -> Option<(Option<EventSink>, Vec<Replacement>, Vec<String>, Option<HotkeyValidator>)> {
+    OPEN.with(|o| {
+        o.borrow()
+            .iter()
+            .find(|e| e.hwnd == h)
+            .map(|e| (e.sink.clone(), e.rules.clone(), e.words.clone(), e.validate))
+    })
 }
 
 fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
-    let Some((sink, rules, validate)) = snapshot(h) else { return };
+    let Some((sink, rules, words, validate)) = snapshot(h) else { return };
     match (kind, id) {
         (_, IDCANCEL) => close(h),
         (Kind::AddWord, IDOK) => match validate_word(&get_text(child(h, ID_EDIT1))) {
             Ok(word) => {
+                set_status(h, &format!("Ajouté : {word}"));
                 send(&sink, DialogResult::AddWord(word));
-                close(h);
+                let e = child(h, ID_EDIT1);
+                set_text(e, "");
+                unsafe {
+                    let _ = SetFocus(Some(e));
+                }
             }
             Err(e) => set_status(h, &e),
         },
+        (Kind::AddWord, ID_REMOVE) => {
+            let sel = unsafe { SendMessageW(child(h, ID_LIST), LB_GETCURSEL, None, None) }.0;
+            match usize::try_from(sel).ok().and_then(|i| words.get(i)) {
+                Some(w) => {
+                    set_status(h, &format!("Retiré : {w}"));
+                    send(&sink, DialogResult::RemoveWord(w.clone()));
+                }
+                None => set_status(h, "Choisissez d'abord un mot dans la liste."),
+            }
+        }
         (Kind::Replacements, IDOK) => {
             let (fe, te) = (child(h, ID_EDIT1), child(h, ID_EDIT2));
             match validate_replacement(&get_text(fe), &get_text(te), &rules) {
@@ -611,7 +688,7 @@ fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
             }
         }
         (Kind::History, ID_OPEN_DIR) => {
-            if let Ok(dir) = crate::config::data_dir() {
+            if let Ok(dir) = crate::config::local_data_dir() {
                 let p = dir.join(crate::history::HISTORY_DIR_NAME);
                 let ws = wide(&p.to_string_lossy());
                 unsafe {
@@ -708,6 +785,7 @@ mod tests {
             app: "WINWORD.EXE".into(),
             text: "Bonjour,\nc’est un essai.".into(),
             delivered: true,
+            in_clipboard: false,
             latency_ms: 300,
             backend: BackendKind::Gpu,
         };
@@ -716,6 +794,8 @@ mod tests {
         e2.delivered = false;
         e2.app = String::new();
         assert!(history_line(&e2).contains("?  Bonjour"));
+        assert!(history_line(&e2).ends_with("[non tapé]"));
+        e2.in_clipboard = true;
         assert!(history_line(&e2).ends_with("[non tapé, laissé dans le presse-papiers]"));
         assert_eq!(history_text(&[]), "Aucune dictée dans l'historique.");
         let many = vec![e; HISTORY_MAX + 10];

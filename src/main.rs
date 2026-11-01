@@ -13,6 +13,7 @@ mod config;
 mod engine;
 mod history;
 mod logging;
+mod supervisor;
 mod types;
 mod ui;
 mod vad;
@@ -32,6 +33,9 @@ struct Cli {
     /// Lancé par la clé Run de Windows (l'écoute est coupée au démarrage, comme toujours)
     #[arg(long)]
     autostart: bool,
+    /// Relancé par le surveillant après un arrêt brutal (code de sortie du processus précédent)
+    #[arg(long, hide = true)]
+    apres_plantage: Option<u32>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -55,6 +59,9 @@ enum Cmd {
         reference: Option<String>,
         #[arg(long)]
         cpu: bool,
+        /// Passe par le collage (presse-papiers, rendu différé) au lieu de la frappe Unicode
+        #[arg(long)]
+        collage: bool,
     },
     /// Transcrit un ou plusieurs fichiers WAV (rééchantillonnés en 16 kHz mono si besoin)
     Transcribe {
@@ -206,6 +213,9 @@ struct BenchArgs {
     /// Nombre maximal de phrases
     #[arg(long)]
     limite: Option<usize>,
+    /// Attente (secondes) entre le chargement du modèle et le rejeu : latence après inactivité
+    #[arg(long)]
+    attente: Option<u64>,
 }
 
 impl BenchArgs {
@@ -220,6 +230,7 @@ impl BenchArgs {
             beam: self.beam,
             model: self.model.clone(),
             limite: self.limite,
+            attente_s: self.attente,
         }
     }
 }
@@ -246,7 +257,14 @@ fn setup_console(interactive: bool) -> bool {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let app_mode = args.is_empty() || args.iter().all(|a| a == "--autostart") || args.first().map(String::as_str) == Some("run");
+    let app_mode = args.is_empty()
+        || args.iter().all(|a| a == "--autostart" || a.starts_with("--apres-plantage"))
+        || args.first().map(String::as_str) == Some("run");
+    // Mode application : ce processus surveille une copie de lui-même (relance après un abort CUDA).
+    if app_mode && supervisor::should_supervise() {
+        let code = supervisor::run(&args);
+        return std::process::ExitCode::from((code as u32).min(255) as u8);
+    }
     let mut own_console = false;
     if !app_mode {
         let interactive = args.first().map(String::as_str) == Some("bench") && !args.iter().any(|a| a == "--replay");
@@ -289,7 +307,7 @@ fn real_main() -> Result<i32> {
         }
     };
     match cli.cmd {
-        None | Some(Cmd::Run) => return app::run(cli.autostart),
+        None | Some(Cmd::Run) => return app::run(cli.autostart, cli.apres_plantage),
         Some(Cmd::Quitter) => {
             if win::instance::ask_running_to_quit() {
                 println!("Arrêt demandé à Sooavoice.");
@@ -304,9 +322,9 @@ fn real_main() -> Result<i32> {
             }
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
-        Some(Cmd::EssaiSaisie { wav, reference, cpu }) => {
+        Some(Cmd::EssaiSaisie { wav, reference, cpu, collage }) => {
             let opts = bench::BenchOpts { cpu, ..Default::default() };
-            if !bench::essai_saisie(&wav, reference.as_deref(), &opts)? {
+            if !bench::essai_saisie(&wav, reference.as_deref(), &opts, collage)? {
                 return Ok(1);
             }
         }
@@ -342,7 +360,7 @@ fn real_main() -> Result<i32> {
                 let text = match &snap {
                     Some(s) => {
                         let p = opts.prompt.as_deref().unwrap_or("");
-                        let (t, why) = engine::postprocess(&raw, no_speech, p, s);
+                        let (t, why) = engine::postprocess(&raw, no_speech, p, s, false, false);
                         eprintln!("brut : {raw}");
                         t.unwrap_or_else(|| format!("[jeté : {}]", why.unwrap_or_default()))
                     }

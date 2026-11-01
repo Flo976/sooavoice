@@ -1,5 +1,5 @@
-//! Intègre le manifeste Windows (Common Controls v6, DPI PerMonitorV2) dans sooavoice.exe.
-//! Pas de dépendance de build : on passe directement par l'éditeur de liens MSVC.
+//! Intègre le manifeste Windows (Common Controls v6, DPI PerMonitorV2) dans sooavoice.exe, et
+//! charge cuBLAS en différé (build CUDA). Pas de dépendance de build : éditeur de liens MSVC.
 
 fn main() {
     println!("cargo:rerun-if-changed=res/sooavoice.manifest");
@@ -10,5 +10,12 @@ fn main() {
         let manifest = std::path::Path::new(&dir).join("res").join("sooavoice.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());
+        // cuBLAS (~500 Mo de DLL) chargé en différé : sans lui l'exe démarre quand même (repli CPU,
+        // vérifié par engine::cublas_available avant tout usage du GPU), et la DLL n'est mappée
+        // qu'au premier calcul GPU.
+        if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
+            println!("cargo:rustc-link-arg=/DELAYLOAD:cublas64_13.dll");
+            println!("cargo:rustc-link-arg=delayimp.lib");
+        }
     }
 }

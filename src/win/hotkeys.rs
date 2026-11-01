@@ -388,10 +388,12 @@ impl Hotkeys {
         for (action, p) in &wanted {
             let hk = p.hotkey();
             if let Err(e) = self.manager.register(hk) {
-                // Échec : on défait ce qui vient d'être fait et on remet les anciens.
+                // Échec : on défait ce qui vient d'être fait (et on le retire de `active`, qui
+                // ne doit lister que des raccourcis réellement enregistrés), puis on remet les anciens.
                 for d in &done {
                     let _ = self.manager.unregister(*d);
                 }
+                self.active.clear();
                 for (a, old) in &previous {
                     if self.manager.register(*old).is_ok() {
                         self.active.insert(*a, *old);
@@ -405,6 +407,28 @@ impl Hotkeys {
         }
         self.publish();
         Ok(())
+    }
+
+    /// Enregistre UN seul raccourci (dernier recours quand la paire est impossible) ; l'autre
+    /// action reste sans raccourci. Remplace ce qui était actif.
+    pub fn apply_single(&mut self, action: HotkeyAction, spec: &str) -> Result<(), HotkeyError> {
+        let p = parse_hotkey(spec)?;
+        check_altgr(&p)?;
+        for hk in std::mem::take(&mut self.active).values() {
+            let _ = self.manager.unregister(*hk);
+        }
+        let hk = p.hotkey();
+        let r = self.manager.register(hk).map_err(|e| HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));
+        if r.is_ok() {
+            self.active.insert(action, hk);
+        }
+        self.publish();
+        r
+    }
+
+    /// Actions qui ont réellement un raccourci enregistré.
+    pub fn registered(&self) -> Vec<HotkeyAction> {
+        self.active.keys().copied().collect()
     }
 
     /// Validation sans enregistrement (dialogue).

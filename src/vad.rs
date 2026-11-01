@@ -31,6 +31,23 @@ const FORCED_CUT_SEARCH_MS: u32 = 2_000;
 /// Identifiants de segments : uniques pour tout le processus (la v2 aura deux Segmenter).
 static NEXT_SEGMENT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Segments d'identifiant inférieur : à jeter sans les transcrire ni les taper (session
+/// verrouillée). Partagé par l'audio, le moteur et la sortie.
+static DISCARD_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// Jette tout ce qui a déjà été découpé (en file, en transcription ou en attente de frappe).
+pub fn discard_all_pending() {
+    DISCARD_BEFORE.fetch_max(NEXT_SEGMENT_ID.load(Ordering::SeqCst), Ordering::SeqCst);
+}
+
+/// Vrai si ce segment a été annulé par `discard_all_pending`.
+pub fn is_discarded(segment_id: u64) -> bool {
+    segment_id < DISCARD_BEFORE.load(Ordering::SeqCst)
+}
+
+/// Pause courte recherchée pour une coupe forcée (au moins 160 ms sous le seuil bas).
+const FORCED_CUT_MIN_PAUSE_MS: u32 = 160;
+
 /// Probabilité de parole trame par trame (implémentation remplaçable).
 pub trait SpeechProb: Send {
     /// Une trame de exactement `FRAME_SAMPLES` échantillons → probabilité [0, 1].
@@ -55,9 +72,9 @@ impl WhisperSileroVad {
         if !model_path.is_file() {
             return Err(anyhow!("modèle VAD introuvable : {}", model_path.display()));
         }
-        let path = model_path
-            .to_str()
-            .ok_or_else(|| anyhow!("chemin du modèle VAD non UTF-8 : {}", model_path.display()))?;
+        // whisper.cpp ouvre le fichier avec la page de code ANSI : nom court 8.3 si accents.
+        let path = crate::win::ansi_safe_path(model_path)?;
+        let path = path.as_str();
         let mut params = WhisperVadContextParams::new();
         params.set_n_threads(1);
         params.set_use_gpu(false);
@@ -115,6 +132,7 @@ struct FrameCfg {
     pre_pad: usize,
     post_pad: usize,
     cut_search: usize,
+    cut_min_pause: usize,
 }
 
 fn frames_ceil(ms: u32) -> usize {
@@ -135,6 +153,7 @@ impl FrameCfg {
             pre_pad: frames_ceil(cfg.pre_pad_ms),
             post_pad: frames_ceil(cfg.post_pad_ms),
             cut_search: frames_ceil(FORCED_CUT_SEARCH_MS),
+            cut_min_pause: frames_ceil(FORCED_CUT_MIN_PAUSE_MS),
         }
     }
 }
@@ -194,9 +213,12 @@ impl Segmenter {
     }
 
     /// Échantillons 16 kHz mono, longueur quelconque ; `now` = instant de capture du dernier échantillon.
-    /// Renvoie 0..n segments terminés (pause ≥ min_silence ou coupe forcée).
-    pub fn push(&mut self, samples: &[f32], now: Instant) -> Result<Vec<SpeechSegment>> {
+    /// Renvoie 0..n segments terminés (pause ≥ min_silence ou coupe forcée), et la première erreur
+    /// du VAD s'il y en a eu une : la trame fautive compte alors comme silence (probabilité 0) et le
+    /// traitement continue, pour ne jamais perdre les segments déjà terminés ni la suite du lot.
+    pub fn push(&mut self, samples: &[f32], now: Instant) -> (Vec<SpeechSegment>, Option<anyhow::Error>) {
         let mut out = Vec::new();
+        let mut first_err = None;
         // Nombre total d'échantillons « en vol » : sert à dater la fin de chaque trame.
         let total = self.pending.len() + samples.len();
         let mut consumed = 0usize; // échantillons du total déjà rangés en trames
@@ -208,13 +230,21 @@ impl Segmenter {
             rest = &rest[take..];
             consumed += FRAME_SAMPLES;
             let end_at = instant_minus_samples(now, total - consumed);
-            let prob = self.prob.push_frame(&frame)?;
+            let prob = match self.prob.push_frame(&frame) {
+                Ok(p) => p,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    0.0
+                }
+            };
             if let Some(s) = self.step(Frame { samples: frame, prob, end_at }) {
                 out.push(s);
             }
         }
         self.pending.extend_from_slice(rest);
-        Ok(out)
+        (out, first_err)
     }
 
     /// Termine la parole en cours (arrêt de l'écoute) ; None si rien d'utile.
@@ -344,17 +374,8 @@ impl Segmenter {
         // On ne coupe pas dans la marge avant ni sur la toute dernière trame.
         let lo = n.saturating_sub(fc.cut_search).max(self.speech_start + 1);
         let hi = n - 1;
-        let cut = if lo < hi {
-            let mut best = lo;
-            for i in lo..hi {
-                if self.seg[i].prob < self.seg[best].prob {
-                    best = i;
-                }
-            }
-            best + 1 // la trame la plus faible reste dans le premier segment
-        } else {
-            n
-        };
+        let probs: Vec<f32> = self.seg.iter().map(|f| f.prob).collect();
+        let cut = forced_cut_point(&probs, lo, hi, fc.neg_threshold, fc.cut_min_pause).unwrap_or(n);
         let mut frames = std::mem::take(&mut self.seg);
         let rest = frames.split_off(cut);
         let speech_end_at = frames.last().map(|f| f.end_at).unwrap_or(detected_at);
@@ -403,6 +424,44 @@ impl Segmenter {
             forced_cut,
         }
     }
+}
+
+/// Point de coupe forcée dans `[lo, hi)` : de préférence au milieu de la plus longue pause courte
+/// (au moins `min_pause` trames sous `neg_threshold`, ce qui évite de couper un mot), sinon juste
+/// après la trame de plus faible probabilité. Renvoie l'index de la première trame du segment
+/// suivant, ou None si la fenêtre est vide.
+pub(crate) fn forced_cut_point(probs: &[f32], lo: usize, hi: usize, neg_threshold: f32, min_pause: usize) -> Option<usize> {
+    if lo >= hi || hi > probs.len() {
+        return None;
+    }
+    // Plus longue suite de trames sous le seuil bas ; à égalité, la plus récente.
+    let (mut best_len, mut best_mid) = (0usize, 0usize);
+    let mut i = lo;
+    while i < hi {
+        if probs[i] < neg_threshold {
+            let start = i;
+            while i < hi && probs[i] < neg_threshold {
+                i += 1;
+            }
+            let len = i - start;
+            if len >= best_len {
+                best_len = len;
+                best_mid = start + len / 2;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if best_len >= min_pause.max(1) {
+        return Some(best_mid + 1);
+    }
+    let mut best = lo;
+    for j in lo..hi {
+        if probs[j] < probs[best] {
+            best = j;
+        }
+    }
+    Some(best + 1) // la trame la plus faible reste dans le premier segment
 }
 
 fn concat(frames: &[Frame]) -> Vec<f32> {
@@ -477,7 +536,7 @@ pub(crate) mod tests {
         for k in start_frame..start_frame + n {
             let frame = vec![k as f32; FRAME_SAMPLES];
             let now = t0 + Duration::from_millis(((k + 1) * 32) as u64);
-            out.extend(seg.push(&frame, now).unwrap());
+            out.extend(seg.push(&frame, now).0);
         }
         out
     }
@@ -584,6 +643,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn forced_cut_prefers_a_short_pause() {
+        // 600 trames de parole avec une pause courte (6 trames = 192 ms) en 520..525 et un creux
+        // isolé plus bas en 550 : on coupe au milieu de la pause, pas sur le creux (milieu de mot).
+        let mut v = vec![0.9f32; 600];
+        for p in &mut v[520..526] {
+            *p = 0.2;
+        }
+        v[550] = 0.05;
+        let (p, _) = Scripted::new(v);
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let segs = feed(&mut s, 0, 600, Instant::now());
+        assert_eq!(segs.len(), 1);
+        assert!(segs[0].forced_cut);
+        assert_eq!(frame_ids(&segs[0]), (0, 523));
+    }
+
+    #[test]
+    fn forced_cut_point_rules() {
+        let mut p = vec![0.9f32; 20];
+        assert_eq!(forced_cut_point(&p, 5, 5, 0.35, 5), None);
+        // pas de pause : creux le plus bas
+        p[12] = 0.4;
+        assert_eq!(forced_cut_point(&p, 2, 19, 0.35, 5), Some(13));
+        // pause trop courte (3 trames) : toujours le creux le plus bas
+        for x in &mut p[4..7] {
+            *x = 0.1;
+        }
+        assert_eq!(forced_cut_point(&p, 2, 19, 0.35, 5), Some(5));
+        // pause assez longue : milieu de la pause
+        for x in &mut p[14..19] {
+            *x = 0.2;
+        }
+        assert_eq!(forced_cut_point(&p, 2, 19, 0.35, 5), Some(17));
+    }
+
+    /// VAD en erreur sur une trame : les segments terminés dans le même lot ne sont pas perdus.
+    #[test]
+    fn vad_error_does_not_lose_segments() {
+        struct Failing {
+            k: usize,
+        }
+        impl SpeechProb for Failing {
+            fn push_frame(&mut self, _frame: &[f32]) -> Result<f32> {
+                self.k += 1;
+                match self.k {
+                    1..=40 => Ok(0.9),
+                    41..=60 => Ok(0.0),
+                    61 => Err(anyhow!("panne simulée")),
+                    _ => Ok(0.0),
+                }
+            }
+            fn reset(&mut self) {}
+        }
+        let mut s = Segmenter::new(cfg(), Box::new(Failing { k: 0 }), AudioOrigin::Microphone);
+        // un seul lot de 70 trames : la phrase se termine (trame 56), puis l'erreur (trame 61)
+        let (segs, err) = s.push(&vec![0.0; 70 * FRAME_SAMPLES], Instant::now());
+        assert_eq!(segs.len(), 1, "segment terminé avant l'erreur conservé");
+        assert!(err.unwrap().to_string().contains("panne"));
+    }
+
+    #[test]
+    fn discard_gate() {
+        let (p, _) = Scripted::new(script(&[(40, 0.9), (30, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let segs = feed(&mut s, 0, 70, Instant::now());
+        assert_eq!(segs.len(), 1);
+        assert!(!is_discarded(segs[0].id));
+        discard_all_pending();
+        assert!(is_discarded(segs[0].id));
+    }
+
+    #[test]
     fn flush_returns_ongoing_speech_and_resets() {
         let (p, resets) = Scripted::new(script(&[(10, 0.0), (20, 0.9)]));
         let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Loopback);
@@ -591,7 +722,7 @@ pub(crate) mod tests {
         let segs = feed(&mut s, 0, 30, t0);
         assert!(segs.is_empty());
         // + trame incomplète : gardée car la parole continue
-        s.push(&[99.0; 100], t0 + Duration::from_secs(1)).unwrap();
+        let _ = s.push(&[99.0; 100], t0 + Duration::from_secs(1));
         let end = t0 + Duration::from_secs(2);
         let g = s.flush(end).unwrap();
         assert_eq!(g.samples[0] as usize, 3); // marge avant : trames 3..9
@@ -634,7 +765,7 @@ pub(crate) mod tests {
         while pos < signal.len() {
             let end = (pos + 300).min(signal.len());
             let now = t0 + Duration::from_micros(end as u64 * 1_000_000 / 16_000);
-            segs.extend(s.push(&signal[pos..end], now).unwrap());
+            segs.extend(s.push(&signal[pos..end], now).0);
             pos = end;
         }
         assert_eq!(segs.len(), 1);
@@ -702,7 +833,7 @@ pub(crate) mod tests {
         let mut segs = Vec::new();
         for (k, chunk) in sig.chunks(480).enumerate() {
             let now = t0 + Duration::from_millis(((k + 1) * 30) as u64);
-            segs.extend(s.push(chunk, now).unwrap());
+            segs.extend(s.push(chunk, now).0);
         }
         assert_eq!(segs.len(), 2, "durées : {:?}", segs.iter().map(|g| g.samples.len()).collect::<Vec<_>>());
         let d0 = segs[0].samples.len() as f32 / sr as f32;
@@ -751,7 +882,7 @@ pub(crate) mod tests {
             let t0 = Instant::now();
             let mut segs = Vec::new();
             for chunk in sig.chunks(480) {
-                segs.extend(s.push(chunk, Instant::now()).unwrap());
+                segs.extend(s.push(chunk, Instant::now()).0);
             }
             segs.extend(s.flush(Instant::now()));
             let cpu = t0.elapsed().as_secs_f64();

@@ -1,5 +1,7 @@
 //! Historique local des dictées : texte seul (jamais d'audio), un fichier JSON Lines par jour,
-//! `%APPDATA%\Sooavoice\historique\AAAA-MM-JJ.jsonl`, purge des jours trop anciens.
+//! `%LOCALAPPDATA%\Sooavoice\historique\AAAA-MM-JJ.jsonl`, purge des jours trop anciens.
+//! Dossier LOCAL (et non itinérant, `%APPDATA%`) : le texte dicté ne suit pas un profil itinérant
+//! ni une synchronisation du profil. Non chiffré (limite documentée).
 //!
 //! Règle de rétention : avec `retention_days = 30`, on garde le jour courant et les 29 précédents ;
 //! un fichier daté de J-30 ou plus ancien est supprimé (aucune entrée n'a donc plus de 30 jours,
@@ -185,6 +187,7 @@ mod tests {
             app: "notepad.exe".into(),
             text: text.into(),
             delivered: true,
+            in_clipboard: false,
             latency_ms: 420,
             backend: BackendKind::Gpu,
         }
