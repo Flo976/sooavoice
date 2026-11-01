@@ -9,7 +9,62 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
-## 1. Chaîne complète sur fichier (VAD → moteur)
+## 0. Après les corrections de la revue (1er novembre, 19 h – 20 h)
+
+Mêmes WAV que ci-dessous, binaire corrigé. Le WER du verdict est désormais le WER « chiffres
+rapprochés » (« neuf heures » = « 9h ») ; le WER normalisé simple et le WER avec ponctuation et
+casse sont donnés à côté. Latence du banc = pause détectée → texte **prêt** (frappe exclue) ;
+jusqu'au texte **tapé**, voir `essai-saisie`.
+
+| Essai | WER verdict (IC 95 %) | WER simple | WER ponctuation + casse | Latence médiane / p95 / max |
+|---|---|---|---|---|
+| `banc-tts`, 36 fichiers, 105 phrases, rythme réel | **0,77 %** (0,29–1,29) | 1,25 % | 1,73 % | 121 / 352 / 633 ms |
+| `banc-tts`, 6 fichiers, **après 30 min d'inactivité du GPU** (`--attente 1800`) | 0,63 % | 0,63 % | — | 153 / 365 / **522 ms** (1re phrase) |
+| `banc-tts`, 12 fichiers, **pendant qu'une 2e instance transcrit en boucle** (charge GPU intermittente : elle passe la moitié du temps à charger son modèle) | 0,86 % | — | — | 122 / 319 / 679 ms |
+| `banc-long` (nouveau), 12 fichiers : phrase continue de 25 s × 2 voix, 5 phrases avec une hésitation de 700 ms × 2 voix | 3,33 % (1,83–5,77) | 3,33 % | **6,16 %** (13,04 % avant le correctif) | 161 / 467 / 565 ms |
+
+- **Phrase continue de 25 s** (`banc-long` 1 et 7) : coupe forcée à 18 s, tombée entre deux mots
+  dans les deux voix (« …de surveiller les journaux | pendant toute la matinée… ») ; point de la
+  1re moitié retiré, suite en minuscule : texte final identique à la référence à 2 erreurs près
+  (« pré-production » écrit avec un tiret). Avant le correctif, la coupe tombait sur la trame la
+  plus faible, sans chercher de micro-pause.
+- **Hésitations** : Whisper finit le 1er morceau par « . », « ... » ou « ? » (« Je pense que... »,
+  « Il faut envoyer le devis à ? »). Après correctif, 7 cas sur 10 donnent la phrase exacte
+  (« Je pense que nous devrions relancer le client demain matin. »). Restent : « vient de là ?
+  Configuration… » (Whisper entend « là », mot qui peut finir une phrase), « l'équipe... Tout le
+  monde » (« équipe » aussi). C'est la limite connue : seuls les mots-outils déclenchent le retrait.
+- **Après 30 min d'inactivité** : la 1re phrase sort en 522 ms (réveil de la carte), les suivantes
+  comme d'habitude. Le critère < 1 s tient, avec ~450 ms de marge.
+- **Essai de saisie (texte tapé)** : `essai-saisie banc-tts\013.wav` : 3 phrases tapées en 133,
+  120 et 321 ms après la pause, texte reçu identique, espaces de jonction correctes ;
+  `essai-saisie banc-long\002.wav` (hésitation) : tapé « Je pense que nous devrions relancer le
+  client demain matin. » à l'identique (121 et 128 ms). Mode collage (`--collage`, en CPU) :
+  3 phrases `Pasted` avec preuve de lecture (rendu différé), texte identique, ~900 ms (CPU).
+  Deux autres essais ont échoué sans rien taper ailleurs : quelqu'un utilisait le PC (Chrome au
+  premier plan) et la garde de l'essai a refusé de taper.
+- **Surveillant** (`scripts\essai-appli.ps1 -Plantage 8`) : arrêt brutal simulé (marqueur GPU puis
+  `abort()`, code 0xC0000409) → appli relancée par le surveillant en 4 s, démarrée en CPU de
+  secours (« arrêté pendant une transcription GPU »), puis arrêt propre par `quitter` (code 0).
+  Le surveillant pèse 10 à 12 Mo.
+- **Appli en mode normal** : migration de la configuration faite (`continuation_case` → `smart`),
+  repli du raccourci d'ajout **enregistré** dans `config.toml` (Ctrl+Alt+Maj+M) ; arrêt propre en
+  25 ms à 4 s (moteur encore en chargement). Au repos en GPU : 459 Mo de mémoire, +2 154 Mo de
+  VRAM ; CPU moyen 7,8 % d'un cœur **sur une fenêtre qui inclut encore le chargement du modèle**
+  (mesure du repos seul non refaite ; 0,00 % mesuré avant les corrections).
+- **Chargement du modèle GPU** : 1,2 s à 18 h – 19 h 08, puis **20 à 27 s** ensuite, pour la
+  version corrigée **comme pour l'ancienne** (recompilée pour vérifier : 25 s) ; lecture du fichier
+  seule 1,5 s. Cause extérieure non identifiée (la carte était utilisée par ailleurs : jusqu'à
+  8,4 Go de VRAM occupés et 24 % d'utilisation sans Sooavoice). Une phrase dictée pendant le
+  chargement attend la fin du chargement.
+- **Tests** : 127 tests unitaires verts ; tests dans la session de Florent (fenêtres < 1 s) :
+  frappe Unicode et collage avec preuve de lecture (`injection_reelle`), capture de la sélection,
+  aller-retour du presse-papiers, **bouton flottant visible dès sa création** (nouveau test).
+
+Non testé après les corrections : verrouillage réel de la session (Win+L) et fermeture de session
+(rien ne doit être provoqué sur le PC de Florent pendant qu'il l'utilise) ; vraie dictée au micro ;
+menus et clics réels ; collage dans de vraies applications (Word, Teams, Bureau à distance).
+
+## 1. Chaîne complète sur fichier (VAD → moteur), avant les corrections
 
 Session `testdata\banc-tts` fabriquée par `scripts\make-bench-tts.ps1` : 12 groupes de 3 phrases
 de `testdata\phrases.txt`, chacun lu d'un trait avec 900 ms de pause entre les phrases, par 3 voix
@@ -95,7 +150,8 @@ Journal du 2e essai (extrait) :
 - Démarrage jusqu'à « prêt » : 45 ms ; modèle GPU chargé 1,2 s plus tard.
 - **Ctrl+Alt+M est déjà pris par une autre application sur ce PC** : au 1er essai, l'échec
   annulait aussi Ctrl+Alt+Espace (enregistrement tout-ou-rien). Corrigé : repli automatique
-  pour le seul raccourci en conflit (Ctrl+Alt+Maj+M), annoncé par une bulle.
+  pour le seul raccourci en conflit (Ctrl+Alt+Maj+M), annoncé par une bulle, et depuis la revue
+  enregistré dans la configuration.
 - Arrêt propre en ~25 ms après la demande, code de sortie 0.
 - Aucun avertissement ni erreur dans le journal en dehors du conflit de raccourci.
 
@@ -121,8 +177,9 @@ l'ensemble de travail.
   dessus ; bascule d'écoute, bouton flottant, menus et dialogues non exercés à la main.
 - **Vrais logiciels cibles** (Word, Outlook, Chrome/Gmail/Docs, VS Code, Terminal, Teams, appli
   administrateur) : seule une zone EDIT Win32 a été testée.
-- Bascule GPU → CPU en pleine écoute, retour automatique au GPU, micro débranché, changement de
-  micro par défaut, accès au micro refusé : codés, non provoqués.
+- Vraie erreur CUDA en pleine écoute (simulée seulement, voir § 0), retour automatique au GPU,
+  micro débranché, changement de micro par défaut, accès au micro refusé : codés, non provoqués.
+- VRAM, CPU et mémoire sur plusieurs heures d'écoute active : non mesurés.
 - Démarrage avec Windows : la clé Run n'a pas été touchée (tests sur une clé de test seulement).
 - Contrôle visuel (icône, bouton, bulles, DPI, plusieurs écrans) : non fait.
 
@@ -130,6 +187,10 @@ l'ensemble de travail.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-bench-tts.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\make-bench-long.ps1
+.\target\release\sooavoice.exe bench --replay testdata\banc-long                 # coupe forcée, hésitations
+.\target\release\sooavoice.exe bench --replay testdata\banc-tts --limite 6 --attente 1800
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\essai-appli.ps1 -Seconds 40 -Plantage 8
 .\target\release\sooavoice.exe bench --replay testdata\banc-tts                  # défaut
 .\target\release\sooavoice.exe bench --replay testdata\banc-tts --beam 1
 .\target\release\sooavoice.exe bench --replay testdata\banc-tts --no-prompt
