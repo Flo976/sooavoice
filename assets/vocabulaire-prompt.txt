@@ -1,0 +1,36 @@
+# Sooavoice — version courte du vocabulaire de base, injectée dans le prompt Whisper.
+# Ordre = priorité : si le budget de jetons est dépassé, on coupe par la fin.
+# Budget visé : ~100 jetons pour ce fichier, ~100 pour la version courte personnelle
+# (Whisper ne garde qu'environ 220 jetons de contexte). Voir README-vocabulaire.md.
+Sooatek
+PHP2Shell
+Tsiaro
+Milo
+Symfony
+Drupal
+Next.js
+API Platform
+Doctrine
+Supabase
+Vercel
+OVH
+Jira
+Confluence
+Clockify
+GitHub
+Brevo
+Figma
+Google Chat
+Slack
+Claude Code
+Claude
+ChatGPT
+Hugging Face
+Whisper
+w2v-BERT
+NIS2
+RGPD
+AI Act
+Nosy Be
+Antananarivo
+Ariary

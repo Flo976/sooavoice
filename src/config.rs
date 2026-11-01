@@ -1,0 +1,404 @@
+//! Configuration (`%APPDATA%\Sooavoice\config.toml`) et dossiers de données.
+//!
+//! - Champ manquant → valeur par défaut (`#[serde(default)]` sur chaque section).
+//! - Fichier illisible (TOML invalide) → renommé `config.toml.invalide-<date>`, défauts + avertissement.
+//! - Valeurs absurdes (seuil VAD hors de ]0,1[, rétention nulle…) → ramenées à une valeur sûre + avertissement.
+//! - Écriture atomique : fichier `.tmp` puis renommage remplaçant (`MoveFileExW` sous Windows).
+//!
+//! Rien de personnel n'est écrit dans le dépôt : tout vit dans `%APPDATA%` / `%LOCALAPPDATA%`.
+
+use crate::types::*;
+use anyhow::{Context, Result};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Nom du sous-dossier applicatif dans `%APPDATA%` et `%LOCALAPPDATA%`.
+pub const APP_DIR_NAME: &str = "Sooavoice";
+/// Nom du fichier de configuration dans `data_dir()`.
+pub const CONFIG_FILE_NAME: &str = "config.toml";
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    pub hotkeys: HotkeySettings,
+    pub audio: AudioSettings,
+    pub vad: VadSettings,
+    pub engine: EngineSettings,
+    pub injection: InjectionSettings,
+    pub ui: UiSettings,
+    pub history: HistorySettings,
+    pub log: LogSettings,
+}
+
+// ------------------------------------------------------------------ dossiers
+
+/// Dossier « itinérant » de l'utilisateur (`%APPDATA%`), repli sur `%USERPROFILE%\AppData\Roaming`.
+fn roaming_base() -> Result<PathBuf> {
+    base_dir("APPDATA", &["AppData", "Roaming"])
+}
+
+/// Dossier local de l'utilisateur (`%LOCALAPPDATA%`), repli sur `%USERPROFILE%\AppData\Local`.
+fn local_base() -> Result<PathBuf> {
+    base_dir("LOCALAPPDATA", &["AppData", "Local"])
+}
+
+fn base_dir(var: &str, fallback: &[&str]) -> Result<PathBuf> {
+    if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(v));
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("ni %{var}% ni %USERPROFILE% ne sont définis"))?;
+    let mut p = PathBuf::from(home);
+    for part in fallback {
+        p.push(part);
+    }
+    Ok(p)
+}
+
+fn ensure_dir(p: PathBuf) -> Result<PathBuf> {
+    std::fs::create_dir_all(&p)
+        .with_context(|| format!("impossible de créer le dossier {}", p.display()))?;
+    Ok(p)
+}
+
+/// %APPDATA%\Sooavoice (créé si absent).
+pub fn data_dir() -> Result<PathBuf> {
+    ensure_dir(roaming_base()?.join(APP_DIR_NAME))
+}
+
+/// %LOCALAPPDATA%\Sooavoice\models (créé si absent).
+pub fn models_dir() -> Result<PathBuf> {
+    ensure_dir(local_base()?.join(APP_DIR_NAME).join("models"))
+}
+
+/// %LOCALAPPDATA%\Sooavoice\logs (créé si absent).
+pub fn logs_dir() -> Result<PathBuf> {
+    ensure_dir(local_base()?.join(APP_DIR_NAME).join("logs"))
+}
+
+/// %LOCALAPPDATA%\Sooavoice\banc (créé si absent).
+pub fn bench_dir() -> Result<PathBuf> {
+    ensure_dir(local_base()?.join(APP_DIR_NAME).join("banc"))
+}
+
+/// %APPDATA%\Sooavoice\config.toml
+pub fn config_path() -> Result<PathBuf> {
+    Ok(data_dir()?.join(CONFIG_FILE_NAME))
+}
+
+// ------------------------------------------------------------------ chargement / sauvegarde
+
+impl Config {
+    /// Jamais d'échec bloquant : défauts + avertissements (fichier invalide renommé).
+    pub fn load_or_default(path: &Path) -> (Config, Vec<String>) {
+        let text = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Config::default(), Vec::new()),
+            Err(e) => {
+                // Fichier verrouillé ou droits : on ne le renomme pas, il est peut-être valide.
+                return (
+                    Config::default(),
+                    vec![format!("Configuration illisible ({e}) : réglages par défaut utilisés.")],
+                );
+            }
+        };
+        let parsed = std::str::from_utf8(&text)
+            .map_err(|e| anyhow::anyhow!("le fichier n'est pas en UTF-8 ({e})"))
+            .and_then(Config::from_toml_str);
+        match parsed {
+            Ok((cfg, warnings)) => (cfg, warnings),
+            Err(e) => {
+                let mut warnings = vec![format!("Configuration invalide ({e:#}) : réglages par défaut utilisés.")];
+                match quarantine(path) {
+                    Ok(dest) => warnings.push(format!(
+                        "L'ancien fichier a été renommé en {}.",
+                        dest.file_name().unwrap_or_default().to_string_lossy()
+                    )),
+                    Err(e2) => warnings.push(format!("Impossible de renommer le fichier invalide : {e2:#}")),
+                }
+                (Config::default(), warnings)
+            }
+        }
+    }
+
+    /// Analyse un texte TOML ; renvoie la config corrigée et les avertissements de correction.
+    pub fn from_toml_str(text: &str) -> Result<(Config, Vec<String>)> {
+        // Le Bloc-notes peut enregistrer avec un BOM UTF-8, que le parseur TOML refuse.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut cfg: Config = toml::from_str(text).context("TOML invalide")?;
+        let warnings = cfg.sanitize();
+        Ok((cfg, warnings))
+    }
+
+    /// Sérialisation TOML lisible (avec un en-tête explicatif).
+    pub fn to_toml_string(&self) -> Result<String> {
+        let body = toml::to_string_pretty(self).context("sérialisation TOML de la configuration")?;
+        Ok(format!(
+            "# Configuration de Sooavoice. Un champ supprimé reprend sa valeur par défaut.\n\
+             # Fichier modifié par l'application (position du bouton, raccourcis…) : fermez Sooavoice\n\
+             # avant de l'éditer à la main.\n\n{body}"
+        ))
+    }
+
+    /// Écriture atomique : `<fichier>.tmp` écrit et synchronisé, puis renommé par-dessus l'ancien.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = self.to_toml_string()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("création du dossier {}", parent.display()))?;
+        }
+        write_atomic(path, text.as_bytes())
+    }
+
+    /// Ramène les valeurs hors bornes à une valeur sûre. Renvoie un message par correction.
+    pub fn sanitize(&mut self) -> Vec<String> {
+        let d = Config::default();
+        let mut w = Vec::new();
+
+        if self.hotkeys.toggle.trim().is_empty() {
+            self.hotkeys.toggle = d.hotkeys.toggle.clone();
+            w.push(fix("hotkeys.toggle", "vide", &self.hotkeys.toggle));
+        }
+        if self.hotkeys.add_selection.trim().is_empty() {
+            self.hotkeys.add_selection = d.hotkeys.add_selection.clone();
+            w.push(fix("hotkeys.add_selection", "vide", &self.hotkeys.add_selection));
+        }
+
+        let v = &mut self.vad;
+        if !(v.threshold > 0.0 && v.threshold < 1.0) {
+            v.threshold = d.vad.threshold;
+            w.push(fix("vad.threshold", "hors de ]0, 1[", v.threshold));
+        }
+        if !(v.neg_threshold > 0.0 && v.neg_threshold < v.threshold) {
+            v.neg_threshold = (v.threshold - 0.15).max(0.01);
+            w.push(fix("vad.neg_threshold", "doit être entre 0 et vad.threshold", v.neg_threshold));
+        }
+        clamp_u32(&mut v.min_silence_ms, 100, 5_000, "vad.min_silence_ms", &mut w);
+        clamp_u32(&mut v.min_speech_ms, 0, 2_000, "vad.min_speech_ms", &mut w);
+        clamp_u32(&mut v.max_segment_ms, 2_000, 29_000, "vad.max_segment_ms", &mut w);
+        clamp_u32(&mut v.pre_pad_ms, 0, 1_000, "vad.pre_pad_ms", &mut w);
+        clamp_u32(&mut v.post_pad_ms, 0, 1_000, "vad.post_pad_ms", &mut w);
+        clamp_u32(&mut v.context_frames, 1, 64, "vad.context_frames", &mut w);
+
+        let e = &mut self.engine;
+        if e.language.trim().is_empty() {
+            e.language = d.engine.language.clone();
+            w.push(fix("engine.language", "vide", &e.language));
+        }
+        clamp_u32(&mut e.gpu_beam_size, 1, 8, "engine.gpu_beam_size", &mut w);
+        clamp_u32(&mut e.max_prompt_chars, 0, 2_000, "engine.max_prompt_chars", &mut w);
+
+        let i = &mut self.injection;
+        clamp_u32(&mut i.chunk_chars, 1, 1_000, "injection.chunk_chars", &mut w);
+        clamp_u32(&mut i.chunk_delay_ms, 0, 200, "injection.chunk_delay_ms", &mut w);
+        clamp_u32(&mut i.modifier_wait_ms, 0, 10_000, "injection.modifier_wait_ms", &mut w);
+        clamp_u32(&mut i.paste_restore_delay_ms, 50, 5_000, "injection.paste_restore_delay_ms", &mut w);
+        if i.continuation_case != "keep" && i.continuation_case != "smart" {
+            i.continuation_case = d.injection.continuation_case.clone();
+            w.push(fix("injection.continuation_case", "attendu \"keep\" ou \"smart\"", &i.continuation_case));
+        }
+
+        clamp_u32(&mut self.ui.float_size, 24, 256, "ui.float_size", &mut w);
+        clamp_u32(&mut self.history.retention_days, 1, 3_650, "history.retention_days", &mut w);
+
+        let lvl = self.log.level.to_ascii_lowercase();
+        if !["error", "warn", "info", "debug", "trace"].contains(&lvl.as_str()) {
+            self.log.level = d.log.level.clone();
+            w.push(fix("log.level", "inconnu", &self.log.level));
+        } else {
+            self.log.level = lvl;
+        }
+        w
+    }
+}
+
+fn fix(field: &str, why: &str, new: impl std::fmt::Display) -> String {
+    format!("Configuration : {field} {why}, remplacé par {new}.")
+}
+
+fn clamp_u32(v: &mut u32, min: u32, max: u32, field: &str, w: &mut Vec<String>) {
+    if *v < min || *v > max {
+        let new = (*v).clamp(min, max);
+        w.push(fix(field, &format!("hors de [{min}, {max}] ({})", *v), new));
+        *v = new;
+    }
+}
+
+/// Renomme un fichier invalide en `<nom>.invalide-AAAA-MM-JJ_HHhMMmSS` (sans écraser un précédent).
+fn quarantine(path: &Path) -> Result<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%Hh%Mm%S");
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut dest = path.with_file_name(format!("{name}.invalide-{stamp}"));
+    let mut n = 1;
+    while dest.exists() {
+        dest = path.with_file_name(format!("{name}.invalide-{stamp}-{n}"));
+        n += 1;
+    }
+    std::fs::rename(path, &dest).with_context(|| format!("renommage vers {}", dest.display()))?;
+    Ok(dest)
+}
+
+/// Écrit `bytes` dans `path` de façon atomique (tmp + flush disque + renommage remplaçant).
+/// `std::fs::rename` utilise `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` sous Windows.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let tmp = path.with_file_name(format!("{name}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp).with_context(|| format!("création de {}", tmp.display()))?;
+        f.write_all(bytes).with_context(|| format!("écriture de {}", tmp.display()))?;
+        f.sync_all().ok();
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("remplacement de {}", path.display()))?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "sooavoice-test-config-{tag}-{}-{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn defaults_follow_architecture() {
+        let c = Config::default();
+        assert_eq!(c.hotkeys.toggle, "Ctrl+Alt+Space");
+        assert_eq!(c.hotkeys.add_selection, "Ctrl+Alt+M");
+        assert_eq!(c.vad.min_silence_ms, 500);
+        assert_eq!(c.engine.language, "fr");
+        assert_eq!(c.history.retention_days, 30);
+        assert!(c.ui.float_visible);
+        assert_eq!(c.ui.float_pos, None);
+        assert!(!c.log.log_text);
+    }
+
+    #[test]
+    fn toml_round_trip() {
+        let mut c = Config::default();
+        c.hotkeys.toggle = "Ctrl+Shift+F9".into();
+        c.audio.device = Some(DeviceId("{0.0.1.00000000}.{abc}".into()));
+        c.ui.float_pos = Some((-1200, 340));
+        c.ui.float_visible = false;
+        c.injection.mode = InjectMode::Auto;
+        c.history.retention_days = 7;
+        c.vad.threshold = 0.6;
+        let text = c.to_toml_string().unwrap();
+        let (back, warnings) = Config::from_toml_str(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn default_round_trip_has_no_warning() {
+        let text = Config::default().to_toml_string().unwrap();
+        let (back, warnings) = Config::from_toml_str(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back, Config::default());
+    }
+
+    #[test]
+    fn missing_fields_take_defaults() {
+        let text = "[hotkeys]\ntoggle = \"Ctrl+Alt+F1\"\n\n[history]\nenabled = false\n";
+        let (c, warnings) = Config::from_toml_str(text).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(c.hotkeys.toggle, "Ctrl+Alt+F1");
+        assert_eq!(c.hotkeys.add_selection, HotkeySettings::default().add_selection);
+        assert!(!c.history.enabled);
+        assert_eq!(c.history.retention_days, 30);
+        assert_eq!(c.vad, VadSettings::default());
+        assert_eq!(c.engine, EngineSettings::default());
+    }
+
+    #[test]
+    fn empty_file_is_default() {
+        let (c, w) = Config::from_toml_str("").unwrap();
+        assert!(w.is_empty());
+        assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn bom_is_accepted() {
+        let (c, _) = Config::from_toml_str("\u{feff}[ui]\nfloat_size = 64\n").unwrap();
+        assert_eq!(c.ui.float_size, 64);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let (c, _) = Config::from_toml_str("[ui]\nfloat_size = 40\nancien_reglage = 3\n\n[inconnu]\nx = 1\n").unwrap();
+        assert_eq!(c.ui.float_size, 40);
+    }
+
+    #[test]
+    fn invalid_values_are_sanitized() {
+        let text = "[vad]\nthreshold = 1.5\nmin_silence_ms = 10\n\n[history]\nretention_days = 0\n\n\
+                    [hotkeys]\ntoggle = \"  \"\n\n[log]\nlevel = \"bavard\"\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.vad.threshold, VadSettings::default().threshold);
+        assert_eq!(c.vad.min_silence_ms, 100);
+        assert_eq!(c.history.retention_days, 1);
+        assert_eq!(c.hotkeys.toggle, "Ctrl+Alt+Space");
+        assert_eq!(c.log.level, "info");
+        assert_eq!(w.len(), 5, "{w:?}");
+    }
+
+    #[test]
+    fn type_error_is_an_error() {
+        assert!(Config::from_toml_str("[ui]\nfloat_size = \"grand\"\n").is_err());
+        assert!(Config::from_toml_str("[ui\nfloat_size = 3").is_err());
+    }
+
+    #[test]
+    fn missing_file_gives_defaults_without_warning() {
+        let d = temp_dir("missing");
+        let (c, w) = Config::load_or_default(&d.join("config.toml"));
+        assert_eq!(c, Config::default());
+        assert!(w.is_empty());
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn invalid_file_is_renamed_and_defaults_used() {
+        let d = temp_dir("invalid");
+        let p = d.join("config.toml");
+        std::fs::write(&p, "ceci n'est pas du TOML = = =").unwrap();
+        let (c, w) = Config::load_or_default(&p);
+        assert_eq!(c, Config::default());
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(!p.exists(), "le fichier invalide doit être renommé");
+        let renamed: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("config.toml.invalide-"))
+            .collect();
+        assert_eq!(renamed.len(), 1);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn save_then_load() {
+        let d = temp_dir("save");
+        let p = d.join("sous-dossier").join("config.toml");
+        let mut c = Config::default();
+        c.ui.float_pos = Some((10, 20));
+        c.save(&p).unwrap();
+        // Une deuxième sauvegarde remplace la première (renommage par-dessus un fichier existant).
+        c.ui.float_pos = Some((30, 40));
+        c.save(&p).unwrap();
+        assert!(!p.with_file_name("config.toml.tmp").exists());
+        let (back, w) = Config::load_or_default(&p);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(back.ui.float_pos, Some((30, 40)));
+        std::fs::remove_dir_all(d).ok();
+    }
+}

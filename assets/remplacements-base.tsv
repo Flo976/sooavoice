@@ -1,0 +1,100 @@
+# Sooavoice — table de remplacements de base (générique, modèle pour la table personnelle)
+# Format : mal transcrit<TAB>bonne forme. Lignes # et vides ignorées.
+# Règle d'application (à respecter par le moteur) :
+#  - correspondance sur MOTS ENTIERS (frontières Unicode : lettres, chiffres, apostrophe et tiret
+#    comptent comme intérieur de mot) ;
+#  - colonne de gauche comparée SANS tenir compte de la casse ; la bonne forme est écrite telle quelle ;
+#  - les espaces de la colonne de gauche acceptent un ou plusieurs blancs ;
+#  - plus longue correspondance d'abord, une seule passe (pas de remplacement en cascade).
+# Ne mettre ici que des remplacements SÛRS : jamais un mot français courant à gauche
+# (ex. « symphonie », « super base », « happiness » sont volontairement absents).
+
+# --- Sooatek ---
+soatek	Sooatek
+soatech	Sooatek
+sooatech	Sooatek
+souatek	Sooatek
+souatech	Sooatek
+soa tek	Sooatek
+sooa tek	Sooatek
+soua tek	Sooatek
+sooa tech	Sooatek
+soatec	Sooatek
+PHP to shell	PHP2Shell
+PHP 2 shell	PHP2Shell
+PHP2 shell	PHP2Shell
+PHP deux shell	PHP2Shell
+PHP tout shell	PHP2Shell
+tsiarou	Tsiaro
+tsiaru	Tsiaro
+milo voice	Milo Voice
+
+# --- Technologies ---
+next JS	Next.js
+nextjs	Next.js
+next point JS	Next.js
+node JS	Node.js
+nodejs	Node.js
+vue JS	Vue.js
+vuejs	Vue.js
+type script	TypeScript
+java script	JavaScript
+drupale	Drupal
+drupalle	Drupal
+symfonie	Symfony
+API platform	API Platform
+my SQL	MySQL
+postgre SQL	PostgreSQL
+postgres SQL	PostgreSQL
+shad CN	shadcn/ui
+chad CN	shadcn/ui
+tail wind	Tailwind
+Vercelle	Vercel
+O V H	OVH
+git hub	GitHub
+github	GitHub
+git lab	GitLab
+confluance	Confluence
+clockifie	Clockify
+clock ify	Clockify
+clocki fy	Clockify
+brévo	Brevo
+chat GPT	ChatGPT
+chatgpt	ChatGPT
+open AI	OpenAI
+claude code	Claude Code
+clode code	Claude Code
+hugging phase	Hugging Face
+hugging face	Hugging Face
+hugging fesse	Hugging Face
+w2v bert	w2v-BERT
+W2V-Bert	w2v-BERT
+W2 V Bert	w2v-BERT
+whisper CPP	whisper.cpp
+whisper point CPP	whisper.cpp
+large V3 turbo	large-v3-turbo
+O N N X	ONNX
+
+# --- Réglementation ---
+NIS 2	NIS2
+NIS deux	NIS2
+niss 2	NIS2
+niss deux	NIS2
+R G P D	RGPD
+R.G.P.D.	RGPD
+IA act	AI Act
+AI acte	AI Act
+A.I. Act	AI Act
+IA acte	AI Act
+O W A S P	OWASP
+
+# --- Madagascar ---
+Nosy-Be	Nosy Be
+Nossi Bé	Nosy Be
+Nossi-Bé	Nosy Be
+Nosi Be	Nosy Be
+Nosy Bé	Nosy Be
+Hell Ville	Hell-Ville
+Hellville	Hell-Ville
+Antananarivou	Antananarivo
+Ambatoloka	Ambatoloaka

@@ -1,0 +1,777 @@
+//! Détection de voix (Silero) et découpage du flux en phrases.
+//!
+//! - [`SpeechProb`] : probabilité de parole trame par trame (32 ms à 16 kHz), implémentation remplaçable.
+//! - [`WhisperSileroVad`] : Silero v6 au format ggml via le VAD intégré de whisper.cpp, sur CPU.
+//!   `detect_speech()` remet l'état LSTM à zéro à chaque appel : on rejoue donc à chaque trame
+//!   une fenêtre glissante des `context_frames` dernières trames et on garde la dernière probabilité.
+//! - [`Segmenter`] : machine à états pure (hystérésis, pause minimale, coupe forcée, marges),
+//!   testable sans modèle avec un `SpeechProb` factice.
+//!
+//! Toutes les durées sont arrondies à la trame (32 ms) près.
+
+#![allow(dead_code)] // branché par app.rs (intégrateur) ; en attendant, seuls les tests l'utilisent
+
+use crate::types::{AudioOrigin, SAMPLE_RATE, SpeechSegment, VadSettings};
+use anyhow::{Context, Result, anyhow};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
+
+/// Nombre d'échantillons d'une trame Silero à 16 kHz.
+pub const FRAME_SAMPLES: usize = 512;
+
+/// Durée d'une trame en millisecondes (512 / 16 000 = 32 ms).
+const FRAME_MS: u32 = (FRAME_SAMPLES as u32 * 1000) / SAMPLE_RATE;
+
+/// Fenêtre de recherche du point de coupe lors d'une coupe forcée.
+const FORCED_CUT_SEARCH_MS: u32 = 2_000;
+
+/// Identifiants de segments : uniques pour tout le processus (la v2 aura deux Segmenter).
+static NEXT_SEGMENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Probabilité de parole trame par trame (implémentation remplaçable).
+pub trait SpeechProb: Send {
+    /// Une trame de exactement `FRAME_SAMPLES` échantillons → probabilité [0, 1].
+    fn push_frame(&mut self, frame: &[f32]) -> Result<f32>;
+    fn reset(&mut self);
+}
+
+// ======================================================================= Silero (whisper.cpp)
+
+/// Silero ggml via `whisper_rs::WhisperVadContext`, sur CPU, fenêtre glissante de `context_frames` trames.
+pub struct WhisperSileroVad {
+    ctx: WhisperVadContext,
+    context_frames: usize,
+    /// Dernières trames reçues (au plus `context_frames * FRAME_SAMPLES` échantillons).
+    history: VecDeque<f32>,
+    /// Tampon contigu réutilisé pour l'appel FFI.
+    window: Vec<f32>,
+}
+
+impl WhisperSileroVad {
+    pub fn new(model_path: &Path, context_frames: usize) -> Result<Self> {
+        if !model_path.is_file() {
+            return Err(anyhow!("modèle VAD introuvable : {}", model_path.display()));
+        }
+        let path = model_path
+            .to_str()
+            .ok_or_else(|| anyhow!("chemin du modèle VAD non UTF-8 : {}", model_path.display()))?;
+        let mut params = WhisperVadContextParams::new();
+        params.set_n_threads(1);
+        params.set_use_gpu(false);
+        let ctx = WhisperVadContext::new(path, params)
+            .map_err(|e| anyhow!("chargement du modèle VAD {} : {e:?}", model_path.display()))?;
+        let context_frames = context_frames.max(1);
+        Ok(Self {
+            ctx,
+            context_frames,
+            history: VecDeque::with_capacity(context_frames * FRAME_SAMPLES),
+            window: Vec::with_capacity(context_frames * FRAME_SAMPLES),
+        })
+    }
+}
+
+impl SpeechProb for WhisperSileroVad {
+    fn push_frame(&mut self, frame: &[f32]) -> Result<f32> {
+        if frame.len() != FRAME_SAMPLES {
+            return Err(anyhow!("trame VAD de {} échantillons (attendu {FRAME_SAMPLES})", frame.len()));
+        }
+        let cap = self.context_frames * FRAME_SAMPLES;
+        while self.history.len() + FRAME_SAMPLES > cap {
+            self.history.pop_front();
+        }
+        self.history.extend(frame.iter().copied());
+        self.window.clear();
+        self.window.extend(self.history.iter().copied());
+        self.ctx
+            .detect_speech(&self.window)
+            .map_err(|e| anyhow!("détection de voix (whisper.cpp) : {e:?}"))?;
+        let p = self
+            .ctx
+            .probabilities()
+            .last()
+            .copied()
+            .context("le VAD n'a renvoyé aucune probabilité")?;
+        Ok(p.clamp(0.0, 1.0))
+    }
+
+    fn reset(&mut self) {
+        self.history.clear();
+    }
+}
+
+// ======================================================================= Segmenter
+
+/// Réglages convertis en nombres de trames.
+#[derive(Debug, Clone, Copy)]
+struct FrameCfg {
+    threshold: f32,
+    neg_threshold: f32,
+    min_speech: usize,
+    min_silence: usize,
+    max_segment: usize,
+    pre_pad: usize,
+    post_pad: usize,
+    cut_search: usize,
+}
+
+fn frames_ceil(ms: u32) -> usize {
+    ms.div_ceil(FRAME_MS) as usize
+}
+
+impl FrameCfg {
+    fn from(cfg: &VadSettings) -> Self {
+        let threshold = cfg.threshold.clamp(0.0, 1.0);
+        Self {
+            threshold,
+            // le seuil bas ne peut pas dépasser le seuil haut
+            neg_threshold: cfg.neg_threshold.clamp(0.0, threshold),
+            min_speech: frames_ceil(cfg.min_speech_ms).max(1),
+            min_silence: frames_ceil(cfg.min_silence_ms).max(1),
+            // au moins 1 s, sinon la coupe forcée n'a pas de sens
+            max_segment: frames_ceil(cfg.max_segment_ms).max(frames_ceil(1_000)),
+            pre_pad: frames_ceil(cfg.pre_pad_ms),
+            post_pad: frames_ceil(cfg.post_pad_ms),
+            cut_search: frames_ceil(FORCED_CUT_SEARCH_MS),
+        }
+    }
+}
+
+/// Une trame déjà évaluée : échantillons, probabilité, instant de capture de son dernier échantillon.
+struct Frame {
+    samples: Vec<f32>,
+    prob: f32,
+    end_at: Instant,
+}
+
+/// Machine à états de découpage en phrases (pure, testable sans modèle avec un SpeechProb factice).
+///
+/// Règles (inspirées de `get_speech_timestamps` de silero-vad) :
+/// - au repos, une trame ≥ `threshold` déclenche un segment, qui reprend les `pre_pad` trames précédentes ;
+/// - en parole, une trame < `neg_threshold` ouvre une pause ; seule une trame ≥ `threshold` l'annule
+///   (les trames intermédiaires prolongent la pause en cours, ou la parole s'il n'y a pas de pause) ;
+/// - pause ≥ `min_silence` → segment clos à la dernière trame de parole + `post_pad` (pris dans le
+///   silence déjà écoulé, sans attente supplémentaire) ; jeté si la parole dure moins de `min_speech` ;
+/// - segment ≥ `max_segment` → coupe forcée au point de plus faible probabilité des 2 dernières secondes,
+///   la suite repart comme début du segment suivant.
+pub struct Segmenter {
+    cfg: VadSettings,
+    fc: FrameCfg,
+    prob: Box<dyn SpeechProb>,
+    origin: AudioOrigin,
+    /// Échantillons en attente d'une trame complète.
+    pending: Vec<f32>,
+    /// Au repos : dernières trames (marge avant).
+    pre: VecDeque<Frame>,
+    /// En parole : trames du segment en cours (marge avant comprise).
+    seg: Vec<Frame>,
+    /// Index dans `seg` de la trame qui a déclenché la parole.
+    speech_start: usize,
+    /// Index dans `seg` de la dernière trame de parole.
+    last_speech: usize,
+    /// Nombre de trames de la pause en cours (0 = pas de pause).
+    silence_run: usize,
+    triggered: bool,
+}
+
+impl Segmenter {
+    pub fn new(cfg: VadSettings, prob: Box<dyn SpeechProb>, origin: AudioOrigin) -> Self {
+        Self {
+            fc: FrameCfg::from(&cfg),
+            cfg,
+            prob,
+            origin,
+            pending: Vec::with_capacity(FRAME_SAMPLES),
+            pre: VecDeque::new(),
+            seg: Vec::new(),
+            speech_start: 0,
+            last_speech: 0,
+            silence_run: 0,
+            triggered: false,
+        }
+    }
+
+    /// Échantillons 16 kHz mono, longueur quelconque ; `now` = instant de capture du dernier échantillon.
+    /// Renvoie 0..n segments terminés (pause ≥ min_silence ou coupe forcée).
+    pub fn push(&mut self, samples: &[f32], now: Instant) -> Result<Vec<SpeechSegment>> {
+        let mut out = Vec::new();
+        // Nombre total d'échantillons « en vol » : sert à dater la fin de chaque trame.
+        let total = self.pending.len() + samples.len();
+        let mut consumed = 0usize; // échantillons du total déjà rangés en trames
+        let mut rest = samples;
+        while self.pending.len() + rest.len() >= FRAME_SAMPLES {
+            let take = FRAME_SAMPLES - self.pending.len();
+            let mut frame = std::mem::replace(&mut self.pending, Vec::with_capacity(FRAME_SAMPLES));
+            frame.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            consumed += FRAME_SAMPLES;
+            let end_at = instant_minus_samples(now, total - consumed);
+            let prob = self.prob.push_frame(&frame)?;
+            if let Some(s) = self.step(Frame { samples: frame, prob, end_at }) {
+                out.push(s);
+            }
+        }
+        self.pending.extend_from_slice(rest);
+        Ok(out)
+    }
+
+    /// Termine la parole en cours (arrêt de l'écoute) ; None si rien d'utile.
+    pub fn flush(&mut self, now: Instant) -> Option<SpeechSegment> {
+        let mut result = None;
+        if self.triggered {
+            let speech_frames = self.last_speech + 1 - self.speech_start;
+            if speech_frames >= self.fc.min_speech {
+                let (mut samples, end) = if self.silence_run == 0 {
+                    // parole jusqu'au bout : on garde tout, y compris la trame incomplète
+                    let mut s = concat(&self.seg);
+                    s.extend_from_slice(&self.pending);
+                    (s, now)
+                } else {
+                    let keep = (self.last_speech + 1 + self.fc.post_pad).min(self.seg.len());
+                    (concat(&self.seg[..keep]), self.seg[self.last_speech].end_at)
+                };
+                samples.shrink_to_fit();
+                result = Some(self.make_segment(samples, end, now, false));
+            }
+        }
+        self.reset();
+        result
+    }
+
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.pre.clear();
+        self.seg.clear();
+        self.speech_start = 0;
+        self.last_speech = 0;
+        self.silence_run = 0;
+        self.triggered = false;
+        self.prob.reset();
+    }
+
+    pub fn set_config(&mut self, cfg: VadSettings) {
+        self.fc = FrameCfg::from(&cfg);
+        self.cfg = cfg;
+        while self.pre.len() > self.fc.pre_pad {
+            self.pre.pop_front();
+        }
+    }
+
+    /// Vrai si une parole est en cours (pour AudioEvent::Speech).
+    pub fn in_speech(&self) -> bool {
+        self.triggered
+    }
+
+    /// Réglages courants.
+    pub fn config(&self) -> &VadSettings {
+        &self.cfg
+    }
+
+    // ------------------------------------------------------------------- interne
+
+    fn step(&mut self, f: Frame) -> Option<SpeechSegment> {
+        let fc = self.fc;
+        if !self.triggered {
+            if f.prob >= fc.threshold {
+                self.triggered = true;
+                self.seg = self.pre.drain(..).collect();
+                self.speech_start = self.seg.len();
+                self.last_speech = self.seg.len();
+                self.silence_run = 0;
+                self.seg.push(f);
+            } else {
+                self.pre.push_back(f);
+                while self.pre.len() > fc.pre_pad {
+                    self.pre.pop_front();
+                }
+            }
+            return None;
+        }
+
+        // En parole
+        let p = f.prob;
+        let end_at = f.end_at;
+        self.seg.push(f);
+        let idx = self.seg.len() - 1;
+        if p >= fc.threshold {
+            self.silence_run = 0;
+            self.last_speech = idx;
+        } else if self.silence_run > 0 || p < fc.neg_threshold {
+            self.silence_run += 1;
+        } else {
+            // zone d'hystérésis sans pause ouverte : la parole continue
+            self.last_speech = idx;
+        }
+
+        if self.silence_run >= fc.min_silence {
+            return self.close_on_pause(end_at);
+        }
+        if self.seg.len() >= fc.max_segment {
+            return Some(self.forced_cut(end_at));
+        }
+        None
+    }
+
+    /// Pause confirmée à `detected_at` (fin de la trame courante).
+    fn close_on_pause(&mut self, detected_at: Instant) -> Option<SpeechSegment> {
+        let fc = self.fc;
+        let speech_frames = self.last_speech + 1 - self.speech_start;
+        let keep = (self.last_speech + 1 + fc.post_pad).min(self.seg.len());
+        let speech_end_at = self.seg[self.last_speech].end_at;
+        let mut frames = std::mem::take(&mut self.seg);
+        // Le silence non utilisé sert de marge avant au segment suivant.
+        let tail = frames.split_off(keep);
+        self.pre = tail.into_iter().collect();
+        while self.pre.len() > fc.pre_pad {
+            self.pre.pop_front();
+        }
+        self.triggered = false;
+        self.silence_run = 0;
+        self.speech_start = 0;
+        self.last_speech = 0;
+        if speech_frames < fc.min_speech {
+            return None; // clic, toux : ignoré
+        }
+        Some(self.make_segment(concat(&frames), speech_end_at, detected_at, false))
+    }
+
+    /// Coupe forcée : au point de plus faible probabilité des dernières secondes.
+    fn forced_cut(&mut self, detected_at: Instant) -> SpeechSegment {
+        let fc = self.fc;
+        let n = self.seg.len();
+        // On ne coupe pas dans la marge avant ni sur la toute dernière trame.
+        let lo = n.saturating_sub(fc.cut_search).max(self.speech_start + 1);
+        let hi = n - 1;
+        let cut = if lo < hi {
+            let mut best = lo;
+            for i in lo..hi {
+                if self.seg[i].prob < self.seg[best].prob {
+                    best = i;
+                }
+            }
+            best + 1 // la trame la plus faible reste dans le premier segment
+        } else {
+            n
+        };
+        let mut frames = std::mem::take(&mut self.seg);
+        let rest = frames.split_off(cut);
+        let speech_end_at = frames.last().map(|f| f.end_at).unwrap_or(detected_at);
+        let samples = concat(&frames);
+
+        // La suite redevient le début du segment suivant (toujours en parole).
+        self.seg = rest;
+        self.speech_start = 0;
+        self.recompute_after_cut();
+        self.make_segment(samples, speech_end_at, detected_at, true)
+    }
+
+    /// Recalcule `last_speech` / `silence_run` / `triggered` sur les trames restantes après une coupe.
+    fn recompute_after_cut(&mut self) {
+        let fc = self.fc;
+        self.last_speech = 0;
+        self.silence_run = 0;
+        for (i, f) in self.seg.iter().enumerate() {
+            if f.prob >= fc.threshold {
+                self.silence_run = 0;
+                self.last_speech = i;
+            } else if self.silence_run > 0 || f.prob < fc.neg_threshold {
+                self.silence_run += 1;
+            } else {
+                self.last_speech = i;
+            }
+        }
+        if self.seg.is_empty() {
+            self.triggered = false;
+        }
+    }
+
+    fn make_segment(
+        &self,
+        samples: Vec<f32>,
+        speech_end_at: Instant,
+        detected_at: Instant,
+        forced_cut: bool,
+    ) -> SpeechSegment {
+        SpeechSegment {
+            id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
+            samples,
+            origin: self.origin,
+            speech_end_at,
+            detected_at,
+            forced_cut,
+        }
+    }
+}
+
+fn concat(frames: &[Frame]) -> Vec<f32> {
+    let mut v = Vec::with_capacity(frames.len() * FRAME_SAMPLES);
+    for f in frames {
+        v.extend_from_slice(&f.samples);
+    }
+    v
+}
+
+/// `now` moins la durée de `n` échantillons à 16 kHz.
+fn instant_minus_samples(now: Instant, n: usize) -> Instant {
+    let d = Duration::from_micros(n as u64 * 1_000_000 / SAMPLE_RATE as u64);
+    now.checked_sub(d).unwrap_or(now)
+}
+
+// ======================================================================= tests
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Probabilités scriptées, une par trame (la dernière se répète).
+    pub(crate) struct Scripted {
+        probs: Vec<f32>,
+        i: usize,
+        resets: Arc<Mutex<u32>>,
+    }
+
+    impl Scripted {
+        fn new(probs: Vec<f32>) -> (Self, Arc<Mutex<u32>>) {
+            let r = Arc::new(Mutex::new(0));
+            (Self { probs, i: 0, resets: r.clone() }, r)
+        }
+    }
+
+    impl SpeechProb for Scripted {
+        fn push_frame(&mut self, frame: &[f32]) -> Result<f32> {
+            assert_eq!(frame.len(), FRAME_SAMPLES);
+            let p = *self.probs.get(self.i).or(self.probs.last()).unwrap_or(&0.0);
+            self.i += 1;
+            Ok(p)
+        }
+        fn reset(&mut self) {
+            *self.resets.lock().unwrap() += 1;
+        }
+    }
+
+    /// Probabilité dérivée de l'énergie (RMS) : sert à découper un signal synthétique.
+    pub(crate) struct EnergyProb;
+    impl SpeechProb for EnergyProb {
+        fn push_frame(&mut self, frame: &[f32]) -> Result<f32> {
+            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt();
+            Ok(if rms > 0.05 { 0.95 } else { 0.02 })
+        }
+        fn reset(&mut self) {}
+    }
+
+    fn cfg() -> VadSettings {
+        VadSettings::default()
+    }
+
+    /// Script : `(nb_trames, probabilité)`.
+    fn script(parts: &[(usize, f32)]) -> Vec<f32> {
+        parts.iter().flat_map(|&(n, p)| std::iter::repeat_n(p, n)).collect()
+    }
+
+    /// Pousse `n` trames de signal (chaque échantillon = index de trame global, pour repérer les coupes).
+    fn feed(seg: &mut Segmenter, start_frame: usize, n: usize, t0: Instant) -> Vec<SpeechSegment> {
+        let mut out = Vec::new();
+        for k in start_frame..start_frame + n {
+            let frame = vec![k as f32; FRAME_SAMPLES];
+            let now = t0 + Duration::from_millis(((k + 1) * 32) as u64);
+            out.extend(seg.push(&frame, now).unwrap());
+        }
+        out
+    }
+
+    fn frame_ids(s: &SpeechSegment) -> (usize, usize) {
+        (s.samples[0] as usize, *s.samples.last().unwrap() as usize)
+    }
+
+    #[test]
+    fn frame_constants() {
+        assert_eq!(FRAME_MS, 32);
+        let fc = FrameCfg::from(&cfg());
+        assert_eq!(fc.min_silence, 16); // 500 ms → 16 trames (512 ms)
+        assert_eq!(fc.min_speech, 8); // 250 ms → 8 trames
+        assert_eq!(fc.pre_pad, 7); // 200 ms → 7 trames
+        assert_eq!(fc.post_pad, 5); // 150 ms → 5 trames
+        assert_eq!(fc.max_segment, 563); // 18 s
+    }
+
+    #[test]
+    fn pause_closes_segment_with_padding() {
+        // 20 silence, 40 parole (trames 20..59), 30 silence
+        let (p, _) = Scripted::new(script(&[(20, 0.0), (40, 0.9), (30, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let t0 = Instant::now();
+        let mut segs = feed(&mut s, 0, 59, t0);
+        assert!(segs.is_empty());
+        assert!(s.in_speech());
+        // 15 trames de silence : pas encore clos
+        segs.extend(feed(&mut s, 59, 1 + 15, t0));
+        assert!(segs.is_empty(), "clos trop tôt");
+        // 16e trame de silence (trame 75) : clos
+        segs.extend(feed(&mut s, 75, 1, t0));
+        assert_eq!(segs.len(), 1);
+        assert!(!s.in_speech());
+        let g = &segs[0];
+        // marge avant 7 trames (13..19), parole 20..59, marge après 5 trames (60..64)
+        assert_eq!(frame_ids(g), (13, 64));
+        assert_eq!(g.samples.len(), (64 - 13 + 1) * FRAME_SAMPLES);
+        assert!(!g.forced_cut);
+        assert_eq!(g.origin, AudioOrigin::Microphone);
+        // dernier échantillon voisé = fin de la trame 59 ; pause détectée = fin de la trame 75
+        assert_eq!(g.speech_end_at, t0 + Duration::from_millis(60 * 32));
+        assert_eq!(g.detected_at, t0 + Duration::from_millis(76 * 32));
+        assert_eq!(g.detected_at - g.speech_end_at, Duration::from_millis(16 * 32));
+    }
+
+    #[test]
+    fn short_noise_is_ignored() {
+        // 5 trames de « parole » (160 ms < 250 ms) puis silence
+        let (p, _) = Scripted::new(script(&[(10, 0.0), (5, 0.9), (40, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let segs = feed(&mut s, 0, 55, Instant::now());
+        assert!(segs.is_empty());
+        assert!(!s.in_speech());
+    }
+
+    #[test]
+    fn short_pause_does_not_split() {
+        // parole, 10 trames de silence (320 ms < 500 ms), parole, silence
+        let (p, _) = Scripted::new(script(&[(30, 0.9), (10, 0.0), (30, 0.9), (30, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let segs = feed(&mut s, 0, 100, Instant::now());
+        assert_eq!(segs.len(), 1);
+        assert_eq!(frame_ids(&segs[0]), (0, 74));
+    }
+
+    #[test]
+    fn hysteresis_band_keeps_speech_and_does_not_reset_pause() {
+        // 0.45 est entre neg (0.35) et seuil (0.50)
+        let mut v = script(&[(20, 0.9), (10, 0.45)]); // zone grise : la parole continue
+        v.extend(script(&[(5, 0.1), (11, 0.45)])); // pause ouverte, la zone grise la prolonge → 16 trames
+        v.extend(script(&[(10, 0.0)]));
+        let (p, _) = Scripted::new(v);
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let segs = feed(&mut s, 0, 56, Instant::now());
+        assert_eq!(segs.len(), 1);
+        // dernière trame de parole = 29 (fin de la zone grise), marge après jusqu'à 34
+        assert_eq!(frame_ids(&segs[0]), (0, 34));
+    }
+
+    #[test]
+    fn forced_cut_at_lowest_probability() {
+        // 600 trames de parole (> 563) avec un creux à la trame 540 (dans les 2 dernières secondes)
+        let mut v = vec![0.9f32; 600];
+        v[540] = 0.4;
+        v[530] = 0.6;
+        let (p, _) = Scripted::new(v);
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let t0 = Instant::now();
+        let segs = feed(&mut s, 0, 600, t0);
+        assert_eq!(segs.len(), 1);
+        let g = &segs[0];
+        assert!(g.forced_cut);
+        assert_eq!(frame_ids(g), (0, 540));
+        // coupe faite à la fin de la trame 562 (563e trame)
+        assert_eq!(g.detected_at, t0 + Duration::from_millis(563 * 32));
+        assert!(s.in_speech(), "la suite reste en parole");
+        // la suite (541..) part avec la phrase suivante
+        let tail = s.flush(t0 + Duration::from_secs(60)).unwrap();
+        assert_eq!(frame_ids(&tail).0, 541);
+        assert!(!tail.forced_cut);
+        assert!(tail.id > g.id);
+    }
+
+    #[test]
+    fn flush_returns_ongoing_speech_and_resets() {
+        let (p, resets) = Scripted::new(script(&[(10, 0.0), (20, 0.9)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Loopback);
+        let t0 = Instant::now();
+        let segs = feed(&mut s, 0, 30, t0);
+        assert!(segs.is_empty());
+        // + trame incomplète : gardée car la parole continue
+        s.push(&[99.0; 100], t0 + Duration::from_secs(1)).unwrap();
+        let end = t0 + Duration::from_secs(2);
+        let g = s.flush(end).unwrap();
+        assert_eq!(g.samples[0] as usize, 3); // marge avant : trames 3..9
+        assert_eq!(g.samples.len(), 27 * FRAME_SAMPLES + 100);
+        assert_eq!(g.detected_at, end);
+        assert_eq!(g.origin, AudioOrigin::Loopback);
+        assert!(!s.in_speech());
+        assert_eq!(*resets.lock().unwrap(), 1);
+        assert!(s.flush(end).is_none());
+    }
+
+    #[test]
+    fn flush_during_pause_trims_to_post_pad() {
+        let (p, _) = Scripted::new(script(&[(20, 0.9), (10, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        feed(&mut s, 0, 30, Instant::now());
+        let g = s.flush(Instant::now()).unwrap();
+        assert_eq!(frame_ids(&g), (0, 24));
+    }
+
+    #[test]
+    fn flush_too_short_gives_nothing() {
+        let (p, _) = Scripted::new(script(&[(3, 0.9)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        feed(&mut s, 0, 3, Instant::now());
+        assert!(s.in_speech());
+        assert!(s.flush(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn arbitrary_chunk_sizes_and_timestamps() {
+        // Même scénario qu'en trames entières, mais poussé par blocs de 300 échantillons.
+        let probs = script(&[(20, 0.0), (40, 0.9), (30, 0.0)]);
+        let (p, _) = Scripted::new(probs);
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let signal: Vec<f32> = (0..90 * FRAME_SAMPLES).map(|i| (i / FRAME_SAMPLES) as f32).collect();
+        let t0 = Instant::now();
+        let mut segs = Vec::new();
+        let mut pos = 0;
+        while pos < signal.len() {
+            let end = (pos + 300).min(signal.len());
+            let now = t0 + Duration::from_micros(end as u64 * 1_000_000 / 16_000);
+            segs.extend(s.push(&signal[pos..end], now).unwrap());
+            pos = end;
+        }
+        assert_eq!(segs.len(), 1);
+        assert_eq!(frame_ids(&segs[0]), (13, 64));
+        assert_eq!(segs[0].speech_end_at, t0 + Duration::from_millis(60 * 32));
+        assert_eq!(segs[0].detected_at, t0 + Duration::from_millis(76 * 32));
+    }
+
+    #[test]
+    fn consecutive_phrases_and_unique_ids() {
+        let (p, _) = Scripted::new(script(&[
+            (10, 0.0),
+            (30, 0.9),
+            (20, 0.0),
+            (30, 0.9),
+            (20, 0.0),
+            (30, 0.9),
+            (20, 0.0),
+        ]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let segs = feed(&mut s, 0, 160, Instant::now());
+        assert_eq!(segs.len(), 3);
+        assert!(segs[0].id < segs[1].id && segs[1].id < segs[2].id);
+        // la 2e phrase reprend en marge avant le silence non utilisé de la 1re
+        assert_eq!(frame_ids(&segs[1]), (60 - 7, 90 + 4));
+    }
+
+    #[test]
+    fn set_config_changes_min_silence() {
+        let (p, _) = Scripted::new(script(&[(20, 0.9), (12, 0.0), (20, 0.9), (30, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let mut c = cfg();
+        c.min_silence_ms = 300; // 10 trames
+        s.set_config(c.clone());
+        assert_eq!(s.config(), &c);
+        let segs = feed(&mut s, 0, 82, Instant::now());
+        assert_eq!(segs.len(), 2);
+    }
+
+    /// Découpage d'un « WAV » synthétique (bouffées de bruit séparées de silences) avec un VAD à énergie.
+    #[test]
+    fn synthetic_wav_is_split_on_pauses() {
+        let sr = 16_000usize;
+        let mut sig = Vec::new();
+        let mut rng = 12345u32;
+        let mut noise = |n: usize, amp: f32, out: &mut Vec<f32>| {
+            for _ in 0..n {
+                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                out.push(((rng >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * amp);
+            }
+        };
+        noise(sr / 2, 0.001, &mut sig); // 0,5 s de quasi-silence
+        noise(sr * 2, 0.3, &mut sig); // « phrase » 1 : 2 s
+        noise(sr / 5, 0.001, &mut sig); // pause courte 0,2 s (ne coupe pas)
+        noise(sr, 0.3, &mut sig); // suite : 1 s
+        noise(sr, 0.001, &mut sig); // pause 1 s (coupe)
+        noise(sr * 3 / 2, 0.3, &mut sig); // « phrase » 2 : 1,5 s
+        noise(sr / 10, 0.3, &mut sig);
+        noise(sr, 0.001, &mut sig); // pause finale
+        noise(sr / 20, 0.3, &mut sig); // clic de 50 ms (ignoré)
+        noise(sr, 0.001, &mut sig);
+
+        let mut s = Segmenter::new(cfg(), Box::new(EnergyProb), AudioOrigin::Microphone);
+        let t0 = Instant::now();
+        let mut segs = Vec::new();
+        for (k, chunk) in sig.chunks(480).enumerate() {
+            let now = t0 + Duration::from_millis(((k + 1) * 30) as u64);
+            segs.extend(s.push(chunk, now).unwrap());
+        }
+        assert_eq!(segs.len(), 2, "durées : {:?}", segs.iter().map(|g| g.samples.len()).collect::<Vec<_>>());
+        let d0 = segs[0].samples.len() as f32 / sr as f32;
+        let d1 = segs[1].samples.len() as f32 / sr as f32;
+        // 3,2 s de phrase + marges (≈ 0,22 + 0,16 s), arrondi à la trame
+        assert!((3.4..3.7).contains(&d0), "phrase 1 : {d0} s");
+        assert!((1.8..2.1).contains(&d1), "phrase 2 : {d1} s");
+        assert!(s.flush(Instant::now()).is_none());
+    }
+
+    // ------------------------------------------------------------------- avec le vrai modèle
+
+    fn local_models_dir() -> Option<std::path::PathBuf> {
+        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Sooavoice").join("models"))
+    }
+
+    /// Charge Silero (ggml) et vérifie : silence → probabilité faible ; parole de synthèse → découpage.
+    /// Mesure aussi le coût CPU pour K = 8 et K = 16.
+    /// `scripts\test.ps1 -Ignored` (ou `cargo test -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "nécessite ggml-silero-v6.2.0.bin et testdata/tts (hors dépôt)"]
+    fn silero_on_tts_wavs() {
+        whisper_rs::install_logging_hooks(); // silence les journaux INFO (3 lignes par appel)
+        let model = local_models_dir().unwrap().join("ggml-silero-v6.2.0.bin");
+        let tts = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("tts");
+        let mut files: Vec<_> = std::fs::read_dir(&tts)
+            .expect("testdata/tts absent : lancer scripts/make-test-wavs.ps1")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+            .collect();
+        files.sort();
+        let files: Vec<_> = files.into_iter().take(12).collect();
+
+        // Signal : 0,8 s de silence entre chaque phrase (≥ 500 ms : une phrase = un segment attendu).
+        let gap = vec![0.0f32; 12_800];
+        let mut sig = gap.clone();
+        for f in &files {
+            sig.extend(crate::audio::load_wav_16k_mono(f).unwrap());
+            sig.extend_from_slice(&gap);
+        }
+        let audio_s = sig.len() as f64 / 16_000.0;
+
+        for k in [8usize, 16] {
+            let vad = WhisperSileroVad::new(&model, k).unwrap();
+            let mut s = Segmenter::new(cfg(), Box::new(vad), AudioOrigin::Microphone);
+            let t0 = Instant::now();
+            let mut segs = Vec::new();
+            for chunk in sig.chunks(480) {
+                segs.extend(s.push(chunk, Instant::now()).unwrap());
+            }
+            segs.extend(s.flush(Instant::now()));
+            let cpu = t0.elapsed().as_secs_f64();
+            let durs: Vec<String> =
+                segs.iter().map(|g| format!("{:.2}", g.samples.len() as f64 / 16_000.0)).collect();
+            println!(
+                "K={k:2} : {} phrases → {} segments ; {audio_s:.1} s d'audio traitées en {cpu:.3} s \
+                 ({:.2} % d'un cœur) ; durées : {}",
+                files.len(),
+                segs.len(),
+                100.0 * cpu / audio_s,
+                durs.join(" ")
+            );
+            assert_eq!(segs.len(), files.len(), "K={k} : une phrase = un segment");
+        }
+
+        // Silence pur : probabilité basse
+        let mut vad = WhisperSileroVad::new(&model, 16).unwrap();
+        let p = (0..20).map(|_| vad.push_frame(&[0.0; FRAME_SAMPLES]).unwrap()).fold(0.0f32, f32::max);
+        println!("silence : probabilité max {p:.3}");
+        assert!(p < 0.2);
+    }
+}

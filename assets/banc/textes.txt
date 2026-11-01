@@ -1,0 +1,58 @@
+# Sooavoice — textes de test génériques (sans nom de client, de collaborateur ni de contact).
+# Une phrase ou un court paragraphe par ligne ; lignes # et vides ignorées. Lire chaque ligne d'un trait, avec une pause entre les lignes.
+# La version avec les vrais noms est %APPDATA%\Sooavoice\banc-perso.txt (hors dépôt).
+Bonjour, je vous confirme que la mise en production de la plateforme comptable est prévue le jeudi 12 novembre, la migration de la base MySQL se fera tôt le matin et je reste joignable.
+Salut, peux-tu regarder le ticket Jira sur l'application de réservation avant ce soir ? Le client signale une erreur 500 sur API Platform quand on filtre les commandes par date.
+Pour le détecteur de cartes, la nouvelle version du modèle est prête sur Hugging Face, il faut juste mettre à jour la PWA et vérifier le temps de chargement sur un vieux téléphone.
+Merci pour votre retour, vous avez raison, le scan est plus lent sur Android que sur iPhone, nous allons profiler ça cette semaine et je vous fais un point vendredi.
+Note de projet : sur la boutique en ligne, la synchronisation avec Mondial Relay échoue une fois sur 20, probablement un délai trop court côté Symfony Messenger.
+Bonjour, la maintenance trimestrielle est terminée, nous avons mis à jour les 6 sites Joomla et le site WordPress, le rapport détaillé est dans Confluence.
+Je pense qu'il faut relancer le fournisseur pour les livraisons en retard, il reste environ 3 500 pièces à recevoir sur deux commandes du printemps.
+Est-ce que tu peux faire la revue de code de la branche sur GitHub avant de partir ? Je voudrais livrer la nouvelle page d'inscription lundi.
+Ticket : le tableau de bord n'affiche plus les graphiques ApexCharts depuis la mise à jour de Vue.js, à reproduire en préproduction puis corriger.
+J'ai terminé les scripts d'import en Python, il reste à valider le format du fichier CSV avec l'équipe du client à Paris.
+Le serveur OVH de Sooatek arrive bientôt à saturation, peux-tu regarder l'espace disque et nettoyer les vieilles sauvegardes de plus de 30 jours ?
+Devis : refonte du tunnel de commande sous Symfony 7 avec Doctrine et Twig, estimation de 12 jours à 200 euros par jour, soit 2 400 euros hors taxes, livraison fin janvier.
+Rappel pour l'équipe : tout le monde saisit ses temps dans Clockify avant vendredi 18 heures, en reliant chaque entrée au bon ticket Jira.
+Bonjour, je vous confirme que l'audit de sécurité est planifié la semaine prochaine, nous vérifierons les en-têtes, les mots de passe et la conformité au RGPD.
+Le module de documentation ne génère plus les PDF depuis hier, est-ce lié à la mise à jour de Next.js ou au stockage sur Supabase ?
+Le contrat de maintenance se termine en décembre, je propose de le renouveler avec un engagement de réponse sous 4 heures ouvrées et un SLA écrit.
+Message pour Google Chat : la réunion d'équipe de demain est décalée à 15 heures, heure de Madagascar, à cause d'une coupure d'électricité prévue à Antananarivo.
+Il faut ajouter l'envoi des e-mails de confirmation via Brevo et tester avec une vraie adresse avant la mise en ligne de la boutique.
+Bonjour, suite au rachat de votre agence, pouvez-vous me confirmer à qui nous devons adresser les factures à partir du 1er décembre ?
+Note : préparer une démonstration de Tsiaro, en montrant la veille sur Gmail, Jira et Google Chat, et le rapport quotidien de 19 heures.
+La plateforme doit passer en PHP 8.3 avant la fin de l'année, regarde si PHP2Shell peut faire le gros de la migration automatiquement.
+Le projet Milo avance bien, le modèle w2v-BERT malagasy atteint maintenant un taux d'erreur de 14 % sur le jeu de test, contre 20 % pour Whisper medium.
+Bonjour, nous avons bien reçu votre demande pour l'hôtel de Sainte-Marie, le nouveau site sera en ligne avant la haute saison, avec réservation directe et paiement par Stripe.
+Le client demande une estimation pour le module de planning, peux-tu en discuter avec le chef de projet et me faire un retour d'ici mercredi ?
+Ticket 1207 : le scan des cartes Pokémon renvoie parfois la mauvaise édition, ajouter un contrôle sur le numéro de série avant de valider.
+Pour la candidature au programme d'accélération, il faut joindre le pitch, les comptes de 2025 et une lettre de recommandation avant le 20 novembre.
+Merci pour votre travail sur la plateforme cadastrale, le client est très satisfait et parle déjà d'une deuxième phase avec Google Maps.
+Peux-tu vérifier que la PWA fonctionne toujours hors connexion sur Capacitor, un utilisateur à Maurice dit que la synchronisation ne repart pas.
+Note de réunion : le client veut un assistant interne basé sur Claude, avec accès aux documents Confluence et une recherche en langage naturel.
+Bonjour, je t'envoie les accès au dépôt GitHub, attention à ne jamais pousser directement sur la branche principale et à passer par une revue.
+Le site d'exercice sous Drupal sert à la formation des stagiaires, chacun y crée son module et nous comparons les journaux Apache après 15 jours.
+Rappel : la formation Claude Code pour toute l'équipe aura lieu le mardi 24 novembre, de 9 heures à midi, en visio sur Google Meet.
+J'ai mis à jour le tableau de l'association, les dons reçus depuis mars 2023 dépassent 41 500 euros, avec deux campagnes en tête.
+Bonjour, la gestion des commandes fournisseurs est terminée, il reste à former deux personnes chez le revendeur avant la livraison.
+Pense à passer par la machine de démonstration hébergée chez Scaleway pour montrer le prototype, et n'installe rien sans me prévenir.
+Note : l'anti-spam du formulaire bloque des demandes légitimes, revoir la configuration de Brevo et le filtre côté serveur Nginx.
+Le site n'est plus maintenu, mais le client demande une copie complète de la base PostgreSQL avant la fermeture définitive de l'hébergement.
+Proposition commerciale : diagnostic IA de 48 heures, puis une feuille de route sur trois mois avec un prototype basé sur Gemini ou Claude.
+Bonjour, nous avons bien noté votre demande pour le nouveau module de licences, je vous envoie un chiffrage d'ici la fin de la semaine.
+Je voudrais un point rapide demain matin sur la sécurité de la plateforme avant l'audit NIS2 demandé par le client, avec un passage en revue de l'OWASP.
+Il faut mettre à jour les photos de Nosy Be et d'Ambatoloaka et les tarifs de la saison 2027, je vous envoie les fichiers sur Google Drive.
+Message à l'équipe : bravo pour la mise en production sans aucune interruption, c'est exactement ce que nous voulons pour tous les projets.
+Ticket : le robot d'appel ne se reconnecte plus au WebSocket après une coupure réseau, ajouter une reconnexion automatique avec un délai progressif.
+Peux-tu écrire les scénarios de test dans Confluence, avec les cas d'inscription, de paiement et d'annulation, puis les automatiser avec Playwright ?
+Bonjour, nous ne pouvons pas reprendre ce projet pour le moment, notre équipe est mobilisée jusqu'en mars, mais je reviens vers vous dès que possible.
+Pense à vérifier les quotas sur Google Cloud Run, la facture du mois dernier était deux fois plus élevée que prévu.
+Note personnelle : réserver le vol Nosy Be vers Antananarivo pour le 3 décembre, avec arrivée à Ivato, et prévenir l'équipe que je serai au bureau le lendemain.
+Le client a réglé la facture en ariary et en espèces, pense à l'enregistrer dans le suivi avec la date du 28 octobre.
+Pour Sooavoice, la dictée doit afficher le texte en moins d'une seconde après la pause, avec un taux d'erreur inférieur à 5 % sur mes textes de test.
+Bonne soirée à tous, et merci encore pour cette belle semaine, à toute l'équipe de Sooatek à Nosy Be, à Antananarivo et à Maurice.
+Comme convenu, nous démarrons la nouvelle phase le lundi 7 décembre, avec un point hebdomadaire le jeudi et un compte rendu partagé dans Confluence.
+Note pour le devis : questionnaire d'assurance en Next.js avec Tailwind et shadcn/ui, hébergement sur Vercel et envoi des résultats par Brevo, environ 8 jours.
+Je propose de remplacer progressivement Jira par app.sooatek.com pour les projets internes, en gardant la synchronisation dans les deux sens.
+Merci de documenter dans Confluence la procédure de déploiement sur Cloud Run et Docker, avec les variables d'environnement et la marche à suivre en cas de retour arrière.
+Pour la conformité à l'AI Act, il faut tenir un registre des modèles utilisés, OpenAI, Mistral ou Ollama en local, et noter quelles données passent par chaque service.

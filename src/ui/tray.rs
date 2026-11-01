@@ -1,0 +1,371 @@
+//! Icône de la zone de notification et son menu clic droit (`tray-icon 0.24.2`, menus `muda 0.19`
+//! via `tray_icon::menu`). Clic gauche = bascule de l'écoute (`AppEvent::TrayClick`).
+//!
+//! Le menu est mis à jour sur place (textes, coches) ; il n'est reconstruit que si sa structure change
+//! (liste des micros, entrée « Réessayer le GPU »). L'ancien menu est gardé en vie une génération, au cas
+//! où il serait encore affiché pendant la reconstruction.
+
+use crate::types::{AppEvent, BackendState, DeviceId, EventSink, MenuAction, MenuState, UiStatus};
+use crate::ui::icons;
+use anyhow::{Context, Result};
+use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+// Identifiants fixes des entrées (MenuId = chaîne).
+pub const ID_INFO: &str = "info";
+pub const ID_TOGGLE: &str = "toggle";
+pub const ID_ADD_WORD: &str = "add_word";
+pub const ID_REPLACEMENTS: &str = "replacements";
+pub const ID_HISTORY: &str = "history";
+pub const ID_HOTKEYS: &str = "hotkeys";
+pub const ID_FLOAT: &str = "float";
+pub const ID_AUTOSTART: &str = "autostart";
+pub const ID_RETRY_GPU: &str = "retry_gpu";
+pub const ID_OPEN_DATA: &str = "open_data";
+pub const ID_QUIT: &str = "quit";
+/// Préfixe des entrées du sous-menu Micro ; `device:` seul = périphérique par défaut.
+pub const ID_DEVICE_PREFIX: &str = "device:";
+
+/// Traduit un identifiant d'entrée de menu en action. `None` pour les entrées sans action.
+pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
+    Some(match id {
+        ID_TOGGLE => MenuAction::ToggleListening,
+        ID_ADD_WORD => MenuAction::AddWord,
+        ID_REPLACEMENTS => MenuAction::Replacements,
+        ID_HISTORY => MenuAction::History,
+        ID_HOTKEYS => MenuAction::Hotkeys,
+        ID_FLOAT => MenuAction::ToggleFloat,
+        ID_AUTOSTART => MenuAction::ToggleAutostart,
+        ID_RETRY_GPU => MenuAction::RetryGpu,
+        ID_OPEN_DATA => MenuAction::OpenDataDir,
+        ID_QUIT => MenuAction::Quit,
+        other => {
+            let dev = other.strip_prefix(ID_DEVICE_PREFIX)?;
+            if dev.is_empty() {
+                MenuAction::SelectDevice(None)
+            } else {
+                MenuAction::SelectDevice(Some(DeviceId(dev.to_string())))
+            }
+        }
+    })
+}
+
+/// Identifiant de menu d'un périphérique (`None` = par défaut).
+pub fn device_menu_id(dev: Option<&DeviceId>) -> String {
+    match dev {
+        None => ID_DEVICE_PREFIX.to_string(),
+        Some(d) => format!("{ID_DEVICE_PREFIX}{}", d.0),
+    }
+}
+
+/// Ligne d'information grisée en tête de menu.
+pub fn info_text(menu: &MenuState) -> String {
+    let s = if let Some(err) = &menu.last_error {
+        format!("Erreur : {}", err.trim())
+    } else {
+        match &menu.backend {
+            BackendState::Loading => "Chargement du modèle…".to_string(),
+            BackendState::Gpu { device_name } if device_name.trim().is_empty() => "GPU".to_string(),
+            BackendState::Gpu { device_name } => format!("GPU : {}", device_name.trim()),
+            BackendState::CpuFallback { reason } if reason.trim().is_empty() => "CPU de secours".to_string(),
+            BackendState::CpuFallback { reason } => format!("CPU de secours : {}", reason.trim()),
+            BackendState::Unavailable { reason } => format!("Moteur indisponible : {}", reason.trim()),
+        }
+    };
+    escape_menu_text(&icons::truncate_chars(&s, 80))
+}
+
+/// Texte de l'entrée « Écoute active », raccourci aligné à droite (tabulation Win32).
+pub fn toggle_text(menu: &MenuState) -> String {
+    if menu.hotkey_toggle.trim().is_empty() {
+        "Écoute active".to_string()
+    } else {
+        format!("Écoute active\t{}", escape_menu_text(menu.hotkey_toggle.trim()))
+    }
+}
+
+/// Libellé d'un micro dans le sous-menu.
+pub fn device_label(name: &str, is_default: bool) -> String {
+    let name = escape_menu_text(&icons::truncate_chars(name.trim(), 60));
+    if is_default { format!("{name} (par défaut de Windows)") } else { name }
+}
+
+/// `&` introduit un raccourci clavier dans les menus Win32 : on le double pour l'afficher.
+pub fn escape_menu_text(s: &str) -> String {
+    s.replace('&', "&&")
+}
+
+fn retry_visible(menu: &MenuState) -> bool {
+    matches!(menu.backend, BackendState::CpuFallback { .. } | BackendState::Unavailable { .. })
+}
+
+/// Partie du `MenuState` qui impose une reconstruction du menu.
+#[derive(Debug, Clone, PartialEq)]
+struct Structure {
+    devices: Vec<(DeviceId, String, bool)>,
+    retry: bool,
+}
+
+impl Structure {
+    fn of(menu: &MenuState) -> Self {
+        Self {
+            devices: menu.devices.iter().map(|d| (d.id.clone(), d.name.clone(), d.is_default)).collect(),
+            retry: retry_visible(menu),
+        }
+    }
+}
+
+/// Entrées du menu gardées pour les mises à jour sur place.
+struct Built {
+    menu: Menu,
+    info: MenuItem,
+    toggle: CheckMenuItem,
+    float: CheckMenuItem,
+    autostart: CheckMenuItem,
+    device_default: CheckMenuItem,
+    devices: Vec<(DeviceId, CheckMenuItem)>,
+    structure: Structure,
+}
+
+pub struct Tray {
+    icon: TrayIcon,
+    built: Built,
+    /// Menu précédent, gardé vivant une génération (il peut être encore affiché).
+    _previous: Option<Menu>,
+    status: UiStatus,
+}
+
+impl Tray {
+    /// Installe MenuEvent::set_event_handler et TrayIconEvent::set_event_handler → sink.
+    pub fn new(status: &UiStatus, menu: &MenuState, sink: EventSink) -> Result<Self> {
+        let built = build_menu(menu)?;
+        let (rgba, w, h) = icons::tray_rgba(status);
+        let icon = tray_icon::Icon::from_rgba(rgba, w, h).context("icône de notification")?;
+        let tray = TrayIconBuilder::new()
+            .with_id("sooavoice")
+            .with_icon(icon)
+            .with_tooltip(icons::tooltip(status))
+            .with_menu(Box::new(built.menu.clone()))
+            .with_menu_on_left_click(false)
+            .build()
+            .context("création de l'icône de notification")?;
+
+        let menu_sink = sink.clone();
+        MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            if let Some(action) = parse_menu_id(ev.id().as_ref()) {
+                menu_sink.send(AppEvent::Menu(action));
+            }
+        }));
+        TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                sink.send(AppEvent::TrayClick);
+            }
+        }));
+
+        Ok(Self { icon: tray, built, _previous: None, status: status.clone() })
+    }
+
+    pub fn set_status(&mut self, status: &UiStatus) {
+        if *status == self.status {
+            return;
+        }
+        let (rgba, w, h) = icons::tray_rgba(status);
+        if let Ok(icon) = tray_icon::Icon::from_rgba(rgba, w, h) {
+            let _ = self.icon.set_icon(Some(icon));
+        }
+        let _ = self.icon.set_tooltip(Some(icons::tooltip(status)));
+        self.status = status.clone();
+    }
+
+    pub fn set_menu_state(&mut self, menu: &MenuState) {
+        if Structure::of(menu) != self.built.structure {
+            match build_menu(menu) {
+                Ok(new) => {
+                    self.icon.set_menu(Some(Box::new(new.menu.clone())));
+                    let old = std::mem::replace(&mut self.built, new);
+                    self._previous = Some(old.menu);
+                }
+                Err(_) => update_in_place(&self.built, menu),
+            }
+        } else {
+            // Toujours réappliquer les coches : muda inverse une case cochée au clic, même si
+            // l'App refuse ensuite le changement (ex. échec d'écriture du registre).
+            update_in_place(&self.built, menu);
+        }
+    }
+
+    /// Affiche le menu à une position écran (clic droit sur le bouton flottant).
+    /// Limite connue : le menu Win32 met `owner_hwnd` au premier plan (focus de l'appli cible perdu).
+    pub fn show_menu_at(&self, owner_hwnd: isize, x: i32, y: i32) {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut rect = RECT::default();
+        let hwnd = HWND(owner_hwnd as *mut core::ffi::c_void);
+        // La position attendue par muda est relative au coin haut-gauche de la fenêtre propriétaire.
+        let pos = if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            Some(tray_icon::dpi::Position::Physical(tray_icon::dpi::PhysicalPosition::new(
+                x - rect.left,
+                y - rect.top,
+            )))
+        } else {
+            None
+        };
+        // SAFETY : `owner_hwnd` est une fenêtre valide de ce thread (contrat de l'appelant).
+        unsafe {
+            self.built.menu.show_context_menu_for_hwnd(owner_hwnd, pos);
+        }
+    }
+}
+
+fn update_in_place(b: &Built, menu: &MenuState) {
+    b.info.set_text(info_text(menu));
+    b.toggle.set_text(toggle_text(menu));
+    b.toggle.set_checked(menu.listening);
+    b.float.set_checked(menu.float_visible);
+    b.autostart.set_checked(menu.autostart);
+    b.device_default.set_checked(menu.selected_device.is_none());
+    for (id, item) in &b.devices {
+        item.set_checked(menu.selected_device.as_ref() == Some(id));
+    }
+}
+
+fn build_menu(menu: &MenuState) -> Result<Built> {
+    let m = Menu::new();
+    let info = MenuItem::with_id(ID_INFO, info_text(menu), false, None);
+    let toggle = CheckMenuItem::with_id(ID_TOGGLE, toggle_text(menu), true, menu.listening, None);
+    let add_word = MenuItem::with_id(ID_ADD_WORD, "Ajouter un mot…", true, None);
+    let repl = MenuItem::with_id(ID_REPLACEMENTS, "Remplacements…", true, None);
+    let hist = MenuItem::with_id(ID_HISTORY, "Historique…", true, None);
+
+    let mic = Submenu::new("Micro", true);
+    let default_name = menu.devices.iter().find(|d| d.is_default).map(|d| d.name.trim().to_string());
+    let default_label = match default_name {
+        Some(n) if !n.is_empty() => format!("Par défaut ({})", escape_menu_text(&icons::truncate_chars(&n, 50))),
+        _ => "Par défaut".to_string(),
+    };
+    let device_default =
+        CheckMenuItem::with_id(device_menu_id(None), default_label, true, menu.selected_device.is_none(), None);
+    mic.append(&device_default)?;
+    let mut devices = Vec::new();
+    if !menu.devices.is_empty() {
+        mic.append(&PredefinedMenuItem::separator())?;
+    }
+    for d in &menu.devices {
+        let item = CheckMenuItem::with_id(
+            device_menu_id(Some(&d.id)),
+            device_label(&d.name, d.is_default),
+            true,
+            menu.selected_device.as_ref() == Some(&d.id),
+            None,
+        );
+        mic.append(&item)?;
+        devices.push((d.id.clone(), item));
+    }
+
+    let hotkeys = MenuItem::with_id(ID_HOTKEYS, "Raccourcis…", true, None);
+    let float = CheckMenuItem::with_id(ID_FLOAT, "Bouton flottant", true, menu.float_visible, None);
+    let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Démarrer avec Windows", true, menu.autostart, None);
+    let retry = MenuItem::with_id(ID_RETRY_GPU, "Réessayer le GPU", true, None);
+    let open_data = MenuItem::with_id(ID_OPEN_DATA, "Ouvrir le dossier des données", true, None);
+    let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
+
+    m.append(&info)?;
+    m.append(&toggle)?;
+    m.append(&PredefinedMenuItem::separator())?;
+    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart])?;
+    if retry_visible(menu) {
+        m.append(&retry)?;
+    }
+    m.append(&open_data)?;
+    m.append(&PredefinedMenuItem::separator())?;
+    m.append(&quit)?;
+
+    Ok(Built {
+        menu: m,
+        info,
+        toggle,
+        float,
+        autostart,
+        device_default,
+        devices,
+        structure: Structure::of(menu),
+    })
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::InputDeviceInfo;
+
+    fn state() -> MenuState {
+        MenuState {
+            listening: false,
+            float_visible: true,
+            autostart: false,
+            devices: vec![
+                InputDeviceInfo { id: DeviceId("{a}".into()), name: "Micro USB".into(), is_default: true },
+                InputDeviceInfo { id: DeviceId("{b}".into()), name: "Casque R&D".into(), is_default: false },
+            ],
+            selected_device: None,
+            hotkey_toggle: "Ctrl+Alt+Espace".into(),
+            backend: BackendState::Gpu { device_name: "NVIDIA GeForce RTX 5070 Ti".into() },
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn menu_ids_round_trip() {
+        let all = [
+            (ID_TOGGLE, MenuAction::ToggleListening),
+            (ID_ADD_WORD, MenuAction::AddWord),
+            (ID_REPLACEMENTS, MenuAction::Replacements),
+            (ID_HISTORY, MenuAction::History),
+            (ID_HOTKEYS, MenuAction::Hotkeys),
+            (ID_FLOAT, MenuAction::ToggleFloat),
+            (ID_AUTOSTART, MenuAction::ToggleAutostart),
+            (ID_RETRY_GPU, MenuAction::RetryGpu),
+            (ID_OPEN_DATA, MenuAction::OpenDataDir),
+            (ID_QUIT, MenuAction::Quit),
+        ];
+        for (id, action) in all {
+            assert_eq!(parse_menu_id(id), Some(action));
+        }
+        assert_eq!(parse_menu_id(ID_INFO), None);
+        assert_eq!(parse_menu_id("inconnu"), None);
+        assert_eq!(parse_menu_id(&device_menu_id(None)), Some(MenuAction::SelectDevice(None)));
+        let dev = DeviceId("{0.0.1.00000000}.{4f1c-é:x}".into());
+        assert_eq!(parse_menu_id(&device_menu_id(Some(&dev))), Some(MenuAction::SelectDevice(Some(dev))));
+    }
+
+    #[test]
+    fn texts() {
+        let mut s = state();
+        assert_eq!(info_text(&s), "GPU : NVIDIA GeForce RTX 5070 Ti");
+        assert_eq!(toggle_text(&s), "Écoute active\tCtrl+Alt+Espace");
+        s.backend = BackendState::CpuFallback { reason: "VRAM insuffisante".into() };
+        assert_eq!(info_text(&s), "CPU de secours : VRAM insuffisante");
+        assert!(retry_visible(&s));
+        s.last_error = Some("micro débranché".into());
+        assert_eq!(info_text(&s), "Erreur : micro débranché");
+        assert_eq!(device_label("Casque R&D", false), "Casque R&&D");
+        assert_eq!(device_label("Micro", true), "Micro (par défaut de Windows)");
+    }
+
+    #[test]
+    fn structure_changes_only_on_devices_or_retry() {
+        let a = state();
+        let mut b = a.clone();
+        b.listening = true;
+        b.autostart = true;
+        b.selected_device = Some(DeviceId("{b}".into()));
+        b.backend = BackendState::Gpu { device_name: "autre".into() };
+        assert_eq!(Structure::of(&a), Structure::of(&b));
+        b.devices.pop();
+        assert_ne!(Structure::of(&a), Structure::of(&b));
+        let mut c = a.clone();
+        c.backend = BackendState::CpuFallback { reason: String::new() };
+        assert_ne!(Structure::of(&a), Structure::of(&c));
+    }
+}

@@ -1,0 +1,1409 @@
+# Sooavoice — architecture du MVP (dictée)
+
+Document de référence pour les quatre agents qui codent en parallèle et pour l'intégrateur.
+Date : 1er novembre 2026. Toolchain cible : `stable-x86_64-pc-windows-msvc`, **rustc 1.89**, édition 2024.
+
+> **Statut de ce document.** Rien n'a encore été compilé avec ces choix. Les versions de crates
+> ont été relevées sur l'API crates.io le 01/11/2026 ; les API de `whisper-rs 0.16.0`, `whisper-rs-sys 0.15.0`
+> (whisper.cpp 1.8.3), `cpal 0.18.2`, `tray-icon 0.24.2`, `global-hotkey 0.9.0` et `voice_activity_detector 0.2.1`
+> ont été vérifiées dans leurs sources. Les latences citées sont des **estimations à mesurer**, pas des mesures.
+
+---
+
+## 1. Vue d'ensemble
+
+```
+             thread OS cpal (WASAPI partagé)
+                      │  Vec<f32> entrelacé, fréquence native (souvent 48 kHz)
+                      ▼  crossbeam bounded(64), try_send (jamais bloquant)
+  ┌──────────── thread "sv-audio" (audio.rs + vad.rs) ─────────────┐
+  │ mixage mono → rééchantillonnage 16 kHz (rubato) → Silero VAD   │
+  │ → Segmenter (pause ≥ 500 ms ou durée max 18 s)                 │
+  └────────────────────────────────────────────────────────────────┘
+                      │ SpeechSegment  (crossbeam bounded(16))
+                      ▼
+  ┌──────────── thread "sv-engine" (engine.rs + vocab.rs) ─────────┐
+  │ WhisperContext + WhisperState chargés UNE fois, réutilisés     │
+  │ full() fr, initial_prompt = vocabulaire → nettoyage            │
+  │ → remplacements → Transcript                                   │
+  └────────────────────────────────────────────────────────────────┘
+                      │ Transcript  (crossbeam unbounded)
+                      ▼
+  ┌──────────── thread "sv-output" (app.rs, appelle win/ + history)┐
+  │ fenêtre au premier plan À CET INSTANT → jonction (espace)      │
+  │ → injection SendInput Unicode → historique JSONL               │
+  └────────────────────────────────────────────────────────────────┘
+                      │ AppEvent::Output / Engine / Audio
+                      ▼  crossbeam unbounded + réveil PostMessageW(WM_APP)
+  ┌──────────── thread principal (ui/ + win/hotkeys + app.rs) ─────┐
+  │ boucle de messages Win32 UNIQUE : tray-icon, menus muda,       │
+  │ global-hotkey, bouton flottant, toasts, dialogues              │
+  │ App = machine à états, seule propriétaire de Config/Vocab      │
+  └────────────────────────────────────────────────────────────────┘
+```
+
+Principes :
+
+- **Une seule boucle d'événements** : la boucle `GetMessageW` du thread principal. Pas de winit, pas d'eframe.
+  `tray-icon`, `muda` et `global-hotkey` créent des fenêtres cachées sur le thread qui les instancie et
+  n'ont besoin que d'une pompe de messages Win32 sur ce thread.
+- **Les threads de travail ne touchent jamais à l'UI** : ils envoient des `AppEvent` via `EventSink`, qui pousse
+  dans un canal puis réveille la boucle principale par `PostMessageW(hwnd_msg, WM_APP_WAKE)`.
+- **Le chemin critique de latence ne passe pas par le thread UI** : audio → moteur → sortie sont reliés
+  directement par canaux. L'UI n'est informée qu'après coup.
+- **Pas de tokio.** Threads OS + `crossbeam-channel` (`select!` dans le moteur).
+
+## 2. Choix techniques argumentés
+
+### 2.1 Capture micro : `cpal 0.18.2` (WASAPI partagé)
+
+- Retenu plutôt que `wasapi 0.26` : API multiplateforme stable, gère WASAPI partagé, énumération,
+  configuration par défaut, et **la capture loopback** (flux d'entrée construit sur un périphérique de
+  sortie — voir `cpal/src/host/wasapi/mod.rs`), ce qui sert la v2 réunion sans changer de crate.
+  `wasapi` reste l'option de repli si on a besoin d'`IAudioClient3` (petits buffers) ou des
+  notifications `IMMNotificationClient` natives.
+- Format : on ouvre le périphérique avec `default_input_config()` (en pratique 48 kHz, f32, 1 ou 2 canaux) ;
+  si le format d'échantillon n'est pas f32, conversion i16/u16 → f32 dans le callback.
+  API 0.18 : `build_input_stream(config, data_cb, error_cb, timeout: Option<Duration>)`,
+  `device.id()` (identifiant stable) et `device.description()` (nom affichable).
+- Callback : mixage mono = moyenne des canaux, envoi d'un `Vec<f32>` par `try_send` (compteur de pertes si
+  le canal est plein, jamais de blocage).
+- **Rééchantillonnage vers 16 kHz : `rubato 0.16.2`** (déjà dans `Cargo.toml`, API `FftFixedIn`, MSRV 1.61)
+  sur le thread `sv-audio`, jamais dans le callback. 48 kHz → 16 kHz est un rapport entier 3:1 :
+  `FftFixedIn::<f32>::new(48_000, 16_000, 480, 2, 1)`. Si la fréquence native est déjà 16 kHz, pas de
+  rééchantillonnage. (rubato 5.0.1 existe, API `audioadapter` différente ; migration non nécessaire au MVP.)
+- Sélection du périphérique : `None` = périphérique par défaut de Windows (suivi dynamiquement, voir
+  ci-dessous), `Some(DeviceId)` = périphérique choisi dans le sous-menu « Micro ». La liste est
+  rafraîchie à chaque ouverture du menu.
+- **Micro débranché** (trois signaux, n'importe lequel suffit) :
+  1. `error_callback` reçoit une erreur de type `ErrorKind::DeviceNotAvailable` ;
+  2. aucun callback de données depuis 2 s alors que le flux est censé tourner (certains pilotes ne
+     signalent rien) ;
+  3. en mode « défaut », l'identifiant de `default_input_device()` change (vérifié toutes les 3 s pendant
+     l'écoute) → on reconstruit le flux sur le nouveau périphérique par défaut, sans erreur.
+  Cas 1 et 2 → `AudioEvent::DeviceLost`, l'icône passe en erreur, un toast « Micro débranché » s'affiche,
+  et le thread audio retente l'ouverture toutes les 2 s tant que l'écoute est active. Le segment en cours
+  est vidé (flush) avant.
+- Accès refusé par la confidentialité Windows (échec de création du flux) → message explicite :
+  « Accès au micro refusé : Paramètres > Confidentialité > Microphone > Autoriser les applications de bureau ».
+- Écoute coupée = **flux détruit** (le micro est libéré, l'indicateur de confidentialité Windows s'éteint).
+  Coût : ~100-300 ms à la réactivation (estimation), acceptable.
+
+### 2.2 VAD : Silero via le VAD intégré de whisper.cpp (`whisper-rs::WhisperVadContext`)
+
+Comparaison :
+
+| | VAD whisper.cpp (`whisper_rs::WhisperVadContext`) | `voice_activity_detector 0.2.1` (ort) |
+|---|---|---|
+| Modèle | Silero v6.2.0 au format ggml (`ggml-silero-v6.2.0.bin`, 885 Ko, déjà dans `scripts/fetch-models.ps1`) | Silero v5 ONNX embarqué |
+| Dépendances en plus | aucune (déjà lié via whisper-rs) | `ort =2.0.0-rc.10` + ONNX Runtime (binaire téléchargé au build) ; dernière version août 2025 |
+| Streaming | **non natif** : `detect_speech()` réinitialise l'état LSTM à chaque appel (vérifié dans `whisper.cpp` 1.8.3 : `ggml_backend_buffer_clear(vctx->buffer, 0)`) | oui : `predict(chunk)` conserve l'état |
+| Simplicité d'intégration | moyenne (fenêtre glissante à écrire) | bonne |
+
+**Décision** : VAD de whisper.cpp, sur CPU (`WhisperVadContextParams::set_use_gpu(false)`, 1 thread),
+derrière un trait `SpeechProb` pour pouvoir brancher `voice_activity_detector` si les mesures déçoivent.
+Raison : pas de seconde pile d'inférence (ONNX Runtime) ni de risque de conflit de CRT/DLL dans le même
+processus que ggml/CUDA, et même modèle Silero plus récent.
+
+Adaptation au streaming (fenêtre glissante) : Silero travaille par trames de 512 échantillons (32 ms) à 16 kHz.
+À chaque nouvelle trame, on appelle `detect_speech()` sur les **K dernières trames** (K = 16 → 0,5 s de
+contexte pour « chauffer » le LSTM) et on retient `probabilities().last()`. Coût : K passes par trame,
+soit ~500 passes/s ; à mesurer au lot 1 (objectif < 3 % d'un cœur). Si trop cher : K = 8, ou évaluation
+toutes les 2 trames, ou bascule sur `voice_activity_detector`.
+`whisper-rs` déclare `unsafe impl Send` pour `WhisperVadContext` ; on le crée de toute façon sur `sv-audio`.
+
+Paramètres (machine à états maison dans `Segmenter`, inspirée de `silero-vad` `get_speech_timestamps`) :
+
+| Paramètre | Défaut | Rôle |
+|---|---|---|
+| `threshold` | 0.50 | probabilité ≥ seuil → parole |
+| `neg_threshold` | 0.35 | probabilité < seuil bas → silence (hystérésis) |
+| `min_speech_ms` | 250 | segment plus court → ignoré (clics, toux) |
+| `min_silence_ms` | 500 | pause qui clôt une phrase |
+| `max_segment_ms` | 18 000 | coupe forcée ; on coupe au **point de plus faible probabilité des 2 dernières secondes** plutôt qu'au milieu d'un mot |
+| `pre_pad_ms` | 200 | audio conservé avant le début détecté (anneau) |
+| `post_pad_ms` | 150 | audio conservé après la fin (pris dans le silence déjà écoulé, sans attente supplémentaire) |
+
+Le segment émis porte `speech_end_at` (instant du dernier échantillon voisé) et `detected_at` (instant où les
+500 ms de silence sont atteintes = « pause détectée », point de départ du critère < 1 s).
+Les segments de moins de 1 s sont complétés par des zéros jusqu'à 1,1 s dans le moteur (whisper.cpp
+dégrade sous 1 s).
+
+### 2.3 Moteur : `whisper-rs 0.16.0` (whisper.cpp 1.8.3), feature `cuda`
+
+- Modèle GPU : `ggml-large-v3-turbo.bin` (f16, 1,6 Go) ; variantes `q8_0` (874 Mo) et `q5_0` (574 Mo)
+  disponibles via `fetch-models.ps1 -Candidates`, à départager au banc (WER contre VRAM occupée — Florent
+  utilise aussi ComfyUI sur la même carte). Modèle CPU de secours : `ggml-small-q5_1.bin`.
+  Emplacement : `%LOCALAPPDATA%\Sooavoice\models\` (jamais dans le dépôt).
+- Compilation CUDA : `scripts/env.ps1` pose déjà `CMAKE_CUDA_ARCHITECTURES=120` ; `whisper-rs-sys`
+  transmet à CMake toute variable d'environnement `CMAKE_*`, `GGML_*` et `WHISPER_*` (vérifié dans son
+  `build.rs`), ce qui limite la compilation à sm_120. Liaison : `cudart`, `cublas`, `cuda` (dynamique) →
+  l'exe dépend de `cudart64_13.dll`, `cublas64_13.dll`, `cublasLt64_13.dll` (dans `CUDA\v13.1\bin\x64` ou
+  `bin`). **Risque** : si ces DLL sont absentes du PATH, le processus ne démarre pas du tout (pas de
+  bascule CPU possible). Parade : `scripts/build.ps1` copie ces DLL à côté de `sooavoice.exe` dans
+  `target\release\`.
+- Chargement unique : `WhisperContext::new_with_params(path, params)` avec `use_gpu(true)`,
+  `flash_attn(true)`, `gpu_device(0)` ; **un seul `WhisperState`** créé par `create_state()` et réutilisé
+  pour chaque segment (`state.full(params, &samples)`).
+- `FullParams` par segment :
+  `set_language(Some("fr"))`, `set_translate(false)`, `set_no_context(true)` (pas de report d'un segment à
+  l'autre : évite les dérives), `set_single_segment(true)`, `set_no_timestamps(true)`,
+  `set_suppress_blank(true)`, `set_suppress_nst(true)`, `set_temperature(0.0)`,
+  `set_initial_prompt(&vocab.prompt)` si non vide, `set_n_threads(4)` sur GPU / `n_threads` du CPU sur CPU,
+  impressions désactivées (`set_print_*` à false).
+  Stratégie : `BeamSearch { beam_size: 5, patience: -1.0 }` sur GPU, `Greedy { best_of: 1 }` sur CPU.
+  Le choix greedy/beam sur GPU est **à trancher au banc** (WER contre latence), réglable dans la config.
+- Journalisation de whisper.cpp redirigée vers `tracing` : feature `tracing_backend` +
+  `whisper_rs::install_logging_hooks()` au démarrage.
+- Note de performance : whisper.cpp encode toujours une fenêtre de 30 s, quelle que soit la durée du segment ;
+  le coût de l'encodeur est donc fixe par segment. `audio_ctx` réduit est un levier possible mais dégrade la
+  précision : **désactivé** par défaut, à essayer au banc seulement si la latence GPU dépasse le budget.
+
+Budget de latence visé (fin de pause → texte affiché, **estimations**) : file ~0 ms + inférence turbo GPU
+pour 2-8 s d'audio 150-400 ms + post-traitement < 1 ms + injection 10-80 ms ⇒ ~0,2-0,5 s.
+Sur CPU (`small-q5_1`) : probablement 1-3 s, le critère < 1 s n'est **pas** visé en mode secours.
+
+### 2.4 Bascule GPU → CPU et indicateurs
+
+Au démarrage (et sur « Réessayer le GPU ») :
+
+1. Sonde NVML (`nvml-wrapper 0.13`, charge `nvml.dll` dynamiquement, aucun plantage si absent) :
+   VRAM libre ≥ `min_free_vram_mb` (défaut 3000 pour f16, 2000 pour q8_0) ? Sinon → CPU, raison
+   « VRAM insuffisante (x Mo libres) ».
+2. `WhisperContext::new_with_params(.., use_gpu=true)` ; échec → CPU, raison « échec init CUDA ».
+3. Segment de chauffe (1 s de silence) transcrit ; échec → CPU.
+
+En fonctionnement :
+
+- erreur de `full()` sur GPU → rechargement en CPU immédiat et retranscription du segment ;
+- « GPU trop occupé » : si la médiane des 5 dernières inférences GPU dépasse `gpu_slow_ms` (défaut 2000 ms)
+  → bascule CPU (le modèle CPU est chargé paresseusement puis gardé en mémoire, ~200 Mo de RAM) ;
+- retour au GPU : élément de menu « Réessayer le GPU » + tentative automatique toutes les 10 min quand
+  l'écoute est inactive et que la VRAM libre le permet.
+
+Événement `EngineEvent::Backend(BackendState)` → icône : anneau orange « CPU de secours » sur l'icône de
+zone de notification et sur le bouton flottant, infobulle « Mode CPU de secours : <raison> », ligne
+d'information grisée en tête du menu.
+
+**Risque non couvert au MVP** : une erreur CUDA fatale *pendant* le calcul (ex. VRAM prise par un autre
+programme en cours d'inférence) fait appeler `abort()` à ggml, ce qui tue le processus. Parade légère : le
+moteur écrit un marqueur `%LOCALAPPDATA%\Sooavoice\gpu-en-cours` autour de chaque inférence GPU ; s'il est
+présent au démarrage suivant, on démarre en CPU avec un message. Isolation dans un processus séparé :
+reportée (v2 si le cas se présente).
+
+### 2.5 Injection de texte : `SendInput` + `KEYEVENTF_UNICODE` via `windows 0.62.2`
+
+- Retenu plutôt qu'`enigo 0.6.1` : on n'a besoin que d'un appel ; on garde le contrôle du découpage, des
+  sauts de ligne, des modificateurs et du diagnostic UIPI, sans dépendance supplémentaire.
+- Chaque unité UTF-16 (accents, `’`, `«`, emojis via paires de substitution) → `INPUT_KEYBOARD`
+  `{ wVk: 0, wScan: unit, dwFlags: KEYEVENTF_UNICODE }` puis la même avec `KEYEVENTF_KEYUP`.
+  `\n` → `VK_RETURN` (bas/haut) sans `KEYEVENTF_UNICODE` ; `\t` → `VK_TAB`. Whisper ne produit normalement
+  pas de saut de ligne ; `\r` est supprimé.
+- Envoi par paquets de `chunk_chars` = 64 caractères (un seul `SendInput` par paquet, donc non entrelacé
+  avec la frappe de l'utilisateur), 2 ms entre paquets ; réglable si une appli perd des caractères.
+- **Avant d'injecter** : attendre que Ctrl, Alt, Maj et Win soient relâchés (`GetAsyncKeyState`, jusqu'à
+  `modifier_wait_ms` = 1500 ms). Sinon les caractères deviendraient des raccourcis. Si toujours enfoncés :
+  pas d'injection, texte copié dans le presse-papiers + toast.
+- **UIPI** : `SendInput` vers une fenêtre d'un processus élevé échoue **silencieusement** (ni valeur de retour
+  ni `GetLastError`, cf. documentation Microsoft). On vérifie donc avant : PID de la fenêtre au premier plan
+  (`GetWindowThreadProcessId`) → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `TokenElevation`.
+  Cible élevée et nous non → `InjectOutcome::BlockedElevated` : texte placé dans le presse-papiers (sans
+  restauration) + toast « Fenêtre administrateur : texte copié, collez avec Ctrl+V ». Écran verrouillé /
+  bureau sécurisé : `SendInput` renvoie 0 → `Failed`.
+- Mode presse-papiers (`InjectMode::Clipboard`, ou `Auto` au-delà de `paste_threshold_chars` = 400) :
+  sauvegarde → écriture → Ctrl+V simulé → **attente 300 ms** (l'appli lit le presse-papiers en asynchrone) →
+  restauration seulement si `GetClipboardSequenceNumber()` n'a pas bougé depuis notre écriture. Défaut :
+  `Unicode` (plus fiable, pas de course avec le presse-papiers).
+- Espace entre phrases : voir `vocab::join_with_previous` (§4.3). Décidé par le thread de sortie, qui connaît la
+  fenêtre cible au moment de l'injection.
+
+### 2.6 Presse-papiers et capture de la sélection : `clipboard-win 5.4.3`
+
+- `clipboard-win` plutôt qu'`arboard 3.7` : accès brut à tous les formats (`raw::get_vec`, `EnumFormats`),
+  nécessaire pour une sauvegarde/restauration fidèle ; spécifique Windows, sans dépendance lourde.
+- Sauvegarde : tous les formats basés sur HGLOBAL (texte, `CF_DIB`/`CF_DIBV5`, HTML, RTF, formats
+  enregistrés) ; on ignore les formats à handle GDI (`CF_BITMAP`, `CF_ENHMETAFILE`, `CF_METAFILEPICT`,
+  `CF_PALETTE`, `CF_OWNERDISPLAY`, `CF_DSP*`) — `CF_DIB` couvre les images. Taille max sauvegardée : 64 Mo.
+- Chaque écriture de Sooavoice ajoute les formats `ExcludeClipboardContentFromMonitorProcessing` et
+  `CanIncludeInClipboardHistory` = 0 pour que ni l'historique Win+V ni la synchro cloud ne gardent les
+  dictées ou les sélections capturées.
+- Capture de la sélection (raccourci « ajouter un mot ») :
+  1. attendre le relâchement des modificateurs du raccourci (sinon Ctrl+C devient Ctrl+Alt+C) ;
+  2. sauvegarder le presse-papiers, noter le numéro de séquence ;
+  3. simuler Ctrl+C (`VK_CONTROL` bas, `C` bas/haut, `VK_CONTROL` haut) ;
+  4. sonder le numéro de séquence jusqu'à 400 ms ; inchangé → `Ok(None)` (rien de sélectionné) ;
+  5. lire `CF_UNICODETEXT`, restaurer la sauvegarde.
+  Validation côté App : trim, 1 à 5 mots, ≤ 60 caractères, sinon toast « Sélection trop longue ».
+
+### 2.7 Raccourcis globaux : `global-hotkey 0.9.0`
+
+- `GlobalHotKeyManager::new()` sur le thread principal ; `HotKey::from_str("Ctrl+Alt+Space")` (syntaxe
+  `Mod+Mod+Touche`, vérifiée dans `parse_hotkey`). Événements via `GlobalHotKeyEvent::set_event_handler`,
+  on ne garde que `HotKeyState::Pressed`.
+- Défauts : bascule écoute `Ctrl+Alt+Space`, ajout de la sélection au vocabulaire `Ctrl+Alt+M`.
+- **Piège AZERTY** : sous Windows, Ctrl+Alt = AltGr. Un raccourci Ctrl+Alt+E volerait `€`, Ctrl+Alt+0 volerait
+  `@`, etc. Le dialogue de configuration refuse les touches produisant un caractère AltGr sur la disposition
+  active (test via `ToUnicodeEx` avec Ctrl+Alt) et affiche pourquoi.
+- Échec d'enregistrement (raccourci déjà pris par une autre appli) → erreur affichée dans le dialogue / toast,
+  l'ancien raccourci est conservé.
+
+### 2.8 Zone de notification : `tray-icon 0.24.2` (menus `muda 0.19`, réexporté en `tray_icon::menu`)
+
+- **Version contrainte par rustc 1.89** : `tray-icon 0.26` / `muda 0.21` exigent rustc 1.90. On prend 0.24.2
+  et on utilise `tray_icon::menu::*` (pas de dépendance directe à `muda`, pour éviter deux versions).
+- `TrayIconBuilder::new().with_icon(..).with_tooltip(..).with_menu(..).with_menu_on_left_click(false)` ;
+  clic gauche (`TrayIconEvent::Click { button: Left, button_state: Up, .. }`) = bascule de l'écoute.
+- Icônes générées en code (RGBA 32×32, `Icon::from_rgba`), pas de fichiers image : gris = coupé,
+  vert = écoute, bleu = transcription en cours, rouge = erreur, anneau orange = CPU de secours (cumulable).
+- Menu clic droit :
+  ```
+  [info grisée : « GPU : RTX 5070 Ti » / « CPU de secours : <raison> » / « Erreur : … »]
+  ☐ Écoute active                       Ctrl+Alt+Espace
+  ─────────
+  Ajouter un mot…
+  Remplacements…
+  Historique…
+  Micro ▸ (● Par défaut (nom) / liste des périphériques)
+  Raccourcis…
+  ☐ Bouton flottant
+  ☐ Démarrer avec Windows
+  Réessayer le GPU            (visible seulement en mode CPU)
+  Ouvrir le dossier des données
+  ─────────
+  Quitter
+  ```
+  Les `MenuId` sont des chaînes fixes (`"toggle"`, `"add_word"`, `"device:<id>"`…) traduites en `MenuAction`
+  par `ui::tray` via `MenuEvent::set_event_handler`.
+- Pas de notifications système (tray-icon ne les gère pas sous Windows ; les toasts WinRT exigent un AUMID) :
+  on utilise `ui::toast`, une petite fenêtre maison non activante.
+
+### 2.9 Bouton flottant : fenêtre Win32 native (crate `windows`)
+
+- Pas d'egui/eframe : `eframe 0.33.3` est la dernière version compatible rustc 1.89 (0.37 exige 1.95),
+  apporte un rendu OpenGL/wgpu et une seconde boucle d'événements (winit), et rend `WS_EX_NOACTIVATE`
+  difficile à garantir. Une fenêtre « layered » de 48×48 suffit.
+- Création : `CreateWindowExW` avec `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`,
+  style `WS_POPUP`. Rendu : DIB 32 bits ARGB prémultiplié dessiné en Rust (disque coloré + pictogramme
+  micro), poussé par `UpdateLayeredWindow` (transparence par pixel, anti-crénelage maison).
+- **Jamais de focus** : `WM_MOUSEACTIVATE` → `MA_NOACTIVATE` ; affichage par `ShowWindow(SW_SHOWNOACTIVATE)`
+  et `SetWindowPos(.., SWP_NOACTIVATE)` uniquement ; pas de glisser par `HTCAPTION` (qui peut activer) :
+  déplacement manuel (`WM_LBUTTONDOWN` + `SetCapture`, `WM_MOUSEMOVE`, `WM_LBUTTONUP` + `ReleaseCapture`).
+  Seuil de 4 px : en dessous = clic (`FloatEvent::Clicked`), au-dessus = glisser (`FloatEvent::Moved` au
+  relâchement, position sauvegardée dans la config).
+- Clic droit → `FloatEvent::ContextMenu` : l'App affiche le menu du tray à cet endroit
+  (`Menu::show_context_menu_for_hwnd`). **Limite connue** : un menu contextuel Win32 exige que sa fenêtre
+  passe au premier plan ; le focus de l'appli cible est donc perdu après usage du menu (comme pour le menu
+  du tray). Le clic gauche, lui, ne prend jamais le focus.
+- DPI : processus `PerMonitorV2` (manifeste) ; taille 48 px × facteur DPI ; au démarrage, si la position
+  sauvegardée n'est sur aucun écran (`MonitorFromPoint(.., MONITOR_DEFAULTTONULL)`), retour en bas à droite
+  de l'écran principal.
+- Masquable : menu « Bouton flottant » ; l'état est persistant.
+
+### 2.10 Dialogues (ajout de mot, remplacements, historique, raccourcis)
+
+Fenêtres Win32 non modales créées sur le thread principal (contrôles `EDIT`, `LISTBOX`, `BUTTON`, police
+système, Common Controls v6 via le manifeste). Elles prennent le focus, ce qui est voulu (l'utilisateur les
+ouvre pour taper). La boucle principale appelle `IsDialogMessageW` pour chaque dialogue ouvert (Tab, Entrée,
+Échap). Un seul exemplaire de chaque dialogue à la fois (réactivé s'il est déjà ouvert). Les résultats
+repartent vers l'App en `AppEvent::Dialog(DialogResult)`.
+
+- Ajouter un mot : un champ, OK/Annuler.
+- Remplacements : liste « mal transcrit → bonne forme », deux champs + Ajouter, Supprimer la ligne choisie.
+- Historique : lecture seule, 200 dernières entrées (date, heure, appli, texte), bouton « Copier »,
+  bouton « Ouvrir le dossier ».
+- Raccourcis : deux champs texte (`Ctrl+Alt+Space`), validés par `HotKey::from_str` + test AltGr.
+
+### 2.11 Configuration, données, historique, logs, instance unique, démarrage auto
+
+| Élément | Choix | Emplacement |
+|---|---|---|
+| Configuration | TOML (`toml 1.1.8`, `serde`), écriture atomique (fichier `.tmp` puis `MoveFileExW` remplaçant) ; champ manquant → défaut (`#[serde(default)]`) ; fichier illisible → renommé `config.toml.invalide-<date>` + défauts + toast | `%APPDATA%\Sooavoice\config.toml` |
+| Vocabulaire | texte brut, un mot ou nom par ligne, `#` = commentaire (éditable à la main) | `%APPDATA%\Sooavoice\vocabulaire.txt` |
+| Remplacements | TOML, `[[remplacement]] de = "soatek" vers = "Sooatek"` | `%APPDATA%\Sooavoice\remplacements.toml` |
+| Historique | JSON Lines (`serde_json`), **un fichier par jour** ; purge = suppression des fichiers de plus de 30 jours au démarrage puis toutes les heures ; pas de SQLite (inutile pour ce volume et évite une dépendance C) | `%APPDATA%\Sooavoice\historique\AAAA-MM-JJ.jsonl` |
+| Modèles | téléchargés par `scripts/fetch-models.ps1` | `%LOCALAPPDATA%\Sooavoice\models\` |
+| Logs | `tracing` + `tracing-appender` rotation quotidienne, 7 fichiers max ; **le texte dicté n'est jamais journalisé** (seulement longueurs, latences, appli cible) sauf `log_text = true` | `%LOCALAPPDATA%\Sooavoice\logs\` |
+| Enregistrements du banc | WAV + JSON par session de banc (seul cas où de l'audio est conservé, à la demande explicite) | `%LOCALAPPDATA%\Sooavoice\banc\<horodatage>\` |
+| Instance unique | mutex nommé `Local\Sooavoice.Instance` (`CreateMutexW` + `ERROR_ALREADY_EXISTS`) ; la 2e instance poste `WM_APP_SECOND_INSTANCE` à la fenêtre de messages de la 1re (classe `SooavoiceMsgWindow`, `FindWindowExW(HWND_MESSAGE, ..)`) qui affiche un toast « Sooavoice tourne déjà », puis quitte | — |
+| Démarrage avec Windows | valeur `Sooavoice` = `"C:\…\sooavoice.exe" --autostart` sous `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`winreg 0.56`) ; « activé » = valeur présente ET non désactivée dans `HKCU\…\Explorer\StartupApproved\Run` (octet 0 ≠ 3, cas d'une désactivation via le Gestionnaire des tâches). Écoute toujours coupée au démarrage | registre utilisateur |
+
+Les chemins viennent de `%APPDATA%` / `%LOCALAPPDATA%` (variables d'environnement, repli
+`SHGetKnownFolderPath`). Aucun nom de client n'est jamais écrit dans le dépôt : tout ce qui est
+personnel vit dans ces dossiers.
+
+## 3. Arborescence et répartition
+
+```
+Cargo.toml                 intégrateur (lot 0) — les agents n'y touchent pas
+build.rs                   intégrateur — manifeste + icône de l'exe (embed-resource)
+res/sooavoice.manifest     intégrateur — PerMonitorV2, Common Controls v6, asInvoker
+res/sooavoice.rc           intégrateur
+assets/banc/textes.txt     intégrateur — textes de test (sans nom de client)
+src/main.rs                intégrateur
+src/app.rs                 intégrateur
+src/bench.rs               intégrateur (lot 5)
+src/logging.rs             intégrateur
+src/types.rs               intégrateur (lot 0, GELÉ ; modification = demande à l'intégrateur)
+src/audio.rs               agent 1
+src/vad.rs                 agent 1
+src/engine.rs              agent 2
+src/vocab.rs               agent 2
+src/wer.rs                 agent 2
+src/win/mod.rs             agent 3
+src/win/foreground.rs      agent 3
+src/win/inject.rs          agent 3
+src/win/clipboard.rs       agent 3
+src/win/selection.rs       agent 3
+src/win/hotkeys.rs         agent 3
+src/win/autostart.rs       agent 3
+src/win/instance.rs        agent 3
+src/ui/mod.rs              agent 4
+src/ui/msgloop.rs          agent 4
+src/ui/icons.rs            agent 4
+src/ui/tray.rs             agent 4
+src/ui/float.rs            agent 4
+src/ui/toast.rs            agent 4
+src/ui/dialogs.rs          agent 4
+src/config.rs              agent 4
+src/history.rs             agent 4
+examples/demo_audio.rs     agent 1   (exemples de mise au point : un fichier par agent, pas de conflit)
+examples/demo_engine.rs    agent 2
+examples/demo_win.rs       agent 3
+examples/demo_ui.rs        agent 4
+```
+
+Règles de parallélisme :
+
+1. **Lot 0 (intégrateur, avant tout le monde)** : `Cargo.toml` complet (§7), `src/types.rs` exactement comme
+   au §4.1, et des **squelettes** de tous les modules contenant les signatures publiques du §4 avec
+   `todo!()` dans les corps, `main.rs` déclarant tous les modules. Le tout compile (`cargo check`).
+2. Chaque agent ne modifie **que ses fichiers**. Besoin d'une dépendance ou d'un changement dans `types.rs` :
+   demander à l'intégrateur (un seul commit qui touche ces fichiers).
+3. Les signatures publiques du §4 sont un contrat : un agent peut ajouter des éléments privés ou des
+   fonctions publiques supplémentaires, mais ne change pas celles listées.
+4. Les modules ne dépendent entre eux que via `types.rs`, sauf exceptions explicites : `engine` utilise
+   `vocab` (même agent) ; `audio` utilise `vad` (même agent) ; `ui::dialogs` et `ui::tray` n'utilisent que
+   `types` ; seul `app.rs` assemble tout.
+5. Chaque agent livre des tests unitaires de ses parties pures (segmenter, remplacements, jonction, WER,
+   config, purge d'historique, conversion UTF-16 → INPUT, parsing de raccourcis…) et un `examples/demo_*.rs`.
+6. Compilation et tests **sur Windows** via `scripts/build.ps1` (cargo.exe MSVC), pas de cargo Linux.
+
+## 4. Interfaces Rust
+
+### 4.1 `src/types.rs` (gelé au lot 0)
+
+```rust
+//! Types partagés entre tous les modules. Toute modification passe par l'intégrateur.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// Fréquence d'échantillonnage attendue par Whisper et Silero.
+pub const SAMPLE_RATE: u32 = 16_000;
+
+// ---------------------------------------------------------------- audio
+
+/// Identifiant stable d'un périphérique d'entrée (chaîne de `cpal::DeviceId`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DeviceId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputDeviceInfo {
+    pub id: DeviceId,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Source de capture. `Loopback` est réservé à la v2 (réunion) et non implémenté au MVP.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureSource {
+    /// `None` = périphérique par défaut de Windows, suivi s'il change.
+    Microphone(Option<DeviceId>),
+    /// Rejoue un WAV (banc `--replay`) ; `realtime` = au rythme réel pour mesurer la latence.
+    WavFile { path: PathBuf, realtime: bool },
+    /// v2 : capture de la sortie audio (WASAPI loopback). Non implémenté au MVP.
+    Loopback(Option<DeviceId>),
+}
+
+/// Origine d'un segment (la v2 distinguera « moi » et « les autres »).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioOrigin {
+    Microphone,
+    Loopback,
+}
+
+/// Segment de parole découpé par le VAD, mono 16 kHz f32 dans [-1, 1].
+#[derive(Debug, Clone)]
+pub struct SpeechSegment {
+    /// Croissant, unique pour la durée du processus.
+    pub id: u64,
+    pub samples: Vec<f32>,
+    pub origin: AudioOrigin,
+    /// Instant du dernier échantillon voisé.
+    pub speech_end_at: Instant,
+    /// Instant où la pause a été confirmée (min_silence atteint) ou la coupe forcée faite.
+    /// Point de départ du critère de latence < 1 s.
+    pub detected_at: Instant,
+    /// Vrai si coupé par `max_segment_ms` et non par une pause.
+    pub forced_cut: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioEvent {
+    /// Flux ouvert sur ce périphérique.
+    Started(InputDeviceInfo),
+    /// Écoute arrêtée normalement.
+    Stopped,
+    /// Micro débranché / plus de données ; le thread audio retente seul.
+    DeviceLost { reason: String },
+    /// Échec d'ouverture (accès refusé, format…), pas de nouvelle tentative automatique.
+    Error(String),
+    /// Début / fin de parole détectés (pour l'animation du bouton, facultatif).
+    Speech(bool),
+}
+
+// ---------------------------------------------------------------- moteur
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackendKind {
+    Gpu,
+    Cpu,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BackendState {
+    Loading,
+    Gpu { device_name: String },
+    CpuFallback { reason: String },
+    Unavailable { reason: String },
+}
+
+/// Résultat final d'un segment, après nettoyage et remplacements, SANS espace de jonction.
+#[derive(Debug, Clone)]
+pub struct Transcript {
+    pub segment_id: u64,
+    pub origin: AudioOrigin,
+    /// Texte final à taper.
+    pub text: String,
+    /// Sortie brute de Whisper (banc, débogage).
+    pub raw_text: String,
+    pub speech_end_at: Instant,
+    pub detected_at: Instant,
+    pub transcribed_at: Instant,
+    pub audio_ms: u32,
+    pub inference_ms: u32,
+    pub backend: BackendKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    Backend(BackendState),
+    /// Un segment est en cours de transcription.
+    Busy { segment_id: u64 },
+    /// File vide.
+    Idle,
+    /// Segment jeté (vide, hallucination, trop court) — pour le banc et les logs.
+    Discarded { segment_id: u64, reason: String },
+    Error(String),
+}
+
+/// Vocabulaire compilé, partagé en lecture par le moteur.
+#[derive(Debug, Clone, Default)]
+pub struct VocabSnapshot {
+    /// Texte passé à `set_initial_prompt` (vide = pas de prompt).
+    pub prompt: String,
+    pub words: Vec<String>,
+    pub replacements: Vec<Replacement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replacement {
+    /// Forme mal transcrite, comparée sans tenir compte de la casse, sur mots entiers.
+    #[serde(rename = "de")]
+    pub from: String,
+    /// Bonne forme, insérée telle quelle.
+    #[serde(rename = "vers")]
+    pub to: String,
+}
+
+// ---------------------------------------------------------------- sortie / Windows
+
+/// Fenêtre au premier plan au moment de l'injection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// HWND en entier (HWND n'est pas Send).
+    pub hwnd: isize,
+    pub pid: u32,
+    /// Nom de l'exécutable, ex. "WINWORD.EXE" ; "" si inconnu.
+    pub process_name: String,
+    /// `Some(true)` si le processus cible est élevé (admin), `None` si indéterminable.
+    pub elevated: Option<bool>,
+}
+
+/// Dernière injection réussie, pour décider de l'espace / de la majuscule de la suivante.
+#[derive(Debug, Clone)]
+pub struct LastInjection {
+    pub hwnd: isize,
+    pub at: Instant,
+    pub last_char: Option<char>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InjectOutcome {
+    /// Tapé par SendInput Unicode.
+    Typed { utf16_units: usize },
+    /// Collé via le presse-papiers.
+    Pasted,
+    /// Cible élevée (UIPI) : texte laissé dans le presse-papiers.
+    BlockedElevated,
+    /// Modificateurs toujours enfoncés : texte laissé dans le presse-papiers.
+    ModifiersHeld,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum OutputEvent {
+    Injected {
+        segment_id: u64,
+        app: String,
+        outcome: InjectOutcome,
+        /// detected_at → fin de l'injection : le critère « < 1 s ».
+        latency_ms: u32,
+    },
+}
+
+// ---------------------------------------------------------------- historique
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    /// Horodatage local ISO 8601 avec fuseau.
+    pub at: chrono::DateTime<chrono::Local>,
+    /// Exécutable cible, ex. "chrome.exe".
+    pub app: String,
+    pub text: String,
+    /// Vrai si le texte a bien été tapé/collé (faux : bloqué, laissé dans le presse-papiers).
+    pub delivered: bool,
+    pub latency_ms: u32,
+    pub backend: BackendKind,
+}
+
+// ---------------------------------------------------------------- UI / événements
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenState {
+    Off,
+    Listening,
+    Transcribing,
+}
+
+/// État affiché par l'icône et le bouton flottant.
+/// Priorité d'affichage : erreur > transcription > écoute > coupé ; CPU de secours = anneau orange en plus.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiStatus {
+    pub listen: ListenState,
+    pub backend: BackendState,
+    pub error: Option<String>,
+}
+
+/// Contenu dynamique du menu (reconstruit par `Tray::set_menu_state`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuState {
+    pub listening: bool,
+    pub float_visible: bool,
+    pub autostart: bool,
+    pub devices: Vec<InputDeviceInfo>,
+    /// `None` = « Par défaut ».
+    pub selected_device: Option<DeviceId>,
+    pub hotkey_toggle: String,
+    pub backend: BackendState,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HotkeyAction {
+    ToggleListening,
+    AddSelectionToVocab,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MenuAction {
+    ToggleListening,
+    AddWord,
+    Replacements,
+    History,
+    Hotkeys,
+    ToggleFloat,
+    ToggleAutostart,
+    SelectDevice(Option<DeviceId>),
+    RetryGpu,
+    OpenDataDir,
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatEvent {
+    Clicked,
+    /// Fin d'un glisser : nouvelle position (coin haut-gauche, pixels écran).
+    Moved { x: i32, y: i32 },
+    ContextMenu { x: i32, y: i32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogResult {
+    AddWord(String),
+    RemoveWord(String),
+    AddReplacement(Replacement),
+    RemoveReplacement { from: String },
+    SetHotkeys(HotkeySettings),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Tous les événements reçus par l'App sur le thread principal.
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    Hotkey(HotkeyAction),
+    Menu(MenuAction),
+    /// Clic gauche sur l'icône de notification.
+    TrayClick,
+    Float(FloatEvent),
+    Audio(AudioEvent),
+    Engine(EngineEvent),
+    Output(OutputEvent),
+    Dialog(DialogResult),
+    /// Une 2e instance a été lancée.
+    SecondInstance,
+    /// Tick d'entretien (purge historique, retour GPU), toutes les 60 s.
+    Housekeeping,
+}
+
+/// Envoi d'événements vers le thread principal + réveil de sa boucle de messages.
+#[derive(Clone)]
+pub struct EventSink {
+    tx: crossbeam_channel::Sender<AppEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl EventSink {
+    pub fn new(tx: crossbeam_channel::Sender<AppEvent>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self { tx, wake }
+    }
+    /// Non bloquant ; ignore silencieusement si l'App est arrêtée.
+    pub fn send(&self, ev: AppEvent) {
+        if self.tx.send(ev).is_ok() {
+            (self.wake)();
+        }
+    }
+    /// Pour les tests et le banc : sink sans réveil.
+    pub fn detached(tx: crossbeam_channel::Sender<AppEvent>) -> Self {
+        Self::new(tx, Arc::new(|| {}))
+    }
+}
+
+// ---------------------------------------------------------------- réglages (config.toml)
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeySettings {
+    pub toggle: String,        // "Ctrl+Alt+Space"
+    pub add_selection: String, // "Ctrl+Alt+M"
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    /// `None` = périphérique par défaut.
+    pub device: Option<DeviceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VadSettings {
+    pub threshold: f32,       // 0.50
+    pub neg_threshold: f32,   // 0.35
+    pub min_speech_ms: u32,   // 250
+    pub min_silence_ms: u32,  // 500
+    pub max_segment_ms: u32,  // 18_000
+    pub pre_pad_ms: u32,      // 200
+    pub post_pad_ms: u32,     // 150
+    pub context_frames: u32,  // 16 (fenêtre glissante Silero, trames de 32 ms)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineSettings {
+    /// Chemins relatifs = relatifs au dossier des modèles.
+    pub gpu_model: PathBuf,       // "ggml-large-v3-turbo.bin"
+    pub cpu_model: PathBuf,       // "ggml-small-q5_1.bin"
+    pub vad_model: PathBuf,       // "ggml-silero-v6.2.0.bin"
+    pub prefer_gpu: bool,         // true
+    pub min_free_vram_mb: u32,    // 3000
+    pub gpu_slow_ms: u32,         // 2000
+    pub language: String,         // "fr"
+    pub gpu_beam_size: u32,       // 5 (1 = greedy)
+    pub cpu_threads: u32,         // 0 = nombre de cœurs physiques - 1
+    pub flash_attn: bool,         // true
+    pub use_prompt: bool,         // true
+    pub max_prompt_chars: u32,    // 600
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InjectMode {
+    Unicode,
+    Clipboard,
+    Auto,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InjectionSettings {
+    pub mode: InjectMode,             // Unicode
+    pub paste_threshold_chars: u32,   // 400 (mode Auto)
+    pub chunk_chars: u32,             // 64
+    pub chunk_delay_ms: u32,          // 2
+    pub modifier_wait_ms: u32,        // 1500
+    pub paste_restore_delay_ms: u32,  // 300
+    /// Fenêtre de temps pendant laquelle une phrase suivante dans la même fenêtre est jointe par une espace.
+    pub join_window_s: u32,           // 120
+    /// "keep" = casse de Whisper ; "smart" = minuscule initiale si la phrase précédente ne finit pas par . ! ? …
+    pub continuation_case: String,    // "keep"
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    pub float_visible: bool,              // true
+    pub float_pos: Option<(i32, i32)>,    // None = bas droite
+    pub float_size: u32,                  // 48 (px à 100 %)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistorySettings {
+    pub enabled: bool,        // true
+    pub retention_days: u32,  // 30
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogSettings {
+    pub level: String,   // "info"
+    pub log_text: bool,  // false
+}
+
+// Les `impl Default` de ces structures (valeurs en commentaire ci-dessus) sont écrites au lot 0
+// dans ce fichier.
+
+/// Délai utilitaire.
+pub fn ms(v: u32) -> Duration {
+    Duration::from_millis(v as u64)
+}
+```
+
+### 4.2 Agent 1 — `src/audio.rs`, `src/vad.rs`
+
+```rust
+// ---------------- src/vad.rs
+use crate::types::{SpeechSegment, VadSettings, AudioOrigin};
+use std::path::Path;
+use std::time::Instant;
+
+/// Nombre d'échantillons d'une trame Silero à 16 kHz.
+pub const FRAME_SAMPLES: usize = 512;
+
+/// Probabilité de parole trame par trame (implémentation remplaçable).
+pub trait SpeechProb: Send {
+    /// Une trame de exactement `FRAME_SAMPLES` échantillons → probabilité [0, 1].
+    fn push_frame(&mut self, frame: &[f32]) -> anyhow::Result<f32>;
+    fn reset(&mut self);
+}
+
+/// Silero ggml via `whisper_rs::WhisperVadContext`, sur CPU, fenêtre glissante de `context_frames` trames.
+pub struct WhisperSileroVad { /* privé */ }
+impl WhisperSileroVad {
+    pub fn new(model_path: &Path, context_frames: usize) -> anyhow::Result<Self>;
+}
+impl SpeechProb for WhisperSileroVad { /* … */ }
+
+/// Machine à états de découpage en phrases (pure, testable sans modèle avec un SpeechProb factice).
+pub struct Segmenter { /* privé */ }
+impl Segmenter {
+    pub fn new(cfg: VadSettings, prob: Box<dyn SpeechProb>, origin: AudioOrigin) -> Self;
+    /// Échantillons 16 kHz mono, longueur quelconque ; `now` = instant de capture du dernier échantillon.
+    /// Renvoie 0..n segments terminés (pause ≥ min_silence ou coupe forcée).
+    pub fn push(&mut self, samples: &[f32], now: Instant) -> anyhow::Result<Vec<SpeechSegment>>;
+    /// Termine la parole en cours (arrêt de l'écoute) ; None si rien d'utile.
+    pub fn flush(&mut self, now: Instant) -> Option<SpeechSegment>;
+    pub fn reset(&mut self);
+    pub fn set_config(&mut self, cfg: VadSettings);
+    /// Vrai si une parole est en cours (pour AudioEvent::Speech).
+    pub fn in_speech(&self) -> bool;
+}
+
+// ---------------- src/audio.rs
+use crate::types::{CaptureSource, DeviceId, EventSink, InputDeviceInfo, SpeechSegment, VadSettings};
+use crossbeam_channel::Sender;
+use std::path::PathBuf;
+
+/// Énumère les micros (rapide, appelable depuis le thread UI à l'ouverture du menu).
+pub fn list_input_devices() -> anyhow::Result<Vec<InputDeviceInfo>>;
+
+/// Thread "sv-audio" : capture → mono → 16 kHz → Segmenter → `segments`.
+/// Émet AppEvent::Audio(..) via `events`. Au repos, aucun flux n'est ouvert.
+pub struct AudioHandle { /* privé : Sender<cmd>, JoinHandle */ }
+
+impl AudioHandle {
+    pub fn spawn(
+        vad_model: PathBuf,
+        vad: VadSettings,
+        segments: Sender<SpeechSegment>,
+        events: EventSink,
+        /// Copie de l'audio 16 kHz mono (banc uniquement : enregistrement WAV). None en usage normal.
+        tap: Option<Sender<Vec<f32>>>,
+    ) -> anyhow::Result<Self>;
+    /// Ouvre le flux (ou rejoue le WAV). Idempotent.
+    pub fn start(&self, source: CaptureSource);
+    /// Ferme le flux après `flush()` du segment en cours (la dernière phrase n'est pas perdue).
+    pub fn stop(&self);
+    pub fn set_vad(&self, vad: VadSettings);
+    /// Arrête le thread et attend sa fin.
+    pub fn shutdown(self);
+}
+```
+
+Livrables de l'agent 1 : tests du `Segmenter` avec un `SpeechProb` scripté (pause de 500 ms, coupe forcée à
+18 s au minimum de probabilité, segment trop court ignoré, pré/post-marge, flush) ; `examples/demo_audio.rs`
+qui affiche les segments détectés au micro (durée, latence de détection) et les écrit en WAV dans un dossier
+temporaire hors dépôt ; mesure du coût CPU du VAD à fenêtre glissante (K = 8 et 16).
+
+### 4.3 Agent 2 — `src/engine.rs`, `src/vocab.rs`, `src/wer.rs`
+
+```rust
+// ---------------- src/engine.rs
+use crate::types::{EngineSettings, EventSink, SpeechSegment, Transcript, VocabSnapshot};
+use crossbeam_channel::{Receiver, Sender};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Résultat de la sonde GPU (NVML).
+#[derive(Debug, Clone)]
+pub struct GpuProbe {
+    pub name: String,
+    pub free_mb: u64,
+    pub total_mb: u64,
+}
+/// None si pas de GPU NVIDIA / pilote / nvml.dll.
+pub fn probe_gpu() -> Option<GpuProbe>;
+
+/// Thread "sv-engine". Charge le modèle (GPU puis repli CPU, §2.4) au démarrage du thread,
+/// sans bloquer l'appelant ; émet EngineEvent::Backend(Loading) puis Gpu/CpuFallback/Unavailable.
+pub struct EngineHandle { /* privé */ }
+
+impl EngineHandle {
+    pub fn spawn(
+        settings: EngineSettings,
+        models_dir: PathBuf,
+        vocab: Arc<VocabSnapshot>,
+        segments: Receiver<SpeechSegment>,
+        out: Sender<Transcript>,
+        events: EventSink,
+    ) -> anyhow::Result<Self>;
+    /// Pris en compte à partir du segment suivant.
+    pub fn update_vocab(&self, vocab: Arc<VocabSnapshot>);
+    /// Nouvelle tentative GPU (menu « Réessayer le GPU »).
+    pub fn retry_gpu(&self);
+    /// Forcer le CPU (banc `--cpu`).
+    pub fn force_cpu(&self, on: bool);
+    pub fn shutdown(self);
+}
+
+/// Transcription synchrone d'un tampon (banc, tests) ; crée son propre contexte.
+pub struct OfflineEngine { /* privé */ }
+impl OfflineEngine {
+    pub fn load(settings: &EngineSettings, models_dir: &std::path::Path, force_cpu: bool) -> anyhow::Result<Self>;
+    pub fn transcribe(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot) -> anyhow::Result<Transcript>;
+}
+
+// ---------------- src/vocab.rs
+use crate::types::{LastInjection, Replacement, VocabSnapshot};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddOutcome { Added, AlreadyPresent }
+
+/// Lecture/écriture de vocabulaire.txt et remplacements.toml dans le dossier des données.
+pub struct VocabStore { /* privé */ }
+impl VocabStore {
+    /// Fichiers absents → créés vides avec un commentaire d'en-tête.
+    pub fn load(data_dir: &Path) -> anyhow::Result<Self>;
+    pub fn words(&self) -> &[String];
+    pub fn replacements(&self) -> &[Replacement];
+    pub fn add_word(&mut self, word: &str) -> anyhow::Result<AddOutcome>;
+    pub fn remove_word(&mut self, word: &str) -> anyhow::Result<bool>;
+    /// Remplace une règle existante de même `from` (insensible à la casse).
+    pub fn add_replacement(&mut self, r: Replacement) -> anyhow::Result<()>;
+    pub fn remove_replacement(&mut self, from: &str) -> anyhow::Result<bool>;
+    pub fn snapshot(&self, use_prompt: bool, max_prompt_chars: usize) -> Arc<VocabSnapshot>;
+}
+
+/// "Glossaire : Sooatek, Velonova, …." tronqué proprement à `max_chars` (mots entiers).
+pub fn build_prompt(words: &[String], max_chars: usize) -> String;
+
+/// Nettoyage de la sortie brute : trim, suppression des balises [Musique] (rires) ♪, des "..." de tête,
+/// des hallucinations connues ("Sous-titres réalisés par la communauté d'Amara.org", "Merci d'avoir regardé"…),
+/// et du texte qui ne fait que recopier le prompt. None = segment à jeter.
+pub fn clean_transcript(raw: &str, prompt: &str) -> Option<String>;
+
+/// Remplacements sur mots entiers, insensibles à la casse, frontières Unicode (regex `(?i)\b…\b`
+/// compilée une fois par snapshot — mise en cache interne autorisée).
+pub fn apply_replacements(text: &str, rules: &[Replacement]) -> String;
+
+/// Préfixe d'espace (et casse si `smart_case`) selon l'injection précédente :
+/// même fenêtre, moins de `join_window`, dernier caractère non blanc → " " devant,
+/// sauf si `text` commence par , . ; : ! ? ) » …
+pub fn join_with_previous(
+    text: &str,
+    prev: Option<&LastInjection>,
+    target_hwnd: isize,
+    now: Instant,
+    join_window: Duration,
+    smart_case: bool,
+    vocab_words: &[String],
+) -> String;
+
+// ---------------- src/wer.rs
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WerCounts { pub substitutions: usize, pub deletions: usize, pub insertions: usize, pub ref_words: usize }
+impl WerCounts {
+    pub fn wer(&self) -> f64;                       // (S + D + I) / N
+    pub fn add(&mut self, other: &WerCounts);
+}
+/// NFC, minuscules, ’ → ', apostrophes et tirets → espace (« l'homme » → « l homme », des deux côtés),
+/// ponctuation et symboles Unicode retirés, espaces fusionnés.
+pub fn normalize(text: &str) -> Vec<String>;
+/// Alignement de Levenshtein sur les mots normalisés.
+pub fn compare(reference: &str, hypothesis: &str) -> WerCounts;
+/// Intervalle de confiance à 95 % du WER corpus par bootstrap sur les phrases (graine fixe).
+pub fn bootstrap_ci(per_sentence: &[WerCounts], iterations: usize) -> (f64, f64);
+```
+
+Comportement du thread moteur : `crossbeam::select!` sur les segments et les commandes ; pour chaque segment
+`Busy` → `full()` → `clean_transcript` → `apply_replacements` → `Transcript` sur `out` (ou `Discarded`) →
+`Idle` si la file est vide. Si plusieurs segments attendent, ils sont traités dans l'ordre (jamais fusionnés,
+l'ordre de frappe doit suivre l'ordre de parole). Rejet si `no_speech_probability() > 0.6` et texte < 3 mots.
+
+Livrables de l'agent 2 : tests des remplacements (casse, accents, mots entiers, « soatek » → « Sooatek »),
+de `clean_transcript`, de `join_with_previous`, de `normalize`/`compare` (cas d'école S/D/I) ;
+`examples/demo_engine.rs` qui transcrit un WAV 16 kHz et affiche texte, `inference_ms`, backend ;
+mesure GPU de l'inférence turbo f16 / q8_0, greedy / beam 5, sur 2, 5 et 15 s d'audio.
+
+### 4.4 Agent 3 — `src/win/*.rs`
+
+```rust
+// ---------------- src/win/mod.rs
+pub mod autostart;
+pub mod clipboard;
+pub mod foreground;
+pub mod hotkeys;
+pub mod inject;
+pub mod instance;
+pub mod selection;
+
+// ---------------- src/win/foreground.rs
+use crate::types::WindowInfo;
+/// Fenêtre au premier plan maintenant (GetForegroundWindow + processus + élévation).
+pub fn foreground_window() -> Option<WindowInfo>;
+/// Vrai si Sooavoice lui-même tourne élevé.
+pub fn current_process_elevated() -> bool;
+/// Attend le relâchement de Ctrl, Alt, Maj, Win ; false si toujours enfoncés après `timeout`.
+pub fn wait_modifiers_released(timeout: std::time::Duration) -> bool;
+
+// ---------------- src/win/inject.rs
+use crate::types::{InjectOutcome, InjectionSettings};
+/// Tape `text` dans la fenêtre au premier plan (bloquant, à appeler depuis "sv-output").
+/// Gère : attente des modificateurs, détection UIPI, découpage, \n → VK_RETURN, mode presse-papiers.
+pub fn inject_text(text: &str, settings: &InjectionSettings) -> InjectOutcome;
+/// Conversion pure texte → séquence INPUT (testable sans envoyer).
+pub fn build_inputs(text: &str) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>;
+
+// ---------------- src/win/clipboard.rs
+/// Contenu sauvegardé (formats HGLOBAL) + numéro de séquence au moment de la sauvegarde.
+pub struct ClipboardBackup { /* privé */ }
+pub fn backup() -> anyhow::Result<ClipboardBackup>;
+/// Restaure si personne n'a écrit depuis `written_seq` (sinon ne touche à rien et renvoie Ok(false)).
+pub fn restore(backup: ClipboardBackup, written_seq: Option<u32>) -> anyhow::Result<bool>;
+/// Écrit du texte, exclu de l'historique Win+V ; renvoie le numéro de séquence obtenu.
+pub fn set_text_private(text: &str) -> anyhow::Result<u32>;
+pub fn get_text() -> anyhow::Result<Option<String>>;
+pub fn sequence_number() -> u32;
+
+// ---------------- src/win/selection.rs
+/// Copie la sélection de la fenêtre active par Ctrl+C simulé, puis restaure le presse-papiers.
+/// Ok(None) si rien n'est sélectionné (le presse-papiers n'a pas changé dans `timeout`).
+pub fn capture_selection(timeout: std::time::Duration) -> anyhow::Result<Option<String>>;
+
+// ---------------- src/win/hotkeys.rs
+use crate::types::{EventSink, HotkeyAction, HotkeySettings};
+#[derive(Debug, thiserror::Error)]
+pub enum HotkeyError {
+    #[error("raccourci invalide : {0}")]
+    Parse(String),
+    #[error("ce raccourci produit un caractère AltGr sur ce clavier ({0})")]
+    AltGrConflict(String),
+    #[error("raccourci déjà utilisé par une autre application : {0}")]
+    AlreadyRegistered(String),
+}
+/// À créer et utiliser sur le thread principal uniquement.
+pub struct Hotkeys { /* privé : GlobalHotKeyManager, map id → action */ }
+impl Hotkeys {
+    /// Installe le gestionnaire GlobalHotKeyEvent → sink.send(AppEvent::Hotkey(..)) (Pressed seulement).
+    pub fn new(sink: EventSink) -> anyhow::Result<Self>;
+    /// Remplace les deux raccourcis ; en cas d'échec, les précédents restent actifs.
+    pub fn apply(&mut self, settings: &HotkeySettings) -> Result<(), HotkeyError>;
+    /// Validation sans enregistrement (dialogue).
+    pub fn validate(spec: &str) -> Result<(), HotkeyError>;
+}
+/// Affichage lisible : "Ctrl+Alt+Espace".
+pub fn display_hotkey(spec: &str) -> String;
+
+// ---------------- src/win/autostart.rs
+pub fn is_enabled() -> anyhow::Result<bool>;
+/// Écrit/supprime HKCU\…\Run\Sooavoice = "\"<exe>\" --autostart".
+pub fn set_enabled(on: bool) -> anyhow::Result<()>;
+
+// ---------------- src/win/instance.rs
+pub struct SingleInstance { /* HANDLE du mutex, libéré au Drop */ }
+/// Some = on est la première instance. None = une autre tourne déjà (on lui a signalé notre lancement).
+pub fn acquire() -> anyhow::Result<Option<SingleInstance>>;
+```
+
+Livrables de l'agent 3 : tests de `build_inputs` (accents, `’`, emoji en paire de substitution, `\n`),
+de `validate` ; `examples/demo_win.rs` : compte à rebours de 3 s puis tape un texte d'essai dans la fenêtre
+active, et une option de capture de la sélection. **Matrice de test manuelle** à remplir (tapé correctement /
+caractères perdus / accents) : Bloc-notes, Word, Outlook, Chrome (Gmail, Google Docs), VS Code, Windows
+Terminal, Teams, une appli lancée en administrateur (attendu : `BlockedElevated`).
+Ces tests ouvrent des fenêtres : les refermer après usage (l'utilisateur peut être connecté à distance).
+
+### 4.5 Agent 4 — `src/ui/*.rs`, `src/config.rs`, `src/history.rs`
+
+```rust
+// ---------------- src/ui/mod.rs
+pub mod dialogs;
+pub mod float;
+pub mod icons;
+pub mod msgloop;
+pub mod toast;
+pub mod tray;
+
+// ---------------- src/ui/msgloop.rs
+use std::sync::Arc;
+/// Fenêtre de messages cachée (HWND_MESSAGE, classe "SooavoiceMsgWindow") du thread principal.
+pub struct MsgWindow { /* hwnd privé */ }
+impl MsgWindow {
+    pub fn create() -> anyhow::Result<Self>;
+    /// Fonction de réveil thread-safe (PostMessageW WM_APP_WAKE) pour `EventSink::new`.
+    pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync>;
+    /// Appelé quand une 2e instance signale son lancement (WM_APP_SECOND_INSTANCE).
+    pub fn on_second_instance(&self, f: Box<dyn Fn()>);
+}
+/// Pompe GetMessageW jusqu'à `quit()` ; appelle `on_wake` à chaque WM_APP_WAKE et `on_tick` toutes les 60 s ;
+/// gère IsDialogMessageW pour les dialogues ouverts. Renvoie le code de sortie.
+pub fn run(on_wake: &mut dyn FnMut(), on_tick: &mut dyn FnMut()) -> i32;
+/// PostQuitMessage.
+pub fn quit();
+
+// ---------------- src/ui/icons.rs
+use crate::types::UiStatus;
+/// RGBA 32×32 pour tray_icon::Icon::from_rgba.
+pub fn tray_rgba(status: &UiStatus) -> (Vec<u8>, u32, u32);
+/// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic.
+pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8>;
+/// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »…
+pub fn tooltip(status: &UiStatus) -> String;
+
+// ---------------- src/ui/tray.rs
+use crate::types::{EventSink, MenuState, UiStatus};
+pub struct Tray { /* TrayIcon + menu + ids */ }
+impl Tray {
+    /// Installe MenuEvent::set_event_handler et TrayIconEvent::set_event_handler → sink.
+    pub fn new(status: &UiStatus, menu: &MenuState, sink: EventSink) -> anyhow::Result<Self>;
+    pub fn set_status(&mut self, status: &UiStatus);
+    pub fn set_menu_state(&mut self, menu: &MenuState);
+    /// Affiche le menu à une position écran (clic droit sur le bouton flottant).
+    pub fn show_menu_at(&self, owner_hwnd: isize, x: i32, y: i32);
+}
+
+// ---------------- src/ui/float.rs
+use crate::types::{EventSink, UiStatus};
+pub struct FloatButton { /* hwnd privé */ }
+impl FloatButton {
+    /// Fenêtre WS_EX_NOACTIVATE|TOPMOST|TOOLWINDOW|LAYERED ; `pos` None = bas droite de l'écran principal.
+    pub fn create(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sink: EventSink) -> anyhow::Result<Self>;
+    pub fn set_status(&mut self, status: &UiStatus);
+    pub fn set_visible(&mut self, visible: bool);
+    pub fn position(&self) -> (i32, i32);
+    pub fn hwnd(&self) -> isize;
+}
+
+// ---------------- src/ui/toast.rs
+use crate::types::ToastKind;
+/// Petite bulle non activante, topmost, près du bouton flottant (ou en bas à droite), 2,5 s.
+/// Une seule à la fois (la nouvelle remplace l'ancienne). Thread principal uniquement.
+pub fn show(text: &str, kind: ToastKind);
+
+// ---------------- src/ui/dialogs.rs
+use crate::types::{EventSink, HistoryEntry, HotkeySettings, Replacement};
+/// Tous non modaux, thread principal, un exemplaire max (réactivé s'il existe), résultats via sink.
+pub fn open_add_word(prefill: Option<&str>, sink: EventSink);
+pub fn open_replacements(rules: &[Replacement], sink: EventSink);
+/// Rafraîchit la liste si le dialogue est ouvert (après ajout/suppression).
+pub fn refresh_replacements(rules: &[Replacement]);
+pub fn open_history(entries: &[HistoryEntry]);
+/// `validate` : fonction de validation fournie par l'App (win::hotkeys::Hotkeys::validate).
+pub fn open_hotkeys(current: &HotkeySettings, validate: fn(&str) -> Result<(), String>, sink: EventSink);
+
+// ---------------- src/config.rs
+use crate::types::*;
+use std::path::{Path, PathBuf};
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct Config {
+    pub hotkeys: HotkeySettings,
+    pub audio: AudioSettings,
+    pub vad: VadSettings,
+    pub engine: EngineSettings,
+    pub injection: InjectionSettings,
+    pub ui: UiSettings,
+    pub history: HistorySettings,
+    pub log: LogSettings,
+}
+/// %APPDATA%\Sooavoice (créé si absent).
+pub fn data_dir() -> anyhow::Result<PathBuf>;
+/// %LOCALAPPDATA%\Sooavoice\models
+pub fn models_dir() -> anyhow::Result<PathBuf>;
+/// %LOCALAPPDATA%\Sooavoice\logs
+pub fn logs_dir() -> anyhow::Result<PathBuf>;
+/// %LOCALAPPDATA%\Sooavoice\banc
+pub fn bench_dir() -> anyhow::Result<PathBuf>;
+impl Config {
+    /// Jamais d'échec bloquant : défauts + avertissements (fichier invalide renommé).
+    pub fn load_or_default(path: &Path) -> (Config, Vec<String>);
+    /// Écriture atomique.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()>;
+}
+
+// ---------------- src/history.rs
+use crate::types::HistoryEntry;
+use std::path::Path;
+/// Send + Sync (verrou interne) : append depuis "sv-output", lecture depuis le thread principal.
+pub struct History { /* privé */ }
+impl History {
+    pub fn open(data_dir: &Path, retention_days: u32) -> anyhow::Result<Self>;
+    /// Ajoute une ligne au fichier du jour.
+    pub fn append(&self, entry: &HistoryEntry) -> anyhow::Result<()>;
+    /// Supprime les fichiers de plus de `retention_days` ; renvoie le nombre supprimé.
+    pub fn purge(&self) -> anyhow::Result<usize>;
+    /// Les `max` entrées les plus récentes, de la plus récente à la plus ancienne.
+    pub fn recent(&self, max: usize) -> anyhow::Result<Vec<HistoryEntry>>;
+}
+```
+
+Livrables de l'agent 4 : tests de config (aller-retour TOML, champ manquant, fichier invalide), de l'historique
+(append, purge sur dates simulées, lignes corrompues ignorées), de `tooltip` ; `examples/demo_ui.rs` qui monte
+tray + bouton flottant + toasts avec des états simulés, vérifie **à la main** que le clic sur le bouton ne vole
+pas le focus (taper dans le Bloc-notes, cliquer le bouton, continuer à taper) puis se ferme proprement.
+
+### 4.6 Intégrateur — `src/main.rs`, `src/app.rs`, `src/logging.rs`, `src/bench.rs`
+
+```rust
+// ---------------- src/main.rs
+#![windows_subsystem = "windows"]
+mod app; mod audio; mod bench; mod config; mod engine; mod history; mod logging;
+mod types; mod vad; mod vocab; mod wer; mod ui; mod win;
+// Arguments : (aucun) | --autostart | bench [--replay DIR] [--textes PATH] [--cpu] [--no-prompt]
+//            [--beam N] [--model FICHIER] | --version
+// bench : AttachConsole(ATTACH_PARENT_PROCESS), sinon AllocConsole.
+fn main() -> std::process::ExitCode;
+
+// ---------------- src/logging.rs
+/// Fichier tournant quotidien (7 fichiers) ; le garde doit vivre jusqu'à la fin de main.
+pub fn init(logs_dir: &std::path::Path, level: &str, console: bool) -> anyhow::Result<tracing_appender::non_blocking::WorkerGuard>;
+
+// ---------------- src/app.rs
+pub fn run(autostart: bool) -> anyhow::Result<i32>;
+```
+
+Séquence de `app::run` :
+
+1. `win::instance::acquire()` → None : quitter (code 0).
+2. Config, logs, `whisper_rs::install_logging_hooks()`, DPI awareness (manifeste), `History::open` + `purge`.
+3. `MsgWindow::create()`, canal `AppEvent`, `EventSink::new(tx, msgwin.waker())`.
+4. `VocabStore::load`, snapshot ; canaux `segments = bounded(16)`, `transcripts = unbounded()`.
+5. `EngineHandle::spawn` (charge le modèle en arrière-plan), `AudioHandle::spawn` (inactif).
+6. Thread `sv-output` : pour chaque `Transcript` → `foreground_window()` → `join_with_previous` →
+   `inject_text` → `History::append` → `AppEvent::Output`. Garde `LastInjection` en local.
+7. `Hotkeys::new` + `apply`, `Tray::new`, `FloatButton::create` (si visible).
+8. `msgloop::run(on_wake = vider le canal et appliquer chaque événement à l'état, on_tick = Housekeeping)`.
+9. À la sortie : `audio.stop()`, sauvegarde de la config (position du bouton), `shutdown()` dans l'ordre
+   audio → moteur → sortie.
+
+Machine à états de l'écoute : `Off` ⇄ `Listening` par raccourci, clic gauche tray, clic du bouton, menu.
+`Listening` → `Transcribing` sur `EngineEvent::Busy`, retour sur `Idle`. L'écoute peut démarrer pendant le
+chargement du modèle : les segments attendent dans la file (bornée à 16 ; au-delà le plus ancien est perdu
+et signalé). Couper l'écoute ne jette pas le segment en cours : il est vidé puis transcrit et tapé.
+« Ajouter un mot » (raccourci) : `capture_selection(400 ms)` exécuté hors du thread principal (thread
+ponctuel), résultat renvoyé par `AppEvent::Dialog(DialogResult::AddWord(..))` ; validation, `add_word`,
+`engine.update_vocab(store.snapshot(..))`, toast « Ajouté : X ».
+
+## 5. Banc de mesure : `sooavoice.exe bench`
+
+But : vérifier les deux critères (< 1 s, < 5 % WER) sur ~10 min de lecture (≈ 1 300-1 500 mots,
+≈ 100 phrases) avec **exactement** le même pipeline que l'appli (même VAD, même moteur, mêmes réglages).
+
+- `assets/banc/textes.txt` : une phrase ou un court paragraphe par ligne, `#` = commentaire. Sans nom de
+  client. Éviter les nombres en chiffres (Whisper écrit « 10 » pour « dix » : faux écart) ; le banc signale
+  les lignes contenant des chiffres. Inclure les mots du vocabulaire générique (Sooatek) pour mesurer l'effet
+  du prompt.
+- Déroulé, console :
+  `[12/100] <phrase>` → Entrée pour démarrer, lire à voix naturelle (les pauses découpent comme en usage
+  réel), Entrée pour finir ; `r` = recommencer, `s` = passer, `q` = arrêter et produire le rapport.
+  L'hypothèse de la phrase = concaténation des `Transcript` de ses segments (jointure par espace).
+- Enregistrement : WAV 16 kHz mono par phrase (via `tap`) + JSON (référence, hypothèse brute et finale,
+  segments, latences) dans `%LOCALAPPDATA%\Sooavoice\banc\<AAAA-MM-JJ_HHhMM>\`. Jamais dans le dépôt.
+- `--replay DIR` : rejoue les WAV enregistrés par la même chaîne (source `WavFile { realtime: true }` pour une
+  latence réaliste) ; permet de comparer modèles (`--model`), beam (`--beam 1|5`), prompt (`--no-prompt`), CPU
+  (`--cpu`) **sans relire** — c'est l'outil pour trancher les choix « à mesurer » de ce document.
+- Mesures :
+  - WER corpus = Σ(S + D + I) / Σ N (pas la moyenne des WER par phrase), après `wer::normalize` des deux côtés ;
+    on affiche aussi le WER brut (non normalisé) pour mémoire, sans en faire le critère ;
+    intervalle de confiance à 95 % par bootstrap sur les phrases ;
+  - latence par segment `transcribed_at − detected_at` : médiane, p95, max ; part d'attente en file ;
+    nombre de segments, de coupes forcées, de segments jetés ;
+  - latence d'injection : non mesurable sans fenêtre cible dans le banc → mesurée en usage réel
+    (`OutputEvent::Injected.latency_ms`, enregistrée dans l'historique et les logs) ;
+  - contexte : modèle, backend, beam, prompt, versions, VRAM.
+- Rapport : console + `rapport.md` et `rapport.json` dans le dossier de la session ; les 10 phrases les plus
+  fautives avec référence / hypothèse alignées.
+
+## 6. Préparation v2 (réunion) — non implémentée
+
+- **Capture loopback** : `CaptureSource::Loopback` (déjà dans `types.rs`) ; cpal construit un flux d'entrée sur le
+  périphérique de **sortie** WASAPI. La v2 lancera deux `AudioHandle` (micro + loopback), chacun avec son
+  `Segmenter` et son `AudioOrigin`, vers la même file de segments.
+- **Diarisation** : niveau 0 gratuit = origine (micro = Florent, loopback = les autres). Niveau 1 : un trait
+  `Diarizer` inséré entre moteur et sortie, `fn label(&mut self, seg: &SpeechSegment, t: &Transcript) -> SpeakerId`,
+  implémenté par des empreintes de locuteur (ex. modèles ONNX de sherpa-onnx) — choix reporté.
+- **Sortie** : en v2 le thread `sv-output` devient un `TranscriptSink` (trait) : `DictationSink` (injection, MVP)
+  ou `MeetingSink` (document horodaté, `no_context = false`, segments plus longs, résumé ultérieur).
+  Le MVP code directement l'injection ; l'extraction du trait est un refactor local à `app.rs`.
+- **Mode** : `enum Mode { Dictation, Meeting }` ajouté à `types.rs` le moment venu ; le menu gagnera
+  « Démarrer une réunion ». Rien de tout cela n'entre dans le MVP.
+
+## 7. Dépendances Cargo (compatibles rustc 1.89)
+
+Relevé crates.io du 01/11/2026. Les versions les plus récentes de `tray-icon` (0.26.1), `muda` (0.21.2),
+`eframe/egui` (0.37) et `parking_lot` (0.13) exigent rustc ≥ 1.90 ou 1.95 : écartées ou figées plus bas.
+Passer à une toolchain plus récente (`rustup update stable`) permettrait `tray-icon 0.26` sans autre changement
+d'architecture.
+
+```toml
+[package]
+name = "sooavoice"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[features]
+default = ["cuda"]
+cuda = ["whisper-rs/cuda"]
+
+[dependencies]
+# Transcription + VAD Silero (whisper.cpp 1.8.3 embarqué)
+whisper-rs = { version = "0.16.0", features = ["tracing_backend"] }
+nvml-wrapper = "0.13.0"              # sonde VRAM, nvml.dll chargée dynamiquement
+
+# Audio
+cpal = "0.18.2"                      # WASAPI partagé (+ loopback pour la v2)
+rubato = "0.16.2"                    # rééchantillonnage → 16 kHz
+hound = "3.5.1"                      # WAV (banc, exemples)
+
+# Concurrence
+crossbeam-channel = "0.5.17"
+
+# Windows
+windows = { version = "0.62.2", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Controls",
+] }
+clipboard-win = "5.4.3"
+global-hotkey = "0.9.0"
+tray-icon = "0.24.2"                 # menus via tray_icon::menu (muda 0.19) ; 0.26 exige rustc 1.90
+winreg = "0.56.0"
+
+# Données, config, logs
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.1.8"
+chrono = { version = "0.4.45", features = ["serde", "clock"] }
+regex = "1.13.1"
+unicode-normalization = "0.1.26"     # WER : NFC
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2.5"
+anyhow = "1.0.104"
+thiserror = "2.0.21"
+
+[build-dependencies]
+embed-resource = "3.0.12"            # manifeste (PerMonitorV2, Common Controls v6) + icône de l'exe
+
+[profile.release]
+debug = false
+lto = "thin"
+codegen-units = 1
+```
+
+Écartées et pourquoi : `enigo` (inutile pour une seule fonction SendInput), `arboard` (pas d'accès à tous les
+formats pour la restauration), `voice_activity_detector`/`ort` (seconde pile d'inférence ; repli possible),
+`wasapi` (cpal suffit), `eframe`/`egui`/`winit`/`tao` (seconde boucle d'événements, MSRV, risque de vol de focus),
+`rusqlite` (JSONL suffit), `directories` (ajoute un sous-dossier `config` non voulu), `single-instance`
+(non maintenu depuis 2021, un mutex nommé suffit), `auto-launch` (deux lignes de registre), tokio.
+
+## 8. Points à mesurer et risques (récapitulatif honnête)
+
+| Sujet | Statut | Comment trancher |
+|---|---|---|
+| Compilation whisper-rs 0.16 + CUDA 13.1 + MSVC 14.44, sm_120 | non testé | lot 0 / sonde de l'agent qui initialise le dépôt |
+| DLL CUDA à côté de l'exe | à faire dans `build.ps1` | lancer l'exe hors de l'environnement de build |
+| Coût CPU du VAD à fenêtre glissante | estimé (~500 passes/s) | `demo_audio`, K = 8 / 16 |
+| Latence turbo GPU, greedy vs beam 5, f16 vs q8_0 | estimée 150-400 ms | banc `--replay` |
+| WER < 5 % en français lu | inconnu | banc sur 10 min de Florent |
+| Effet du prompt de vocabulaire (gain sur les noms propres, hallucinations sur segments courts) | inconnu | banc avec / sans `--no-prompt` |
+| Ponctuation finale et majuscule de Whisper quand une pause coupe une phrase en deux | problème attendu | `continuation_case = "smart"` à évaluer en usage |
+| Caractères perdus par certaines applis avec SendInput Unicode | à tester | matrice de l'agent 3 |
+| Abandon (abort) de ggml sur erreur CUDA en cours de calcul | non couvert | marqueur de crash ; isolation en processus en v2 si nécessaire |
+| Menu contextuel du bouton flottant qui prend le focus | limite acceptée | documentée |
+| Latence CPU de secours > 1 s | attendu | mode dégradé signalé |

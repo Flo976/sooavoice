@@ -1,0 +1,558 @@
+//! Raccourcis globaux (`global-hotkey`) : analyse d'une description lisible
+//! (« Ctrl+Alt+Espace »), refus des combinaisons qui voleraient un caractère AltGr,
+//! enregistrement avec retour à l'état précédent en cas d'échec.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, Once};
+
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx, VK_CONTROL,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RMENU, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+use crate::types::{AppEvent, EventSink, HotkeyAction, HotkeySettings};
+
+#[derive(Debug, thiserror::Error)]
+pub enum HotkeyError {
+    #[error("raccourci invalide : {0}")]
+    Parse(String),
+    #[error("ce raccourci produit un caractère AltGr sur ce clavier ({0})")]
+    AltGrConflict(String),
+    #[error("raccourci déjà utilisé par une autre application : {0}")]
+    AlreadyRegistered(String),
+}
+
+// ------------------------------------------------------------------ analyse (pure)
+
+/// Touche principale reconnue : code `global-hotkey`, touche virtuelle Windows, libellés.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeySpec {
+    pub code: Code,
+    pub vk: u16,
+    /// Nom canonique (anglais, celui écrit dans config.toml).
+    pub name: &'static str,
+    /// Nom affiché en français.
+    pub label_fr: &'static str,
+}
+
+/// Raccourci analysé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ParsedHotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+    pub key: KeySpec,
+}
+
+impl ParsedHotkey {
+    fn mods(&self) -> Modifiers {
+        let mut m = Modifiers::empty();
+        if self.ctrl {
+            m |= Modifiers::CONTROL;
+        }
+        if self.alt {
+            m |= Modifiers::ALT;
+        }
+        if self.shift {
+            m |= Modifiers::SHIFT;
+        }
+        if self.win {
+            m |= Modifiers::META;
+        }
+        m
+    }
+
+    pub fn hotkey(&self) -> HotKey {
+        HotKey::new(Some(self.mods()), self.key.code)
+    }
+
+    fn join(&self, names: [&str; 4], key: &str) -> String {
+        let flags = [self.ctrl, self.alt, self.shift, self.win];
+        let mut parts: Vec<&str> = names.iter().zip(flags).filter(|(_, on)| *on).map(|(n, _)| *n).collect();
+        parts.push(key);
+        parts.join("+")
+    }
+
+    /// Forme canonique pour config.toml : "Ctrl+Alt+Space".
+    pub fn canonical(&self) -> String {
+        self.join(["Ctrl", "Alt", "Shift", "Win"], self.key.name)
+    }
+
+    /// Forme affichée : "Ctrl+Alt+Espace".
+    pub fn display(&self) -> String {
+        self.join(["Ctrl", "Alt", "Maj", "Win"], self.key.label_fr)
+    }
+}
+
+/// Minuscule sans accents ni espaces, pour comparer les noms de touches.
+fn fold(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+        .map(|c| match c {
+            'é' | 'è' | 'ê' | 'É' | 'È' | 'Ê' => 'e',
+            'à' | 'â' | 'À' | 'Â' => 'a',
+            'ç' | 'Ç' => 'c',
+            'ô' | 'Ô' => 'o',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+macro_rules! keys {
+    ($( [$($alias:literal),+] => $code:ident, $vk:expr, $name:literal, $fr:literal; )*) => {
+        fn named_key(token: &str) -> Option<KeySpec> {
+            match token {
+                $( $($alias)|+ => Some(KeySpec { code: Code::$code, vk: $vk, name: $name, label_fr: $fr }), )*
+                _ => None,
+            }
+        }
+    };
+}
+
+keys! {
+    ["space", "espace", "spacebar"] => Space, 0x20, "Space", "Espace";
+    ["enter", "return", "entree"] => Enter, 0x0D, "Enter", "Entrée";
+    ["tab", "tabulation"] => Tab, 0x09, "Tab", "Tab";
+    ["esc", "escape", "echap", "echappement"] => Escape, 0x1B, "Escape", "Échap";
+    ["backspace", "retourarriere"] => Backspace, 0x08, "Backspace", "Retour arrière";
+    ["insert", "ins", "inser", "insertion"] => Insert, 0x2D, "Insert", "Inser";
+    ["delete", "del", "suppr", "supprimer"] => Delete, 0x2E, "Delete", "Suppr";
+    ["home", "origine", "debut"] => Home, 0x24, "Home", "Origine";
+    ["end", "fin"] => End, 0x23, "End", "Fin";
+    ["pageup", "pgup", "pageprec", "pageprecedente"] => PageUp, 0x21, "PageUp", "Page préc.";
+    ["pagedown", "pgdn", "pagesuiv", "pagesuivante"] => PageDown, 0x22, "PageDown", "Page suiv.";
+    ["up", "arrowup", "haut"] => ArrowUp, 0x26, "Up", "Haut";
+    ["down", "arrowdown", "bas"] => ArrowDown, 0x28, "Down", "Bas";
+    ["left", "arrowleft", "gauche"] => ArrowLeft, 0x25, "Left", "Gauche";
+    ["right", "arrowright", "droite"] => ArrowRight, 0x27, "Right", "Droite";
+    ["pause"] => Pause, 0x13, "Pause", "Pause";
+    ["scrolllock", "arretdefil"] => ScrollLock, 0x91, "ScrollLock", "Arrêt défil";
+}
+
+const LETTERS: [Code; 26] = [
+    Code::KeyA, Code::KeyB, Code::KeyC, Code::KeyD, Code::KeyE, Code::KeyF, Code::KeyG,
+    Code::KeyH, Code::KeyI, Code::KeyJ, Code::KeyK, Code::KeyL, Code::KeyM, Code::KeyN,
+    Code::KeyO, Code::KeyP, Code::KeyQ, Code::KeyR, Code::KeyS, Code::KeyT, Code::KeyU,
+    Code::KeyV, Code::KeyW, Code::KeyX, Code::KeyY, Code::KeyZ,
+];
+const DIGITS: [Code; 10] = [
+    Code::Digit0, Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4,
+    Code::Digit5, Code::Digit6, Code::Digit7, Code::Digit8, Code::Digit9,
+];
+const NUMPAD: [Code; 10] = [
+    Code::Numpad0, Code::Numpad1, Code::Numpad2, Code::Numpad3, Code::Numpad4,
+    Code::Numpad5, Code::Numpad6, Code::Numpad7, Code::Numpad8, Code::Numpad9,
+];
+const FKEYS: [Code; 24] = [
+    Code::F1, Code::F2, Code::F3, Code::F4, Code::F5, Code::F6, Code::F7, Code::F8,
+    Code::F9, Code::F10, Code::F11, Code::F12, Code::F13, Code::F14, Code::F15, Code::F16,
+    Code::F17, Code::F18, Code::F19, Code::F20, Code::F21, Code::F22, Code::F23, Code::F24,
+];
+const LETTER_NAMES: [&str; 26] = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R",
+    "S", "T", "U", "V", "W", "X", "Y", "Z",
+];
+const DIGIT_NAMES: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const NUMPAD_NAMES: [&str; 10] =
+    ["Num0", "Num1", "Num2", "Num3", "Num4", "Num5", "Num6", "Num7", "Num8", "Num9"];
+const FKEY_NAMES: [&str; 24] = [
+    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14",
+    "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+];
+
+fn key_spec(token: &str) -> Option<KeySpec> {
+    let t = fold(token);
+    if let Some(k) = named_key(&t) {
+        return Some(k);
+    }
+    let bytes = t.as_bytes();
+    // Lettre : "m" ou "keym".
+    let letter = match bytes {
+        [c] if c.is_ascii_lowercase() => Some(*c),
+        [b'k', b'e', b'y', c] if c.is_ascii_lowercase() => Some(*c),
+        _ => None,
+    };
+    if let Some(c) = letter {
+        let i = (c - b'a') as usize;
+        return Some(KeySpec { code: LETTERS[i], vk: 0x41 + i as u16, name: LETTER_NAMES[i], label_fr: LETTER_NAMES[i] });
+    }
+    // Chiffre de la rangée du haut : "5" ou "digit5".
+    let digit = match bytes {
+        [c] if c.is_ascii_digit() => Some(*c),
+        _ => t.strip_prefix("digit").and_then(|r| match r.as_bytes() {
+            [c] if c.is_ascii_digit() => Some(*c),
+            _ => None,
+        }),
+    };
+    if let Some(c) = digit {
+        let i = (c - b'0') as usize;
+        return Some(KeySpec { code: DIGITS[i], vk: 0x30 + i as u16, name: DIGIT_NAMES[i], label_fr: DIGIT_NAMES[i] });
+    }
+    // Pavé numérique : "num5" / "numpad5" / "pavnum5".
+    for p in ["numpad", "pavnum", "num"] {
+        if let Some(r) = t.strip_prefix(p) {
+            if let [c] = r.as_bytes() {
+                if c.is_ascii_digit() {
+                    let i = (c - b'0') as usize;
+                    return Some(KeySpec { code: NUMPAD[i], vk: 0x60 + i as u16, name: NUMPAD_NAMES[i], label_fr: NUMPAD_NAMES[i] });
+                }
+            }
+        }
+    }
+    // Touches de fonction F1..F24.
+    if let Some(n) = t.strip_prefix('f').and_then(|r| r.parse::<usize>().ok()) {
+        if (1..=24).contains(&n) && !t[1..].starts_with('0') {
+            let i = n - 1;
+            return Some(KeySpec { code: FKEYS[i], vk: 0x70 + i as u16, name: FKEY_NAMES[i], label_fr: FKEY_NAMES[i] });
+        }
+    }
+    None
+}
+
+/// Analyse "Ctrl+Alt+Espace", "ctrl + maj + F9", "Win+Shift+M"… (casse et accents indifférents).
+pub(crate) fn parse_hotkey(spec: &str) -> Result<ParsedHotkey, HotkeyError> {
+    let err = |m: &str| HotkeyError::Parse(format!("« {} » : {m}", spec.trim()));
+    let (mut ctrl, mut alt, mut shift, mut win) = (false, false, false, false);
+    let mut key: Option<KeySpec> = None;
+    let tokens: Vec<&str> = spec.split('+').map(str::trim).collect();
+    if spec.trim().is_empty() {
+        return Err(err("vide"));
+    }
+    for tok in tokens {
+        if tok.is_empty() {
+            return Err(err("élément vide (deux « + » de suite ?)"));
+        }
+        let flag = match fold(tok).as_str() {
+            "ctrl" | "control" | "controle" | "ctl" => Some(&mut ctrl),
+            "alt" | "menu" | "option" => Some(&mut alt),
+            "shift" | "maj" | "majuscule" => Some(&mut shift),
+            "win" | "windows" | "super" | "meta" | "cmd" => Some(&mut win),
+            "altgr" => return Err(err("AltGr n'est pas utilisable (il sert à taper des caractères)")),
+            _ => None,
+        };
+        match flag {
+            Some(f) if *f => return Err(err(&format!("« {tok} » répété"))),
+            Some(f) => *f = true,
+            None if key.is_some() => return Err(err("une seule touche principale est permise")),
+            None => key = Some(key_spec(tok).ok_or_else(|| err(&format!("touche inconnue « {tok} »")))?),
+        }
+    }
+    let key = key.ok_or_else(|| err("il manque la touche principale"))?;
+    let p = ParsedHotkey { ctrl, alt, shift, win, key };
+    // Sans Ctrl, Alt ni Win, la touche ne pourrait plus être tapée normalement (Maj+M = « M »).
+    // Seules F13..F24, absentes des claviers courants, sont admises seules.
+    let rare_fkey = (0x7C..=0x87).contains(&key.vk);
+    if !(ctrl || alt || win || rare_fkey) {
+        return Err(err("il faut au moins Ctrl, Alt ou Win"));
+    }
+    Ok(p)
+}
+
+/// Affichage lisible : "Ctrl+Alt+Espace". Une description invalide est rendue telle quelle.
+pub fn display_hotkey(spec: &str) -> String {
+    parse_hotkey(spec).map(|p| p.display()).unwrap_or_else(|_| spec.trim().to_string())
+}
+
+/// Forme canonique à enregistrer dans config.toml ("Ctrl+Alt+Space").
+#[allow(dead_code)]
+pub fn canonical_hotkey(spec: &str) -> Result<String, HotkeyError> {
+    parse_hotkey(spec).map(|p| p.canonical())
+}
+
+/// Caractère réellement imprimable (ni contrôle ni blanc) : c'est ce qu'AltGr volerait.
+pub(crate) fn is_stolen_char(s: &str) -> bool {
+    s.chars().any(|c| !c.is_control() && !c.is_whitespace())
+}
+
+// ------------------------------------------------------------------ AltGr (Windows)
+
+/// Disposition de clavier de la fenêtre au premier plan (celle où l'utilisateur tape).
+fn active_layout() -> HKL {
+    // SAFETY : lectures sans effet de bord.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let tid = if fg.is_invalid() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        GetKeyboardLayout(tid)
+    }
+}
+
+/// Caractère produit par la combinaison sur la disposition `hkl`, s'il y en a un.
+fn altgr_char(p: &ParsedHotkey, hkl: HKL) -> Option<String> {
+    if !(p.ctrl && p.alt) || p.win {
+        return None;
+    }
+    let mut state = [0u8; 256];
+    for vk in [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU, VK_LMENU] {
+        state[vk.0 as usize] = 0x80;
+    }
+    if p.shift {
+        state[VK_SHIFT.0 as usize] = 0x80;
+        state[VK_LSHIFT.0 as usize] = 0x80;
+    }
+    let mut buf = [0u16; 8];
+    // SAFETY : tampons locaux. Drapeau 0x4 : ne modifie pas l'état du clavier
+    // (touches mortes) — Windows 10 1607 et suivants.
+    let n = unsafe {
+        let scan = MapVirtualKeyExW(p.key.vk as u32, MAPVK_VK_TO_VSC_EX, Some(hkl));
+        ToUnicodeEx(p.key.vk as u32, scan, &state, &mut buf, 0x4, Some(hkl))
+    };
+    let s = match n {
+        0 => return None,
+        // Touche morte (ex. AltGr+é = ` sur certaines dispositions) : on la signale aussi.
+        n if n < 0 => String::from_utf16_lossy(&buf[..1]),
+        n => String::from_utf16_lossy(&buf[..n as usize]),
+    };
+    is_stolen_char(&s).then_some(s)
+}
+
+fn check_altgr(p: &ParsedHotkey) -> Result<(), HotkeyError> {
+    match altgr_char(p, active_layout()) {
+        Some(c) => Err(HotkeyError::AltGrConflict(format!("{} donne « {c} »", p.display()))),
+        None => Ok(()),
+    }
+}
+
+// ------------------------------------------------------------------ enregistrement
+
+/// Destination des événements : partagée car `GlobalHotKeyEvent::set_event_handler`
+/// ne peut être posé qu'une fois par processus.
+struct Dispatch {
+    sink: Option<EventSink>,
+    actions: HashMap<u32, HotkeyAction>,
+}
+
+static DISPATCH: Mutex<Option<Dispatch>> = Mutex::new(None);
+static HANDLER: Once = Once::new();
+
+fn with_dispatch<R>(f: impl FnOnce(&mut Dispatch) -> R) -> R {
+    let mut g = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(|| Dispatch { sink: None, actions: HashMap::new() }))
+}
+
+/// À créer et utiliser sur le thread principal uniquement (celui qui fait tourner la boucle
+/// de messages : `WM_HOTKEY` arrive sur la fenêtre cachée créée par `global-hotkey`).
+pub struct Hotkeys {
+    manager: GlobalHotKeyManager,
+    active: HashMap<HotkeyAction, HotKey>,
+}
+
+impl Hotkeys {
+    /// Installe le gestionnaire GlobalHotKeyEvent → sink.send(AppEvent::Hotkey(..)) (Pressed seulement).
+    pub fn new(sink: EventSink) -> anyhow::Result<Self> {
+        let manager = GlobalHotKeyManager::new()
+            .map_err(|e| anyhow::anyhow!("création du gestionnaire de raccourcis : {e}"))?;
+        with_dispatch(|d| {
+            d.sink = Some(sink);
+            d.actions.clear();
+        });
+        HANDLER.call_once(|| {
+            GlobalHotKeyEvent::set_event_handler(Some(|ev: GlobalHotKeyEvent| {
+                if ev.state != HotKeyState::Pressed {
+                    return;
+                }
+                let target = with_dispatch(|d| d.actions.get(&ev.id).copied().zip(d.sink.clone()));
+                if let Some((action, sink)) = target {
+                    sink.send(AppEvent::Hotkey(action));
+                }
+            }));
+        });
+        Ok(Self { manager, active: HashMap::new() })
+    }
+
+    /// Remplace les deux raccourcis ; en cas d'échec, les précédents restent actifs.
+    pub fn apply(&mut self, settings: &HotkeySettings) -> Result<(), HotkeyError> {
+        let wanted = [
+            (HotkeyAction::ToggleListening, parse_hotkey(&settings.toggle)?),
+            (HotkeyAction::AddSelectionToVocab, parse_hotkey(&settings.add_selection)?),
+        ];
+        if wanted[0].1.hotkey() == wanted[1].1.hotkey() {
+            return Err(HotkeyError::Parse(format!(
+                "les deux raccourcis sont identiques ({})",
+                wanted[0].1.display()
+            )));
+        }
+        for (_, p) in &wanted {
+            check_altgr(p)?;
+        }
+
+        // Retrait des anciens, puis enregistrement des nouveaux.
+        let previous = std::mem::take(&mut self.active);
+        for hk in previous.values() {
+            let _ = self.manager.unregister(*hk);
+        }
+        let mut done: Vec<HotKey> = Vec::new();
+        for (action, p) in &wanted {
+            let hk = p.hotkey();
+            if let Err(e) = self.manager.register(hk) {
+                // Échec : on défait ce qui vient d'être fait et on remet les anciens.
+                for d in &done {
+                    let _ = self.manager.unregister(*d);
+                }
+                for (a, old) in &previous {
+                    if self.manager.register(*old).is_ok() {
+                        self.active.insert(*a, *old);
+                    }
+                }
+                self.publish();
+                return Err(HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));
+            }
+            done.push(hk);
+            self.active.insert(*action, hk);
+        }
+        self.publish();
+        Ok(())
+    }
+
+    /// Validation sans enregistrement (dialogue).
+    pub fn validate(spec: &str) -> Result<(), HotkeyError> {
+        let p = parse_hotkey(spec)?;
+        check_altgr(&p)
+    }
+
+    /// Met à jour la table id → action lue par le gestionnaire d'événements.
+    fn publish(&self) {
+        let map: HashMap<u32, HotkeyAction> = self.active.iter().map(|(a, h)| (h.id(), *a)).collect();
+        with_dispatch(|d| d.actions = map);
+    }
+}
+
+impl Drop for Hotkeys {
+    fn drop(&mut self) {
+        for hk in self.active.values() {
+            let _ = self.manager.unregister(*hk);
+        }
+        with_dispatch(|d| {
+            d.actions.clear();
+            d.sink = None;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn canon(s: &str) -> String {
+        parse_hotkey(s).unwrap().canonical()
+    }
+
+    #[test]
+    fn analyse_formes_courantes() {
+        assert_eq!(canon("Ctrl+Alt+Space"), "Ctrl+Alt+Space");
+        assert_eq!(canon("ctrl + alt + espace"), "Ctrl+Alt+Space");
+        assert_eq!(canon("Alt+Ctrl+M"), "Ctrl+Alt+M");
+        assert_eq!(canon("CTRL+MAJ+F9"), "Ctrl+Shift+F9");
+        assert_eq!(canon("Win+Shift+keyD"), "Shift+Win+D");
+        assert_eq!(canon("Ctrl+Alt+Entrée"), "Ctrl+Alt+Enter");
+        assert_eq!(canon("Ctrl+Alt+Échap"), "Ctrl+Alt+Escape");
+        assert_eq!(canon("Ctrl+Num5"), "Ctrl+Num5");
+        assert_eq!(canon("Ctrl+digit7"), "Ctrl+7");
+        assert_eq!(canon("F13"), "F13");
+        assert_eq!(canon("Ctrl+F24"), "Ctrl+F24");
+    }
+
+    #[test]
+    fn touches_et_codes() {
+        let p = parse_hotkey("Ctrl+Alt+Space").unwrap();
+        assert_eq!((p.key.code, p.key.vk), (Code::Space, 0x20));
+        assert_eq!(p.hotkey(), HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space));
+        let p = parse_hotkey("Ctrl+Alt+M").unwrap();
+        assert_eq!((p.key.code, p.key.vk), (Code::KeyM, 0x4D));
+        let p = parse_hotkey("Ctrl+F12").unwrap();
+        assert_eq!((p.key.code, p.key.vk), (Code::F12, 0x7B));
+        let p = parse_hotkey("Ctrl+9").unwrap();
+        assert_eq!((p.key.code, p.key.vk), (Code::Digit9, 0x39));
+    }
+
+    #[test]
+    fn refus() {
+        for bad in [
+            "", "Ctrl+", "+M", "Ctrl++M", "Ctrl+Alt", "Ctrl+M+N", "Ctrl+Ctrl+M", "Ctrl+Truc",
+            "M", "Shift+M", "F5", "Ctrl+F25", "Ctrl+F0", "Ctrl+F01", "AltGr+E",
+        ] {
+            assert!(matches!(parse_hotkey(bad), Err(HotkeyError::Parse(_))), "accepté à tort : {bad:?}");
+        }
+    }
+
+    #[test]
+    fn affichage_francais() {
+        assert_eq!(display_hotkey("Ctrl+Alt+Space"), "Ctrl+Alt+Espace");
+        assert_eq!(display_hotkey("ctrl+shift+delete"), "Ctrl+Maj+Suppr");
+        assert_eq!(display_hotkey("n'importe quoi"), "n'importe quoi");
+    }
+
+    #[test]
+    fn caractere_vole() {
+        assert!(is_stolen_char("€"));
+        assert!(is_stolen_char("@"));
+        assert!(!is_stolen_char(" "));
+        assert!(!is_stolen_char("\u{1b}"));
+        assert!(!is_stolen_char(""));
+    }
+
+    #[test]
+    fn altgr_ignore_sans_ctrl_alt() {
+        let p = parse_hotkey("Ctrl+Shift+E").unwrap();
+        assert_eq!(altgr_char(&p, active_layout()), None);
+        let p = parse_hotkey("Win+Ctrl+Alt+E").unwrap();
+        assert_eq!(altgr_char(&p, active_layout()), None);
+    }
+
+    /// Dépend de la disposition active : vérifié seulement sur un clavier français (0x040C).
+    #[test]
+    fn altgr_azerty() {
+        let hkl = active_layout();
+        eprintln!("session 0 : {} ; disposition active : {:#x}", crate::win::in_service_session(), hkl.0 as usize);
+        if (hkl.0 as usize & 0xFFFF) != 0x040C {
+            eprintln!("disposition {:#x} : test AZERTY ignoré", hkl.0 as usize);
+            return;
+        }
+        let e = parse_hotkey("Ctrl+Alt+E").unwrap();
+        assert_eq!(altgr_char(&e, hkl).as_deref(), Some("€"));
+        let zero = parse_hotkey("Ctrl+Alt+0").unwrap();
+        assert_eq!(altgr_char(&zero, hkl).as_deref(), Some("@"));
+        for ok in ["Ctrl+Alt+Space", "Ctrl+Alt+M"] {
+            assert_eq!(altgr_char(&parse_hotkey(ok).unwrap(), hkl), None, "{ok}");
+        }
+    }
+
+    /// Enregistre de vrais raccourcis système (combinaisons rares, retirées à la fin).
+    #[test]
+    fn enregistrement_et_retour_arriere() {
+        if crate::win::in_service_session() {
+            // Lancé depuis WSL : RegisterHotKey y renvoie « Accès refusé ».
+            eprintln!("session 0 (pas de bureau interactif) : test ignoré, voir scripts/test-interactive.ps1");
+            return;
+        }
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut a = Hotkeys::new(EventSink::detached(tx.clone())).unwrap();
+        let s1 = HotkeySettings { toggle: "Ctrl+Alt+Shift+F21".into(), add_selection: "Ctrl+Alt+Shift+F22".into() };
+        a.apply(&s1).unwrap();
+        assert_eq!(a.active.len(), 2);
+
+        // Une 2e instance ne peut pas prendre F21 : erreur, et elle garde son état précédent.
+        let mut b = Hotkeys::new(EventSink::detached(tx)).unwrap();
+        let s_ok = HotkeySettings { toggle: "Ctrl+Alt+Shift+F23".into(), add_selection: "Ctrl+Alt+Shift+F24".into() };
+        b.apply(&s_ok).unwrap();
+        let s_clash = HotkeySettings { toggle: "Ctrl+Alt+Shift+F20".into(), add_selection: "Ctrl+Alt+Shift+F21".into() };
+        let err = b.apply(&s_clash).unwrap_err();
+        assert!(matches!(err, HotkeyError::AlreadyRegistered(_)), "{err}");
+        let kept: Vec<String> = {
+            let mut v: Vec<_> = b.active.values().map(|h| h.into_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(kept.len(), 2, "anciens raccourcis non rétablis : {kept:?}");
+        assert!(kept.iter().any(|k| k.contains("F23")) && kept.iter().any(|k| k.contains("F24")));
+
+        // Deux raccourcis identiques : refusés avant tout enregistrement.
+        let same = HotkeySettings { toggle: "Ctrl+Alt+Shift+F20".into(), add_selection: "ctrl+shift+alt+f20".into() };
+        assert!(matches!(b.apply(&same), Err(HotkeyError::Parse(_))));
+        drop(b);
+        drop(a);
+    }
+}

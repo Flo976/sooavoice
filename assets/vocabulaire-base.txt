@@ -1,0 +1,246 @@
+# Sooavoice — vocabulaire de base (générique, publiable)
+# Format : un terme par ligne, tel qu'il doit être ÉCRIT (casse, points, tirets).
+# Les lignes vides et celles qui commencent par # sont ignorées.
+# Aucun nom de client, de collaborateur ni de contact ici : ces noms vont dans
+# %APPDATA%\Sooavoice\vocabulaire.txt (fichier personnel, hors dépôt).
+# Ordre = priorité décroissante à l'intérieur de chaque section.
+# La version courte injectée dans le prompt Whisper est vocabulaire-prompt.txt.
+
+# --- Sooatek et ses produits ---
+Sooatek
+sooatek.com
+app.sooatek.com
+Passion Web
+PHP2Shell
+Tsiaro
+Milo
+Milo Voice
+Hive
+Sooavoice
+Sooacette
+SapphireOS
+MGPT
+
+# --- Développement web : PHP ---
+Symfony
+Drupal
+WordPress
+Joomla
+PrestaShop
+PHP
+PHP 8.3
+Composer
+Doctrine
+API Platform
+Twig
+Messenger
+Lexik JWT
+PhpSpreadsheet
+
+# --- Développement web : JavaScript / TypeScript ---
+Next.js
+React
+TypeScript
+JavaScript
+Node.js
+Vue.js
+Nuxt
+Astro
+Tailwind
+shadcn/ui
+Radix
+Recharts
+Zod
+Hono
+Drizzle
+Turbopack
+Vite
+Tauri
+Capacitor
+PWA
+Playwright
+Vitest
+pnpm
+npm
+
+# --- Données et hébergement ---
+MySQL
+MariaDB
+PostgreSQL
+Supabase
+Turso
+SQLite
+Elasticsearch
+Redis
+Vercel
+OVH
+OVHcloud
+Scaleway
+Google Cloud
+GCP
+Cloud Run
+Cloud Build
+Docker
+Ansible
+Vagrant
+Apache
+Nginx
+Cloudflare
+Linux
+Ubuntu
+WSL
+PowerShell
+systemd
+
+# --- Outils de l'équipe ---
+Jira
+Confluence
+Atlassian
+Clockify
+GitHub
+GitHub Actions
+GitLab
+Figma
+Brevo
+Stripe
+Mondial Relay
+Slack
+Google Chat
+Google Meet
+Google Drive
+Google Workspace
+Gmail
+Google Agenda
+WhatsApp
+Signal
+Malt
+VS Code
+Cursor
+n8n
+Zapier
+
+# --- IA et apprentissage automatique ---
+Claude
+Claude Code
+Anthropic
+Opus
+Sonnet
+Haiku
+OpenAI
+ChatGPT
+GPT
+Gemini
+Gemma
+Mistral
+Llama
+Qwen
+Ollama
+Hugging Face
+Whisper
+whisper.cpp
+large-v3-turbo
+w2v-BERT
+wav2vec
+KenLM
+ONNX
+CUDA
+NVIDIA
+RTX
+PyTorch
+Transformers
+YOLO
+MobileCLIP
+XTTS
+Silero
+LLM
+RAG
+MCP
+fine-tuning
+embeddings
+token
+prompt
+STT
+TTS
+WER
+
+# --- Sécurité et réglementation ---
+NIS2
+RGPD
+AI Act
+CNIL
+ANSSI
+OWASP
+CVE
+pentest
+SLA
+SSO
+2FA
+TLS
+SSH
+
+# --- Sigles courants ---
+API
+REST
+GraphQL
+JSON
+CSV
+SaaS
+ESN
+TJM
+MVP
+CI/CD
+DevOps
+SEO
+CRM
+ERP
+PDF
+DNS
+URL
+UX
+UI
+QA
+KPI
+B2B
+
+# --- Madagascar : lieux et termes ---
+Madagascar
+Nosy Be
+Hell-Ville
+Antananarivo
+Tananarive
+Tana
+Ivato
+Fascene
+Ambatoloaka
+Andilana
+Ambanja
+Ankify
+Nosy Komba
+Nosy Tanikely
+Nosy Iranja
+Antsiranana
+Diego-Suarez
+Mahajanga
+Majunga
+Toamasina
+Tamatave
+Fianarantsoa
+Toliara
+Tuléar
+Antsirabe
+Morondava
+Manakara
+Manjakandriana
+Ambositra
+Andasibe
+Isalo
+Ankarana
+Sainte-Marie
+Fort-Dauphin
+Ariary
+malgache
+malagasy
+vazaha
+Maurice
+La Réunion
+Mayotte

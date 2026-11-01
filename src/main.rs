@@ -1,11 +1,24 @@
 //! Sooavoice : dictée vocale locale pour Windows.
 //!
-//! Pour l'instant : outils en ligne de commande pour valider le moteur
-//! (transcription de fichiers, banc d'essai WER/latence, liste des périphériques).
+//! Sans argument : l'application (icône de notification, bouton flottant, raccourcis).
+//! Sous-commandes en console : transcription de fichiers, banc de mesure, diagnostics.
 
+// Pas de console en mode application ; les sous-commandes s'attachent à celle du terminal.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod app;
 mod audio;
+mod bench;
+mod config;
 mod engine;
+mod history;
+mod logging;
+mod types;
+mod ui;
+mod vad;
+mod vocab;
 mod wer;
+mod win;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -16,22 +29,46 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(name = "sooavoice", version, about = "Dictée vocale locale (Whisper)")]
 struct Cli {
+    /// Lancé par la clé Run de Windows (l'écoute est coupée au démarrage, comme toujours)
+    #[arg(long)]
+    autostart: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Lance l'application (comportement par défaut sans sous-commande)
+    Run,
+    /// Banc de mesure : lecture des textes de test au micro (ou rejeu --replay), WER et latence
+    Bench(BenchArgs),
+    /// Demande à l'instance en cours de s'arrêter proprement
+    Quitter,
+    /// Liste les micros vus par Windows
+    Micros,
+    /// Essai de bout en bout : WAV → VAD → moteur → frappe dans une zone de texte de test
+    #[command(hide = true)]
+    EssaiSaisie {
+        wav: PathBuf,
+        /// Texte attendu (calcul du WER)
+        #[arg(long)]
+        reference: Option<String>,
+        #[arg(long)]
+        cpu: bool,
+    },
     /// Transcrit un ou plusieurs fichiers WAV (rééchantillonnés en 16 kHz mono si besoin)
     Transcribe {
         #[arg(required = true)]
         files: Vec<PathBuf>,
         #[command(flatten)]
         engine: EngineArgs,
+        /// Applique le vocabulaire de %APPDATA%\Sooavoice (prompt si --prompt absent, nettoyage, remplacements)
+        #[arg(long)]
+        vocab: bool,
     },
-    /// Banc d'essai : transcrit les fichiers d'un TSV (fichier<TAB>texte de référence),
-    /// calcule le WER et les latences
-    Bench {
+    /// Banc du moteur seul : transcrit les fichiers d'un TSV (fichier<TAB>texte de référence),
+    /// calcule le WER et les latences d'inférence (sans VAD)
+    BenchFichiers {
         /// Fichier TSV ; les chemins relatifs sont résolus depuis son dossier
         refs: PathBuf,
         #[command(flatten)]
@@ -140,10 +177,140 @@ fn gpu_free() -> Option<u64> {
         .map(|d| d.free_bytes)
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+#[derive(Args, Clone)]
+struct BenchArgs {
+    /// Rejoue une session enregistrée (dossier contenant session.json) au lieu de lire au micro
+    #[arg(long)]
+    replay: Option<PathBuf>,
+    /// Rejeu au plus vite (sinon au rythme réel, pour une latence réaliste)
+    #[arg(long)]
+    rapide: bool,
+    /// Fichier de textes (défaut : assets/banc/textes.txt intégré)
+    #[arg(long)]
+    textes: Option<PathBuf>,
+    /// Textes personnels : %APPDATA%\Sooavoice\banc-perso.txt
+    #[arg(long)]
+    perso: bool,
+    /// Forcer le CPU (modèle de secours)
+    #[arg(long)]
+    cpu: bool,
+    /// Sans prompt de vocabulaire
+    #[arg(long)]
+    no_prompt: bool,
+    /// Taille du faisceau sur GPU (1 = glouton)
+    #[arg(long)]
+    beam: Option<u32>,
+    /// Modèle (fichier dans %LOCALAPPDATA%\Sooavoice\models ou chemin complet)
+    #[arg(long)]
+    model: Option<PathBuf>,
+    /// Nombre maximal de phrases
+    #[arg(long)]
+    limite: Option<usize>,
+}
+
+impl BenchArgs {
+    fn opts(&self) -> bench::BenchOpts {
+        bench::BenchOpts {
+            textes: self.textes.clone(),
+            perso: self.perso,
+            replay: self.replay.clone(),
+            rapide: self.rapide,
+            cpu: self.cpu,
+            no_prompt: self.no_prompt,
+            beam: self.beam,
+            model: self.model.clone(),
+            limite: self.limite,
+        }
+    }
+}
+
+/// Console des sous-commandes : sortie déjà redirigée (pipe, fichier) → rien à faire ; sinon
+/// console du terminal parent ; à défaut (ou pour le banc interactif) nouvelle fenêtre console.
+/// Renvoie vrai si une console a été créée (il faudra attendre Entrée avant de la fermer).
+fn setup_console(interactive: bool) -> bool {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
+    // SAFETY : appels sans pointeur ; au pire ils échouent.
+    unsafe {
+        let redirected = GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
+        if redirected {
+            return false;
+        }
+        // Banc interactif : le terminal parent lirait aussi le clavier (il n'attend pas un .exe
+        // fenêtré) → console dédiée.
+        if !interactive && AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+            return false;
+        }
+        AllocConsole().is_ok()
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let app_mode = args.is_empty() || args.iter().all(|a| a == "--autostart") || args.first().map(String::as_str) == Some("run");
+    let mut own_console = false;
+    if !app_mode {
+        let interactive = args.first().map(String::as_str) == Some("bench") && !args.iter().any(|a| a == "--replay");
+        own_console = setup_console(interactive);
+    }
+    let code = match real_main() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Erreur : {e:#}");
+            if app_mode {
+                app_fatal(&format!("{e:#}"));
+            }
+            1
+        }
+    };
+    if own_console {
+        eprint!("\nAppuyez sur Entrée pour fermer cette fenêtre.");
+        let mut s = String::new();
+        let _ = std::io::stdin().read_line(&mut s);
+    }
+    std::process::ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+/// Erreur fatale de l'application : pas de console, on prévient par une boîte de message.
+fn app_fatal(msg: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    // SAFETY : chaînes valides le temps de l'appel.
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(format!("Sooavoice n'a pas pu démarrer :\n\n{msg}")), &HSTRING::from("Sooavoice"), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn real_main() -> Result<i32> {
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = e.print();
+            return Ok(if e.use_stderr() { 2 } else { 0 });
+        }
+    };
     match cli.cmd {
-        Cmd::Devices => {
+        None | Some(Cmd::Run) => return app::run(cli.autostart),
+        Some(Cmd::Quitter) => {
+            if win::instance::ask_running_to_quit() {
+                println!("Arrêt demandé à Sooavoice.");
+            } else {
+                println!("Aucune instance de Sooavoice dans cette session.");
+                return Ok(1);
+            }
+        }
+        Some(Cmd::Micros) => {
+            for d in audio::list_input_devices()? {
+                println!("{}{}\t{}", if d.is_default { "* " } else { "  " }, d.name, d.id.0);
+            }
+        }
+        Some(Cmd::Bench(b)) => bench::run(b.opts())?,
+        Some(Cmd::EssaiSaisie { wav, reference, cpu }) => {
+            let opts = bench::BenchOpts { cpu, ..Default::default() };
+            if !bench::essai_saisie(&wav, reference.as_deref(), &opts)? {
+                return Ok(1);
+            }
+        }
+        Some(Cmd::Devices) => {
             for d in engine::list_devices() {
                 println!(
                     "{:<8} {:<40} {} libre {} / {} Mio",
@@ -155,12 +322,32 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Cmd::Transcribe { files, engine } => {
-            let (eng, opts) = engine.load()?;
+        Some(Cmd::Transcribe { files, engine, vocab }) => {
+            let (eng, mut opts) = engine.load()?;
+            // --vocab : même post-traitement que l'appli (engine::postprocess)
+            let snap = if vocab {
+                let s = vocab::VocabStore::load(&vocab::default_data_dir())?.snapshot(true, 600);
+                if opts.prompt.is_none() {
+                    opts.prompt = Some(eng.fit_prompt(&s.prompt));
+                }
+                eprintln!("Prompt : {}", opts.prompt.as_deref().unwrap_or(""));
+                Some(s)
+            } else {
+                None
+            };
             for f in files {
                 let samples = audio::load_wav_16k_mono(&f)?;
                 let t0 = Instant::now();
-                let text = eng.transcribe(&samples, &opts)?;
+                let (raw, no_speech) = eng.transcribe_raw(&samples, &opts)?;
+                let text = match &snap {
+                    Some(s) => {
+                        let p = opts.prompt.as_deref().unwrap_or("");
+                        let (t, why) = engine::postprocess(&raw, no_speech, p, s);
+                        eprintln!("brut : {raw}");
+                        t.unwrap_or_else(|| format!("[jeté : {}]", why.unwrap_or_default()))
+                    }
+                    None => raw,
+                };
                 eprintln!(
                     "[{}] audio {:.2} s, transcription {} ms",
                     f.display(),
@@ -170,17 +357,17 @@ fn main() -> Result<()> {
                 println!("{text}");
             }
         }
-        Cmd::Bench {
+        Some(Cmd::BenchFichiers {
             refs,
             engine,
             repeat,
             quiet,
-        } => bench(&refs, &engine, repeat, quiet)?,
+        }) => bench_files(&refs, &engine, repeat, quiet)?,
     }
-    Ok(())
+    Ok(0)
 }
 
-fn bench(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) -> Result<()> {
+fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) -> Result<()> {
     let content = std::fs::read_to_string(refs)
         .with_context(|| format!("lecture de {}", refs.display()))?;
     let base = refs.parent().map(PathBuf::from).unwrap_or_default();

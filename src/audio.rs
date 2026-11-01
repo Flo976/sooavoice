@@ -1,11 +1,47 @@
-//! Lecture de fichiers WAV et conversion en PCM f32 mono 16 kHz (format attendu par Whisper).
+//! Capture audio et conversion en PCM f32 mono 16 kHz (format attendu par Whisper et Silero).
+//!
+//! - Fichiers : [`load_wav_16k_mono`], [`resample`] (CLI `transcribe` / `bench`).
+//! - Micro : thread « sv-audio » ([`AudioHandle`]) : cpal (WASAPI partagé) → mono → 16 kHz
+//!   (rubato, en flux) → [`Segmenter`] → file de [`SpeechSegment`]. Au repos, aucun flux n'est ouvert
+//!   (le micro est libéré et l'indicateur de confidentialité de Windows s'éteint).
+//! - Rejeu d'un WAV (banc `--replay`) par la même chaîne, au rythme réel ou au plus vite.
 
-use anyhow::{Context, Result, bail};
+#![allow(dead_code)] // AudioHandle est branché par app.rs (intégrateur)
+
+use crate::types::{
+    AppEvent, AudioEvent, AudioOrigin, CaptureSource, DeviceId, EventSink, InputDeviceInfo,
+    SAMPLE_RATE, SpeechSegment, VadSettings,
+};
+use crate::vad::{FRAME_SAMPLES, Segmenter, WhisperSileroVad};
+use anyhow::{Context, Result, anyhow, bail};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, never, select, unbounded};
 use rubato::{FftFixedIn, Resampler};
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Fréquence d'échantillonnage attendue par Whisper.
-pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
+pub const WHISPER_SAMPLE_RATE: u32 = SAMPLE_RATE;
+
+/// Plus de données du micro depuis ce délai → micro considéré comme perdu.
+const WATCHDOG: Duration = Duration::from_secs(2);
+/// Délai entre deux tentatives de réouverture d'un micro perdu.
+const RETRY_EVERY: Duration = Duration::from_secs(2);
+/// Vérification du périphérique par défaut de Windows (mode « par défaut »).
+const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// Délai d'initialisation du flux WASAPI.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Silence ajouté après un WAV rejoué, pour que la dernière phrase se termine par une vraie pause.
+const REPLAY_TAIL_SILENCE: usize = SAMPLE_RATE as usize;
+
+const PRIVACY_MSG: &str = "Accès au micro refusé : Paramètres > Confidentialité > Microphone > \
+                           Autoriser les applications de bureau";
+
+// ======================================================================= fichiers WAV
 
 /// Charge un WAV (PCM entier 8/16/24/32 bits ou flottant 32 bits, mono ou multicanal)
 /// et renvoie des échantillons f32 mono à 16 kHz.
@@ -29,16 +65,7 @@ pub fn load_wav_16k_mono(path: &Path) -> Result<Vec<f32>> {
         }
     };
 
-    // Mixage en mono (moyenne des canaux)
-    let mono: Vec<f32> = if channels == 1 {
-        interleaved
-    } else {
-        interleaved
-            .chunks_exact(channels)
-            .map(|f| f.iter().sum::<f32>() / channels as f32)
-            .collect()
-    };
-
+    let mono = downmix(&interleaved, channels);
     if spec.sample_rate == WHISPER_SAMPLE_RATE {
         Ok(mono)
     } else {
@@ -46,7 +73,24 @@ pub fn load_wav_16k_mono(path: &Path) -> Result<Vec<f32>> {
     }
 }
 
-/// Rééchantillonnage de bonne qualité (FFT, rubato).
+/// Écrit un WAV 16 kHz mono f32 (tests, banc). À n'utiliser que hors du dépôt.
+pub fn write_wav_16k_mono(path: &Path, samples: &[f32]) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(path, spec)
+        .with_context(|| format!("création du WAV {}", path.display()))?;
+    for &s in samples {
+        w.write_sample(s)?;
+    }
+    w.finalize()?;
+    Ok(())
+}
+
+/// Rééchantillonnage de bonne qualité (FFT, rubato), fichier entier.
 pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     if input.is_empty() || from == to {
         return Ok(input.to_vec());
@@ -76,6 +120,709 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Result<Vec<f32>> {
     Ok(out)
 }
 
+// ======================================================================= conversion en flux
+
+/// Mixage mono d'un bloc entrelacé (moyenne des canaux).
+pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
+    if channels <= 1 {
+        return interleaved.to_vec();
+    }
+    interleaved
+        .chunks_exact(channels)
+        .map(|f| f.iter().sum::<f32>() / channels as f32)
+        .collect()
+}
+
+/// Rééchantillonneur en flux vers 16 kHz (mono), pour le thread audio.
+pub struct StreamResampler {
+    from: u32,
+    rs: Option<FftFixedIn<f32>>,
+    inbuf: Vec<f32>,
+}
+
+impl StreamResampler {
+    pub fn new(from: u32) -> Result<Self> {
+        if from == 0 {
+            bail!("fréquence d'échantillonnage nulle");
+        }
+        let rs = if from == SAMPLE_RATE {
+            None
+        } else {
+            // blocs de 10 ms (480 échantillons à 48 kHz : rapport entier 3:1)
+            let chunk = (from as usize / 100).max(160);
+            Some(FftFixedIn::<f32>::new(from as usize, SAMPLE_RATE as usize, chunk, 2, 1)?)
+        };
+        Ok(Self { from, rs, inbuf: Vec::new() })
+    }
+
+    pub fn input_rate(&self) -> u32 {
+        self.from
+    }
+
+    /// Ajoute des échantillons mono à la fréquence d'entrée ; renvoie ce qui est prêt à 16 kHz.
+    pub fn process(&mut self, mono: &[f32]) -> Result<Vec<f32>> {
+        let Some(rs) = self.rs.as_mut() else {
+            return Ok(mono.to_vec());
+        };
+        self.inbuf.extend_from_slice(mono);
+        let mut out = Vec::with_capacity(mono.len() * SAMPLE_RATE as usize / self.from as usize + 16);
+        let mut pos = 0;
+        loop {
+            let need = rs.input_frames_next();
+            if self.inbuf.len() - pos < need {
+                break;
+            }
+            let res = rs.process(&[&self.inbuf[pos..pos + need]], None)?;
+            out.extend_from_slice(&res[0]);
+            pos += need;
+        }
+        self.inbuf.drain(..pos);
+        Ok(out)
+    }
+
+    /// Retard entre l'entrée et la sortie (échantillons en attente + retard du filtre).
+    pub fn latency(&self) -> Duration {
+        match &self.rs {
+            None => Duration::ZERO,
+            Some(rs) => {
+                let pending = self.inbuf.len() as f64 / self.from as f64;
+                let filter = rs.output_delay() as f64 / SAMPLE_RATE as f64;
+                Duration::from_secs_f64(pending + filter)
+            }
+        }
+    }
+}
+
+// ======================================================================= périphériques
+
+fn cpal_id_string(d: &cpal::Device) -> Option<String> {
+    d.id().ok().map(|id| id.to_string())
+}
+
+fn device_info(d: &cpal::Device, default_id: Option<&str>) -> InputDeviceInfo {
+    let id = cpal_id_string(d).unwrap_or_default();
+    let name = d
+        .description()
+        .map(|desc| desc.name().to_string())
+        .unwrap_or_else(|_| id.clone());
+    InputDeviceInfo { is_default: default_id == Some(id.as_str()), id: DeviceId(id), name }
+}
+
+/// Énumère les micros (rapide, appelable depuis le thread UI à l'ouverture du menu).
+pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>> {
+    let host = cpal::default_host();
+    let default_id = host.default_input_device().and_then(|d| cpal_id_string(&d));
+    let devices = host
+        .input_devices()
+        .map_err(|e| anyhow!("énumération des micros : {e}"))?;
+    Ok(devices.map(|d| device_info(&d, default_id.as_deref())).collect())
+}
+
+// ======================================================================= thread audio
+
+enum Cmd {
+    Start(CaptureSource),
+    Stop,
+    SetVad(VadSettings),
+    Shutdown,
+}
+
+/// Thread "sv-audio" : capture → mono → 16 kHz → Segmenter → `segments`.
+/// Émet AppEvent::Audio(..) via `events`. Au repos, aucun flux n'est ouvert.
+pub struct AudioHandle {
+    cmd: Sender<Cmd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioHandle {
+    /// `tap` : copie de l'audio 16 kHz mono (banc uniquement : enregistrement WAV). None en usage normal.
+    /// Utiliser un canal non borné : un envoi qui échoue (canal plein) perd l'audio de la copie.
+    pub fn spawn(
+        vad_model: PathBuf,
+        vad: VadSettings,
+        segments: Sender<SpeechSegment>,
+        events: EventSink,
+        tap: Option<Sender<Vec<f32>>>,
+    ) -> Result<Self> {
+        // Chargé ici pour que l'appelant voie tout de suite un modèle absent ou invalide.
+        let prob = WhisperSileroVad::new(&vad_model, vad.context_frames as usize)?;
+        let segmenter = Segmenter::new(vad.clone(), Box::new(prob), AudioOrigin::Microphone);
+        let (cmd_tx, cmd_rx) = unbounded();
+        let thread = std::thread::Builder::new()
+            .name("sv-audio".into())
+            .spawn(move || {
+                let mut w = Worker {
+                    vad_model,
+                    vad,
+                    segmenter,
+                    segments,
+                    events,
+                    tap,
+                    out: VecDeque::new(),
+                    active: None,
+                    speaking: false,
+                };
+                w.run(cmd_rx);
+            })
+            .context("création du thread sv-audio")?;
+        Ok(Self { cmd: cmd_tx, thread: Some(thread) })
+    }
+
+    /// Ouvre le flux (ou rejoue le WAV). Idempotent.
+    pub fn start(&self, source: CaptureSource) {
+        let _ = self.cmd.send(Cmd::Start(source));
+    }
+
+    /// Ferme le flux après `flush()` du segment en cours (la dernière phrase n'est pas perdue).
+    pub fn stop(&self) {
+        let _ = self.cmd.send(Cmd::Stop);
+    }
+
+    pub fn set_vad(&self, vad: VadSettings) {
+        let _ = self.cmd.send(Cmd::SetVad(vad));
+    }
+
+    /// Arrête le thread et attend sa fin.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        let _ = self.cmd.send(Cmd::Shutdown);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for AudioHandle {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+/// Bloc audio reçu du callback cpal : mono, fréquence native, instant de réception.
+struct Chunk {
+    mono: Vec<f32>,
+    at: Instant,
+}
+
+/// Flux micro ouvert.
+struct MicStream {
+    _stream: cpal::Stream,
+    rx: Receiver<Chunk>,
+    err_rx: Receiver<cpal::Error>,
+    conv: StreamResampler,
+    info: InputDeviceInfo,
+    last_data: Instant,
+    dropped: Arc<AtomicU64>,
+}
+
+struct MicState {
+    requested: Option<DeviceId>,
+    stream: Option<MicStream>,
+    /// Micro perdu : prochaine tentative de réouverture.
+    retry_at: Option<Instant>,
+    next_default_check: Instant,
+}
+
+struct WavState {
+    samples: Vec<f32>,
+    pos: usize,
+    realtime: bool,
+    started: Instant,
+}
+
+enum Active {
+    Mic(MicState),
+    Wav(WavState),
+}
+
+struct Worker {
+    vad_model: PathBuf,
+    vad: VadSettings,
+    segmenter: Segmenter,
+    segments: Sender<SpeechSegment>,
+    events: EventSink,
+    tap: Option<Sender<Vec<f32>>>,
+    /// Segments en attente de place dans la file du moteur (jamais d'envoi bloquant).
+    out: VecDeque<SpeechSegment>,
+    active: Option<(CaptureSource, Active)>,
+    speaking: bool,
+}
+
+/// Échec d'ouverture du micro, classé pour décider de la suite.
+enum OpenError {
+    /// Pas de micro (débranché) : on retente.
+    Unavailable(String),
+    /// Refus ou format : pas de nouvelle tentative.
+    Fatal(String),
+}
+
+impl Worker {
+    fn run(&mut self, cmd_rx: Receiver<Cmd>) {
+        loop {
+            self.drain_out();
+            let audio_rx = match &self.active {
+                Some((_, Active::Mic(m))) => m.stream.as_ref().map(|s| s.rx.clone()),
+                _ => None,
+            }
+            .unwrap_or_else(never);
+            let timeout = self.next_timeout();
+            select! {
+                recv(cmd_rx) -> m => match m {
+                    Ok(Cmd::Shutdown) | Err(_) => break,
+                    Ok(cmd) => self.handle(cmd),
+                },
+                recv(audio_rx) -> m => if let Ok(c) = m { self.on_mic_chunk(c, &audio_rx) },
+                default(timeout) => {},
+            }
+            self.tick();
+        }
+        // Arrêt : la dernière phrase n'est pas perdue, on laisse au moteur une seconde pour la prendre.
+        self.stop_active(false);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while let Some(s) = self.out.pop_front() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if self.segments.send_timeout(s, left).is_err() {
+                break;
+            }
+        }
+    }
+
+    fn next_timeout(&self) -> Duration {
+        if !self.out.is_empty() {
+            return Duration::from_millis(20);
+        }
+        match &self.active {
+            None => Duration::from_secs(1),
+            Some((_, Active::Mic(_))) => Duration::from_millis(250),
+            Some((_, Active::Wav(w))) if !w.realtime => Duration::ZERO,
+            Some((_, Active::Wav(w))) => {
+                let next = w.started + samples_to_dur(w.pos + FRAME_SAMPLES);
+                next.saturating_duration_since(Instant::now())
+            }
+        }
+    }
+
+    fn emit(&self, ev: AudioEvent) {
+        self.events.send(AppEvent::Audio(ev));
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Start(src) => {
+                if self.active.as_ref().is_some_and(|(cur, _)| *cur == src) {
+                    return; // idempotent
+                }
+                if self.active.is_some() {
+                    self.stop_active(false);
+                }
+                self.start(src);
+            }
+            Cmd::Stop => self.stop_active(true),
+            Cmd::SetVad(v) => self.set_vad(v),
+            Cmd::Shutdown => {}
+        }
+    }
+
+    fn set_vad(&mut self, v: VadSettings) {
+        if v.context_frames != self.vad.context_frames {
+            match WhisperSileroVad::new(&self.vad_model, v.context_frames as usize) {
+                Ok(prob) => {
+                    if let Some(s) = self.segmenter.flush(Instant::now()) {
+                        self.out.push_back(s);
+                    }
+                    self.segmenter = Segmenter::new(v.clone(), Box::new(prob), AudioOrigin::Microphone);
+                    self.update_speaking();
+                }
+                Err(e) => {
+                    self.emit(AudioEvent::Error(format!("VAD : {e:#}")));
+                    return;
+                }
+            }
+        } else {
+            self.segmenter.set_config(v.clone());
+        }
+        self.vad = v;
+    }
+
+    fn start(&mut self, src: CaptureSource) {
+        match &src {
+            CaptureSource::Microphone(req) => {
+                let mut m = MicState {
+                    requested: req.clone(),
+                    stream: None,
+                    retry_at: None,
+                    next_default_check: Instant::now() + DEFAULT_CHECK_EVERY,
+                };
+                match open_mic(req.as_ref()) {
+                    Ok(s) => {
+                        self.emit(AudioEvent::Started(s.info.clone()));
+                        m.stream = Some(s);
+                    }
+                    Err(OpenError::Unavailable(r)) => {
+                        self.emit(AudioEvent::DeviceLost { reason: r });
+                        m.retry_at = Some(Instant::now() + RETRY_EVERY);
+                    }
+                    Err(OpenError::Fatal(r)) => {
+                        self.emit(AudioEvent::Error(r));
+                        return;
+                    }
+                }
+                self.segmenter.reset();
+                self.active = Some((src, Active::Mic(m)));
+            }
+            CaptureSource::WavFile { path, realtime } => match load_wav_16k_mono(path) {
+                Ok(mut samples) => {
+                    samples.extend(std::iter::repeat_n(0.0, REPLAY_TAIL_SILENCE));
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.emit(AudioEvent::Started(InputDeviceInfo {
+                        id: DeviceId(format!("wav:{}", path.display())),
+                        name,
+                        is_default: false,
+                    }));
+                    self.segmenter.reset();
+                    let w = WavState { samples, pos: 0, realtime: *realtime, started: Instant::now() };
+                    self.active = Some((src, Active::Wav(w)));
+                }
+                Err(e) => self.emit(AudioEvent::Error(format!("{e:#}"))),
+            },
+            CaptureSource::Loopback(_) => {
+                self.emit(AudioEvent::Error(
+                    "Capture de la sortie audio (réunion) : prévue pour la v2, non implémentée".into(),
+                ));
+            }
+        }
+    }
+
+    /// Ferme la source active : flush du segment en cours, puis `Stopped` si `notify`.
+    fn stop_active(&mut self, notify: bool) {
+        let Some((_, active)) = self.active.take() else {
+            return;
+        };
+        drop(active); // ferme le flux cpal (libère le micro)
+        self.flush_segmenter();
+        if notify {
+            self.emit(AudioEvent::Stopped);
+        }
+    }
+
+    fn flush_segmenter(&mut self) {
+        if let Some(s) = self.segmenter.flush(Instant::now()) {
+            self.out.push_back(s);
+        }
+        self.update_speaking();
+    }
+
+    fn update_speaking(&mut self) {
+        let now = self.segmenter.in_speech();
+        if now != self.speaking {
+            self.speaking = now;
+            self.emit(AudioEvent::Speech(now));
+        }
+    }
+
+    /// Passe des échantillons 16 kHz au segmenter (et à la copie du banc).
+    fn feed(&mut self, samples: Vec<f32>, now: Instant) {
+        if samples.is_empty() {
+            return;
+        }
+        match self.segmenter.push(&samples, now) {
+            Ok(segs) => self.out.extend(segs),
+            Err(e) => self.emit(AudioEvent::Error(format!("VAD : {e:#}"))),
+        }
+        if let Some(tap) = &self.tap {
+            let _ = tap.try_send(samples);
+        }
+        self.update_speaking();
+    }
+
+    fn on_mic_chunk(&mut self, first: Chunk, rx: &Receiver<Chunk>) {
+        // Regroupe tout ce qui est déjà arrivé.
+        let mut chunks = vec![first];
+        chunks.extend(rx.try_iter());
+        let Some((_, Active::Mic(m))) = self.active.as_mut() else {
+            return;
+        };
+        let Some(s) = m.stream.as_mut() else {
+            return;
+        };
+        let at = chunks.last().map(|c| c.at).unwrap_or_else(Instant::now);
+        s.last_data = at;
+        let mut out = Vec::new();
+        let mut err = None;
+        for c in &chunks {
+            match s.conv.process(&c.mono) {
+                Ok(v) => out.extend(v),
+                Err(e) => err = Some(e),
+            }
+        }
+        // Instant de capture du dernier échantillon sorti du rééchantillonneur.
+        let now = at.checked_sub(s.conv.latency()).unwrap_or(at);
+        if let Some(e) = err {
+            self.emit(AudioEvent::Error(format!("rééchantillonnage : {e:#}")));
+        }
+        self.feed(out, now);
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let (wav, mic) = match &self.active {
+            Some((_, Active::Wav(_))) => (true, false),
+            Some((_, Active::Mic(_))) => (false, true),
+            None => (false, false),
+        };
+        if wav {
+            self.tick_wav(now);
+        } else if mic {
+            self.tick_mic(now);
+        }
+    }
+
+    fn tick_wav(&mut self, now: Instant) {
+        let Some((_, Active::Wav(w))) = self.active.as_mut() else {
+            return;
+        };
+        // au plus 10 s d'audio par tour en mode rapide, pour rester réactif aux commandes
+        let budget = if w.realtime { usize::MAX } else { SAMPLE_RATE as usize * 10 };
+        let mut batch = Vec::new();
+        let mut t_last = now;
+        while w.pos < w.samples.len() && batch.len() < budget {
+            let end = (w.pos + FRAME_SAMPLES).min(w.samples.len());
+            if w.realtime {
+                let due = w.started + samples_to_dur(end);
+                if due > now {
+                    break;
+                }
+                t_last = due;
+            }
+            batch.extend_from_slice(&w.samples[w.pos..end]);
+            w.pos = end;
+        }
+        let finished = w.pos >= w.samples.len();
+        if !batch.is_empty() {
+            self.feed(batch, t_last);
+        }
+        if finished {
+            self.stop_active(true);
+        }
+    }
+
+    fn tick_mic(&mut self, now: Instant) {
+        let Some((_, Active::Mic(m))) = self.active.as_mut() else {
+            return;
+        };
+        let mut lost: Option<String> = None;
+        let mut reopen_silently = false;
+
+        if let Some(s) = m.stream.as_ref() {
+            for e in s.err_rx.try_iter() {
+                match e.kind() {
+                    cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged => {}
+                    // WASAPI : le périphérique par défaut a changé → on rouvre sur le nouveau
+                    cpal::ErrorKind::StreamInvalidated if m.requested.is_none() => reopen_silently = true,
+                    _ => lost = Some(format!("Micro débranché ou indisponible ({e})")),
+                }
+            }
+            if lost.is_none() && now.saturating_duration_since(s.last_data) > WATCHDOG {
+                lost = Some("Micro débranché : plus de son reçu depuis 2 s".into());
+            }
+            let d = s.dropped.swap(0, Ordering::Relaxed);
+            if d > 0 {
+                eprintln!("sv-audio : {d} blocs audio perdus (file pleine)");
+            }
+            // Mode « par défaut » : suivre le périphérique par défaut de Windows.
+            if lost.is_none() && !reopen_silently && m.requested.is_none() && now >= m.next_default_check {
+                m.next_default_check = now + DEFAULT_CHECK_EVERY;
+                let cur = cpal::default_host().default_input_device().and_then(|d| cpal_id_string(&d));
+                if cur.as_deref().is_some_and(|c| c != s.info.id.0) {
+                    reopen_silently = true;
+                }
+            }
+        }
+
+        if lost.is_none() && reopen_silently {
+            m.stream = None;
+            let req = m.requested.clone();
+            self.flush_segmenter();
+            match open_mic(req.as_ref()) {
+                Ok(s) => {
+                    self.emit(AudioEvent::Started(s.info.clone()));
+                    if let Some((_, Active::Mic(m))) = self.active.as_mut() {
+                        m.stream = Some(s);
+                        m.next_default_check = now + DEFAULT_CHECK_EVERY;
+                    }
+                }
+                Err(OpenError::Unavailable(r)) | Err(OpenError::Fatal(r)) => lost = Some(r),
+            }
+        }
+
+        if let Some(reason) = lost {
+            if let Some((_, Active::Mic(m))) = self.active.as_mut() {
+                m.stream = None;
+                m.retry_at = Some(now + RETRY_EVERY);
+            }
+            self.flush_segmenter();
+            self.emit(AudioEvent::DeviceLost { reason });
+            return;
+        }
+
+        // Micro perdu : on retente toutes les 2 s tant que l'écoute est active.
+        let Some((_, Active::Mic(m))) = self.active.as_mut() else {
+            return;
+        };
+        if m.stream.is_none() && m.retry_at.is_some_and(|t| now >= t) {
+            match open_mic(m.requested.as_ref()) {
+                Ok(s) => {
+                    m.retry_at = None;
+                    m.next_default_check = now + DEFAULT_CHECK_EVERY;
+                    let info = s.info.clone();
+                    m.stream = Some(s);
+                    self.segmenter.reset();
+                    self.emit(AudioEvent::Started(info));
+                }
+                Err(OpenError::Unavailable(_)) => m.retry_at = Some(now + RETRY_EVERY),
+                Err(OpenError::Fatal(r)) => {
+                    self.active = None;
+                    self.emit(AudioEvent::Error(r));
+                }
+            }
+        }
+    }
+
+    fn drain_out(&mut self) {
+        while let Some(s) = self.out.pop_front() {
+            match self.segments.try_send(s) {
+                Ok(()) => {}
+                Err(TrySendError::Full(s)) => {
+                    self.out.push_front(s);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.out.clear();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn samples_to_dur(n: usize) -> Duration {
+    Duration::from_micros(n as u64 * 1_000_000 / SAMPLE_RATE as u64)
+}
+
+// ======================================================================= ouverture cpal
+
+fn classify(e: &cpal::Error, what: &str) -> OpenError {
+    let msg = format!("{what} : {e}");
+    let text = msg.to_lowercase();
+    let denied = text.contains("80070005") || text.contains("access is denied") || text.contains("accès refusé");
+    match e.kind() {
+        cpal::ErrorKind::PermissionDenied => OpenError::Fatal(PRIVACY_MSG.into()),
+        _ if denied => OpenError::Fatal(PRIVACY_MSG.into()),
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::DeviceBusy | cpal::ErrorKind::HostUnavailable => {
+            OpenError::Unavailable(msg)
+        }
+        _ => OpenError::Fatal(msg),
+    }
+}
+
+fn open_mic(requested: Option<&DeviceId>) -> std::result::Result<MicStream, OpenError> {
+    let host = cpal::default_host();
+    let default_id = host.default_input_device().and_then(|d| cpal_id_string(&d));
+    let device = match requested {
+        None => host
+            .default_input_device()
+            .ok_or_else(|| OpenError::Unavailable("Aucun micro disponible".into()))?,
+        Some(id) => {
+            let parsed: cpal::DeviceId = id
+                .0
+                .parse()
+                .map_err(|e| OpenError::Fatal(format!("identifiant de micro invalide « {} » : {e}", id.0)))?;
+            host.device_by_id(&parsed)
+                .ok_or_else(|| OpenError::Unavailable("Le micro choisi est débranché ou introuvable".into()))?
+        }
+    };
+    let info = device_info(&device, default_id.as_deref());
+    let supported = device
+        .default_input_config()
+        .map_err(|e| classify(&e, "configuration du micro"))?;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.config();
+    let channels = config.channels as usize;
+    let conv = StreamResampler::new(config.sample_rate)
+        .map_err(|e| OpenError::Fatal(format!("rééchantillonneur : {e:#}")))?;
+
+    // ~640 ms de marge à 10 ms par bloc ; au-delà, on compte les pertes au lieu de bloquer le callback.
+    let (tx, rx) = bounded::<Chunk>(64);
+    let (err_tx, err_rx) = unbounded::<cpal::Error>();
+    let dropped = Arc::new(AtomicU64::new(0));
+
+    use cpal::SampleFormat as F;
+    let d = dropped.clone();
+    let stream = match format {
+        F::F32 => build::<f32>(&device, &config, channels, tx, err_tx, d),
+        F::I16 => build::<i16>(&device, &config, channels, tx, err_tx, d),
+        F::I32 => build::<i32>(&device, &config, channels, tx, err_tx, d),
+        F::U16 => build::<u16>(&device, &config, channels, tx, err_tx, d),
+        F::I8 => build::<i8>(&device, &config, channels, tx, err_tx, d),
+        F::U8 => build::<u8>(&device, &config, channels, tx, err_tx, d),
+        F::F64 => build::<f64>(&device, &config, channels, tx, err_tx, d),
+        other => return Err(OpenError::Fatal(format!("format audio non pris en charge : {other}"))),
+    }
+    .map_err(|e| classify(&e, "ouverture du micro"))?;
+    stream.play().map_err(|e| classify(&e, "démarrage du micro"))?;
+
+    Ok(MicStream {
+        _stream: stream,
+        rx,
+        err_rx,
+        conv,
+        info,
+        last_data: Instant::now(),
+        dropped,
+    })
+}
+
+fn build<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    channels: usize,
+    tx: Sender<Chunk>,
+    err_tx: Sender<cpal::Error>,
+    dropped: Arc<AtomicU64>,
+) -> std::result::Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample,
+    f32: cpal::FromSample<T>,
+{
+    let channels = channels.max(1);
+    device.build_input_stream::<T, _, _>(
+        config.clone(),
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            // Callback temps réel : conversion + mixage mono, envoi non bloquant.
+            let at = Instant::now();
+            let mono: Vec<f32> = data
+                .chunks_exact(channels)
+                .map(|f| f.iter().map(|&s| cpal::Sample::to_sample::<f32>(s)).sum::<f32>() / channels as f32)
+                .collect();
+            if tx.try_send(Chunk { mono, at }).is_err() {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+        move |e| {
+            let _ = err_tx.send(e);
+        },
+        Some(OPEN_TIMEOUT),
+    )
+}
+
+// ======================================================================= tests
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +832,163 @@ mod tests {
         let input: Vec<f32> = (0..44_100).map(|i| (i as f32 * 0.01).sin()).collect();
         let out = resample(&input, 44_100, 16_000).unwrap();
         assert_eq!(out.len(), 16_000);
+    }
+
+    #[test]
+    fn downmix_averages_channels() {
+        assert_eq!(downmix(&[1.0, 0.0, 0.5, 0.5, -1.0, 1.0], 2), vec![0.5, 0.5, 0.0]);
+        assert_eq!(downmix(&[0.1, 0.2], 1), vec![0.1, 0.2]);
+    }
+
+    /// Le rééchantillonneur en flux, alimenté par blocs irréguliers, produit la bonne durée
+    /// (à un bloc de 10 ms près, encore en tampon) et conserve le signal.
+    #[test]
+    fn stream_resampler_48k_and_44k() {
+        for from in [48_000u32, 44_100] {
+            let n = from as usize * 2; // 2 s
+            let input: Vec<f32> = (0..n)
+                .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / from as f32).sin() * 0.5)
+                .collect();
+            let mut rs = StreamResampler::new(from).unwrap();
+            let mut out = Vec::new();
+            let mut pos = 0;
+            let mut k = 0;
+            while pos < n {
+                let len = [137usize, 480, 1000, 7][k % 4];
+                let end = (pos + len).min(n);
+                out.extend(rs.process(&input[pos..end]).unwrap());
+                pos = end;
+                k += 1;
+            }
+            let got = out.len() as f32;
+            assert!((32_000.0 - got).abs() <= 16_000.0 * 0.011 + 1.0, "{from} Hz : {got} échantillons");
+            // énergie conservée (sinus d'amplitude 0,5 → RMS ≈ 0,354), hors démarrage du filtre
+            let tail = &out[2_000..];
+            let rms = (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt();
+            assert!((rms - 0.3536).abs() < 0.01, "{from} Hz : RMS {rms}");
+            assert!(rs.latency() < Duration::from_millis(40), "{from} Hz : latence {:?}", rs.latency());
+        }
+        // 16 kHz : passe-plat
+        let mut rs = StreamResampler::new(16_000).unwrap();
+        assert_eq!(rs.process(&[0.1, 0.2, 0.3]).unwrap(), vec![0.1, 0.2, 0.3]);
+        assert_eq!(rs.latency(), Duration::ZERO);
+    }
+
+    #[test]
+    fn wav_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("rt.wav");
+        let sig: Vec<f32> = (0..1600).map(|i| (i as f32 / 100.0).sin() * 0.25).collect();
+        write_wav_16k_mono(&p, &sig).unwrap();
+        let back = load_wav_16k_mono(&p).unwrap();
+        assert_eq!(back, sig);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn models_dir() -> PathBuf {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
+            .join("Sooavoice")
+            .join("models")
+    }
+
+    fn tts_files() -> Vec<PathBuf> {
+        let tts = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("tts");
+        let mut files: Vec<_> = std::fs::read_dir(&tts)
+            .expect("testdata/tts absent : lancer scripts/make-test-wavs.ps1")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Rejeu d'un WAV par le thread audio complet (Silero réel) : segments reçus, Started/Stopped émis.
+    #[test]
+    #[ignore = "nécessite ggml-silero-v6.2.0.bin et testdata/tts (hors dépôt)"]
+    fn replay_wav_through_audio_thread() {
+        whisper_rs::install_logging_hooks();
+        // 3 phrases séparées par 0,8 s de silence, écrites dans un WAV temporaire hors dépôt
+        let mut sig = vec![0.0f32; 8_000];
+        for f in tts_files().iter().take(3) {
+            sig.extend(load_wav_16k_mono(f).unwrap());
+            sig.extend(std::iter::repeat_n(0.0, 12_800));
+        }
+        let dir = std::env::temp_dir().join(format!("sooavoice-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("replay.wav");
+        write_wav_16k_mono(&wav, &sig).unwrap();
+
+        let (seg_tx, seg_rx) = bounded(16);
+        let (ev_tx, ev_rx) = unbounded();
+        let (tap_tx, tap_rx) = unbounded();
+        let h = AudioHandle::spawn(
+            models_dir().join("ggml-silero-v6.2.0.bin"),
+            VadSettings::default(),
+            seg_tx,
+            EventSink::detached(ev_tx),
+            Some(tap_tx),
+        )
+        .unwrap();
+        h.start(CaptureSource::WavFile { path: wav.clone(), realtime: false });
+        let mut stopped = false;
+        let mut started = false;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !stopped && Instant::now() < deadline {
+            if let Ok(AppEvent::Audio(ev)) = ev_rx.recv_timeout(Duration::from_millis(100)) {
+                match ev {
+                    AudioEvent::Started(_) => started = true,
+                    AudioEvent::Stopped => stopped = true,
+                    AudioEvent::Error(e) => panic!("erreur audio : {e}"),
+                    _ => {}
+                }
+            }
+        }
+        h.shutdown();
+        let segs: Vec<_> = seg_rx.try_iter().collect();
+        let tapped: usize = tap_rx.try_iter().map(|v| v.len()).sum();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!(
+            "segments : {:?}",
+            segs.iter().map(|s| format!("{:.2} s", s.samples.len() as f32 / 16_000.0)).collect::<Vec<_>>()
+        );
+        assert!(started && stopped);
+        assert_eq!(segs.len(), 3);
+        assert_eq!(tapped, sig.len() + REPLAY_TAIL_SILENCE);
+    }
+
+    /// Ouvre le micro par défaut 3 s : vérifie que le flux démarre, que l'audio arrive, et qu'il se ferme.
+    /// L'audio n'est ni conservé ni écrit.
+    #[test]
+    #[ignore = "nécessite un micro ; ouvre le micro par défaut 3 s"]
+    fn microphone_opens_and_streams() {
+        whisper_rs::install_logging_hooks();
+        let devs = list_input_devices().unwrap();
+        for d in &devs {
+            println!("micro : {} {}", d.name, if d.is_default { "(défaut)" } else { "" });
+        }
+        let (seg_tx, _seg_rx) = bounded(16);
+        let (ev_tx, ev_rx) = unbounded();
+        let (tap_tx, tap_rx) = unbounded();
+        let h = AudioHandle::spawn(
+            models_dir().join("ggml-silero-v6.2.0.bin"),
+            VadSettings::default(),
+            seg_tx,
+            EventSink::detached(ev_tx),
+            Some(tap_tx),
+        )
+        .unwrap();
+        h.start(CaptureSource::Microphone(None));
+        std::thread::sleep(Duration::from_secs(3));
+        h.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        h.shutdown();
+        let events: Vec<_> = ev_rx.try_iter().collect();
+        println!("événements : {events:?}");
+        let tapped: usize = tap_rx.try_iter().map(|v| v.len()).sum();
+        println!("audio 16 kHz reçu : {:.2} s", tapped as f32 / 16_000.0);
+        assert!(events.iter().any(|e| matches!(e, AppEvent::Audio(AudioEvent::Started(_)))));
+        assert!(events.iter().any(|e| matches!(e, AppEvent::Audio(AudioEvent::Stopped))));
+        assert!(tapped > 16_000 * 2, "trop peu d'audio reçu");
     }
 }
