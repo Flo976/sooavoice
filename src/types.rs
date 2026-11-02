@@ -56,6 +56,8 @@ pub struct SpeechSegment {
     pub detected_at: Instant,
     /// Vrai si coupé par `max_segment_ms` et non par une pause.
     pub forced_cut: bool,
+    /// Segment capté par le mode réunion (affiché dans la fenêtre réunion, jamais tapé).
+    pub meeting: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +76,8 @@ pub enum AudioEvent {
     Warning(String),
     /// Début / fin de parole détectés (pour l'animation du bouton, facultatif).
     Speech(bool),
+    /// Capture du son de l'ordinateur : le périphérique de sortie par défaut a changé (nouveau nom).
+    OutputChanged(String),
 }
 
 // ---------------------------------------------------------------- moteur
@@ -122,6 +126,8 @@ pub struct Transcript {
     /// Vrai si le segment a été coupé de force (parole continue > max_segment_ms) : la phrase
     /// continue dans le segment suivant.
     pub forced_cut: bool,
+    /// Phrase du mode réunion : envoyée à la fenêtre réunion, jamais tapée ni mise dans l'historique.
+    pub meeting: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -352,12 +358,30 @@ pub struct MenuState {
     pub hotkey_toggle: String,
     pub backend: BackendState,
     pub last_error: Option<String>,
+    /// Mode réunion.
+    pub meeting: MeetingMenu,
+}
+
+/// Partie « réunion » du menu.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MeetingMenu {
+    /// Réunion en cours (enregistrement ou pause).
+    pub active: bool,
+    pub paused: bool,
+    /// Passe finale ou nommage en cours : pas de nouvelle réunion.
+    pub finishing: bool,
+    pub hotkey_toggle: String,
+    pub hotkey_pause: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
     ToggleListening,
     AddSelectionToVocab,
+    /// Démarrer / arrêter une réunion.
+    MeetingToggle,
+    /// Pause / reprise de la réunion.
+    MeetingPause,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -373,6 +397,13 @@ pub enum MenuAction {
     RetryGpu,
     OpenDataDir,
     Quit,
+    /// Démarrer / arrêter une réunion.
+    MeetingToggle,
+    MeetingPause,
+    /// Empreintes vocales mémorisées.
+    Voiceprints,
+    /// Ouvrir le dossier des transcriptions de réunion.
+    OpenMeetingsDir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +454,28 @@ pub enum AppEvent {
     SelectionCaptured(String),
     /// Session verrouillée / déconnectée (true) ou rouverte (false).
     SessionLocked(bool),
+    /// Mode réunion : phrase transcrite en direct.
+    MeetingLive(Transcript),
+    /// Mode réunion : événement d'une des deux captures.
+    MeetingAudio(AudioOrigin, AudioEvent),
+    /// Mode réunion : bouton de la fenêtre réunion.
+    MeetingUi(crate::ui::meeting_window::MeetingUiAction),
+    /// Mode réunion : avancement de la passe finale.
+    MeetingProgress(String),
+    /// Mode réunion : passe finale terminée (résultat opaque pour les modules d'interface).
+    MeetingFinal(Result<Opaque, String>),
+    /// Formulaires du mode réunion (nommage, titre, empreintes).
+    Form(crate::ui::forms::FormResult),
+}
+
+/// Valeur transportée telle quelle entre threads (les modules d'interface n'en dépendent pas).
+#[derive(Clone)]
+pub struct Opaque(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opaque(..)")
+    }
 }
 
 /// Envoi d'événements vers le thread principal + réveil de sa boucle de messages.
@@ -542,6 +595,89 @@ pub struct LogSettings {
     pub log_text: bool,  // false
 }
 
+
+// ---------------------------------------------------------------- mode réunion
+
+/// Réglages du mode réunion (`[meeting]` dans config.toml).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeetingSettings {
+    /// Nom affiché pour la piste micro.
+    pub self_name: String,
+    /// Démarrer / arrêter une réunion.
+    pub hotkey_toggle: String,
+    /// Pause / reprise.
+    pub hotkey_pause: String,
+    /// Fenêtre réunion toujours au-dessus des autres.
+    pub always_on_top: bool,
+    /// Position et taille de la fenêtre réunion (x, y, largeur, hauteur), None = bord droit.
+    pub window: Option<(i32, i32, i32, i32)>,
+    /// Dossier des transcriptions (None = Documents\Sooavoice\Réunions).
+    pub output_dir: Option<PathBuf>,
+    /// Modèle de segmentation (dossier des modèles).
+    pub segmentation_model: PathBuf,
+    /// Modèle d'empreinte de locuteur (dossier des modèles).
+    pub embedding_model: PathBuf,
+    /// Seuil de regroupement de la diarisation finale (distance cosinus ; plus petit = plus
+    /// d'intervenants).
+    pub cluster_threshold: f32,
+    /// Pas de la segmentation (fraction de la fenêtre de 10 s) : plus grand = plus rapide.
+    pub segmentation_step: f32,
+    /// Similarité cosinus minimale pour reconnaître une voix mémorisée.
+    pub voiceprint_threshold: f32,
+    /// Similarité minimale pour regrouper deux phrases en direct (affichage provisoire).
+    pub live_threshold: f32,
+    /// Threads CPU de la diarisation.
+    pub diarization_threads: u32,
+    /// Faisceau de Whisper pour la passe finale sur GPU (1 = glouton ; None = celui de la dictée).
+    pub final_beam_size: Option<u32>,
+}
+
+impl Default for MeetingSettings {
+    fn default() -> Self {
+        Self {
+            self_name: "Moi".into(),
+            hotkey_toggle: "Ctrl+Alt+Shift+R".into(),
+            hotkey_pause: "Ctrl+Alt+Shift+P".into(),
+            always_on_top: true,
+            window: None,
+            output_dir: None,
+            segmentation_model: "pyannote-segmentation-3-0.onnx".into(),
+            embedding_model: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx".into(),
+            cluster_threshold: 0.6,
+            segmentation_step: 0.25,
+            voiceprint_threshold: 0.6,
+            live_threshold: 0.5,
+            diarization_threads: 4,
+            final_beam_size: None,
+        }
+    }
+}
+
+impl MeetingSettings {
+    /// Ramène les valeurs absurdes à des valeurs sûres ; renvoie les avertissements.
+    pub fn sanitize(&mut self) -> Vec<String> {
+        let d = Self::default();
+        let mut w = Vec::new();
+        let mut clamp = |v: &mut f32, lo: f32, hi: f32, def: f32, name: &str| {
+            if !(lo..=hi).contains(v) || v.is_nan() {
+                w.push(format!("[meeting] {name} = {v} hors de [{lo}, {hi}] : ramené à {def}"));
+                *v = def;
+            }
+        };
+        clamp(&mut self.cluster_threshold, 0.05, 1.5, d.cluster_threshold, "cluster_threshold");
+        clamp(&mut self.voiceprint_threshold, 0.3, 0.99, d.voiceprint_threshold, "voiceprint_threshold");
+        clamp(&mut self.segmentation_step, 0.05, 1.0, d.segmentation_step, "segmentation_step");
+        clamp(&mut self.live_threshold, 0.1, 0.99, d.live_threshold, "live_threshold");
+        if self.diarization_threads == 0 || self.diarization_threads > 32 {
+            self.diarization_threads = d.diarization_threads;
+        }
+        if self.self_name.trim().is_empty() {
+            self.self_name = d.self_name;
+        }
+        w
+    }
+}
 
 /// Délai utilitaire.
 pub fn ms(v: u32) -> Duration {

@@ -38,6 +38,8 @@ pub struct Config {
     pub ui: UiSettings,
     pub history: HistorySettings,
     pub log: LogSettings,
+    /// Mode réunion.
+    pub meeting: MeetingSettings,
     /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
     #[serde(skip)]
     pub migrated: bool,
@@ -55,6 +57,7 @@ impl Default for Config {
             ui: Default::default(),
             history: Default::default(),
             log: Default::default(),
+            meeting: Default::default(),
             migrated: false,
         }
     }
@@ -252,7 +255,7 @@ impl Config {
     /// Ramène les valeurs hors bornes à une valeur sûre. Renvoie un message par correction.
     pub fn sanitize(&mut self) -> Vec<String> {
         let d = Config::default();
-        let mut w = Vec::new();
+        let mut w = self.meeting.sanitize();
 
         if self.hotkeys.toggle.trim().is_empty() {
             self.hotkeys.toggle = d.hotkeys.toggle.clone();

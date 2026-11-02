@@ -1,0 +1,23 @@
+# Réunion synthétique n° 2 (texte inventé) : mêmes voix + une voix inconnue (Zira, anglaise, lit du français).
+# Sert à tester la reconnaissance des voix mémorisées à la réunion n° 1.
+Moi|Bonjour, on commence le point hebdomadaire. Il y a une nouvelle personne avec nous aujourd'hui.
+Zira|Bonjour à tous, je rejoins l'équipe pour la partie marketing. Je suis ravie d'être là.
+Paul|Bienvenue ! Je te présente rapidement l'avancement technique.
+Paul|Le formulaire de contact est corrigé et les redirections sont en place sur le serveur de test.
+Julie|Bienvenue aussi. Les bannières ont été validées vendredi, il reste à les décliner pour les réseaux sociaux.
+Hortense|Bonjour. J'ai terminé la relecture des textes. Il restait quelques fautes dans les pages d'aide.
+Moi|Merci. Est-ce que la date du quinze tient toujours ?
+Paul|Oui, la date tient. On a même un jour d'avance sur le planning.
+Zira|Pour la campagne, je propose d'envoyer une lettre d'information à nos clients la veille du lancement.
+Julie|Bonne idée. Je peux te fournir les visuels au bon format pour la lettre.
+Hortense|Et je peux relire le texte de la lettre avant l'envoi, si tu veux.
+Zira|Avec plaisir, merci beaucoup. Je vous l'envoie mercredi.
+Moi|Très bien. Côté tests, la session de mardi est confirmée ?
+Paul|Confirmée, la salle est réservée de quatorze à seize heures.
+Julie|J'ai préparé la liste des parcours à vérifier, je la partage ce soir.
+Hortense|Je viendrai avec une tablette en plus de mon téléphone, pour couvrir plus d'écrans.
+Moi|Parfait. Autre chose avant de terminer ?
+Zira|Juste une question : est-ce qu'on prévoit un suivi des visites dès le premier jour ?
+Paul|Oui, l'outil de mesure d'audience est déjà installé, il suffira de vérifier les objectifs.
+Julie|Je te montrerai le tableau de bord après la réunion.
+Moi|Super. Merci à tous et bonne semaine.

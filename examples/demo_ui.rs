@@ -50,6 +50,7 @@ fn main() {
         hotkey_toggle: "Ctrl+Alt+Espace".into(),
         backend: BackendState::Loading,
         last_error: None,
+        meeting: Default::default(),
     };
     let tray = Rc::new(RefCell::new(Tray::new(&status, &menu, sink.clone()).expect("icône de notification")));
     let float = Rc::new(RefCell::new(FloatButton::create(None, 48, &status, sink.clone()).expect("bouton flottant")));

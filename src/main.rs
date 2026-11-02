@@ -13,6 +13,7 @@ mod config;
 mod engine;
 mod history;
 mod logging;
+mod meeting;
 mod supervisor;
 mod types;
 mod ui;
@@ -89,6 +90,49 @@ enum Cmd {
     },
     /// Liste les périphériques de calcul vus par ggml (CPU, GPU CUDA, VRAM libre)
     Devices,
+    /// Mode réunion sur fichiers : passe finale complète (VAD, diarisation, transcription,
+    /// empreintes, fusion), écriture md/json, durées ; mesures si --reference
+    ReunionFichier {
+        /// Piste micro (moi), WAV
+        micro: PathBuf,
+        /// Piste son de l'ordinateur (les autres), WAV
+        systeme: PathBuf,
+        #[arg(long, default_value = "Réunion")]
+        titre: String,
+        /// Dossier racine des transcriptions (défaut : Documents\Sooavoice\Réunions)
+        #[arg(long)]
+        sortie: Option<PathBuf>,
+        /// Référence (reference.json de reunion-montage) : WER et attribution des intervenants
+        #[arg(long)]
+        reference: Option<PathBuf>,
+        /// Dossier des empreintes (défaut : %LOCALAPPDATA%\Sooavoice\voix)
+        #[arg(long)]
+        empreintes: Option<PathBuf>,
+        /// Mémoriser des voix à la fin, ex. « s1=Marc,s2=Léa » (comme les cases cochées du nommage)
+        #[arg(long)]
+        memoriser: Option<String>,
+        /// Forcer le CPU (modèle de secours)
+        #[arg(long)]
+        cpu: bool,
+        /// Seuil de regroupement de la diarisation (défaut : config)
+        #[arg(long)]
+        seuil_diarisation: Option<f32>,
+        /// Seuil de reconnaissance des voix mémorisées (défaut : config)
+        #[arg(long)]
+        seuil_empreinte: Option<f32>,
+        /// Modèle d'empreinte de locuteur (fichier du dossier des modèles)
+        #[arg(long)]
+        modele_empreinte: Option<PathBuf>,
+        /// Pas de la segmentation (fraction de 10 s ; défaut : config)
+        #[arg(long)]
+        pas_segmentation: Option<f32>,
+        /// Faisceau de Whisper pour la passe finale (1 = glouton ; défaut : config)
+        #[arg(long)]
+        faisceau: Option<u32>,
+    },
+    /// Assemble une réunion synthétique : plan.json → micro.wav, systeme.wav, reference.json
+    #[command(hide = true)]
+    ReunionMontage { plan: PathBuf, dossier: PathBuf },
 }
 
 #[derive(Args, Clone)]
@@ -374,6 +418,41 @@ fn real_main() -> Result<i32> {
                 );
                 println!("{text}");
             }
+        }
+        Some(Cmd::ReunionFichier {
+            micro,
+            systeme,
+            titre,
+            sortie,
+            reference,
+            empreintes,
+            memoriser,
+            cpu,
+            seuil_diarisation,
+            seuil_empreinte,
+            modele_empreinte,
+            pas_segmentation,
+            faisceau,
+        }) => {
+            return meeting::eval::run_files(&meeting::eval::FileRunArgs {
+                mic: micro,
+                sys: systeme,
+                title: titre,
+                out_root: sortie,
+                reference,
+                voiceprints_dir: empreintes,
+                remember: memoriser.as_deref().map(meeting::eval::parse_remember).unwrap_or_default(),
+                cpu,
+                cluster_threshold: seuil_diarisation,
+                voiceprint_threshold: seuil_empreinte,
+                embedding_model: modele_empreinte,
+                segmentation_step: pas_segmentation,
+                beam: faisceau,
+            });
+        }
+        Some(Cmd::ReunionMontage { plan, dossier }) => {
+            let r = meeting::eval::montage(&plan, &dossier)?;
+            println!("{} tours, {:.1} s → {}", r.turns.len(), r.duration, dossier.display());
         }
         Some(Cmd::BenchFichiers {
             refs,

@@ -174,7 +174,7 @@ pub fn run(on_wake: &mut dyn FnMut(), on_tick: &mut dyn FnMut()) -> i32 {
         let is_wake = msg.message == WM_APP_WAKE && msg.hwnd.0 as isize == MSG_HWND.with(|h| h.get());
         if is_wake {
             WAKE_PENDING.with(|p| p.set(true));
-        } else if !dialogs::is_dialog_message(&msg) {
+        } else if !dialogs::is_dialog_message(&msg) && !crate::ui::forms::is_form_message(&msg) {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);

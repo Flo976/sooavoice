@@ -1,0 +1,53 @@
+# Réunion synthétique n° 1 (texte inventé, aucun nom réel).
+# Format : voix|texte. Voix : Moi (piste micro), Hortense, Julie, Paul (piste système).
+# Une ligne commençant par « + » chevauche légèrement la fin du tour précédent.
+Moi|Bonjour à tous, merci d'être là. On fait le point sur la refonte du site et sur le planning de la mise en ligne.
+Julie|Bonjour. De mon côté, les maquettes de la page d'accueil sont terminées depuis jeudi.
+Paul|Bonjour à tous. Pour le développement, on a pris un peu de retard sur le formulaire de contact.
+Hortense|Bonjour. J'ai relu les textes de la section services, il reste deux paragraphes à valider.
+Moi|D'accord. Paul, le retard sur le formulaire, c'est de combien de jours à peu près ?
+Paul|Je dirais trois jours. Le problème vient de la validation des champs côté serveur, elle renvoyait des erreurs incompréhensibles.
+Julie|Est-ce que ça touche aussi la version mobile ?
+Paul|Non, la version mobile utilise le même code, donc la correction vaudra pour les deux.
+Hortense|Très bien. Et pour les messages d'erreur, je peux proposer des formulations plus claires si vous voulez.
+Paul|Oui, ce serait parfait. Envoie-les-moi dans la journée et je les intègre demain matin.
+Moi|Parfait. Julie, pour les maquettes, il manque encore la page tarifs, c'est bien ça ?
+Julie|Exactement. Je voulais d'abord avoir les nouveaux prix avant de la dessiner, pour éviter de refaire le travail.
+Moi|Les prix seront validés vendredi en comité. Je te les transmets juste après.
+Julie|Très bien, alors je bloque lundi matin pour la page tarifs.
+Hortense|J'aurais une question sur le référencement. Est-ce qu'on garde les anciennes adresses des pages, ou est-ce qu'on prévoit des redirections ?
+Paul|On prévoit des redirections permanentes pour toutes les anciennes adresses. J'ai déjà préparé le tableau de correspondance.
+Hortense|Super. Je pourrai le relire pour vérifier qu'il ne manque pas les articles du blog ?
+Paul|Bien sûr, je le partage dans le dossier commun après la réunion.
+Moi|Bonne idée. Et côté hébergement, on reste chez le même prestataire ?
+Paul|Oui, mais on passe sur une offre avec un peu plus de mémoire. Le surcoût est d'environ vingt euros par mois.
+Julie|Ça me paraît raisonnable, vu le trafic qu'on attend après la campagne de lancement.
+Moi|D'accord pour moi. Je valide le changement d'offre.
++Hortense|Merci. Ça évitera les lenteurs qu'on a eues l'an dernier pendant les soldes.
+Moi|Justement, parlons de la campagne de lancement. Où en est-on des visuels ?
+Julie|J'ai fait trois propositions de bannières. Je les présente en fin de semaine, avec deux variantes de couleurs pour chacune.
+Hortense|Pour les textes de la campagne, j'attends la date définitive de mise en ligne.
+Moi|On vise le quinze du mois prochain. Paul, c'est tenable avec les trois jours de retard ?
+Paul|C'est tenable si on ne rajoute pas de nouvelles fonctionnalités d'ici là. Il faut geler le périmètre maintenant.
+Julie|Je suis d'accord. Chaque petite demande en plus nous coûte une demi-journée.
+Moi|Entendu, on gèle le périmètre à partir d'aujourd'hui. Les nouvelles idées iront dans une deuxième version.
+Hortense|Il faudrait le noter clairement dans le compte rendu, pour que tout le monde soit au courant.
+Moi|Oui, je m'en occupe. Autre point : les tests avant la mise en ligne. Qui s'en charge ?
+Paul|Je propose qu'on fasse une session de tests à trois la semaine avant le lancement, chacun avec son téléphone.
+Julie|Bonne idée. Je préparerai une liste des parcours à vérifier, de la page d'accueil jusqu'au formulaire.
+Hortense|Et moi je vérifierai l'orthographe et les liens de toutes les pages.
+Moi|Parfait. On fixe la session de tests au mardi huit, à quatorze heures.
+Paul|Ça me va. Je réserve la salle de réunion.
+Julie|Pour moi aussi, c'est noté.
+Hortense|C'est bon pour moi également.
+Moi|Dernier sujet : la formation de l'équipe au nouvel outil de gestion des contenus.
+Hortense|J'ai commencé un petit guide avec des captures d'écran. Il fait déjà une dizaine de pages.
+Paul|Je peux compléter la partie technique, notamment la publication des articles et la gestion des images.
+Julie|Il faudrait aussi une courte vidéo de démonstration, beaucoup de gens préfèrent ça à la lecture.
+Moi|Bonne remarque. Julie, tu pourrais enregistrer une vidéo de cinq minutes au maximum ?
+Julie|Oui, je la fais après la mise en ligne, quand l'interface sera définitive.
+Moi|Très bien. Je récapitule : Paul corrige le formulaire, Julie termine la page tarifs lundi, Hortense relit les redirections et les textes.
+Paul|C'est clair pour moi.
+Hortense|Pour moi aussi. Je vous envoie les messages d'erreur avant ce soir.
+Julie|Parfait, à vendredi pour la présentation des bannières.
+Moi|Merci à tous, bonne fin de journée.

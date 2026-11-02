@@ -15,7 +15,10 @@ fn main() {
         // qu'au premier calcul GPU.
         if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
             println!("cargo:rustc-link-arg=/DELAYLOAD:cublas64_13.dll");
-            println!("cargo:rustc-link-arg=delayimp.lib");
         }
+        // sherpa-onnx (mode réunion) : chargé au premier usage seulement ; vérifié par
+        // meeting::diarize::sherpa_available (sans la DLL, la dictée démarre normalement).
+        println!("cargo:rustc-link-arg=/DELAYLOAD:sherpa-onnx-c-api.dll");
+        println!("cargo:rustc-link-arg=delayimp.lib");
     }
 }

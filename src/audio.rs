@@ -42,6 +42,12 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Silence ajouté après un WAV rejoué, pour que la dernière phrase se termine par une vraie pause.
 const REPLAY_TAIL_SILENCE: usize = SAMPLE_RATE as usize;
 
+/// Capture du son de l'ordinateur : WASAPI ne livre rien quand rien ne joue. Au-delà de ce délai
+/// sans données, du silence est injecté (le découpage en phrases et l'enregistrement avancent).
+const LOOPBACK_SILENCE_AFTER: Duration = Duration::from_millis(300);
+/// Marge laissée avant « maintenant » quand on injecte du silence (données réelles en route).
+const LOOPBACK_SILENCE_MARGIN: Duration = Duration::from_millis(100);
+
 const PRIVACY_MSG: &str = "Accès au micro refusé : Paramètres > Confidentialité > Microphone > \
                            Autoriser les applications de bureau";
 
@@ -233,6 +239,31 @@ enum Cmd {
     Shutdown,
 }
 
+/// Bloc d'audio 16 kHz mono horodaté (instant de capture du dernier échantillon), pour
+/// l'enregistrement temporaire du mode réunion (alignement des deux pistes).
+#[derive(Debug, Clone)]
+pub struct TapChunk {
+    pub end_at: Instant,
+    pub samples: Vec<f32>,
+}
+
+/// Options d'un thread audio (dictée : valeurs par défaut).
+pub struct AudioOptions {
+    pub origin: AudioOrigin,
+    /// Segments du mode réunion (jamais tapés).
+    pub meeting: bool,
+    /// Copie horodatée de l'audio 16 kHz (enregistrement temporaire de la réunion).
+    pub timeline_tap: Option<Sender<TapChunk>>,
+    /// Emballage des événements (la réunion a les siens, distincts de ceux de la dictée).
+    pub wrap: fn(AudioEvent) -> AppEvent,
+}
+
+impl Default for AudioOptions {
+    fn default() -> Self {
+        Self { origin: AudioOrigin::Microphone, meeting: false, timeline_tap: None, wrap: AppEvent::Audio }
+    }
+}
+
 /// Thread "sv-audio" : capture → mono → 16 kHz → Segmenter → `segments`.
 /// Émet AppEvent::Audio(..) via `events`. Au repos, aucun flux n'est ouvert.
 pub struct AudioHandle {
@@ -250,12 +281,30 @@ impl AudioHandle {
         events: EventSink,
         tap: Option<Sender<Vec<f32>>>,
     ) -> Result<Self> {
+        Self::spawn_with(vad_model, vad, segments, events, tap, AudioOptions::default())
+    }
+
+    /// Comme `spawn`, avec origine, marqueur réunion, copie horodatée et emballage des événements.
+    pub fn spawn_with(
+        vad_model: PathBuf,
+        vad: VadSettings,
+        segments: Sender<SpeechSegment>,
+        events: EventSink,
+        tap: Option<Sender<Vec<f32>>>,
+        opts: AudioOptions,
+    ) -> Result<Self> {
         // Chargé ici pour que l'appelant voie tout de suite un modèle absent ou invalide.
         let prob = WhisperSileroVad::new(&vad_model, vad.context_frames as usize)?;
-        let segmenter = Segmenter::new(vad.clone(), Box::new(prob), AudioOrigin::Microphone);
+        let mut segmenter = Segmenter::new(vad.clone(), Box::new(prob), opts.origin);
+        segmenter.set_meeting(opts.meeting);
+        let name = if opts.meeting {
+            if opts.origin == AudioOrigin::Loopback { "sv-reunion-sys" } else { "sv-reunion-mic" }
+        } else {
+            "sv-audio"
+        };
         let (cmd_tx, cmd_rx) = unbounded();
         let thread = std::thread::Builder::new()
-            .name("sv-audio".into())
+            .name(name.into())
             .spawn(move || {
                 let mut w = Worker {
                     vad_model,
@@ -264,6 +313,10 @@ impl AudioHandle {
                     segments,
                     events,
                     tap,
+                    timeline_tap: opts.timeline_tap,
+                    wrap: opts.wrap,
+                    origin: opts.origin,
+                    meeting: opts.meeting,
                     out: VecDeque::new(),
                     active: None,
                     speaking: false,
@@ -332,10 +385,17 @@ struct MicStream {
     info: InputDeviceInfo,
     last_data: Instant,
     dropped: Arc<AtomicU64>,
+    /// Instant de capture du dernier échantillon passé au découpage (réel ou silence injecté).
+    fed_until: Option<Instant>,
+    /// Son de l'ordinateur : silence injecté jusqu'à cet instant (le prochain bloc réel qui le
+    /// chevauche est élagué d'autant).
+    injected_until: Option<Instant>,
 }
 
 struct MicState {
     requested: Option<DeviceId>,
+    /// Capture du son de l'ordinateur (loopback WASAPI d'un périphérique de sortie).
+    loopback: bool,
     stream: Option<MicStream>,
     /// Micro perdu : prochaine tentative de réouverture.
     retry_at: Option<Instant>,
@@ -361,6 +421,10 @@ struct Worker {
     segments: Sender<SpeechSegment>,
     events: EventSink,
     tap: Option<Sender<Vec<f32>>>,
+    timeline_tap: Option<Sender<TapChunk>>,
+    wrap: fn(AudioEvent) -> AppEvent,
+    origin: AudioOrigin,
+    meeting: bool,
     /// Segments en attente de place dans la file du moteur (jamais d'envoi bloquant).
     out: VecDeque<SpeechSegment>,
     active: Option<(CaptureSource, Active)>,
@@ -447,7 +511,7 @@ impl Worker {
     }
 
     fn emit(&self, ev: AudioEvent) {
-        self.events.send(AppEvent::Audio(ev));
+        self.events.send((self.wrap)(ev));
     }
 
     /// Erreur passagère : journal et bulle limités, la capture continue.
@@ -492,7 +556,8 @@ impl Worker {
                     if let Some(s) = self.segmenter.flush(Instant::now()) {
                         self.out.push_back(s);
                     }
-                    self.segmenter = Segmenter::new(v.clone(), Box::new(prob), AudioOrigin::Microphone);
+                    self.segmenter = Segmenter::new(v.clone(), Box::new(prob), self.origin);
+                    self.segmenter.set_meeting(self.meeting);
                     self.update_speaking();
                 }
                 Err(e) => {
@@ -509,14 +574,16 @@ impl Worker {
 
     fn start(&mut self, src: CaptureSource) {
         match &src {
-            CaptureSource::Microphone(req) => {
+            CaptureSource::Microphone(req) | CaptureSource::Loopback(req) => {
+                let loopback = matches!(src, CaptureSource::Loopback(_));
                 let mut m = MicState {
                     requested: req.clone(),
+                    loopback,
                     stream: None,
                     retry_at: None,
                     next_default_check: Instant::now() + DEFAULT_CHECK_EVERY,
                 };
-                match open_mic(req.as_ref()) {
+                match open_mic(req.as_ref(), loopback) {
                     Ok(s) => {
                         self.emit(AudioEvent::Started(s.info.clone()));
                         m.stream = Some(s);
@@ -551,11 +618,6 @@ impl Worker {
                 }
                 Err(e) => self.emit(AudioEvent::Error(format!("{e:#}"))),
             },
-            CaptureSource::Loopback(_) => {
-                self.emit(AudioEvent::Error(
-                    "Capture de la sortie audio (réunion) : prévue pour la v2, non implémentée".into(),
-                ));
-            }
         }
     }
 
@@ -600,6 +662,9 @@ impl Worker {
             let n = self.out.len();
             self.warning(&format!("Transcription en retard : {n} phrases en attente (moteur trop lent ?)"));
         }
+        if let Some(tt) = &self.timeline_tap {
+            let _ = tt.send(TapChunk { end_at: now, samples: samples.clone() });
+        }
         if let Some(tap) = &self.tap {
             let _ = tap.try_send(samples);
         }
@@ -628,6 +693,18 @@ impl Worker {
         }
         // Instant de capture du dernier échantillon sorti du rééchantillonneur.
         let now = at.checked_sub(s.conv.latency()).unwrap_or(at);
+        // Son de l'ordinateur : si du silence a été injecté au-delà du début de ce bloc (reprise du
+        // son après un silence), la partie qui chevauche est retirée pour garder l'horloge.
+        if let Some(inj) = s.injected_until.take() {
+            let overlap = inj.saturating_duration_since(now.checked_sub(samples_to_dur(out.len())).unwrap_or(now));
+            let n = (overlap.as_secs_f64() * SAMPLE_RATE as f64) as usize;
+            if n > 0 {
+                out.drain(..n.min(out.len()));
+            }
+        }
+        if !out.is_empty() {
+            s.fed_until = Some(now);
+        }
         if let Some(e) = err {
             self.warning(&format!("Rééchantillonnage en erreur (bloc audio ignoré) : {e:#}"));
         }
@@ -702,7 +779,8 @@ impl Worker {
                     _ => lost = Some(format!("Micro débranché ou indisponible ({e})")),
                 }
             }
-            if lost.is_none() && now.saturating_duration_since(s.last_data) > WATCHDOG {
+            // Son de l'ordinateur : pas de données quand rien ne joue, ce n'est pas une panne.
+            if lost.is_none() && !m.loopback && now.saturating_duration_since(s.last_data) > WATCHDOG {
                 lost = Some("Micro débranché : plus de son reçu depuis 2 s".into());
             }
             let d = s.dropped.swap(0, Ordering::Relaxed);
@@ -712,19 +790,49 @@ impl Worker {
             // Mode « par défaut » : suivre le périphérique par défaut de Windows.
             if lost.is_none() && !reopen_silently && m.requested.is_none() && now >= m.next_default_check {
                 m.next_default_check = now + DEFAULT_CHECK_EVERY;
-                let cur = cpal::default_host().default_input_device().and_then(|d| cpal_id_string(&d));
+                let host = cpal::default_host();
+                let cur = if m.loopback { host.default_output_device() } else { host.default_input_device() }
+                    .and_then(|d| cpal_id_string(&d));
                 if cur.as_deref().is_some_and(|c| c != s.info.id.0) {
                     reopen_silently = true;
                 }
             }
         }
+        let loopback = m.loopback;
+        let silence_from = m.stream.as_ref().and_then(|s| {
+            let fed = s.fed_until.unwrap_or(s.last_data);
+            (loopback && lost.is_none() && now.saturating_duration_since(s.last_data) > LOOPBACK_SILENCE_AFTER)
+                .then_some(fed)
+        });
+        if let Some(fed) = silence_from {
+            // Rien ne joue : silence injecté jusqu'à (maintenant − marge).
+            let until = now.checked_sub(LOOPBACK_SILENCE_MARGIN).unwrap_or(now);
+            let gap = until.saturating_duration_since(fed);
+            let n = (gap.as_secs_f64() * SAMPLE_RATE as f64) as usize;
+            if n >= FRAME_SAMPLES {
+                if let Some((_, Active::Mic(m))) = self.active.as_mut()
+                    && let Some(s) = m.stream.as_mut()
+                {
+                    s.fed_until = Some(fed + samples_to_dur(n));
+                    s.injected_until = s.fed_until;
+                }
+                self.feed(vec![0.0; n], fed + samples_to_dur(n));
+            }
+        }
+        let Some((_, Active::Mic(m))) = self.active.as_mut() else {
+            return;
+        };
 
         if lost.is_none() && reopen_silently {
             m.stream = None;
             let req = m.requested.clone();
+            let loopback = m.loopback;
             self.flush_segmenter();
-            match open_mic(req.as_ref()) {
+            match open_mic(req.as_ref(), loopback) {
                 Ok(s) => {
+                    if loopback {
+                        self.emit(AudioEvent::OutputChanged(s.info.name.clone()));
+                    }
                     self.emit(AudioEvent::Started(s.info.clone()));
                     if let Some((_, Active::Mic(m))) = self.active.as_mut() {
                         m.stream = Some(s);
@@ -750,7 +858,7 @@ impl Worker {
             return;
         };
         if m.stream.is_none() && m.retry_at.is_some_and(|t| now >= t) {
-            match open_mic(m.requested.as_ref()) {
+            match open_mic(m.requested.as_ref(), m.loopback) {
                 Ok(s) => {
                     m.retry_at = None;
                     m.next_default_check = now + DEFAULT_CHECK_EVERY;
@@ -805,13 +913,16 @@ fn classify(e: &cpal::Error, what: &str) -> OpenError {
     }
 }
 
-fn open_mic(requested: Option<&DeviceId>) -> std::result::Result<MicStream, OpenError> {
+/// Ouvre le micro, ou (loopback) la capture du son d'un périphérique de SORTIE : cpal active
+/// le mode loopback de WASAPI quand on ouvre un flux d'entrée sur un périphérique de rendu.
+fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result<MicStream, OpenError> {
     let host = cpal::default_host();
-    let default_id = host.default_input_device().and_then(|d| cpal_id_string(&d));
+    let default_dev = if loopback { host.default_output_device() } else { host.default_input_device() };
+    let default_id = default_dev.as_ref().and_then(cpal_id_string);
     let device = match requested {
-        None => host
-            .default_input_device()
-            .ok_or_else(|| OpenError::Unavailable("Aucun micro disponible".into()))?,
+        None => default_dev.ok_or_else(|| {
+            OpenError::Unavailable(if loopback { "Aucune sortie audio disponible".into() } else { "Aucun micro disponible".into() })
+        })?,
         Some(id) => {
             let parsed: cpal::DeviceId = id
                 .0
@@ -822,9 +933,8 @@ fn open_mic(requested: Option<&DeviceId>) -> std::result::Result<MicStream, Open
         }
     };
     let info = device_info(&device, default_id.as_deref());
-    let supported = device
-        .default_input_config()
-        .map_err(|e| classify(&e, "configuration du micro"))?;
+    let supported = if loopback { device.default_output_config() } else { device.default_input_config() }
+        .map_err(|e| classify(&e, if loopback { "configuration de la sortie audio" } else { "configuration du micro" }))?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.config();
     let channels = config.channels as usize;
@@ -859,6 +969,8 @@ fn open_mic(requested: Option<&DeviceId>) -> std::result::Result<MicStream, Open
         info,
         last_data: Instant::now(),
         dropped,
+        fed_until: None,
+        injected_until: None,
     })
 }
 

@@ -57,6 +57,11 @@ pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx) {
 /// Tape une phrase dans la fenêtre au premier plan À CET INSTANT, l'inscrit dans l'historique et
 /// prévient l'App. Renvoie le texte réellement envoyé (avec l'espace de jonction).
 pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>) -> String {
+    // Mode réunion : jamais tapé ni mis dans l'historique, affiché dans la fenêtre réunion.
+    if t.meeting {
+        ctx.events.send(AppEvent::MeetingLive(t.clone()));
+        return String::new();
+    }
     let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Session verrouillée pendant la transcription : rien n'est tapé ni gardé.
     if crate::vad::is_discarded(t.segment_id) {
@@ -188,6 +193,8 @@ struct App {
     devices: Vec<InputDeviceInfo>,
     autostart: bool,
     ticks: u32,
+    /// Mode réunion.
+    meeting: MeetingState,
 }
 
 /// Lance l'application (mode normal). Renvoie le code de sortie.
@@ -237,6 +244,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         Ok(n) if n > 0 => info!("historique : {n} fichier(s) de plus de {} jours supprimé(s)", cfg.history.retention_days),
         Ok(_) => {}
         Err(e) => warn!("purge de l'historique : {e:#}"),
+    }
+
+    // Audio temporaire d'une réunion laissé par un plantage : supprimé.
+    let purged = crate::meeting::recorder::purge_temp();
+    if purged > 0 {
+        info!(dossiers = purged, "audio temporaire de réunion supprimé (arrêt précédent anormal)");
     }
 
     // 3. Fenêtre de messages et canal d'événements.
@@ -319,6 +332,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         devices: audio::list_input_devices().unwrap_or_default(),
         autostart: autostart::is_enabled().unwrap_or(false),
         ticks: 0,
+        meeting: MeetingState::default(),
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -501,6 +515,7 @@ impl App {
                         toast::show(&format!("Aucun raccourci actif : {e}. Menu Raccourcis… pour en choisir."), ToastKind::Warning);
                     }
                 }
+                self.apply_meeting_hotkeys(&mut hk);
                 self.hotkeys = Some(hk);
             }
             Err(e) => warn!("raccourcis globaux indisponibles : {e:#}"),
@@ -593,6 +608,13 @@ impl App {
             },
             backend: self.backend.clone(),
             last_error: self.error.clone(),
+            meeting: MeetingMenu {
+                active: self.meeting.live.is_some(),
+                paused: self.meeting.live.as_ref().is_some_and(|l| l.is_paused()),
+                finishing: self.meeting.finishing(),
+                hotkey_toggle: self.meeting.hotkey_toggle.clone(),
+                hotkey_pause: self.meeting.hotkey_pause.clone(),
+            },
         }
     }
 
@@ -617,6 +639,22 @@ impl App {
 
     fn handle(&mut self, ev: AppEvent) {
         match ev {
+            AppEvent::TrayClick if self.meeting.live.is_some() => self.dictation_blocked(),
+            AppEvent::Hotkey(HotkeyAction::ToggleListening) | AppEvent::Float(FloatEvent::Clicked) if self.meeting.live.is_some() => {
+                self.dictation_blocked()
+            }
+            AppEvent::Hotkey(HotkeyAction::MeetingToggle) => self.meeting_toggle(),
+            AppEvent::Hotkey(HotkeyAction::MeetingPause) => self.meeting_pause_toggle(),
+            AppEvent::MeetingLive(t) => self.on_meeting_live(t),
+            AppEvent::MeetingAudio(origin, ev) => self.on_meeting_audio(origin, ev),
+            AppEvent::MeetingUi(a) => self.on_meeting_ui(a),
+            AppEvent::MeetingProgress(p) => {
+                if let Some(w) = &self.meeting.window {
+                    w.set_phase(MeetingPhase::Finalizing(p));
+                }
+            }
+            AppEvent::MeetingFinal(r) => self.on_meeting_final(r),
+            AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
                 // Un double-clic (geste courant sur une icône) ne doit basculer qu'une fois.
                 let dbl = Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
@@ -772,6 +810,27 @@ impl App {
 
     fn on_menu(&mut self, m: MenuAction) {
         match m {
+            MenuAction::ToggleListening if self.meeting.live.is_some() => {
+                self.dictation_blocked();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::MeetingToggle => {
+                self.meeting_toggle();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::MeetingPause => {
+                self.meeting_pause_toggle();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::Voiceprints => self.open_voiceprints(),
+            MenuAction::OpenMeetingsDir => {
+                let dir = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
+                    toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
+                }
+            }
+            MenuAction::Quit if !self.confirm_quit_meeting() => {}
             MenuAction::ToggleListening => {
                 self.set_listening(!self.listening);
                 // Le menu a pris le premier plan : on le rend à la fenêtre de travail.
@@ -857,6 +916,7 @@ impl App {
                 toast::show(&w, ToastKind::Warning);
             }
             AudioEvent::Speech(s) => debug!(parole = s, "VAD"),
+            AudioEvent::OutputChanged(_) => {}
         }
     }
 
@@ -1039,6 +1099,7 @@ impl App {
             return;
         }
         info!("arrêt demandé");
+        self.meeting_shutdown();
         dialogs::close_all();
         toast::close();
         if let Some(f) = self.float.as_ref()
@@ -1069,6 +1130,567 @@ impl App {
     }
 }
 
+// ======================================================================= mode réunion
+
+use crate::meeting::{self, session::LiveSession};
+use crate::ui::forms::{self, FormResult, NamingData, NamingSpeaker, VoiceprintRow};
+use crate::ui::meeting_window::{LiveSpeaker, MeetingUiAction, MeetingWindow, Phase as MeetingPhase};
+
+/// État du mode réunion dans l'App (thread principal).
+#[derive(Default)]
+struct MeetingState {
+    live: Option<LiveSession>,
+    window: Option<MeetingWindow>,
+    /// Passe finale en cours (titre, début, fin).
+    running_final: bool,
+    /// Résultat de la passe finale en attente du nommage.
+    finished: Option<meeting::session::Finished>,
+    /// Dossier où la transcription a été écrite (provisoire puis définitive).
+    folder: Option<PathBuf>,
+    /// La dictée était active au démarrage de la réunion : elle reprend à l'arrêt.
+    dictation_before: bool,
+    /// Raccourcis réellement actifs (affichage du menu).
+    hotkey_toggle: String,
+    hotkey_pause: String,
+    /// Extrait en cours d'écoute (gardé en vie pendant la lecture asynchrone).
+    playing: Option<Vec<u8>>,
+    /// Intervenants en direct déjà nommés par une voix reconnue (index → nom).
+    live_names: std::collections::HashMap<usize, String>,
+}
+
+impl MeetingState {
+    fn finishing(&self) -> bool {
+        self.running_final || self.finished.is_some()
+    }
+}
+
+impl App {
+    fn apply_meeting_hotkeys(&mut self, hk: &mut hotkeys::Hotkeys) {
+        let m = self.cfg.meeting.clone();
+        let mut fails = Vec::new();
+        for (action, spec, slot) in [
+            (HotkeyAction::MeetingToggle, m.hotkey_toggle.clone(), 0),
+            (HotkeyAction::MeetingPause, m.hotkey_pause.clone(), 1),
+        ] {
+            let ok = match hk.set_extra(action, &spec) {
+                Ok(()) => spec.clone(),
+                Err(e) => {
+                    fails.push(format!("{} ({e})", hotkey_label(&spec)));
+                    String::new()
+                }
+            };
+            let label = if ok.is_empty() { String::new() } else { hotkeys::display_hotkey(&ok) };
+            if slot == 0 {
+                self.meeting.hotkey_toggle = label;
+            } else {
+                self.meeting.hotkey_pause = label;
+            }
+        }
+        if !fails.is_empty() {
+            let msg = format!(
+                "Raccourci de réunion indisponible : {}. Le menu de l'icône reste utilisable ; changez-le dans config.toml ([meeting]).",
+                fails.join(", ")
+            );
+            warn!("{msg}");
+            toast::show(&msg, ToastKind::Warning);
+        } else {
+            info!(reunion = %self.meeting.hotkey_toggle, pause = %self.meeting.hotkey_pause, "raccourcis de réunion enregistrés");
+        }
+    }
+
+    fn dictation_blocked(&self) {
+        toast::show("Dictée suspendue pendant la réunion : elle reprendra à l'arrêt de la réunion.", ToastKind::Info);
+    }
+
+    fn meeting_toggle(&mut self) {
+        if self.meeting.live.is_some() {
+            self.stop_meeting();
+        } else if self.meeting.finishing() {
+            toast::show("La réunion précédente est en cours de finalisation : nommez ses intervenants d'abord.", ToastKind::Info);
+            if let Some(w) = &self.meeting.window {
+                w.show();
+            }
+        } else {
+            self.start_meeting();
+        }
+    }
+
+    fn meeting_pause_toggle(&mut self) {
+        let Some(live) = self.meeting.live.as_mut() else {
+            toast::show("Aucune réunion en cours.", ToastKind::Info);
+            return;
+        };
+        let now = chrono::Local::now().format("%H:%M").to_string();
+        if live.is_paused() {
+            live.resume();
+            if let Some(w) = &self.meeting.window {
+                w.push_pause_end(&now);
+                w.set_phase(MeetingPhase::Recording);
+            }
+        } else {
+            live.pause();
+            if let Some(w) = &self.meeting.window {
+                w.push_pause_start(&now);
+                w.set_phase(MeetingPhase::Paused);
+            }
+        }
+    }
+
+    fn start_meeting(&mut self) {
+        if let BackendState::Unavailable { reason } = &self.backend {
+            toast::show(&format!("Réunion impossible : transcription indisponible ({reason})."), ToastKind::Error);
+            return;
+        }
+        let Some(seg_tx) = self.seg_tx.clone() else { return };
+        let models_dir = match config::models_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                toast::show(&format!("Réunion impossible : {e:#}"), ToastKind::Error);
+                return;
+            }
+        };
+        let title = meeting::title::detect_meeting_title();
+        // La dictée est suspendue (la phrase en cours est tapée) et reprendra à l'arrêt.
+        self.meeting.dictation_before = self.listening;
+        if self.listening {
+            self.set_listening(false);
+        }
+        let prints = meeting::voiceprint::default_dir()
+            .and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d))
+            .map(|s| s.list().0)
+            .unwrap_or_default();
+        let ctx = meeting::session::StartCtx {
+            vad_model: self.vad_path.clone(),
+            vad: self.cfg.vad.clone(),
+            mic_device: self.cfg.audio.device.clone(),
+            segments: seg_tx,
+            sink: self.sink.clone(),
+            settings: self.cfg.meeting.clone(),
+            models_dir,
+            prints,
+        };
+        match LiveSession::start(ctx, title.clone()) {
+            Ok(live) => {
+                self.meeting.live = Some(live);
+                self.meeting.folder = None;
+                self.meeting.live_names.clear();
+                if let Some(e) = self.engine.as_ref() {
+                    // Pas de rechargement automatique du GPU pendant la réunion.
+                    e.set_listening(true);
+                }
+                self.meeting.window = None;
+                match MeetingWindow::create(&title, self.cfg.meeting.window, self.cfg.meeting.always_on_top, self.sink.clone()) {
+                    Ok(w) => self.meeting.window = Some(w),
+                    Err(e) => error!("fenêtre réunion : {e:#}"),
+                }
+                info!(titre_caracteres = title.chars().count(), "réunion démarrée");
+                toast::show(&format!("Réunion « {title} » : enregistrement et transcription en cours."), ToastKind::Info);
+            }
+            Err(e) => {
+                error!("démarrage de la réunion : {e:#}");
+                toast::show(&format!("Réunion impossible : {e:#}"), ToastKind::Error);
+                self.restore_dictation();
+            }
+        }
+    }
+
+    fn restore_dictation(&mut self) {
+        if std::mem::take(&mut self.meeting.dictation_before) {
+            self.set_listening(true);
+        } else if let Some(e) = self.engine.as_ref() {
+            e.set_listening(false);
+        }
+    }
+
+    fn stop_meeting(&mut self) {
+        let Some(live) = self.meeting.live.take() else { return };
+        let title = live.title.clone();
+        let start = live.start_wall;
+        if let Some(w) = &self.meeting.window {
+            w.set_phase(MeetingPhase::Finalizing("préparation…".into()));
+        }
+        let stopped = live.stop();
+        // La dictée revient à son état d'avant la réunion, pendant la passe finale (elle passe
+        // en priorité entre deux morceaux).
+        self.restore_dictation();
+        let (rec, end) = match stopped {
+            Ok(r) => r,
+            Err(e) => {
+                error!("arrêt de la réunion : {e:#}");
+                if let Some(w) = &self.meeting.window {
+                    w.set_phase(MeetingPhase::Failed(format!("{e:#}")));
+                }
+                return;
+            }
+        };
+        let Some(engine) = self.engine.as_ref() else { return };
+        let models_dir = config::models_dir().unwrap_or_default();
+        let settings = meeting::final_settings(&self.cfg.meeting, &models_dir, self.vad_path.clone());
+        let prints = meeting::voiceprint::default_dir()
+            .and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d))
+            .map(|s| s.list().0)
+            .unwrap_or_default();
+        let beam = self.cfg.meeting.final_beam_size.filter(|b| *b > 0).map(|b| b as i32);
+        let asr = meeting::session::EngineAsr::new(engine.job_sender(), beam);
+        self.meeting.running_final = true;
+        meeting::session::spawn_final_pass(rec, title, start, end, settings, prints, asr, self.sink.clone());
+    }
+
+    fn on_meeting_live(&mut self, t: Transcript) {
+        let Some(live) = self.meeting.live.as_ref() else { return };
+        let Some(w) = self.meeting.window.as_ref() else { return };
+        let speaker = if t.origin == AudioOrigin::Microphone {
+            LiveSpeaker { index: 0, label: self.cfg.meeting.self_name.clone() }
+        } else {
+            match live.labels.lock().ok().and_then(|m| m.get(&t.segment_id).cloned()) {
+                Some(l) => {
+                    if let Some(n) = &l.name
+                        && self.meeting.live_names.get(&l.index) != Some(n)
+                    {
+                        self.meeting.live_names.insert(l.index, n.clone());
+                        w.relabel(l.index, n);
+                    }
+                    LiveSpeaker { index: l.index, label: l.display() }
+                }
+                None => LiveSpeaker { index: 1, label: "Autres".into() },
+            }
+        };
+        let back = std::time::Duration::from_millis(t.audio_ms as u64) + Instant::now().saturating_duration_since(t.speech_end_at);
+        let at = chrono::Local::now() - chrono::Duration::from_std(back).unwrap_or_default();
+        w.push_entry(at, speaker, &t.text);
+    }
+
+    fn on_meeting_audio(&mut self, origin: AudioOrigin, ev: AudioEvent) {
+        let what = if origin == AudioOrigin::Microphone { "micro" } else { "son de l'ordinateur" };
+        let notice = match ev {
+            AudioEvent::Started(info) => {
+                info!(piste = what, peripherique = %info.name, "réunion : capture ouverte");
+                None
+            }
+            AudioEvent::OutputChanged(name) => Some(format!(
+                "La sortie audio par défaut a changé : {name}. La capture du son de l'ordinateur suit la nouvelle sortie."
+            )),
+            AudioEvent::DeviceLost { reason } => Some(format!("Réunion, {what} : {reason}")),
+            AudioEvent::Error(e) => Some(format!("Réunion, {what} : capture impossible ({e}). La réunion continue avec l'autre piste.")),
+            AudioEvent::Warning(w) => Some(format!("Réunion, {what} : {w}")),
+            AudioEvent::Stopped | AudioEvent::Speech(_) => None,
+        };
+        if let Some(n) = notice {
+            warn!("{n}");
+            toast::show(&n, ToastKind::Warning);
+            if let Some(w) = &self.meeting.window {
+                w.push_notice(&n);
+            }
+        }
+    }
+
+    fn on_meeting_ui(&mut self, a: MeetingUiAction) {
+        match a {
+            MeetingUiAction::Pause | MeetingUiAction::Resume => {
+                let paused = self.meeting.live.as_ref().is_some_and(|l| l.is_paused());
+                if (a == MeetingUiAction::Pause) != paused {
+                    self.meeting_pause_toggle();
+                }
+            }
+            MeetingUiAction::Stop => self.stop_meeting(),
+            MeetingUiAction::EditTitle => {
+                let t = self.meeting.live.as_ref().map(|l| l.title.clone()).unwrap_or_default();
+                forms::open_title(&t, self.sink.clone());
+            }
+            MeetingUiAction::TogglePin => {
+                self.cfg.meeting.always_on_top = !self.cfg.meeting.always_on_top;
+                if let Some(w) = &self.meeting.window {
+                    w.set_pinned(self.cfg.meeting.always_on_top);
+                }
+                self.save_config();
+            }
+            MeetingUiAction::OpenFolder => {
+                if let Some(d) = &self.meeting.folder
+                    && let Err(e) = std::process::Command::new("explorer.exe").arg(d).spawn()
+                {
+                    toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
+                }
+            }
+            MeetingUiAction::Closed => {
+                if let Some(w) = self.meeting.window.take() {
+                    self.cfg.meeting.window = Some(w.placement());
+                    self.save_config();
+                }
+            }
+            MeetingUiAction::Placed(x, y, w, h) => {
+                self.cfg.meeting.window = Some((x, y, w, h));
+                self.save_config();
+            }
+        }
+    }
+
+    fn on_meeting_final(&mut self, r: Result<Opaque, String>) {
+        self.meeting.running_final = false;
+        let fin = match r.as_ref().map(meeting::session::take_finished) {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => {
+                toast::show(&format!("Transcription finale impossible : {e}"), ToastKind::Error);
+                if let Some(w) = &self.meeting.window {
+                    w.set_phase(MeetingPhase::Failed(e.clone()));
+                }
+                crate::meeting::recorder::purge_temp();
+                return;
+            }
+        };
+        info!(
+            secondes = format!("{:.1}", fin.out.timings.total.as_secs_f64()),
+            audio_s = format!("{:.0}", fin.out.timings.audio_seconds),
+            "transcription finale de la réunion prête"
+        );
+        // Écriture immédiate (provisoire) : rien n'est perdu si l'appli s'arrête pendant le nommage.
+        let root = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+        match crate::meeting::output::write(&fin.out.doc, &root, None) {
+            Ok(d) => self.meeting.folder = Some(d),
+            Err(e) => {
+                error!("écriture de la transcription : {e:#}");
+                toast::show(&format!("Transcription non enregistrée : {e:#}"), ToastKind::Error);
+            }
+        }
+        let doc = &fin.out.doc;
+        let speakers: Vec<NamingSpeaker> = fin
+            .out
+            .details
+            .iter()
+            .filter(|d| doc.segments.iter().any(|s| s.speaker_id == d.id))
+            .map(|d| {
+                let sp = doc.speakers.iter().find(|s| s.id == d.id);
+                let index: usize = d.id.trim_start_matches('s').parse().unwrap_or(1);
+                NamingSpeaker {
+                    id: d.id.clone(),
+                    label: format!("Intervenant {index}"),
+                    color_index: index,
+                    name: sp.filter(|s| s.voiceprint_matched).map(|s| s.name.clone()).unwrap_or_default(),
+                    matched: sp.filter(|s| s.voiceprint_matched).map(|s| (s.name.clone(), s.score.unwrap_or(0.0))),
+                    best_score: sp.and_then(|s| s.score),
+                    has_embedding: d.embedding.is_some(),
+                    excerpt: d.excerpt.clone(),
+                    can_listen: d.excerpt_audio.is_some(),
+                }
+            })
+            .collect();
+        let others = speakers.len();
+        let data = NamingData {
+            title: doc.meeting.title.clone(),
+            summary: format!(
+                "{} · {} intervenant{}",
+                crate::meeting::doc::format_duration(doc.meeting.duration),
+                others,
+                if others > 1 { "s" } else { "" }
+            ),
+            speakers,
+        };
+        self.meeting.finished = Some(fin);
+        forms::open_naming(&data, self.sink.clone());
+        if let Some(w) = &self.meeting.window {
+            w.set_phase(MeetingPhase::Naming);
+        }
+        toast::show("Transcription finale prête : nommez les intervenants (fenêtre ouverte à côté).", ToastKind::Info);
+    }
+
+    fn on_form(&mut self, f: FormResult) {
+        match f {
+            FormResult::Title(t) => {
+                let t = if t.trim().is_empty() { meeting::title::DEFAULT_TITLE.to_string() } else { t };
+                if let Some(l) = self.meeting.live.as_mut() {
+                    l.title = t.clone();
+                }
+                if let Some(w) = &self.meeting.window {
+                    w.set_title(&t);
+                }
+            }
+            FormResult::Listen(id) => self.play_excerpt(&id),
+            FormResult::Named(res) => self.apply_naming(res),
+            FormResult::DeleteVoiceprint { id, name } => {
+                match meeting::voiceprint::default_dir().and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d)).and_then(|s| s.delete(&id)) {
+                    Ok(_) => {
+                        info!("empreinte vocale supprimée");
+                        toast::show(&format!("Empreinte vocale de « {name} » supprimée."), ToastKind::Info);
+                    }
+                    Err(e) => toast::show(&format!("Suppression impossible : {e:#}"), ToastKind::Error),
+                }
+                self.open_voiceprints();
+            }
+        }
+    }
+
+    /// Écoute d'un court extrait (audio temporaire, avant sa suppression).
+    fn play_excerpt(&mut self, id: &str) {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+        let Some(fin) = &self.meeting.finished else { return };
+        let Some((a, b)) = fin.out.details.iter().find(|d| d.id == id).and_then(|d| d.excerpt_audio) else { return };
+        let wav = match crate::audio::load_wav_16k_mono(&fin.recorded.sys) {
+            Ok(s) => {
+                let sr = SAMPLE_RATE as f64;
+                let (i, j) = (((a * sr) as usize).min(s.len()), ((b * sr) as usize).min(s.len()));
+                wav_bytes(&s[i..j])
+            }
+            Err(e) => {
+                toast::show(&format!("Extrait illisible : {e:#}"), ToastKind::Error);
+                return;
+            }
+        };
+        // SAFETY : arrêt de la lecture précédente avant de libérer son tampon ; le nouveau
+        // tampon reste dans `playing` pendant la lecture asynchrone.
+        unsafe {
+            let _ = PlaySoundW(windows::core::PCWSTR::null(), None, windows::Win32::Media::Audio::SND_FLAGS(0));
+            self.meeting.playing = Some(wav);
+            if let Some(buf) = &self.meeting.playing {
+                let _ = PlaySoundW(windows::core::PCWSTR(buf.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+            }
+        }
+    }
+
+    fn stop_sound(&mut self) {
+        // SAFETY : arrêt de toute lecture en cours avant de libérer le tampon.
+        unsafe {
+            let _ = windows::Win32::Media::Audio::PlaySoundW(windows::core::PCWSTR::null(), None, windows::Win32::Media::Audio::SND_FLAGS(0));
+        }
+        self.meeting.playing = None;
+    }
+
+    /// Validation du nommage : noms, empreintes des personnes qui ont accepté, réécriture des
+    /// fichiers, suppression de l'audio temporaire.
+    fn apply_naming(&mut self, res: forms::NamingResult) {
+        self.stop_sound();
+        let Some(mut fin) = self.meeting.finished.take() else { return };
+        let doc = &mut fin.out.doc;
+        if !res.title.trim().is_empty() {
+            doc.meeting.title = res.title.trim().to_string();
+        }
+        let store = meeting::voiceprint::default_dir().and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d));
+        let mut remembered = 0;
+        for (id, name, consent) in &res.entries {
+            let name = name.trim();
+            if let Some(sp) = doc.speakers.iter_mut().find(|s| &s.id == id)
+                && !name.is_empty()
+            {
+                sp.name = name.to_string();
+            }
+            if !consent {
+                continue;
+            }
+            if name.is_empty() {
+                toast::show("Voix non mémorisée : un nom est nécessaire.", ToastKind::Warning);
+                continue;
+            }
+            let Some(d) = fin.out.details.iter().find(|d| &d.id == id) else { continue };
+            let (Some(e), Ok(store)) = (&d.embedding, &store) else { continue };
+            match store.remember(name, d.matched_id.as_deref(), e, &fin.out.embedding_model) {
+                Ok(_) => remembered += 1,
+                Err(err) => toast::show(&format!("Empreinte non enregistrée : {err:#}"), ToastKind::Error),
+            }
+        }
+        let root = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+        match crate::meeting::output::write(&fin.out.doc, &root, self.meeting.folder.as_deref()) {
+            Ok(d) => {
+                info!(empreintes = remembered, "transcription de la réunion enregistrée");
+                self.meeting.folder = Some(d.clone());
+                if let Some(w) = &self.meeting.window {
+                    w.set_title(&fin.out.doc.meeting.title);
+                    w.set_phase(MeetingPhase::Done(d));
+                }
+                let extra = if remembered > 0 { format!(" {remembered} voix mémorisée(s).") } else { String::new() };
+                toast::show(&format!("Transcription enregistrée (Documents › Sooavoice › Réunions).{extra}"), ToastKind::Info);
+            }
+            Err(e) => {
+                error!("écriture de la transcription : {e:#}");
+                toast::show(&format!("Transcription non enregistrée : {e:#}"), ToastKind::Error);
+            }
+        }
+        // Plus d'audio conservé.
+        crate::meeting::recorder::delete_recording(&fin.recorded.dir);
+    }
+
+    fn open_voiceprints(&self) {
+        let dir = match meeting::voiceprint::default_dir() {
+            Ok(d) => d,
+            Err(e) => {
+                toast::show(&format!("Empreintes : {e:#}"), ToastKind::Error);
+                return;
+            }
+        };
+        let (list, bad) = meeting::voiceprint::VoiceprintStore::open(&dir).map(|s| s.list()).unwrap_or_default();
+        if bad > 0 {
+            toast::show(&format!("{bad} empreinte(s) illisible(s) ignorée(s) (autre compte Windows ?)."), ToastKind::Warning);
+        }
+        let rows: Vec<VoiceprintRow> = list
+            .iter()
+            .map(|v| VoiceprintRow {
+                id: v.id.clone(),
+                name: v.name.clone(),
+                detail: format!(
+                    "{} réunion{} · mise à jour le {}",
+                    v.count,
+                    if v.count > 1 { "s" } else { "" },
+                    v.updated.format("%d/%m/%Y")
+                ),
+            })
+            .collect();
+        forms::open_voiceprints(&rows, &dir.display().to_string(), self.sink.clone());
+    }
+
+    /// Quitter pendant une réunion : confirmation (la transcription finale serait perdue).
+    fn confirm_quit_meeting(&self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
+        if self.meeting.live.is_none() && !self.meeting.finishing() {
+            return true;
+        }
+        // SAFETY : chaînes valides pendant l'appel.
+        let r = unsafe {
+            MessageBoxW(
+                None,
+                &windows::core::HSTRING::from(
+                    "Une réunion est en cours (ou en cours de finalisation). Quitter maintenant supprime son audio : la transcription finale ne sera pas faite (ou les noms pas enregistrés).\n\nQuitter quand même ?",
+                ),
+                &windows::core::HSTRING::from("Sooavoice"),
+                MB_YESNO | MB_ICONWARNING,
+            )
+        };
+        r == IDYES
+    }
+
+    /// Arrêt de l'appli : réunion abandonnée, formulaires fermés, audio temporaire supprimé.
+    fn meeting_shutdown(&mut self) {
+        self.stop_sound();
+        forms::close_all();
+        if let Some(live) = self.meeting.live.take() {
+            info!("arrêt de l'appli pendant une réunion : audio supprimé");
+            drop(live);
+        }
+        self.meeting.finished = None;
+        self.meeting.window = None;
+        crate::meeting::recorder::purge_temp();
+    }
+}
+
+/// WAV PCM 16 bits mono 16 kHz en mémoire (lecture d'un extrait par PlaySound).
+fn wav_bytes(samples: &[f32]) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut v = Vec::with_capacity(44 + data_len as usize);
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    v.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    for &x in samples {
+        v.extend_from_slice(&((x.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    v
+}
+
 /// Crée le bouton flottant ET l'affiche (la fenêtre est créée sans WS_VISIBLE).
 fn create_float_shown(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sink: EventSink) -> Result<FloatButton> {
     let mut f = FloatButton::create(pos, size, status, sink)?;
@@ -1083,6 +1705,15 @@ mod tests {
     /// Le bouton flottant doit être VISIBLE dès sa création par l'App (défaut float_visible = true).
     /// Crée une petite fenêtre ~0,1 s dans la session de l'utilisateur
     /// (scripts/test-interactive.ps1 -Filter bouton_flottant -IncludeIgnored).
+    #[test]
+    fn wav_en_memoire() {
+        let w = wav_bytes(&[0.0, 0.5, -1.0]);
+        assert_eq!(&w[..4], b"RIFF");
+        assert_eq!(w.len(), 44 + 6);
+        assert_eq!(i16::from_le_bytes([w[46], w[47]]), 16383);
+        assert_eq!(i16::from_le_bytes([w[48], w[49]]), -32767);
+    }
+
     #[test]
     #[ignore]
     fn bouton_flottant_visible_au_demarrage() {

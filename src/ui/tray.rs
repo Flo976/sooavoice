@@ -23,6 +23,10 @@ pub const ID_AUTOSTART: &str = "autostart";
 pub const ID_RETRY_GPU: &str = "retry_gpu";
 pub const ID_OPEN_DATA: &str = "open_data";
 pub const ID_QUIT: &str = "quit";
+pub const ID_MEETING: &str = "meeting";
+pub const ID_MEETING_PAUSE: &str = "meeting_pause";
+pub const ID_VOICEPRINTS: &str = "voiceprints";
+pub const ID_MEETINGS_DIR: &str = "meetings_dir";
 /// Préfixe des entrées du sous-menu Micro ; `device:` seul = périphérique par défaut.
 pub const ID_DEVICE_PREFIX: &str = "device:";
 
@@ -39,6 +43,10 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_RETRY_GPU => MenuAction::RetryGpu,
         ID_OPEN_DATA => MenuAction::OpenDataDir,
         ID_QUIT => MenuAction::Quit,
+        ID_MEETING => MenuAction::MeetingToggle,
+        ID_MEETING_PAUSE => MenuAction::MeetingPause,
+        ID_VOICEPRINTS => MenuAction::Voiceprints,
+        ID_MEETINGS_DIR => MenuAction::OpenMeetingsDir,
         other => {
             let dev = other.strip_prefix(ID_DEVICE_PREFIX)?;
             if dev.is_empty() {
@@ -95,6 +103,29 @@ pub fn escape_menu_text(s: &str) -> String {
     s.replace('&', "&&")
 }
 
+/// Entrée « Démarrer une réunion » / « Arrêter la réunion », raccourci à droite.
+pub fn meeting_text(menu: &MenuState) -> String {
+    let m = &menu.meeting;
+    let base = if m.active {
+        "Arrêter la réunion"
+    } else if m.finishing {
+        "Réunion : transcription finale…"
+    } else {
+        "Démarrer une réunion"
+    };
+    with_hotkey(base, &m.hotkey_toggle)
+}
+
+/// Entrée « Mettre la réunion en pause » / « Reprendre la réunion ».
+pub fn meeting_pause_text(menu: &MenuState) -> String {
+    let base = if menu.meeting.paused { "Reprendre la réunion" } else { "Mettre la réunion en pause" };
+    with_hotkey(base, &menu.meeting.hotkey_pause)
+}
+
+fn with_hotkey(base: &str, hk: &str) -> String {
+    if hk.trim().is_empty() { base.to_string() } else { format!("{base}\t{}", escape_menu_text(hk.trim())) }
+}
+
 fn retry_visible(menu: &MenuState) -> bool {
     matches!(menu.backend, BackendState::CpuFallback { .. } | BackendState::Unavailable { .. })
 }
@@ -120,6 +151,8 @@ struct Built {
     menu: Menu,
     info: MenuItem,
     toggle: CheckMenuItem,
+    meeting: MenuItem,
+    meeting_pause: MenuItem,
     float: CheckMenuItem,
     autostart: CheckMenuItem,
     device_default: CheckMenuItem,
@@ -221,6 +254,10 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.info.set_text(info_text(menu));
     b.toggle.set_text(toggle_text(menu));
     b.toggle.set_checked(menu.listening);
+    b.meeting.set_text(meeting_text(menu));
+    b.meeting.set_enabled(!menu.meeting.finishing || menu.meeting.active);
+    b.meeting_pause.set_text(meeting_pause_text(menu));
+    b.meeting_pause.set_enabled(menu.meeting.active);
     b.float.set_checked(menu.float_visible);
     b.autostart.set_checked(menu.autostart);
     b.device_default.set_checked(menu.selected_device.is_none());
@@ -236,6 +273,10 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let add_word = MenuItem::with_id(ID_ADD_WORD, "Ajouter un mot…", true, None);
     let repl = MenuItem::with_id(ID_REPLACEMENTS, "Remplacements…", true, None);
     let hist = MenuItem::with_id(ID_HISTORY, "Historique…", true, None);
+    let meeting = MenuItem::with_id(ID_MEETING, meeting_text(menu), !menu.meeting.finishing || menu.meeting.active, None);
+    let meeting_pause = MenuItem::with_id(ID_MEETING_PAUSE, meeting_pause_text(menu), menu.meeting.active, None);
+    let voiceprints = MenuItem::with_id(ID_VOICEPRINTS, "Empreintes vocales…", true, None);
+    let meetings_dir = MenuItem::with_id(ID_MEETINGS_DIR, "Ouvrir le dossier des réunions", true, None);
 
     let mic = Submenu::new("Micro", true);
     let default_name = menu.devices.iter().find(|d| d.is_default).map(|d| d.name.trim().to_string());
@@ -272,6 +313,8 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&info)?;
     m.append(&toggle)?;
     m.append(&PredefinedMenuItem::separator())?;
+    m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
+    m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart])?;
     if retry_visible(menu) {
         m.append(&retry)?;
@@ -284,6 +327,8 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         menu: m,
         info,
         toggle,
+        meeting,
+        meeting_pause,
         float,
         autostart,
         device_default,
@@ -312,6 +357,7 @@ mod tests {
             hotkey_toggle: "Ctrl+Alt+Espace".into(),
             backend: BackendState::Gpu { device_name: "NVIDIA GeForce RTX 5070 Ti".into() },
             last_error: None,
+            meeting: Default::default(),
         }
     }
 
@@ -328,6 +374,10 @@ mod tests {
             (ID_RETRY_GPU, MenuAction::RetryGpu),
             (ID_OPEN_DATA, MenuAction::OpenDataDir),
             (ID_QUIT, MenuAction::Quit),
+            (ID_MEETING, MenuAction::MeetingToggle),
+            (ID_MEETING_PAUSE, MenuAction::MeetingPause),
+            (ID_VOICEPRINTS, MenuAction::Voiceprints),
+            (ID_MEETINGS_DIR, MenuAction::OpenMeetingsDir),
         ];
         for (id, action) in all {
             assert_eq!(parse_menu_id(id), Some(action));
