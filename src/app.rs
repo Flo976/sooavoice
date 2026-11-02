@@ -803,6 +803,14 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     if purged > 0 {
         info!(dossiers = purged, "audio temporaire de réunion supprimé (arrêt précédent anormal)");
     }
+    // Empreintes vocales : la lecture fusionne les doublons (même nom), une ligne de journal par
+    // fusion. Fait en arrière-plan (DPAPI, quelques fichiers) pour ne pas retarder le démarrage.
+    let _ = std::thread::Builder::new().name("sv-empreintes".into()).spawn(|| {
+        if let Ok(store) = crate::meeting::voiceprint::default_dir().and_then(|d| crate::meeting::voiceprint::VoiceprintStore::open(&d)) {
+            let (all, bad) = store.list();
+            info!(empreintes = all.len(), illisibles = bad, "empreintes vocales vérifiées");
+        }
+    });
 
     // 3. Fenêtre de messages et canal d'événements.
     let msgwin = msgloop::MsgWindow::create()?;

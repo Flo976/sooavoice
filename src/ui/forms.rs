@@ -440,7 +440,8 @@ fn create_form(kind: Kind, title: &str, sub: &str, l: Layout, consents: Vec<(i32
             hInstance: hinst.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: paint::app_hicon(32).unwrap_or_default(),
+            hIcon: paint::exe_hicon(paint::icon_sizes().0).unwrap_or_default(),
+            hIconSm: paint::exe_hicon(paint::icon_sizes().1).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassExW(&wc);
@@ -943,6 +944,56 @@ mod tests {
             })
         );
         assert!(OPEN.with(|o| o.borrow().is_empty()), "l'écran de nommage doit être fermé");
+    }
+
+    /// « Ils étaient 1 » : renvoie le regroupement demandé avec le titre déjà saisi, sans fermer
+    /// l'écran (l'App le rouvre à la même place).
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn nommage_ils_etaient_n() {
+        use crate::ui::meeting_window::tests::pump;
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let sp = |i: usize| NamingSpeaker {
+            id: format!("s{i}"),
+            label: format!("Intervenant {i}"),
+            color_index: i,
+            name: String::new(),
+            matched: None,
+            best_score: None,
+            has_embedding: true,
+            excerpt: "Bonjour.".into(),
+            can_listen: false,
+            speech_seconds: 30.0,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        open_naming(&NamingData { title: "Réunion".into(), summary: "1 min".into(), speakers: vec![sp(1), sp(2), sp(3)], remote: None, can_regroup: true }, EventSink::detached(tx));
+        pump(150);
+        let h = OPEN.with(|o| o.borrow().last().map(|(_, h)| *h)).unwrap();
+        let (edits, regroup_id) = {
+            let cell = form_of(h).unwrap();
+            let f = cell.borrow();
+            let id = f.buttons.iter().find(|(_, b)| b.action == BtnAction::Regroup(Some(1))).map(|(id, _)| *id);
+            (f.edits.clone(), id)
+        };
+        let regroup_id = regroup_id.expect("bouton « Ils étaient 1 » absent");
+        unsafe {
+            let (_, t) = edits.iter().find(|(k, _)| k == "titre").unwrap();
+            let _ = SetWindowTextW(*t, &HSTRING::from("Point Marc"));
+            SendMessageW(h, WM_COMMAND, Some(WPARAM(regroup_id as usize)), Some(LPARAM(0)));
+        }
+        pump(50);
+        let got = rx.try_iter().find_map(|e| match e {
+            AppEvent::Form(f @ FormResult::Regroup { .. }) => Some(f),
+            _ => None,
+        });
+        assert_eq!(got, Some(FormResult::Regroup { remote: Some(1), title: "Point Marc".into() }));
+        assert!(OPEN.with(|o| !o.borrow().is_empty()), "l'écran reste ouvert jusqu'à sa réouverture");
+        close_all();
+        pump(50);
+        paint::OFFSCREEN.with(|o| o.set(false));
     }
 
     #[test]
