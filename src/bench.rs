@@ -1018,6 +1018,8 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, colla
         events: p.sink.clone(),
         only_into: Some(hwnd.0 as isize),
         paste: None,
+        relays: None,
+        remote_copy: Mutex::new(None),
     };
     let rx = p.transcripts.take().expect("transcriptions");
     let sent_w = sent.clone();

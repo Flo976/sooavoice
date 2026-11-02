@@ -190,6 +190,7 @@ mod tests {
             in_clipboard: false,
             latency_ms: 420,
             backend: BackendKind::Gpu,
+            dest: None,
         }
     }
 

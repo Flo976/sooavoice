@@ -373,6 +373,36 @@ personnel vit dans ces dossiers.
   de `GetCursorPos` toutes les 100 ms) croisé avec les liens de `synergy.conf`. Lecture seule des
   fichiers de Synergy.
 
+### 2.13 Relais vers les autres machines de Synergy (ajout du 02/11/2026)
+
+Constat (journal du 02/11/2026 06:13) : 4 phrases dictées curseur sur le portable sont arrivées
+dans Windows Terminal sur le PC fixe. `app::deliver` ne regardait pas l'écran Synergy, et Synergy
+ne relaie pas les frappes simulées. Correctifs :
+
+- `app::deliver` appelle `synergy::active_screen()` avant toute frappe ; `route()` (pure, testée)
+  → `Local` (frappe), `Relay(écran)` (relais appairé) ou `CopyOnly(écran)` (presse-papiers, phrases
+  cumulées pour un même écran, bulle). Jamais de frappe locale si l'écran est distant ;
+  `inject::paste_shortcut` refuse aussi un écran distant (« Sooa colle » passe par le relais).
+- Garde des terminaux : `foreground::is_terminal` (exécutable ou classe de fenêtre),
+  `inject::terminal_refusal`, `NotTypedReason::Terminal` ; `injection.allow_terminals = false`.
+- Workspace Cargo : `crates/sooavoice-proto` (commun, std seulement : `code` secret 128 bits et
+  code Crockford base 32 avec contrôle ; `crypto` HKDF-SHA256, HMAC-SHA256, ChaCha20-Poly1305,
+  compteurs ; `msg` JSON lignes ; `net` client, serveur, découverte UDP) et
+  `crates/sooavoice-relais` (binaire Linux : X11 par x11rb pour la fenêtre active, WM_CLASS,
+  _NET_WM_PID et l'inactivité MIT-SCREEN-SAVER ; frappe `xdotool type --clearmodifiers` ;
+  presse-papiers xclip ; verrouillage logind ; notifications notify-send ; secret en 0600).
+- Poignée de main : hello (identifiant d'appairage public + nonce client) → server_hello (nonce
+  relais, identité, HMAC) → auth (HMAC client). Clés de session HKDF(secret, nonces) par sens ;
+  trames `{n, ct, mac}` : chiffré ChaCha20-Poly1305 puis HMAC-SHA256 ; compteur strict.
+  Requêtes `text` (+ variante `joined` avec espace de jonction calculée par le PC fixe, choisie par
+  le relais si son curseur n'a pas bougé), `paste`, `ping` ; réponses `ack` puis `done`.
+- `src/relay.rs` (PC fixe) : `RelayHub` (une connexion par relais, renouvelée après 20 s
+  d'inactivité, budget 500 ms jusqu'à l'accusé, rediscovery UDP si l'adresse a changé →
+  `RelayEvent::AddressChanged` → config), DPAPI (`CryptProtectData`, entropie propre) pour
+  `[[relays]] key`, `resolve_screen` (nom d'écran du relais : saisi, annoncé, suffixe myId, nom
+  d'hôte), `spawn_pair_search` (dialogue « Appairer une machine Linux »).
+- Historique : champ `dest` (« → écran X : envoyé au relais (tapé) » / « : copié »).
+
 ## 3. Arborescence et répartition
 
 ```

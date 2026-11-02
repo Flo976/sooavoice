@@ -43,6 +43,28 @@ const SHELL_CLASSES: &[&str] = &[
 /// (bouton flottant, fenêtre cachée de l'icône et de ses menus…) sont refusées.
 const OWN_EDITABLE_CLASSES: &[&str] = &["SooavoiceDialog", "Edit"];
 
+/// Exécutables de terminaux : une phrase dictée qui y arrive peut être exécutée (une fin de ligne,
+/// un collage multiligne). Comparaison sans tenir compte de la casse.
+const TERMINAL_EXES: &[&str] = &[
+    "WindowsTerminal.exe", "WindowsTerminalPreview.exe", "OpenConsole.exe", "conhost.exe", "cmd.exe",
+    "powershell.exe", "pwsh.exe", "powershell_ise.exe", "wsl.exe", "wslhost.exe", "bash.exe", "ubuntu.exe",
+    "ubuntu2204.exe", "ubuntu2404.exe", "debian.exe", "kali.exe", "mintty.exe", "git-bash.exe", "alacritty.exe",
+    "wezterm.exe", "wezterm-gui.exe", "kitty.exe", "Hyper.exe", "Tabby.exe", "ConEmu.exe", "ConEmu64.exe",
+    "Cmder.exe", "putty.exe", "kitty_portable.exe", "MobaXterm.exe", "Termius.exe", "FluentTerminal.App.exe",
+    "ssh.exe", "Warp.exe", "rio.exe", "ghostty.exe",
+];
+
+/// Classes de fenêtres de console (si l'exécutable n'est pas lisible, ex. conhost d'un autre niveau).
+const TERMINAL_CLASSES: &[&str] =
+    &["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "PuTTY", "mintty", "VirtualConsoleClass", "KiTTY"];
+
+/// Vrai si la fenêtre est un terminal (par l'exécutable ou la classe). Le terminal intégré d'un
+/// éditeur (VS Code) n'est pas détectable : limite documentée.
+pub fn is_terminal(process_name: &str, class: &str) -> bool {
+    TERMINAL_EXES.iter().any(|e| process_name.eq_ignore_ascii_case(e))
+        || TERMINAL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
+}
+
 /// État de la cible au moment de taper, au-delà de `WindowInfo`.
 #[derive(Debug, Clone, Default)]
 pub struct TargetDetails {
@@ -276,6 +298,19 @@ mod tests {
         assert_eq!(refuse_reason(&win(8, Some(true)), &det("X", false), me, false), Some(NotTypedReason::Elevated));
         assert_eq!(refuse_reason(&win(8, None), &det("X", false), me, false), Some(NotTypedReason::ElevationUnknown));
         assert_eq!(refuse_reason(&win(8, Some(true)), &det("X", false), me, true), None);
+    }
+
+    #[test]
+    fn terminaux() {
+        assert!(is_terminal("WindowsTerminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS"));
+        assert!(is_terminal("windowsterminal.exe", ""));
+        assert!(is_terminal("", "ConsoleWindowClass"));
+        for exe in ["cmd.exe", "powershell.exe", "pwsh.exe", "wsl.exe", "mintty.exe", "alacritty.exe", "wezterm-gui.exe", "putty.exe"] {
+            assert!(is_terminal(exe, "x"), "{exe}");
+        }
+        assert!(!is_terminal("notepad.exe", "Notepad"));
+        assert!(!is_terminal("Code.exe", "Chrome_WidgetWin_1"));
+        assert!(!is_terminal("WINWORD.EXE", "OpusApp"));
     }
 
     #[test]

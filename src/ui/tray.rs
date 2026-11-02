@@ -23,6 +23,7 @@ pub const ID_AUTOSTART: &str = "autostart";
 pub const ID_RETRY_GPU: &str = "retry_gpu";
 pub const ID_OPEN_DATA: &str = "open_data";
 pub const ID_PASTE_CMD: &str = "paste_cmd";
+pub const ID_PAIR: &str = "pair_relay";
 pub const ID_QUIT: &str = "quit";
 /// Préfixe des entrées du sous-menu Micro ; `device:` seul = périphérique par défaut.
 pub const ID_DEVICE_PREFIX: &str = "device:";
@@ -40,6 +41,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_RETRY_GPU => MenuAction::RetryGpu,
         ID_OPEN_DATA => MenuAction::OpenDataDir,
         ID_PASTE_CMD => MenuAction::TogglePasteCommand,
+        ID_PAIR => MenuAction::PairRelay,
         ID_QUIT => MenuAction::Quit,
         other => {
             let dev = other.strip_prefix(ID_DEVICE_PREFIX)?;
@@ -271,6 +273,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Démarrer avec Windows", true, menu.autostart, None);
     let paste_cmd =
         CheckMenuItem::with_id(ID_PASTE_CMD, "Commande vocale « Sooa colle »", true, menu.paste_command, None);
+    let pair = MenuItem::with_id(ID_PAIR, "Appairer une machine Linux (relais)…", true, None);
     let retry = MenuItem::with_id(ID_RETRY_GPU, "Réessayer le GPU", true, None);
     let open_data = MenuItem::with_id(ID_OPEN_DATA, "Ouvrir le dossier des données", true, None);
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
@@ -278,7 +281,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&info)?;
     m.append(&toggle)?;
     m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &paste_cmd])?;
+    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &paste_cmd, &pair])?;
     if retry_visible(menu) {
         m.append(&retry)?;
     }
@@ -336,6 +339,7 @@ mod tests {
             (ID_RETRY_GPU, MenuAction::RetryGpu),
             (ID_OPEN_DATA, MenuAction::OpenDataDir),
             (ID_PASTE_CMD, MenuAction::TogglePasteCommand),
+            (ID_PAIR, MenuAction::PairRelay),
             (ID_QUIT, MenuAction::Quit),
         ];
         for (id, action) in all {

@@ -25,6 +25,7 @@ const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
 const ID_EDIT1: i32 = 101;
 const ID_EDIT2: i32 = 102;
+const ID_EDIT3: i32 = 103;
 const ID_LIST: i32 = 110;
 const ID_REMOVE: i32 = 111;
 const ID_HISTORY_TEXT: i32 = 120;
@@ -47,6 +48,7 @@ enum Kind {
     Replacements = 2,
     History = 3,
     Hotkeys = 4,
+    Pair = 5,
 }
 
 impl Kind {
@@ -56,6 +58,7 @@ impl Kind {
             2 => Kind::Replacements,
             3 => Kind::History,
             4 => Kind::Hotkeys,
+            5 => Kind::Pair,
             _ => return None,
         })
     }
@@ -142,9 +145,13 @@ pub fn replacement_line(r: &Replacement) -> String {
     format!("{}  →  {}", r.from, r.to)
 }
 
-/// Ligne d'historique : « 01/11/2026 17:23  WINWORD.EXE  texte ».
+/// Ligne d'historique : « 01/11/2026 17:23  WINWORD.EXE  texte », ou pour une autre machine
+/// « 02/11/2026 06:13  → écran ubuntu-2823a28e : copié  texte ».
 pub fn history_line(e: &HistoryEntry) -> String {
     let text = e.text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some(dest) = e.dest.as_deref().filter(|d| !d.trim().is_empty()) {
+        return format!("{}  {}  {}", e.at.format("%d/%m/%Y %H:%M"), dest.trim(), text);
+    }
     let app = if e.app.trim().is_empty() { "?" } else { e.app.trim() };
     let flag = match (e.delivered, e.in_clipboard) {
         (true, _) => "",
@@ -271,6 +278,40 @@ pub fn open_hotkeys(current: &HotkeySettings, validate: fn(&str) -> Result<(), S
     d.buttons(&[(IDOK, "Enregistrer"), (IDCANCEL, "Annuler")]);
     d.finish(Some(sink), Vec::new(), Some(validate), Some(first));
     select_all(first);
+}
+
+/// « Appairer une machine Linux » : commande à lancer sur la machine (avec le code), champs
+/// facultatifs (adresse, écran Synergy), ligne d'état mise à jour par la recherche.
+pub fn open_pairing(code: &str, paired: &[String], sink: EventSink) {
+    if let Some(h) = find(Kind::Pair) {
+        activate(h);
+        return;
+    }
+    let Some(mut d) = Builder::new(Kind::Pair, "Sooavoice — appairer une machine Linux (relais)", 560) else { return };
+    d.label(
+        "Sur la machine Linux (portable, Ubuntu), après installation du relais (scripts/install-relais-linux.sh), \
+         lancez cette commande dans un terminal (bouton « Copier ») :",
+        34,
+    );
+    d.readonly(ID_EDIT3, &format!("sooavoice-relais appairer {code}"));
+    d.label("Le relais est ensuite cherché automatiquement sur le réseau local pendant 3 minutes.", 0);
+    d.label("Adresse IP de la machine (facultatif, si elle n'est pas trouvée) :", 0);
+    d.edit(ID_EDIT1, "", 0);
+    d.label("Écran Synergy de la machine (facultatif, ex. ubuntu-2823a28e) :", 0);
+    d.edit(ID_EDIT2, "", 0);
+    if !paired.is_empty() {
+        d.label(&format!("Déjà appairés : {}", paired.join(", ")), 0);
+    }
+    d.status();
+    d.buttons(&[(ID_COPY_ALL, "Copier"), (IDOK, "Rechercher"), (IDCANCEL, "Fermer")]);
+    d.finish(Some(sink), Vec::new(), None, None);
+}
+
+/// Ligne d'état du dialogue d'appairage (s'il est ouvert).
+pub fn pairing_status(text: &str) {
+    if let Some(h) = find(Kind::Pair) {
+        set_status(h, text);
+    }
 }
 
 /// Appelé par la boucle de messages pour chaque message : Tab / Entrée / Échap des dialogues.
@@ -510,6 +551,23 @@ impl Builder {
         c
     }
 
+    /// Champ en lecture seule (sélectionnable, copiable).
+    fn readonly(&mut self, id: i32, text: &str) -> HWND {
+        let c = self.control(
+            w!("EDIT"),
+            text,
+            WS_TABSTOP | WS_BORDER | WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32),
+            WS_EX_CLIENTEDGE,
+            MARGIN,
+            self.y,
+            self.inner_width(),
+            ROW,
+            id,
+        );
+        self.y += ROW + 8;
+        c
+    }
+
     /// Ligne d'état (messages d'erreur de validation).
     fn status(&mut self) {
         self.control(w!("STATIC"), "", WINDOW_STYLE(0), WINDOW_EX_STYLE(0), MARGIN, self.y, self.inner_width(), 34, ID_STATUS);
@@ -679,6 +737,21 @@ fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
                 Err(e) => set_status(h, &e),
             }
         }
+        (Kind::Pair, IDOK) => {
+            set_status(h, "Recherche relancée…");
+            send(
+                &sink,
+                DialogResult::PairSearch { host: get_text(child(h, ID_EDIT1)).trim().to_string(), screen: get_text(child(h, ID_EDIT2)).trim().to_string() },
+            );
+        }
+        (Kind::Pair, ID_COPY_ALL) => {
+            let e = child(h, ID_EDIT3);
+            select_all(e);
+            unsafe {
+                SendMessageW(e, WM_COPY, None, None);
+            }
+            set_status(h, "Commande copiée : collez-la dans un terminal de la machine Linux (Ctrl+Maj+V).");
+        }
         (Kind::History, IDOK) => close(h),
         (Kind::History, ID_COPY_ALL) => {
             let e = child(h, ID_HISTORY_TEXT);
@@ -788,6 +861,7 @@ mod tests {
             in_clipboard: false,
             latency_ms: 300,
             backend: BackendKind::Gpu,
+            dest: None,
         };
         assert_eq!(history_line(&e), "01/11/2026 17:05  WINWORD.EXE  Bonjour, c’est un essai.");
         let mut e2 = e.clone();
@@ -797,6 +871,9 @@ mod tests {
         assert!(history_line(&e2).ends_with("[non tapé]"));
         e2.in_clipboard = true;
         assert!(history_line(&e2).ends_with("[non tapé, laissé dans le presse-papiers]"));
+        let mut e3 = e2.clone();
+        e3.dest = Some("→ écran ubuntu-2823a28e : copié".into());
+        assert_eq!(history_line(&e3), "01/11/2026 17:05  → écran ubuntu-2823a28e : copié  Bonjour, c’est un essai.");
         assert_eq!(history_text(&[]), "Aucune dictée dans l'historique.");
         let many = vec![e; HISTORY_MAX + 10];
         assert_eq!(history_text(&many).split("\r\n").count(), HISTORY_MAX);

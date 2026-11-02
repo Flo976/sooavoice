@@ -1,0 +1,16 @@
+[package]
+name = "sooavoice-proto"
+version = "0.1.0"
+edition = "2021"
+description = "Protocole du relais Sooavoice (PC fixe Windows -> machine Linux) : messages, appairage, HMAC, chiffrement"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hmac = "0.12"
+sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+getrandom = "0.2"

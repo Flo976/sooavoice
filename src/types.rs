@@ -272,6 +272,14 @@ pub enum NotTypedReason {
     /// Commande « Sooa colle » : curseur Synergy sur une autre machine, collage à distance
     /// désactivé (`commands.paste_remote = false`).
     RemoteDisabled,
+    /// Fenêtre de terminal (Windows Terminal, cmd, PowerShell, WSL…) : une ligne dictée pourrait
+    /// y être exécutée. Refusé sauf `injection.allow_terminals = true`. Nom de l'exécutable.
+    Terminal(String),
+    /// Curseur Synergy sur une autre machine sans relais appairé pour cet écran : rien n'est tapé
+    /// ni collé sur ce PC. Nom de l'écran.
+    RemoteNoRelay(String),
+    /// Curseur Synergy sur une autre machine, relais injoignable ou en échec. Détail.
+    RelayFailed(String),
 }
 
 impl NotTypedReason {
@@ -293,6 +301,14 @@ impl NotTypedReason {
             NotTypedReason::RemoteDisabled => {
                 "curseur sur une autre machine (collage à distance désactivé dans config.toml)".into()
             }
+            NotTypedReason::Terminal(exe) => format!(
+                "la fenêtre active est un terminal ({}) : rien n'y est tapé par sécurité (allow_terminals dans config.toml)",
+                if exe.is_empty() { "console" } else { exe }
+            ),
+            NotTypedReason::RemoteNoRelay(screen) => {
+                format!("curseur Synergy sur l'écran {screen}, sans relais appairé : rien n'est envoyé sur ce PC")
+            }
+            NotTypedReason::RelayFailed(why) => format!("relais de l'autre machine : {why}"),
         }
     }
 }
@@ -351,6 +367,10 @@ pub struct HistoryEntry {
     pub in_clipboard: bool,
     pub latency_ms: u32,
     pub backend: BackendKind,
+    /// Destination quand la phrase ne va pas à ce PC : « → écran ubuntu-2823a28e : envoyé au
+    /// relais » ou « … : copié ». Absent (anciennes lignes, ou phrase tapée ici).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dest: Option<String>,
 }
 
 // ---------------------------------------------------------------- UI / événements
@@ -407,6 +427,8 @@ pub enum MenuAction {
     OpenDataDir,
     /// Active / désactive la commande vocale « Sooa colle ».
     TogglePasteCommand,
+    /// Appairer une machine Linux (relais) : affiche un code à saisir sur l'autre machine.
+    PairRelay,
     Quit,
 }
 
@@ -426,6 +448,9 @@ pub enum DialogResult {
     AddReplacement(Replacement),
     RemoveReplacement { from: String },
     SetHotkeys(HotkeySettings),
+    /// Dialogue d'appairage : (re)lancer la recherche du relais, avec une adresse et un nom
+    /// d'écran Synergy facultatifs.
+    PairSearch { host: String, screen: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +483,20 @@ pub enum AppEvent {
     SelectionCaptured(String),
     /// Session verrouillée / déconnectée (true) ou rouverte (false).
     SessionLocked(bool),
+    /// Relais vers une autre machine (appairage, changement d'adresse).
+    Relay(RelayEvent),
+}
+
+#[derive(Debug, Clone)]
+pub enum RelayEvent {
+    /// Recherche d'appairage : où on en est (ligne d'état du dialogue). `generation` : recherche
+    /// concernée (une nouvelle recherche rend les messages des précédentes caducs).
+    PairProgress { generation: u64, text: String },
+    /// Relais trouvé et authentifié : à enregistrer.
+    Paired { generation: u64, relay: RelaySettings, summary: String },
+    PairFailed { generation: u64, text: String },
+    /// Le relais d'un écran répond à une nouvelle adresse (DHCP) : à enregistrer.
+    AddressChanged { screen: String, host: String },
 }
 
 /// Envoi d'événements vers le thread principal + réveil de sa boucle de messages.
@@ -552,6 +591,9 @@ pub struct InjectionSettings {
     pub join_window_s: u32,           // 120
     /// "keep" = casse de Whisper ; "smart" = minuscule initiale si la phrase précédente ne finit pas par . ! ? …
     pub continuation_case: String,    // "smart"
+    /// Taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL, mintty…). Faux par
+    /// défaut : une phrase dictée pourrait y être exécutée ; elle va au presse-papiers.
+    pub allow_terminals: bool,        // false
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -580,6 +622,24 @@ pub struct CommandSettings {
     pub paste_remote: bool,           // true
     /// Transcriptions supplémentaires à reconnaître comme « Sooa colle » (ex. ["Sois colle"]).
     pub paste_variants: Vec<String>,  // []
+}
+
+/// Relais appairé (`[[relays]]` de config.toml) : machine qui tape le texte dicté quand le curseur
+/// Synergy est sur son écran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RelaySettings {
+    /// Nom d'écran Synergy (ex. « ubuntu-2823a28e »).
+    pub screen: String,
+    /// Adresse IP (ou nom) de la machine ; mise à jour automatiquement si elle change.
+    pub host: String,
+    pub port: u16,
+    /// Secret d'appairage chiffré par DPAPI (lié à la session Windows de l'utilisateur) :
+    /// « dpapi:<hexadécimal> ». Jamais en clair dans le fichier.
+    pub key: String,
+    /// Nom d'hôte annoncé par le relais (information).
+    pub hostname: String,
+    pub paired_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -654,6 +714,7 @@ impl Default for InjectionSettings {
             paste_restore_delay_ms: 300,
             join_window_s: 120,
             continuation_case: "smart".into(),
+            allow_terminals: false,
         }
     }
 }

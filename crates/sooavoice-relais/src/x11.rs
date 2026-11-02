@@ -1,0 +1,93 @@
+//! X11 (x11rb, protocole en Rust pur, sans libX11) : fenêtre active (_NET_ACTIVE_WINDOW), sa
+//! classe (WM_CLASS) et son processus (_NET_WM_PID), et temps depuis la dernière saisie de
+//! l'utilisateur (extension MIT-SCREEN-SAVER).
+
+use std::sync::Mutex;
+
+use x11rb::connection::Connection;
+use x11rb::protocol::screensaver::ConnectionExt as _;
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
+use x11rb::rust_connection::RustConnection;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveWin {
+    pub id: u32,
+    /// WM_CLASS : (instance, classe), ex. ("gnome-terminal-server", "Gnome-terminal").
+    pub instance: String,
+    pub class: String,
+    pub pid: Option<u32>,
+    /// Nom du processus (/proc/<pid>/comm).
+    pub comm: String,
+}
+
+struct Conn {
+    c: RustConnection,
+    root: Window,
+    active_atom: u32,
+    pid_atom: u32,
+}
+
+static CONN: Mutex<Option<Conn>> = Mutex::new(None);
+
+fn with_conn<T>(f: impl Fn(&Conn) -> Result<T, String>) -> Result<T, String> {
+    let mut g = CONN.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        *g = Some(open()?);
+    }
+    match f(g.as_ref().unwrap()) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            // Connexion perdue (serveur X relancé, nouvelle session) : un nouvel essai.
+            *g = Some(open()?);
+            f(g.as_ref().unwrap())
+        }
+    }
+}
+
+fn open() -> Result<Conn, String> {
+    let (c, n) = x11rb::connect(None).map_err(|e| format!("connexion X11 impossible ({e}) : DISPLAY={:?}", std::env::var("DISPLAY").ok()))?;
+    let root = c.setup().roots[n].root;
+    let atom = |name: &[u8]| -> Result<u32, String> {
+        Ok(c.intern_atom(false, name).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?.atom)
+    };
+    let active_atom = atom(b"_NET_ACTIVE_WINDOW")?;
+    let pid_atom = atom(b"_NET_WM_PID")?;
+    Ok(Conn { c, root, active_atom, pid_atom })
+}
+
+pub fn active_window() -> Result<ActiveWin, String> {
+    with_conn(|k| {
+        let e = |x: &dyn std::fmt::Display| x.to_string();
+        let r = k.c.get_property(false, k.root, k.active_atom, AtomEnum::WINDOW, 0, 1).map_err(|x| e(&x))?.reply().map_err(|x| e(&x))?;
+        let id = r.value32().and_then(|mut it| it.next()).unwrap_or(0);
+        if id == 0 {
+            return Ok(ActiveWin::default());
+        }
+        let cls = k.c.get_property(false, id, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).map_err(|x| e(&x))?.reply().map_err(|x| e(&x))?;
+        let mut parts = cls.value.split(|&b| b == 0).map(|s| String::from_utf8_lossy(s).into_owned());
+        let instance = parts.next().unwrap_or_default();
+        let class = parts.next().unwrap_or_default();
+        let pid = k
+            .c
+            .get_property(false, id, k.pid_atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut it| it.next()));
+        let comm = pid
+            .and_then(|p| std::fs::read_to_string(format!("/proc/{p}/comm")).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        Ok(ActiveWin { id, instance, class, pid, comm })
+    })
+}
+
+/// Millisecondes depuis la dernière saisie (clavier, souris) vue par le serveur X. Nos propres
+/// frappes simulées comptent aussi : c'est ce qui permet de savoir si l'utilisateur a tapé ou
+/// cliqué APRÈS la dernière phrase.
+pub fn idle_ms() -> Option<u32> {
+    with_conn(|k| {
+        let r = k.c.screensaver_query_info(k.root).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+        Ok(r.ms_since_user_input)
+    })
+    .ok()
+}

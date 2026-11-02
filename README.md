@@ -6,8 +6,10 @@ NVIDIA (CUDA), avec repli automatique sur un modèle plus petit sur CPU. Rien ne
 
 > État : **MVP dictée intégré** (icône de notification, bouton flottant, raccourcis globaux,
 > écoute continue avec détection de voix, saisie au curseur, vocabulaire, remplacements,
-> historique, banc de mesure, commande vocale « Sooa colle » qui colle le presse-papiers, y
-> compris sur une autre machine via Synergy). Guide : [docs/UTILISATION.md](docs/UTILISATION.md).
+> historique, banc de mesure, commande vocale « Sooa colle »). **Relais Synergy** : quand le
+> curseur Synergy est sur une autre machine, rien n'est tapé sur Windows ; la phrase part au relais
+> Linux de cette machine (`crates/sooavoice-relais`, chiffré et authentifié), sinon au
+> presse-papiers. Les terminaux sont protégés (pas de frappe sauf `allow_terminals`). Guide : [docs/UTILISATION.md](docs/UTILISATION.md).
 > Mesures : [docs/MESURES.md](docs/MESURES.md). Architecture : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Prérequis (poste de développement)
@@ -121,6 +123,21 @@ Constats :
   (`CMAKE_GENERATOR=Ninja`).
 - `CMAKE_CUDA_ARCHITECTURES=120` : ggml compile alors pour `sm_120a`.
 - Fichiers PowerShell enregistrés en UTF-8 avec BOM (sinon PowerShell 5.1 abîme les accents).
+
+## Relais Linux (workspace Cargo)
+
+- `crates/sooavoice-proto` : protocole commun (appairage, HMAC-SHA256, ChaCha20-Poly1305,
+  anti-rejeu, découverte UDP), std seulement.
+- `crates/sooavoice-relais` : binaire Linux (X11 : xdotool, xclip, x11rb), sans whisper ni CUDA.
+
+```bash
+# depuis WSL ou Linux
+CARGO_TARGET_DIR=~/.cache/sooavoice-target-linux cargo test -p sooavoice-proto -p sooavoice-relais
+bash scripts/test-relais-wsl.sh          # relais Linux (WSL, --dry-run) <-> émetteur Windows
+bash scripts/install-relais-linux.sh     # sur la machine Linux
+```
+
+`cargo build` à la racine (Windows) ne compile que l'appli. Guide : docs/UTILISATION.md § 2 bis.
 
 ## Architecture
 

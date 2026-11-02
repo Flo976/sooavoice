@@ -367,6 +367,58 @@ fn remote_name_guess() -> String {
     guess().unwrap_or_else(|| UNKNOWN_REMOTE.to_string())
 }
 
+// ------------------------------------------------------------------ relais (appairage)
+
+/// Écrans de synergy.conf et nom de l'écran de ce PC (pour nommer un relais à l'appairage).
+pub fn configured_screens() -> (Vec<String>, Option<String>) {
+    let Ok(conf) = std::fs::read_to_string(SYNERGY_CONF) else { return (Vec::new(), None) };
+    let screens = parse_screens(&conf);
+    let my_id = std::fs::read_to_string(SYNERGY_LOCAL_JSON).ok().and_then(|j| my_id_from_json(&j));
+    let local = local_screen_name(&screens, my_id.as_deref());
+    (screens, local)
+}
+
+/// Adresses IPv4 privées des machines clientes vues dans les journaux de Synergy (les plus
+/// récentes d'abord) : candidates pour trouver un relais quand la découverte par diffusion ne
+/// répond pas.
+pub fn client_ips_from_logs() -> Vec<std::net::Ipv4Addr> {
+    let mut all = Vec::new();
+    for p in log_paths() {
+        if let Ok(t) = read_tail(&p, LOG_TAIL_BYTES) {
+            all.extend(parse_client_ips(&t));
+        }
+    }
+    let mut out = Vec::new();
+    for ip in all {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Lignes « network connected to 192.168.3.44 », « websocket client handshake timeout for
+/// 192.168.3.105 », « accepted client connection … » : adresses privées, de la plus récente à la
+/// plus ancienne.
+pub fn parse_client_ips(text: &str) -> Vec<std::net::Ipv4Addr> {
+    let mut out = Vec::new();
+    for line in text.lines().rev() {
+        let l = line.to_ascii_lowercase();
+        if !(l.contains("connected to") || l.contains("client") || l.contains("accepted")) {
+            continue;
+        }
+        for tok in line.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+            if let Ok(ip) = tok.parse::<std::net::Ipv4Addr>()
+                && ip.is_private()
+                && !out.contains(&ip)
+            {
+                out.push(ip);
+            }
+        }
+    }
+    out
+}
+
 // ------------------------------------------------------------------ Win32
 
 struct ServerProcess {
@@ -596,6 +648,17 @@ core       [2026-09-06T08:32:48] - INFO    - leaving screen
         assert_eq!(nearest_linked_side((10, 10), b, &[]), None);
         assert_eq!(my_id_from_json(r#"{"version":6,"myId":"abc12345678"}"#).as_deref(), Some("abc12345678"));
         assert_eq!(my_id_from_json("pas du json"), None);
+    }
+
+    #[test]
+    fn adresses_des_clients_dans_les_journaux() {
+        let t = "service    [2026-11-02T05:55:25] - INFO    - network connected to 192.168.3.44\n\
+                 service    [2026-11-02T05:55:25] - INFO    - network connected to 100.121.18.114\n\
+                 service    [2026-11-02T05:55:26] - WARNING - websocket client handshake timeout for 192.168.3.105\n\
+                 core       [2026-11-02T05:55:26] - NOTE    - started server, waiting for clients on 0.0.0.0:24800\n\
+                 [2026-11-02T05:41:29] NOTE: accepted client connection\n";
+        let ips = parse_client_ips(t);
+        assert_eq!(ips, vec!["192.168.3.105".parse::<std::net::Ipv4Addr>().unwrap(), "192.168.3.44".parse().unwrap()]);
     }
 
     #[test]

@@ -132,6 +132,8 @@ Dans certains cas Sooavoice ne peut pas taper, ou s'arrête en cours de phrase :
 | Ctrl, Alt ou Win enfoncé **pendant** la frappe d'une longue phrase, ou changement de fenêtre | la frappe s'arrête proprement |
 | Barre des tâches, fenêtre de Sooavoice, menu ouvert | rien n'est tapé |
 | Écran verrouillé, fenêtre de sécurité Windows (UAC) | rien n'est tapé |
+| **Terminal** (Windows Terminal, cmd, PowerShell, WSL, mintty, Alacritty, WezTerm, PuTTY…) | rien n'est tapé : une ligne dictée pourrait y être **exécutée** (`allow_terminals = true` dans `[injection]` pour l'autoriser) |
+| **Curseur Synergy sur une autre machine** | rien n'est tapé sur ce PC : relais de cette machine (§ 2 bis), sinon presse-papiers |
 
 Dans tous ces cas, le texte (ou **la partie non tapée**) est mis dans le presse-papiers et une
 bulle dit exactement ce qui s'est passé (« Phrase tapée en partie (40 caractères sur 95)… »).
@@ -153,16 +155,16 @@ avez copié vous-même (Ctrl+C), pas le texte dicté.
   « Sooatek colle »… sont tapés normalement. Une commande au milieu d'une longue phrase sans pause
   n'est pas reconnue non plus (segment coupé de force). Si Whisper l'écrit autrement chez vous
   (regardez l'historique), ajoutez la transcription à `paste_variants` (§ 7).
-- **Touches réelles** : Ctrl+V est envoyé avec les codes de touches (VK_CONTROL + V), comme un
-  vrai clavier, pour que **Synergy le relaie** quand le curseur est sur le portable ou sur Ubuntu.
-  Le presse-papiers étant partagé par Synergy, c'est le dernier contenu copié (sur n'importe
-  quelle machine) qui est collé.
+- **Curseur sur une autre machine** (Synergy) : l'ordre « coller » est envoyé au **relais** de
+  cette machine, qui fait Ctrl+V à son curseur (Ctrl+Maj+V dans un terminal autorisé). Sans
+  relais appairé : **rien n'est fait** sur ce PC (bulle). Avant le 02/11/2026, Ctrl+V était
+  simulé ici en comptant sur Synergy pour le relayer : Synergy **ne relaie pas** les frappes
+  simulées, elles arrivaient dans la dernière fenêtre active de Windows. C'est fini.
 - **Garde-fous** : jamais sur l'écran verrouillé ni l'invite UAC, ni avec Ctrl/Alt/Maj/Win tenu.
   Curseur sur ce PC : mêmes refus que la dictée (fenêtre administrateur, barre des tâches ou
-  bureau, fenêtres de Sooavoice, menu ouvert). Curseur sur une autre machine : la fenêtre active
-  de Windows ne reçoit pas les touches (Synergy les capte), ces refus ne s'appliquent pas.
+  bureau, fenêtres de Sooavoice, menu ouvert, terminal).
 - **Historique** : une ligne « [Sooa colle] → ce PC » (avec l'application) ou
-  « [Sooa colle] → écran laptop1-42e20686 » (application « Synergy »), marquée « non tapé » si
+  « [Sooa colle] → écran ubuntu-2823a28e » (application « Synergy »), marquée « non tapé » si
   la commande a été refusée. **Bulle** seulement en cas d'échec (« « Sooa colle » non exécuté :
   fenêtre administrateur. »…).
 - **Désactiver** : menu **Commande vocale « Sooa colle »** (case à cocher), ou `paste_enabled`.
@@ -188,33 +190,11 @@ avez copié vous-même (Ctrl+C), pas le texte dicté.
    application qui cache le curseur pile au centre de l'écran tromperait la détection).
 
 Le **nom** de la machine distante vient des journaux s'ils sont à jour, sinon du bord de l'écran par
-lequel le curseur est sorti (gauche → `ubuntu-2823a28e`, droite → `laptop1-42e20686`, d'après
-`synergy.conf`) ; à défaut, « autre machine ». Ce nom ne sert qu'à l'historique pour l'instant
-(v1.1 : envoyer le texte dicté vers un agent sur la machine distante).
+lequel le curseur est sorti (gauche → `ubuntu-2823a28e`, le portable Linux ; droite →
+`laptop1-42e20686`, un autre PC Windows, d'après `synergy.conf`) ; à défaut, « autre machine »
+(jamais envoyé à un relais : presse-papiers). Ce nom choisit le relais (§ 2 bis).
 
-#### Test en 30 s (Florent, avec le portable)
-
-1. Sur le portable, ouvrir le Bloc-notes (ou un éditeur) et cliquer dedans, curseur Synergy sur
-   le portable.
-2. Copier un mot (Ctrl+C) n'importe où, par exemple dans ce même Bloc-notes.
-3. Écoute Sooavoice active (Ctrl+Alt+Espace, depuis n'importe quelle machine), dire « Sooa colle »,
-   une pause.
-4. Résultat attendu : le mot copié est collé sur le portable. Menu **Historique…** sur Windows :
-   « [Sooa colle] → écran laptop1-42e20686 ».
-5. Même essai sur Ubuntu (dans un éditeur de texte ; dans un terminal, Ctrl+V ne colle pas,
-   c'est Ctrl+Maj+V), puis sur Windows (Bloc-notes) : « [Sooa colle] → ce PC (notepad.exe) ».
-
-Si rien n'est collé sur le portable :
-
-- L'historique dit « → ce PC » au lieu de l'écran distant : la détection s'est trompée (signaler,
-  avec l'heure ; le journal de Sooavoice note la méthode de détection utilisée).
-- L'historique dit bien « → écran laptop1-… » mais rien n'arrive : **Synergy ne relaie pas les
-  touches simulées** (il ignore les frappes « injectées »). Vérifier aussi que rien n'a été collé
-  dans la dernière fenêtre active de Windows. Dans ce cas, mettre `paste_remote = false` dans
-  `[commands]` (la commande ne marche alors que sur Windows, avec une bulle ailleurs). **Plan B
-  (v1.1)** : un petit agent sur chaque machine cliente (portable, Ubuntu) qui reçoit l'ordre
-  « coller » de Sooavoice par le réseau local et fait le Ctrl+V lui-même ; le même agent servira à
-  envoyer le texte dicté vers ces machines.
+Test : voir § 2 bis (« Test en 30 s »).
 
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
@@ -228,9 +208,131 @@ Si rien n'est collé sur le portable :
 - **Bouton flottant** : l'afficher ou le masquer.
 - **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
 - **Commande vocale « Sooa colle »** : active / désactive la commande (voir plus haut).
+- **Appairer une machine Linux (relais)…** : code à saisir sur le portable Linux (§ 2 bis).
 - **Réessayer le GPU** : visible en mode CPU de secours ou si la transcription est indisponible.
 - **Ouvrir le dossier des données** : `%APPDATA%\Sooavoice`.
 - **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées.
+
+## 2 bis. Écrire sur une machine Linux via Synergy (relais)
+
+Le clavier et la souris du PC fixe pilotent aussi, par **Synergy**, le portable Linux (écran
+Synergy `ubuntu-2823a28e`, Ubuntu 24.04, session X11, à **gauche** du PC fixe). Quand le curseur
+est sur le portable, la phrase dictée doit être tapée **là-bas**, pas sur Windows.
+
+**Ce qui se passe à chaque phrase** (le PC fixe regarde l'écran Synergy actif juste avant) :
+
+| Curseur | Relais appairé et joignable | Résultat |
+|---|---|---|
+| Sur ce PC | — | tapé ici (garde-fous habituels, terminaux refusés) |
+| Sur le portable | oui | envoyé au relais (quelques millisecondes de réseau en Wi-Fi), qui le tape au curseur du portable |
+| Sur le portable | non, ou pas de réponse en 500 ms | **rien n'est tapé nulle part** ; phrase dans le presse-papiers (partagé par Synergy : Ctrl+V sur le portable), bulle « Curseur sur l'écran ubuntu-2823a28e : phrase copiée (relais non configuré) » ; plusieurs phrases de suite sont cumulées |
+| Sur `laptop1-42e20686` (PC Windows, sans relais) | — | presse-papiers + bulle |
+| Machine non identifiée | — | presse-papiers + bulle |
+
+Historique : « → écran ubuntu-2823a28e : envoyé au relais (tapé) », « … : copié ».
+
+Le **relais** est un petit programme Linux (`sooavoice-relais`, sans modèle ni micro) lancé avec
+la session graphique (service systemd --user). Il tape avec `xdotool` (frappe Unicode : accents,
+« », ’, ✓…), avec ses propres garde-fous :
+
+- **terminal** au premier plan (GNOME Terminal, Console, Konsole, xterm, Alacritty, kitty,
+  WezTerm, Tilix, Terminator…, d'après la classe de la fenêtre) : pas de frappe, phrase dans le
+  presse-papiers + notification (« Ctrl+Maj+V pour coller ») ; `allow_terminals: true` dans
+  `~/.config/sooavoice-relais/relais.json` pour l'autoriser ;
+- **bureau à distance** au premier plan (NoMachine `nxplayer.bin`/`nxrunner.bin`, Remmina, VNC,
+  RDP, AnyDesk…) : même chose (`allow_remote_desktop`) ;
+- **écran verrouillé** : rien n'est tapé (presse-papiers, sans notification) ;
+- **espace entre les phrases** : seulement si la fenêtre est la même qu'à la phrase précédente et
+  que vous n'avez rien tapé ni cliqué entre-temps (comme sur Windows) ;
+- phrase de plus de 400 caractères : collée (xclip + Ctrl+V) plutôt que tapée ;
+- « Sooa colle » : Ctrl+V au curseur du portable (refusé dans un terminal non autorisé).
+
+Wayland n'est **pas couvert** par ce MVP (presse-papiers seulement) ; le portable est en X11.
+
+### Installation sur le portable
+
+Dans un terminal du portable (dépôt cloné, ou binaire copié depuis le PC fixe) :
+
+```bash
+git clone https://github.com/Flo976/sooavoice.git ~/dev/sooavoice   # dépôt privé : gh auth login avant
+cd ~/dev/sooavoice && git checkout relais-synergy
+bash scripts/install-relais-linux.sh
+# ou, avec un binaire compilé ailleurs (WSL du PC fixe : même glibc 2.39 qu'Ubuntu 24.04) :
+bash scripts/install-relais-linux.sh --binaire /chemin/sooavoice-relais
+```
+
+Le script : installe ce qui manque parmi `xdotool`, `xclip`, `libnotify-bin` (déjà présents sur
+le portable), compile si besoin (`cargo build --release -p sooavoice-relais`, cargo 1.89 suffit),
+copie le binaire dans `~/.local/bin`, crée et démarre le service
+`~/.config/systemd/user/sooavoice-relais.service` (lié à `graphical-session.target`, environnement
+`DISPLAY`/`XAUTHORITY` de la session importé : `DISPLAY=:1` sur le portable, jamais supposé).
+
+**Pare-feu** : ufw est inactif sur le portable (rien à faire). S'il est activé un jour :
+
+```bash
+sudo ufw allow from 192.168.3.180 to any port 47310 proto tcp
+sudo ufw allow from 192.168.3.180 to any port 47310 proto udp
+```
+
+(192.168.3.180 = PC fixe ; ou `bash scripts/install-relais-linux.sh --ufw`.) Rien à ouvrir sur
+le PC fixe : il ne fait que des connexions sortantes.
+
+### Appairage (une fois)
+
+1. PC fixe : menu Sooavoice > **Appairer une machine Linux (relais)…**. Le dialogue affiche
+   `sooavoice-relais appairer XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (code de 128 bits + 10 bits de
+   contrôle, nouveau à chaque appairage) : bouton **Copier**.
+2. Portable, dans un terminal : coller (Ctrl+Maj+V ; le presse-papiers est partagé par Synergy) et
+   ajouter le nom d'écran :
+   `sooavoice-relais appairer XXXX-…-XXXX --ecran ubuntu-2823a28e`
+3. Le PC fixe cherche le relais tout seul pendant 3 min (diffusion UDP authentifiée sur le réseau
+   local, adresses des clients vues dans les journaux de Synergy, ou l'adresse saisie dans le
+   dialogue) puis affiche « Appairé : écran ubuntu-2823a28e = Flo976 (192.168.3.44:47310),
+   aller-retour chiffré … ms ». C'est enregistré dans `config.toml` (`[[relays]]`), secret chiffré
+   par DPAPI.
+
+Côté portable, le secret est dans `~/.config/sooavoice-relais/relais.json` (droits 0600, dossier
+0700). Le service le voit sans redémarrer.
+
+### Test en 30 s
+
+1. Portable : `sooavoice-relais etat` → « service à l'écoute » sur 192.168.3.x, session X11, 1
+   appairage. `sooavoice-relais essai-frappe` puis cliquer dans gedit : la phrase d'essai arrive.
+2. Portable : ouvrir gedit (ou un éditeur de texte), cliquer dedans, curseur Synergy sur le portable.
+3. Écoute Sooavoice active (Ctrl+Alt+Espace), dicter deux phrases avec une pause.
+4. Attendu : les deux phrases dans gedit, séparées par une espace ; **rien** sur Windows.
+   Historique (PC fixe) : « → écran ubuntu-2823a28e : envoyé au relais (tapé) ».
+5. Copier un mot, dire « Sooa colle » : il est collé dans gedit.
+6. Cliquer dans GNOME Terminal, dicter : rien n'est tapé, notification « Phrase copiée dans le
+   presse-papiers (fenêtre active = terminal…) ».
+7. Arrêter le service (`systemctl --user stop sooavoice-relais`), dicter : bulle sur le PC fixe
+   « … phrase copiée (relais injoignable : …) », rien de tapé ; `systemctl --user start
+   sooavoice-relais` pour le relancer.
+
+### Dépannage
+
+| Symptôme | Que faire |
+|---|---|
+| Bulle « relais non configuré » alors que l'appairage est fait | L'écran détecté n'est pas celui du relais : voir l'historique (« → écran … ») et `[[relays]] screen` dans `config.toml`. |
+| Bulle « relais injoignable » | `sooavoice-relais etat` sur le portable (service arrêté ? autre adresse ?) ; `journalctl --user -u sooavoice-relais -f`. Une nouvelle adresse (DHCP) est retrouvée seule par diffusion et enregistrée. |
+| « appairage inconnu du relais » | Le code a été effacé ou saisi sur une autre machine : refaire l'appairage. |
+| Rien n'est tapé, notification « terminal » | Voulu. `allow_terminals: true` dans `relais.json` pour l'autoriser. |
+| Notification « bureau à distance » | Fenêtre NoMachine au premier plan : cliquer dans une fenêtre du portable, ou `allow_remote_desktop: true`. |
+| Le service ne démarre pas (« DISPLAY absent ») | Lancer depuis la session graphique : `systemctl --user import-environment DISPLAY XAUTHORITY && systemctl --user restart sooavoice-relais`. |
+| Lettres manquantes ou accents faux | `type_delay_ms` (défaut 2) à 8 dans `relais.json`, ou `"mode": "clipboard"`. |
+| Le PC fixe ne trouve pas le relais | Saisir l'adresse du portable (192.168.3.44) dans le dialogue, puis Rechercher. |
+
+**Sécurité** : le relais n'accepte que des messages authentifiés (HMAC-SHA256 avec les clés
+dérivées du secret d'appairage) et chiffrés (ChaCha20-Poly1305 : le texte dicté ne circule
+jamais en clair) ; chaque connexion a ses clés (nonces aléatoires des deux côtés) et chaque
+message un compteur : un message rejoué ou modifié est refusé et la connexion fermée. Le relais
+n'écoute (TCP) que sur l'adresse du réseau local (interface de la route par défaut, pas Docker ni
+Tailscale), refuse toute connexion qui ne vient pas d'une adresse privée, et ne répond à la
+découverte UDP (port 47310, toutes interfaces : nécessaire pour recevoir une diffusion) qu'à une
+demande qui prouve la connaissance du secret. Pas de TLS : inutile avec ce schéma sur le réseau
+local, mais pas de confidentialité persistante (« forward secrecy ») : qui volerait le secret
+d'appairage ET aurait enregistré le trafic pourrait le déchiffrer après coup ; refaire
+l'appairage (`sooavoice-relais oublier`) en cas de doute.
 
 ## 3. Raccourcis
 
@@ -396,11 +498,13 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[engine]` | `language` | `fr` | **toujours `fr`** : toute autre valeur est ramenée à `fr` |
 | `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères (voir ci-dessous) |
 | `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
+| `[injection]` | `allow_terminals` | false | true = taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL…) ; sinon presse-papiers + bulle |
 | `[history]` | `enabled`, `retention_days` | true, 30 | historique local (texte seul) ; 30 jours **au plus** |
 | `[commands]` | `paste_enabled` | true | commande vocale « Sooa colle » (aussi dans le menu) |
-| `[commands]` | `paste_remote` | true | false = pas de Ctrl+V quand le curseur Synergy est sur une autre machine |
+| `[commands]` | `paste_remote` | true | false = « Sooa colle » jamais envoyé à une autre machine (relais) |
 | `[commands]` | `paste_variants` | `[]` | transcriptions supplémentaires, ex. `["Sois colle"]` (3 mots au plus, relancer l'appli) |
 | `[log]` | `level`, `log_text` | `info`, false | journaux ; le texte dicté n'y est jamais écrit sauf `log_text = true` |
+| `[[relays]]` | `screen`, `host`, `port`, `key` | — | relais appairés (écrit par l'appairage ; `host` mis à jour seul si l'adresse change ; `key` chiffrée par DPAPI) |
 
 Une configuration écrite par une version précédente avec `continuation_case = "keep"` (l'ancien
 défaut) passe à `"smart"` au premier lancement, avec une bulle ; remettre `"keep"` à la main est
@@ -478,9 +582,12 @@ ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
   nom court 8.3 ; si les noms courts sont désactivés sur le disque, le chargement échoue avec un
   message clair (déplacer les modèles). Sans effet sur le PC de Florent.
 - **Historique non chiffré** (texte en clair dans `%LOCALAPPDATA%`).
-- **« Sooa colle » via Synergy** : pas encore essayé avec le portable ni Ubuntu (§ 2, test en
-  30 s). Si Synergy ignore les touches simulées, le Ctrl+V pourrait arriver dans la dernière
-  fenêtre active de Windows au lieu du portable ; `paste_remote = false` l'évite.
+- **Relais Linux** : essayé de bout en bout entre Windows et un relais Linux lancé sous WSL (mode
+  essai) ; la frappe réelle sur le portable reste à valider par le test en 30 s (§ 2 bis).
+  Wayland non couvert (presse-papiers seulement). Le terminal intégré d'un éditeur (VS Code) n'est
+  pas reconnu comme terminal, ni sur Windows ni sur Linux.
+- **Écran Synergy mal détecté** : si la détection dit « ce PC » alors que le curseur est sur le
+  portable, la phrase est tapée sur Windows (seule la garde des terminaux protège alors).
 - **Détection de l'écran Synergy** fondée sur un détail interne de Synergy (fenêtre SynergyDesk) :
   à revérifier après une mise à jour de Synergy (`scripts\test-interactive.ps1 -Filter
   win::synergy -IncludeIgnored -NoCapture` affiche ce qui est détecté).

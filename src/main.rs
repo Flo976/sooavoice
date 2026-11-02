@@ -13,6 +13,7 @@ mod config;
 mod engine;
 mod history;
 mod logging;
+mod relay;
 mod supervisor;
 mod types;
 mod ui;

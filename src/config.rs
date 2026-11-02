@@ -39,6 +39,8 @@ pub struct Config {
     pub history: HistorySettings,
     pub commands: CommandSettings,
     pub log: LogSettings,
+    /// Relais appairés (machines Linux atteintes par Synergy). Dernier champ : tableaux `[[relays]]`.
+    pub relays: Vec<RelaySettings>,
     /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
     #[serde(skip)]
     pub migrated: bool,
@@ -57,6 +59,7 @@ impl Default for Config {
             history: Default::default(),
             commands: Default::default(),
             log: Default::default(),
+            relays: Vec::new(),
             migrated: false,
         }
     }
@@ -326,6 +329,23 @@ impl Config {
         }
         self.commands.paste_variants = kept;
 
+        // Relais : un par écran, nom d'écran et clé obligatoires.
+        let mut relays: Vec<RelaySettings> = Vec::new();
+        for mut r in std::mem::take(&mut self.relays) {
+            r.screen = r.screen.trim().to_string();
+            r.host = r.host.trim().to_string();
+            if r.screen.is_empty() || r.host.is_empty() || !r.key.starts_with("dpapi:") {
+                w.push(format!("Configuration : relais « {} » incomplet (screen, host, key) ignoré.", r.screen));
+                continue;
+            }
+            if r.port == 0 {
+                r.port = sooavoice_proto::DEFAULT_PORT;
+            }
+            relays.retain(|x| !x.screen.eq_ignore_ascii_case(&r.screen));
+            relays.push(r);
+        }
+        self.relays = relays;
+
         let lvl = self.log.level.to_ascii_lowercase();
         if !["error", "warn", "info", "debug", "trace"].contains(&lvl.as_str()) {
             self.log.level = d.log.level.clone();
@@ -418,6 +438,15 @@ mod tests {
         c.vad.threshold = 0.6;
         c.commands.paste_enabled = false;
         c.commands.paste_variants = vec!["Sois colle".into()];
+        c.injection.allow_terminals = true;
+        c.relays = vec![RelaySettings {
+            screen: "ubuntu-2823a28e".into(),
+            host: "192.168.3.44".into(),
+            port: 47310,
+            key: "dpapi:00ff".into(),
+            hostname: "Flo976".into(),
+            paired_at: "2026-11-02 08:00".into(),
+        }];
         let text = c.to_toml_string().unwrap();
         let (back, warnings) = Config::from_toml_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -472,6 +501,22 @@ mod tests {
         assert_eq!(c.commands.paste_variants, vec!["Sois colle".to_string()]);
         assert!(c.commands.paste_enabled);
         assert_eq!(w.len(), 2, "{w:?}");
+    }
+
+    #[test]
+    fn relays_settings() {
+        let c = Config::default();
+        assert!(c.relays.is_empty());
+        assert!(!c.injection.allow_terminals, "terminaux refusés par défaut");
+        let text = "[[relays]]\nscreen = \"ubuntu-2823a28e\"\nhost = \"192.168.3.44\"\nkey = \"dpapi:ab\"\n\n\
+                    [[relays]]\nscreen = \"laptop1\"\nhost = \"\"\nkey = \"dpapi:cd\"\n\n\
+                    [[relays]]\nscreen = \"x\"\nhost = \"10.0.0.2\"\nkey = \"en clair\"\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.relays.len(), 1);
+        assert_eq!(c.relays[0].port, 47310);
+        assert_eq!(w.len(), 2, "{w:?}");
+        let t = c.to_toml_string().unwrap();
+        assert!(t.contains("[[relays]]"), "{t}");
     }
 
     #[test]

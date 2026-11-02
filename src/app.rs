@@ -10,6 +10,7 @@ use crate::audio::{self, AudioHandle};
 use crate::config::{self, Config};
 use crate::engine::EngineHandle;
 use crate::history::History;
+use crate::relay::{self, RelayHub, SendResult};
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
@@ -47,6 +48,18 @@ pub struct OutputCtx {
     pub only_into: Option<isize>,
     /// Commande vocale « Sooa colle » (None = jamais reconnue, ex. banc d'essai).
     pub paste: Option<Arc<PasteCtx>>,
+    /// Relais vers les autres machines de Synergy (None = aucun : presse-papiers).
+    pub relays: Option<Arc<RelayHub>>,
+    /// Phrases mises dans le presse-papiers faute de relais (cumulées pour un même écran).
+    pub remote_copy: Mutex<Option<RemoteCopy>>,
+}
+
+/// Phrases dictées pour un écran distant sans relais, cumulées dans le presse-papiers.
+pub struct RemoteCopy {
+    screen: String,
+    at: Instant,
+    text: String,
+    count: usize,
 }
 
 /// Commande vocale « Sooa colle » : réglages vus par le thread de sortie.
@@ -101,6 +114,16 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     {
         run_paste_command(t, ctx, pc, last);
         return String::new();
+    }
+    // Curseur Synergy sur une autre machine : JAMAIS de frappe ici (le 02/11/2026, 4 phrases
+    // dictées pour le portable sont arrivées dans Windows Terminal). Relais ou presse-papiers.
+    let det = synergy::active_screen();
+    match route(&det.screen, ctx.relays.as_deref()) {
+        Route::Local => {}
+        Route::Relay(name) | Route::CopyOnly(name) => {
+            deliver_remote(t, ctx, &name, det.source, last);
+            return String::new();
+        }
     }
     let fg = foreground::foreground_window();
     let details = fg.as_ref().map(foreground::target_details).unwrap_or_default();
@@ -161,6 +184,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
             in_clipboard: outcome.in_clipboard(),
             latency_ms,
             backend: t.backend,
+            dest: None,
         };
         if let Err(e) = h.append(&entry) {
             warn!("historique : {e:#}");
@@ -175,6 +199,132 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     text
 }
 
+/// Destination d'une phrase selon l'écran Synergy actif.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// Curseur sur ce PC : frappe locale (avec ses garde-fous).
+    Local,
+    /// Autre machine avec relais appairé : envoi au relais.
+    Relay(String),
+    /// Autre machine sans relais : presse-papiers + bulle, rien n'est tapé ici.
+    CopyOnly(String),
+}
+
+pub fn route(screen: &ActiveScreen, relays: Option<&RelayHub>) -> Route {
+    match screen {
+        ActiveScreen::Local => Route::Local,
+        ActiveScreen::Remote(name) if relays.is_some_and(|h| h.has(name)) => Route::Relay(name.clone()),
+        ActiveScreen::Remote(name) => Route::CopyOnly(name.clone()),
+    }
+}
+
+/// Phrase pour un écran Synergy distant : envoyée au relais de cette machine s'il est appairé et
+/// joignable (il la tape au curseur, avec ses propres garde-fous) ; sinon mise dans le
+/// presse-papiers (partagé par Synergy : Ctrl+V sur l'autre machine) avec une bulle.
+fn deliver_remote(t: &Transcript, ctx: &OutputCtx, screen: &str, source: synergy::Source, last: &mut Option<LastInjection>) {
+    // Le curseur de ce PC n'a pas bougé, mais la phrase suivante ici ne continue pas celle-ci.
+    *last = None;
+    let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
+    let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    let window = Duration::from_secs(ctx.injection.join_window_s as u64);
+    let result = match ctx.relays.as_ref() {
+        Some(h) if h.has(screen) => h.send_text(screen, &t.text, |prev| {
+            // Variante avec espace de jonction, calculée comme ici ; le relais ne la prend que si
+            // son curseur n'a pas bougé.
+            let (at, last_char) = prev?;
+            let p = LastInjection { hwnd: 0, at, last_char, focus: 0, input_seq: 0 };
+            let j = vocab::join_with_previous(&t.text, Some(&p), 0, Instant::now(), window, smart, &snap.words);
+            (j != t.text).then_some(j)
+        }),
+        _ => SendResult::NoRelay,
+    };
+    let latency_ms = ms_between(t.detected_at, Instant::now());
+    let (dest, delivered, in_clipboard, bubble, label) = match &result {
+        SendResult::Done { outcome, detail, ms } => {
+            let bubble = (!outcome.delivered()).then(|| {
+                format!(
+                    "Écran {screen} : phrase non tapée par le relais ({}){}.",
+                    if detail.is_empty() { outcome.label() } else { detail },
+                    if *outcome == sooavoice_proto::Outcome::Clipboard { ", elle est dans le presse-papiers de cette machine" } else { "" }
+                )
+            });
+            (
+                format!("→ écran {screen} : envoyé au relais ({})", outcome.label()),
+                outcome.delivered(),
+                *outcome == sooavoice_proto::Outcome::Clipboard,
+                bubble,
+                format!("relais : {} en {ms} ms", outcome.label()),
+            )
+        }
+        SendResult::Received { ms } => (
+            format!("→ écran {screen} : envoyé au relais (résultat inconnu)"),
+            true,
+            false,
+            None,
+            format!("relais : reçu en {ms} ms, résultat inconnu"),
+        ),
+        SendResult::NoRelay | SendResult::Failed(_) => {
+            let why = match &result {
+                SendResult::Failed(e) => format!("relais injoignable : {e}"),
+                _ => "relais non configuré".to_string(),
+            };
+            let (copied, count) = copy_for_remote(ctx, screen, &t.text, window);
+            let bubble = if copied {
+                format!(
+                    "Curseur sur l'écran {screen} : {} ({why}). Ctrl+V sur cette machine pour coller.",
+                    if count > 1 { format!("{count} phrases copiées") } else { "phrase copiée".to_string() }
+                )
+            } else {
+                format!("Curseur sur l'écran {screen} : phrase NON tapée ({why}), presse-papiers inaccessible : voir l'historique.")
+            };
+            (format!("→ écran {screen} : copié"), false, copied, Some(bubble), why)
+        }
+    };
+    info!(
+        segment = t.segment_id,
+        ecran = screen,
+        detection = source.label(),
+        chars = t.text.chars().count(),
+        latence_totale_ms = latency_ms,
+        resultat = %label,
+        "phrase pour une autre machine"
+    );
+    if ctx.log_text {
+        info!(segment = t.segment_id, "texte : {}", t.text);
+    }
+    if let Some(h) = &ctx.history {
+        let entry = HistoryEntry {
+            at: chrono::Local::now(),
+            app: "Synergy".into(),
+            text: t.text.clone(),
+            delivered,
+            in_clipboard,
+            latency_ms,
+            backend: t.backend,
+            dest: Some(dest),
+        };
+        if let Err(e) = h.append(&entry) {
+            warn!("historique : {e:#}");
+        }
+    }
+    if let Some(text) = bubble {
+        ctx.events.send(AppEvent::Notify { text, kind: ToastKind::Warning });
+    }
+}
+
+/// Met la phrase dans le presse-papiers, à la suite des précédentes pour le même écran (moins de
+/// `window` entre deux phrases). Renvoie (copié, nombre de phrases cumulées).
+fn copy_for_remote(ctx: &OutputCtx, screen: &str, text: &str, window: Duration) -> (bool, usize) {
+    let mut g = ctx.remote_copy.lock().unwrap_or_else(|e| e.into_inner());
+    let (full, count) = match g.as_ref() {
+        Some(p) if p.screen == screen && p.at.elapsed() <= window => (format!("{} {text}", p.text), p.count + 1),
+        _ => (text.to_string(), 1),
+    };
+    let ok = crate::win::clipboard::set_text_private(&full).is_ok();
+    *g = ok.then(|| RemoteCopy { screen: screen.to_string(), at: Instant::now(), text: full, count });
+    (ok, if ok { count } else { 0 })
+}
+
 /// Libellé de la commande dans l'historique.
 pub const PASTE_COMMAND_LABEL: &str = "[Sooa colle]";
 
@@ -184,10 +334,23 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
     let det = synergy::active_screen();
     let fg = foreground::foreground_window();
     let details = fg.as_ref().map(foreground::target_details);
-    let result = if det.screen.is_remote() && !pc.remote {
-        Err(NotTypedReason::RemoteDisabled)
-    } else {
-        inject::paste_shortcut(&det.screen, fg.as_ref(), details.as_ref(), &ctx.injection)
+    let result = match &det.screen {
+        ActiveScreen::Remote(_) if !pc.remote => Err(NotTypedReason::RemoteDisabled),
+        // Autre machine : par son relais, jamais par un Ctrl+V simulé ici (Synergy ne relaie pas
+        // les frappes simulées : il arriverait dans la dernière fenêtre active de Windows).
+        ActiveScreen::Remote(name) => match ctx.relays.as_ref().filter(|h| h.has(name)) {
+            None => Err(NotTypedReason::RemoteNoRelay(name.clone())),
+            Some(h) => match h.send_paste(name) {
+                SendResult::Done { outcome, .. } if outcome.delivered() => Ok(()),
+                SendResult::Received { .. } => Ok(()),
+                SendResult::Done { outcome, detail, .. } => {
+                    Err(NotTypedReason::RelayFailed(if detail.is_empty() { outcome.label().into() } else { detail }))
+                }
+                SendResult::Failed(e) => Err(NotTypedReason::RelayFailed(e)),
+                SendResult::NoRelay => Err(NotTypedReason::RemoteNoRelay(name.clone())),
+            },
+        },
+        ActiveScreen::Local => inject::paste_shortcut(&det.screen, fg.as_ref(), details.as_ref(), &ctx.injection),
     };
     // Le texte collé a déplacé le curseur : pas de jonction avec la phrase suivante.
     *last = None;
@@ -214,6 +377,7 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
             in_clipboard: false,
             latency_ms,
             backend: t.backend,
+            dest: None,
         };
         if let Err(e) = h.append(&entry) {
             warn!("historique : {e:#}");
@@ -221,6 +385,9 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
     }
     if let Err(r) = result {
         let mut text = format!("« Sooa colle » non exécuté : {}.", r.describe());
+        if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
+            text.push_str(" Collez avec Ctrl+V sur cette machine, ou appairez son relais (menu).");
+        }
         if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
             text.push_str(" Cliquez dans la fenêtre où coller.");
         }
@@ -282,6 +449,12 @@ struct App {
     ticks: u32,
     /// Commande « Sooa colle » active (partagé avec le thread de sortie).
     paste_enabled: Arc<AtomicBool>,
+    /// Relais vers les autres machines (partagé avec le thread de sortie).
+    relays: Arc<RelayHub>,
+    /// Secret proposé dans le dialogue d'appairage (gardé tant que l'appairage n'a pas abouti).
+    pending_pair: Option<sooavoice_proto::Secret>,
+    /// Recherche d'appairage en cours (les messages des précédentes sont ignorés).
+    pair_generation: u64,
 }
 
 /// Lance l'application (mode normal). Renvoie le code de sortie.
@@ -374,8 +547,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 6. Thread de sortie, et compteur de frappes de l'utilisateur (espace de jonction).
     userinput::start();
     let paste_enabled = Arc::new(AtomicBool::new(cfg.commands.paste_enabled));
-    if cfg.commands.paste_enabled {
-        synergy::start_tracker();
+    // Suivi du bord de sortie du curseur : nomme l'écran Synergy distant (relais, historique).
+    synergy::start_tracker();
+    let relays = RelayHub::new(&cfg.relays, Some(sink.clone()));
+    if !cfg.relays.is_empty() {
+        info!(relais = %cfg.relays.iter().map(|r| format!("{} ({}:{})", r.screen, r.host, r.port)).collect::<Vec<_>>().join(", "), "relais appairés");
     }
     let ctx = OutputCtx {
         injection: cfg.injection.clone(),
@@ -385,6 +561,8 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         events: sink.clone(),
         only_into: None,
         paste: Some(Arc::new(PasteCtx::new(&cfg.commands, paste_enabled.clone()))),
+        relays: Some(relays.clone()),
+        remote_copy: Mutex::new(None),
     };
     let output = std::thread::Builder::new()
         .name("sv-output".into())
@@ -419,6 +597,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         autostart: autostart::is_enabled().unwrap_or(false),
         ticks: 0,
         paste_enabled,
+        relays,
+        pending_pair: None,
+        pair_generation: 0,
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -762,6 +943,7 @@ impl App {
             }
             AppEvent::Housekeeping => self.housekeeping(),
             AppEvent::Notify { text, kind } => toast::show(&text, kind),
+            AppEvent::Relay(r) => self.on_relay(r),
         }
     }
 
@@ -933,6 +1115,7 @@ impl App {
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
+            MenuAction::PairRelay => self.open_pairing(),
             MenuAction::OpenDataDir => {
                 if let Err(e) = std::process::Command::new("explorer.exe").arg(&self.data_dir).spawn() {
                     toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
@@ -1085,6 +1268,64 @@ impl App {
                     Err(e) => toast::show(&format!("{e} — anciens raccourcis conservés."), ToastKind::Error),
                 }
             }
+            DialogResult::PairSearch { host, screen } => self.start_pair_search(host, screen),
+        }
+    }
+
+    // ------------------------------------------------------------------ relais
+
+    /// Dialogue « Appairer une machine Linux » : code à saisir sur l'autre machine, recherche
+    /// automatique du relais sur le réseau local.
+    fn open_pairing(&mut self) {
+        let secret = match self.pending_pair.clone() {
+            Some(s) => s,
+            None => match sooavoice_proto::Secret::generate() {
+                Ok(s) => {
+                    self.pending_pair = Some(s.clone());
+                    s
+                }
+                Err(e) => {
+                    toast::show(&format!("Génération du code impossible : {e}"), ToastKind::Error);
+                    return;
+                }
+            },
+        };
+        let paired: Vec<String> = self.cfg.relays.iter().map(|r| format!("{} ({}:{})", r.screen, r.host, r.port)).collect();
+        dialogs::open_pairing(&secret.to_code(), &paired, self.sink.clone());
+        self.start_pair_search(String::new(), String::new());
+    }
+
+    fn start_pair_search(&mut self, host: String, screen: String) {
+        let Some(secret) = self.pending_pair.clone() else { return };
+        info!(adresse = %host, ecran = %screen, "recherche d'un relais à appairer");
+        self.pair_generation = relay::spawn_pair_search(secret, host, screen, self.sink.clone());
+    }
+
+    fn on_relay(&mut self, ev: RelayEvent) {
+        match ev {
+            RelayEvent::PairProgress { generation, text } if generation == self.pair_generation => dialogs::pairing_status(&text),
+            RelayEvent::PairFailed { generation, text } if generation == self.pair_generation => {
+                warn!("appairage : {text}");
+                dialogs::pairing_status(&text);
+            }
+            RelayEvent::Paired { generation, relay, summary } if generation == self.pair_generation => {
+                info!(ecran = %relay.screen, adresse = %relay.host, port = relay.port, "relais appairé");
+                self.cfg.relays.retain(|r| !r.screen.eq_ignore_ascii_case(&relay.screen));
+                self.cfg.relays.push(relay);
+                self.save_config();
+                self.relays.replace(&self.cfg.relays);
+                self.pending_pair = None;
+                dialogs::pairing_status(&summary);
+                toast::show(&summary, ToastKind::Info);
+            }
+            RelayEvent::AddressChanged { screen, host } => {
+                if let Some(r) = self.cfg.relays.iter_mut().find(|r| r.screen.eq_ignore_ascii_case(&screen)) {
+                    r.host = host;
+                    self.save_config();
+                    self.relays.replace(&self.cfg.relays);
+                }
+            }
+            _ => debug!("message d'une recherche d'appairage périmée"),
         }
     }
 
@@ -1227,6 +1468,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn destination_selon_l_ecran_actif() {
+        assert_eq!(route(&ActiveScreen::Local, None), Route::Local);
+        assert_eq!(route(&ActiveScreen::Remote("ubuntu-2823a28e".into()), None), Route::CopyOnly("ubuntu-2823a28e".into()));
+        let hub = RelayHub::new(&[], None);
+        assert_eq!(route(&ActiveScreen::Remote("ubuntu-2823a28e".into()), Some(&hub)), Route::CopyOnly("ubuntu-2823a28e".into()));
+        let s = sooavoice_proto::Secret::generate().unwrap();
+        let hub = RelayHub::new(
+            &[RelaySettings { screen: "ubuntu-2823a28e".into(), host: "127.0.0.1".into(), port: 47310, key: relay::protect(&s).unwrap(), ..Default::default() }],
+            None,
+        );
+        assert_eq!(route(&ActiveScreen::Remote("ubuntu-2823a28e".into()), Some(&hub)), Route::Relay("ubuntu-2823a28e".into()));
+        // Autre écran (portable Windows non appairé), ou écran non identifié : jamais le relais d'Ubuntu.
+        assert_eq!(route(&ActiveScreen::Remote("laptop1-42e20686".into()), Some(&hub)), Route::CopyOnly("laptop1-42e20686".into()));
+        assert_eq!(route(&ActiveScreen::Remote(synergy::UNKNOWN_REMOTE.into()), Some(&hub)), Route::CopyOnly(synergy::UNKNOWN_REMOTE.into()));
+        assert_eq!(route(&ActiveScreen::Local, Some(&hub)), Route::Local);
+    }
+
+    /// Phrase pour l'écran distant avec relais (en mémoire) : envoyée au relais, rien tapé ici,
+    /// historique « → écran … : envoyé au relais », pas de bulle.
+    #[test]
+    fn phrase_distante_envoyee_au_relais() {
+        use sooavoice_proto::{Handler, Outcome, PeerInfo, Request, Secret};
+        struct Fake(Secret, Mutex<Vec<Request>>);
+        impl Handler for Fake {
+            fn secrets(&self) -> Vec<Secret> {
+                vec![self.0.clone()]
+            }
+            fn info(&self) -> PeerInfo {
+                PeerInfo::default()
+            }
+            fn handle(&self, r: &Request) -> (Outcome, String) {
+                self.1.lock().unwrap().push(r.clone());
+                (Outcome::Typed, String::new())
+            }
+        }
+        let s = Secret::generate().unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let fake = Arc::new(Fake(s.clone(), Mutex::new(Vec::new())));
+        let h: Arc<dyn Handler> = fake.clone();
+        std::thread::spawn(move || sooavoice_proto::net::serve(l, h));
+        let hub = RelayHub::new(
+            &[RelaySettings { screen: "ubuntu-2823a28e".into(), host: addr.to_string(), port: addr.port(), key: relay::protect(&s).unwrap(), ..Default::default() }],
+            None,
+        );
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-remote-{}", std::process::id()));
+        let history = Arc::new(History::open(&dir, 30).unwrap());
+        let (tx, rx) = unbounded();
+        let ctx = OutputCtx {
+            injection: InjectionSettings::default(),
+            history: Some(history.clone()),
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            only_into: None,
+            paste: None,
+            relays: Some(hub),
+            remote_copy: Mutex::new(None),
+        };
+        let mut last = None;
+        deliver_remote(&transcript("Bonjour.", false), &ctx, "ubuntu-2823a28e", synergy::Source::DeskWindow, &mut last);
+        deliver_remote(&transcript("Suite de la phrase", false), &ctx, "ubuntu-2823a28e", synergy::Source::DeskWindow, &mut last);
+        let seen = fake.1.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(matches!(&seen[1], Request::Text { text, joined: Some(j), .. } if text == "Suite de la phrase" && j == " Suite de la phrase"), "{seen:?}");
+        assert!(rx.try_iter().next().is_none(), "aucune bulle quand le relais a tapé");
+        let h = history.recent(10).unwrap();
+        assert_eq!(h.len(), 2);
+        assert!(h.iter().all(|e| e.delivered && e.dest.as_deref() == Some("→ écran ubuntu-2823a28e : envoyé au relais (tapé)")), "{h:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// Commande seulement si prononcée seule : pas dans un segment coupé de force, ni juste après
     /// (le segment continue alors une phrase) ; pas si désactivée dans le menu.
     #[test]
@@ -1345,6 +1659,8 @@ mod tests {
                 events: EventSink::detached(tx),
                 only_into: Some(hwnd.0 as isize),
                 paste: Some(Arc::new(PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true))))),
+                relays: None,
+                remote_copy: Mutex::new(None),
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {

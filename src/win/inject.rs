@@ -59,12 +59,22 @@ pub fn inject_into(
     ) {
         return leave_in_clipboard(text, r, 0, 0);
     }
-    // 4. Frappe ou collage.
+    // 4. Terminal : une phrase pourrait y être exécutée (sauf autorisation explicite).
+    if let Some(r) = terminal_refusal(settings, target, details) {
+        return leave_in_clipboard(text, r, 0, 0);
+    }
+    // 5. Frappe ou collage.
     if use_clipboard(text, settings) {
         paste(text, settings)
     } else {
         type_unicode(text, settings, target.hwnd)
     }
+}
+
+/// Refus « terminal » (`allow_terminals = false`, défaut).
+pub fn terminal_refusal(settings: &InjectionSettings, target: &WindowInfo, details: &foreground::TargetDetails) -> Option<NotTypedReason> {
+    (!settings.allow_terminals && foreground::is_terminal(&target.process_name, &details.class))
+        .then(|| NotTypedReason::Terminal(target.process_name.clone()))
 }
 
 /// Commande vocale « Sooa colle » : envoie Ctrl+V pour coller le contenu ACTUEL du presse-papiers,
@@ -73,26 +83,33 @@ pub fn inject_into(
 ///
 /// Garde-fous : jamais sur l'écran verrouillé / l'invite UAC, ni avec Ctrl/Alt/Maj/Win enfoncé.
 /// Curseur sur Windows (`ActiveScreen::Local`) : mêmes refus que la dictée (fenêtres de
-/// Sooavoice, barre des tâches et bureau, menu ouvert, fenêtre administrateur). Curseur sur une
-/// autre machine : la fenêtre active de Windows ne reçoit pas les touches (Synergy les capte),
-/// ces refus-là n'ont pas de sens et ne sont pas appliqués.
+/// Sooavoice, barre des tâches et bureau, menu ouvert, fenêtre administrateur, terminal).
+/// Curseur sur une autre machine : JAMAIS de Ctrl+V ici (constaté le 02/11/2026 : Synergy ne
+/// relaie pas les frappes simulées, elles arrivent dans la dernière fenêtre active de Windows) ;
+/// l'appelant passe par le relais de l'autre machine.
 pub fn paste_shortcut(
     screen: &ActiveScreen,
     target: Option<&WindowInfo>,
     details: Option<&foreground::TargetDetails>,
     settings: &InjectionSettings,
 ) -> Result<(), NotTypedReason> {
+    if let ActiveScreen::Remote(name) = screen {
+        return Err(NotTypedReason::RemoteNoRelay(name.clone()));
+    }
     if !foreground::input_desktop_is_default() {
         return Err(NotTypedReason::SecureDesktop);
     }
     if !foreground::wait_modifiers_released(ms(settings.modifier_wait_ms)) {
         return Err(NotTypedReason::ModifiersHeld);
     }
-    if let ActiveScreen::Local = screen {
+    {
         let (Some(w), Some(d)) = (target, details) else {
             return Err(NotTypedReason::NoWindow);
         };
         if let Some(r) = foreground::refuse_reason(w, d, std::process::id(), foreground::current_process_elevated()) {
+            return Err(r);
+        }
+        if let Some(r) = terminal_refusal(settings, w, d) {
             return Err(r);
         }
     }
@@ -403,6 +420,19 @@ mod tests {
         s.mode = InjectMode::Auto;
         assert!(!use_clipboard("ééééé", &s)); // 5 caractères (pas 10 octets)
         assert!(use_clipboard("éééééé", &s));
+    }
+
+    #[test]
+    fn terminaux_refuses_par_defaut() {
+        let w = WindowInfo { hwnd: 1, pid: 5, process_name: "WindowsTerminal.exe".into(), elevated: Some(false) };
+        let d = foreground::TargetDetails { class: "CASCADIA_HOSTING_WINDOW_CLASS".into(), focus: 0, in_menu: false };
+        let mut s = InjectionSettings::default();
+        assert_eq!(terminal_refusal(&s, &w, &d), Some(NotTypedReason::Terminal("WindowsTerminal.exe".into())));
+        s.allow_terminals = true;
+        assert_eq!(terminal_refusal(&s, &w, &d), None);
+        let n = WindowInfo { process_name: "notepad.exe".into(), ..w };
+        let dn = foreground::TargetDetails { class: "Notepad".into(), ..d };
+        assert_eq!(terminal_refusal(&InjectionSettings::default(), &n, &dn), None);
     }
 
     #[test]
