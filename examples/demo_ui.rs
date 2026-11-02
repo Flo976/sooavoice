@@ -50,6 +50,7 @@ fn main() {
         hotkey_toggle: "Ctrl+Alt+Espace".into(),
         backend: BackendState::Loading,
         last_error: None,
+        paste_command: true,
     };
     let tray = Rc::new(RefCell::new(Tray::new(&status, &menu, sink.clone()).expect("icône de notification")));
     let float = Rc::new(RefCell::new(FloatButton::create(None, 48, &status, sink.clone()).expect("bouton flottant")));
@@ -101,6 +102,7 @@ fn main() {
                     float_w.borrow_mut().set_visible(menu.float_visible);
                 }
                 AppEvent::Menu(MenuAction::SelectDevice(d)) => menu.selected_device = d,
+                AppEvent::Menu(MenuAction::TogglePasteCommand) => menu.paste_command = !menu.paste_command,
                 AppEvent::Menu(MenuAction::ToggleAutostart) => {
                     toast::show("Démo : le démarrage avec Windows n'est pas modifié.", ToastKind::Warning)
                 }

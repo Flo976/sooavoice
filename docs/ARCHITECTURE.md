@@ -350,6 +350,29 @@ Les chemins viennent de `%APPDATA%` / `%LOCALAPPDATA%` (variables d'environnemen
 `SHGetKnownFolderPath`). Aucun nom de client n'est jamais écrit dans le dépôt : tout ce qui est
 personnel vit dans ces dossiers.
 
+### 2.12 Commande vocale « Sooa colle » et écran Synergy (ajout après le MVP)
+
+- `src/voicecmd.rs` (pur, testé) : un segment est la commande s'il ne contient qu'elle — au plus
+  3 mots après normalisation (minuscules, sans accents ni ponctuation), forme compacte =
+  <appel> + <verbe>, verbe ∈ {colle, colles, col, coll, cole, kolle…}, appel ∈ transcriptions
+  connues de « Sooa » (sooa, soa, soua, swa, sowa…) ou à distance d'édition 1 d'entre elles s'il
+  commence par « s », a 3 à 6 lettres et n'est pas un mot courant (soi, son, sous, sol…). Plus
+  les variantes exactes de `[commands] paste_variants`. Refusé aussi si le segment est coupé de
+  force ou suit un segment coupé de force (pas « après une pause »).
+- `app::deliver` : avant toute frappe, `PasteCtx::is_command` ; si oui, `run_paste_command` —
+  détection de l'écran, `inject::paste_shortcut` (Ctrl+V par `ctrl_combo`, codes VK et non
+  `KEYEVENTF_UNICODE`, presse-papiers jamais touché), historique « [Sooa colle] → écran »,
+  bulle `AppEvent::Notify` en cas d'échec ; la jonction de la phrase suivante est remise à zéro.
+- `src/win/synergy.rs` : `active_screen() -> Detection { screen: ActiveScreen, source }`
+  (`ActiveScreen { Local, Remote(nom) }` dans `types.rs`, réutilisable en v1.1). Signal principal :
+  fenêtre `SynergyDesk` (classe « …Desk ») du processus `synergy-core.exe`, visible 1×1 au centre
+  de l'écran principal ⇔ curseur sur une autre machine. Replis : journaux `synergy-daemon.log`
+  (Program Files) et `synergy.log` (ProgramData), retenus s'ils sont écrits depuis le lancement du
+  serveur (sinon le démarrage de Windows), ligne la plus récente gagnante ; puis curseur caché au
+  centre. Nom distant : journal, sinon bord de sortie du curseur (thread `sv-screen`, une lecture
+  de `GetCursorPos` toutes les 100 ms) croisé avec les liens de `synergy.conf`. Lecture seule des
+  fichiers de Synergy.
+
 ## 3. Arborescence et répartition
 
 ```
@@ -376,6 +399,8 @@ src/win/selection.rs       agent 3
 src/win/hotkeys.rs         agent 3
 src/win/autostart.rs       agent 3
 src/win/instance.rs        agent 3
+src/win/synergy.rs         ajout « Sooa colle » — écran Synergy actif
+src/voicecmd.rs            ajout « Sooa colle » — reconnaissance de la commande
 src/ui/mod.rs              agent 4
 src/ui/msgloop.rs          agent 4
 src/ui/icons.rs            agent 4

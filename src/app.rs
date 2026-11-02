@@ -13,12 +13,14 @@ use crate::history::History;
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
-use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, userinput};
+use crate::voicecmd::PasteCommand;
+use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
@@ -43,6 +45,37 @@ pub struct OutputCtx {
     pub events: EventSink,
     /// Banc d'essai de la saisie : ne taper que si cette fenêtre est au premier plan.
     pub only_into: Option<isize>,
+    /// Commande vocale « Sooa colle » (None = jamais reconnue, ex. banc d'essai).
+    pub paste: Option<Arc<PasteCtx>>,
+}
+
+/// Commande vocale « Sooa colle » : réglages vus par le thread de sortie.
+pub struct PasteCtx {
+    pub matcher: PasteCommand,
+    /// Partagé avec l'App (case du menu).
+    pub enabled: Arc<AtomicBool>,
+    /// Envoyer aussi le Ctrl+V quand le curseur Synergy est sur une autre machine.
+    pub remote: bool,
+    /// Le segment précédent a été coupé de force : le suivant continue une phrase, ce n'est pas
+    /// une commande prononcée seule.
+    prev_forced_cut: AtomicBool,
+}
+
+impl PasteCtx {
+    pub fn new(settings: &CommandSettings, enabled: Arc<AtomicBool>) -> Self {
+        Self {
+            matcher: PasteCommand::new(&settings.paste_variants),
+            enabled,
+            remote: settings.paste_remote,
+            prev_forced_cut: AtomicBool::new(false),
+        }
+    }
+
+    /// Vrai si ce segment est la commande, prononcée seule entre deux pauses.
+    fn is_command(&self, t: &Transcript) -> bool {
+        let after_cut = self.prev_forced_cut.swap(t.forced_cut, Ordering::Relaxed);
+        self.enabled.load(Ordering::Relaxed) && !t.forced_cut && !after_cut && self.matcher.matches(&t.text)
+    }
 }
 
 /// Boucle du thread `sv-output` : se termine quand le moteur ferme son canal.
@@ -61,6 +94,12 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // Session verrouillée pendant la transcription : rien n'est tapé ni gardé.
     if crate::vad::is_discarded(t.segment_id) {
         debug!(segment = t.segment_id, "phrase annulée (session verrouillée)");
+        return String::new();
+    }
+    if let Some(pc) = ctx.paste.as_ref()
+        && pc.is_command(t)
+    {
+        run_paste_command(t, ctx, pc, last);
         return String::new();
     }
     let fg = foreground::foreground_window();
@@ -136,6 +175,59 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     text
 }
 
+/// Libellé de la commande dans l'historique.
+pub const PASTE_COMMAND_LABEL: &str = "[Sooa colle]";
+
+/// « Sooa colle » : Ctrl+V vers l'écran actif (Windows ou, via Synergy, une autre machine). Le
+/// presse-papiers n'est ni lu ni modifié. Inscrit dans l'historique ; bulle en cas d'échec.
+fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut Option<LastInjection>) {
+    let det = synergy::active_screen();
+    let fg = foreground::foreground_window();
+    let details = fg.as_ref().map(foreground::target_details);
+    let result = if det.screen.is_remote() && !pc.remote {
+        Err(NotTypedReason::RemoteDisabled)
+    } else {
+        inject::paste_shortcut(&det.screen, fg.as_ref(), details.as_ref(), &ctx.injection)
+    };
+    // Le texte collé a déplacé le curseur : pas de jonction avec la phrase suivante.
+    *last = None;
+    let latency_ms = ms_between(t.detected_at, Instant::now());
+    let app = match &det.screen {
+        ActiveScreen::Local => fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default(),
+        ActiveScreen::Remote(_) => "Synergy".to_string(),
+    };
+    info!(
+        segment = t.segment_id,
+        ecran = %det.screen.label(),
+        detection = det.source.label(),
+        latence_totale_ms = latency_ms,
+        resultat = %match &result { Ok(()) => "Ctrl+V envoyé".to_string(), Err(r) => format!("refusé : {}", r.describe()) },
+        "commande vocale « Sooa colle »"
+    );
+    debug!(segment = t.segment_id, app = %app, "application cible");
+    if let Some(h) = &ctx.history {
+        let entry = HistoryEntry {
+            at: chrono::Local::now(),
+            app,
+            text: format!("{PASTE_COMMAND_LABEL} → {}", det.screen.label()),
+            delivered: result.is_ok(),
+            in_clipboard: false,
+            latency_ms,
+            backend: t.backend,
+        };
+        if let Err(e) = h.append(&entry) {
+            warn!("historique : {e:#}");
+        }
+    }
+    if let Err(r) = result {
+        let mut text = format!("« Sooa colle » non exécuté : {}.", r.describe());
+        if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
+            text.push_str(" Cliquez dans la fenêtre où coller.");
+        }
+        ctx.events.send(AppEvent::Notify { text, kind: ToastKind::Warning });
+    }
+}
+
 /// Résumé court pour le journal (sans texte).
 fn outcome_label(o: &InjectOutcome) -> String {
     match o {
@@ -188,6 +280,8 @@ struct App {
     devices: Vec<InputDeviceInfo>,
     autostart: bool,
     ticks: u32,
+    /// Commande « Sooa colle » active (partagé avec le thread de sortie).
+    paste_enabled: Arc<AtomicBool>,
 }
 
 /// Lance l'application (mode normal). Renvoie le code de sortie.
@@ -279,6 +373,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
 
     // 6. Thread de sortie, et compteur de frappes de l'utilisateur (espace de jonction).
     userinput::start();
+    let paste_enabled = Arc::new(AtomicBool::new(cfg.commands.paste_enabled));
+    if cfg.commands.paste_enabled {
+        synergy::start_tracker();
+    }
     let ctx = OutputCtx {
         injection: cfg.injection.clone(),
         history: cfg.history.enabled.then(|| history.clone()),
@@ -286,6 +384,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         log_text: cfg.log.log_text,
         events: sink.clone(),
         only_into: None,
+        paste: Some(Arc::new(PasteCtx::new(&cfg.commands, paste_enabled.clone()))),
     };
     let output = std::thread::Builder::new()
         .name("sv-output".into())
@@ -319,6 +418,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         devices: audio::list_input_devices().unwrap_or_default(),
         autostart: autostart::is_enabled().unwrap_or(false),
         ticks: 0,
+        paste_enabled,
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -593,6 +693,7 @@ impl App {
             },
             backend: self.backend.clone(),
             last_error: self.error.clone(),
+            paste_command: self.cfg.commands.paste_enabled,
         }
     }
 
@@ -820,6 +921,17 @@ impl App {
                 if let Some(e) = self.engine.as_ref() {
                     e.retry_gpu();
                 }
+            }
+            MenuAction::TogglePasteCommand => {
+                let on = !self.cfg.commands.paste_enabled;
+                self.cfg.commands.paste_enabled = on;
+                self.paste_enabled.store(on, Ordering::Relaxed);
+                if on {
+                    synergy::start_tracker();
+                }
+                info!(actif = on, "commande vocale « Sooa colle »");
+                self.save_config();
+                userinput::restore_foreground_after_menu();
             }
             MenuAction::OpenDataDir => {
                 if let Err(e) = std::process::Command::new("explorer.exe").arg(&self.data_dir).spawn() {
@@ -1097,5 +1209,171 @@ mod tests {
         let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool();
         drop(f);
         assert!(visible, "bouton flottant créé mais invisible");
+    }
+    fn transcript(text: &str, forced_cut: bool) -> Transcript {
+        let now = Instant::now();
+        Transcript {
+            segment_id: 1,
+            origin: AudioOrigin::Microphone,
+            text: text.into(),
+            raw_text: text.into(),
+            speech_end_at: now,
+            detected_at: now,
+            transcribed_at: now,
+            audio_ms: 900,
+            inference_ms: 50,
+            backend: BackendKind::Gpu,
+            forced_cut,
+        }
+    }
+
+    /// Commande seulement si prononcée seule : pas dans un segment coupé de force, ni juste après
+    /// (le segment continue alors une phrase) ; pas si désactivée dans le menu.
+    #[test]
+    fn sooa_colle_seulement_apres_une_pause() {
+        let on = Arc::new(AtomicBool::new(true));
+        let pc = PasteCtx::new(&CommandSettings::default(), on.clone());
+        assert!(pc.is_command(&transcript("Sooa colle.", false)));
+        assert!(!pc.is_command(&transcript("Je dicte une très longue phrase sans pause", true)));
+        assert!(!pc.is_command(&transcript("Sooa colle.", false)), "suite d'un segment coupé de force");
+        assert!(pc.is_command(&transcript("Sooa colle.", false)));
+        assert!(!pc.is_command(&transcript("Sooa colle", true)));
+        assert!(!pc.is_command(&transcript("Ça colle.", false)));
+        on.store(false, Ordering::Relaxed);
+        assert!(!pc.is_command(&transcript("Sooa colle.", false)), "désactivée dans le menu");
+        // Variantes de la configuration.
+        let s = CommandSettings { paste_variants: vec!["Sois colle".into()], ..Default::default() };
+        let pc = PasteCtx::new(&s, Arc::new(AtomicBool::new(true)));
+        assert!(pc.is_command(&transcript("Sois, colle !", false)));
+    }
+
+    /// « Sooa colle » réel : Ctrl+V envoyé dans une zone de texte créée par le test, qui doit
+    /// recevoir le contenu du presse-papiers ; le presse-papiers ne doit pas être modifié par la
+    /// commande. Celui de l'utilisateur est sauvegardé avant et restauré à la fin, quoi qu'il
+    /// arrive ; le test ne fait RIEN si la sauvegarde est incomplète (image, format exotique), si le
+    /// curseur Synergy est sur une autre machine (le Ctrl+V partirait là-bas) ou si Windows refuse
+    /// le premier plan. scripts/test-interactive.ps1 -Filter app::tests::sooa_colle -IncludeIgnored
+    #[test]
+    #[ignore]
+    fn sooa_colle_reel() {
+        use crate::win::clipboard;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        if crate::win::in_service_session() {
+            eprintln!("session 0 : pas de bureau d'entrée, test ignoré");
+            return;
+        }
+        let det = synergy::active_screen();
+        eprintln!("écran actif : {:?} ({})", det.screen, det.source.label());
+        if det.screen.is_remote() {
+            eprintln!("curseur Synergy sur une autre machine : rien n'est envoyé");
+            return;
+        }
+        let saved = match clipboard::backup() {
+            Ok(b) if !b.is_partial() => b,
+            Ok(_) => {
+                eprintln!("presse-papiers non sauvegardable entièrement (image ?) : test non lancé, rien n'est touché");
+                return;
+            }
+            Err(e) => {
+                eprintln!("presse-papiers illisible ({e:#}) : test non lancé");
+                return;
+            }
+        };
+        struct Rendre(Option<clipboard::ClipboardBackup>);
+        impl Drop for Rendre {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() {
+                    match clipboard::restore(b, None) {
+                        Ok(_) => eprintln!("presse-papiers de l'utilisateur restauré"),
+                        Err(e) => eprintln!("RESTAURATION DU PRESSE-PAPIERS ÉCHOUÉE : {e:#}"),
+                    }
+                }
+            }
+        }
+        let _rendre = Rendre(Some(saved));
+        let contenu = "Contenu du presse-papiers : Sooatek à Nosy Be ✓";
+        let seq = clipboard::set_text_private(contenu).unwrap();
+
+        // SAFETY : fenêtre créée et détruite par ce test, messages pompés sur ce thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST, w!("EDIT"), w!(""),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(0x0004 /* ES_MULTILINE */),
+                0, 0, 400, 200, None, None, None, None,
+            )
+            .unwrap();
+            let _ = SetForegroundWindow(hwnd);
+            let ours = || foreground::foreground_window().map(|f| f.hwnd) == Some(hwnd.0 as isize);
+            if !ours() {
+                use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                let me = GetCurrentThreadId();
+                let _ = AttachThreadInput(me, fg_tid, true);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(me, fg_tid, false);
+            }
+            if !ours() {
+                let _ = DestroyWindow(hwnd);
+                eprintln!("Windows a refusé le premier plan à la fenêtre de test : rien n'est envoyé");
+                return;
+            }
+            let pump = || {
+                let t = Instant::now();
+                let mut msg = MSG::default();
+                while t.elapsed() < Duration::from_millis(400) {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let read = || {
+                let mut buf = vec![0u16; 1024];
+                let n = SendMessageW(hwnd, WM_GETTEXT, Some(WPARAM(buf.len())), Some(LPARAM(buf.as_mut_ptr() as isize))).0;
+                String::from_utf16_lossy(&buf[..n as usize])
+            };
+            let (tx, rx) = unbounded();
+            let ctx = OutputCtx {
+                injection: InjectionSettings::default(),
+                history: None,
+                vocab: SharedVocab::default(),
+                log_text: false,
+                events: EventSink::detached(tx),
+                only_into: Some(hwnd.0 as isize),
+                paste: Some(Arc::new(PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true))))),
+            };
+            let now = Instant::now();
+            let tr = |text: &str, id: u64| Transcript {
+                segment_id: id,
+                origin: AudioOrigin::Microphone,
+                text: text.into(),
+                raw_text: text.into(),
+                speech_end_at: now,
+                detected_at: now,
+                transcribed_at: now,
+                audio_ms: 900,
+                inference_ms: 50,
+                backend: BackendKind::Gpu,
+                forced_cut: false,
+            };
+            let mut last = None;
+            let sent = deliver(&tr("Sooa, colle.", 1), &ctx, &mut last);
+            pump();
+            let got = read();
+            let seq_after = clipboard::sequence_number();
+            let clip_after = clipboard::get_text().ok().flatten();
+            let notes: Vec<String> = rx.try_iter().map(|e| format!("{e:?}")).collect();
+            let _ = DestroyWindow(hwnd);
+            eprintln!("collé : {got:?} ; bulles : {notes:?}");
+            assert_eq!(sent, "", "la commande ne doit rien taper");
+            assert!(notes.is_empty(), "échec signalé : {notes:?}");
+            assert_eq!(got, contenu, "la zone de texte doit contenir le presse-papiers");
+            assert_eq!(seq_after, seq, "la commande ne doit pas écrire dans le presse-papiers");
+            assert_eq!(clip_after.as_deref(), Some(contenu));
+        }
     }
 }

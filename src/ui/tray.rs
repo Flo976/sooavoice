@@ -22,6 +22,7 @@ pub const ID_FLOAT: &str = "float";
 pub const ID_AUTOSTART: &str = "autostart";
 pub const ID_RETRY_GPU: &str = "retry_gpu";
 pub const ID_OPEN_DATA: &str = "open_data";
+pub const ID_PASTE_CMD: &str = "paste_cmd";
 pub const ID_QUIT: &str = "quit";
 /// Préfixe des entrées du sous-menu Micro ; `device:` seul = périphérique par défaut.
 pub const ID_DEVICE_PREFIX: &str = "device:";
@@ -38,6 +39,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_AUTOSTART => MenuAction::ToggleAutostart,
         ID_RETRY_GPU => MenuAction::RetryGpu,
         ID_OPEN_DATA => MenuAction::OpenDataDir,
+        ID_PASTE_CMD => MenuAction::TogglePasteCommand,
         ID_QUIT => MenuAction::Quit,
         other => {
             let dev = other.strip_prefix(ID_DEVICE_PREFIX)?;
@@ -122,6 +124,7 @@ struct Built {
     toggle: CheckMenuItem,
     float: CheckMenuItem,
     autostart: CheckMenuItem,
+    paste_cmd: CheckMenuItem,
     device_default: CheckMenuItem,
     devices: Vec<(DeviceId, CheckMenuItem)>,
     structure: Structure,
@@ -223,6 +226,7 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.toggle.set_checked(menu.listening);
     b.float.set_checked(menu.float_visible);
     b.autostart.set_checked(menu.autostart);
+    b.paste_cmd.set_checked(menu.paste_command);
     b.device_default.set_checked(menu.selected_device.is_none());
     for (id, item) in &b.devices {
         item.set_checked(menu.selected_device.as_ref() == Some(id));
@@ -265,6 +269,8 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let hotkeys = MenuItem::with_id(ID_HOTKEYS, "Raccourcis…", true, None);
     let float = CheckMenuItem::with_id(ID_FLOAT, "Bouton flottant", true, menu.float_visible, None);
     let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Démarrer avec Windows", true, menu.autostart, None);
+    let paste_cmd =
+        CheckMenuItem::with_id(ID_PASTE_CMD, "Commande vocale « Sooa colle »", true, menu.paste_command, None);
     let retry = MenuItem::with_id(ID_RETRY_GPU, "Réessayer le GPU", true, None);
     let open_data = MenuItem::with_id(ID_OPEN_DATA, "Ouvrir le dossier des données", true, None);
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
@@ -272,7 +278,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&info)?;
     m.append(&toggle)?;
     m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart])?;
+    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &paste_cmd])?;
     if retry_visible(menu) {
         m.append(&retry)?;
     }
@@ -286,6 +292,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         toggle,
         float,
         autostart,
+        paste_cmd,
         device_default,
         devices,
         structure: Structure::of(menu),
@@ -312,6 +319,7 @@ mod tests {
             hotkey_toggle: "Ctrl+Alt+Espace".into(),
             backend: BackendState::Gpu { device_name: "NVIDIA GeForce RTX 5070 Ti".into() },
             last_error: None,
+            paste_command: true,
         }
     }
 
@@ -327,6 +335,7 @@ mod tests {
             (ID_AUTOSTART, MenuAction::ToggleAutostart),
             (ID_RETRY_GPU, MenuAction::RetryGpu),
             (ID_OPEN_DATA, MenuAction::OpenDataDir),
+            (ID_PASTE_CMD, MenuAction::TogglePasteCommand),
             (ID_QUIT, MenuAction::Quit),
         ];
         for (id, action) in all {

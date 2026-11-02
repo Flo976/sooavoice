@@ -118,7 +118,8 @@ Bon à savoir :
 - **Verrouillage de la session** (Win+L), déconnexion du Bureau à distance : l'écoute est coupée
   aussitôt, et ce qui était en cours de transcription est **jeté** (rien n'est tapé ni inscrit
   dans l'historique). Au retour, l'écoute reste coupée et une bulle le rappelle.
-- Aucune commande vocale : « point à la ligne » est tapé tel quel.
+- Une seule commande vocale : **« Sooa colle »** (colle le presse-papiers, voir ci-dessous).
+  Les autres (« point à la ligne »…) sont tapées telles quelles.
 
 ### Quand le texte n'est pas tapé
 
@@ -139,6 +140,82 @@ plusieurs phrases ne sont pas tapées de suite, seule la dernière y est). Toute
 dans l'**historique** (menu Historique…, marquées « non tapé »). Si même le presse-papiers est
 inaccessible, la bulle le dit et la phrase n'est que dans l'historique.
 
+### Commande vocale « Sooa colle »
+
+Dites **« Sooa colle »**, seul, après une pause (et suivi d'une pause) : au lieu de taper ces
+mots, Sooavoice envoie **Ctrl+V**, ce qui colle le contenu **actuel** du presse-papiers là où se
+trouve le curseur. Le presse-papiers n'est ni lu ni modifié par Sooavoice : vous collez ce que vous
+avez copié vous-même (Ctrl+C), pas le texte dicté.
+
+- **Reconnaissance** : la casse, la ponctuation et les accents ne comptent pas (« Sooa, colle. »,
+  « Soa colle », « Sou a colle », « Swa colle », « So a colle »… marchent). Le segment doit ne
+  contenir **que** la commande : « Sooa colle le texte », « Ça colle », « Sa colle est sèche »,
+  « Sooatek colle »… sont tapés normalement. Une commande au milieu d'une longue phrase sans pause
+  n'est pas reconnue non plus (segment coupé de force). Si Whisper l'écrit autrement chez vous
+  (regardez l'historique), ajoutez la transcription à `paste_variants` (§ 7).
+- **Touches réelles** : Ctrl+V est envoyé avec les codes de touches (VK_CONTROL + V), comme un
+  vrai clavier, pour que **Synergy le relaie** quand le curseur est sur le portable ou sur Ubuntu.
+  Le presse-papiers étant partagé par Synergy, c'est le dernier contenu copié (sur n'importe
+  quelle machine) qui est collé.
+- **Garde-fous** : jamais sur l'écran verrouillé ni l'invite UAC, ni avec Ctrl/Alt/Maj/Win tenu.
+  Curseur sur ce PC : mêmes refus que la dictée (fenêtre administrateur, barre des tâches ou
+  bureau, fenêtres de Sooavoice, menu ouvert). Curseur sur une autre machine : la fenêtre active
+  de Windows ne reçoit pas les touches (Synergy les capte), ces refus ne s'appliquent pas.
+- **Historique** : une ligne « [Sooa colle] → ce PC » (avec l'application) ou
+  « [Sooa colle] → écran laptop1-42e20686 » (application « Synergy »), marquée « non tapé » si
+  la commande a été refusée. **Bulle** seulement en cas d'échec (« « Sooa colle » non exécuté :
+  fenêtre administrateur. »…).
+- **Désactiver** : menu **Commande vocale « Sooa colle »** (case à cocher), ou `paste_enabled`.
+
+**Quel écran reçoit le clavier ?** Sooavoice détecte l'écran Synergy actif ainsi :
+
+1. **Fenêtre « SynergyDesk »** du processus `synergy-core` : quand le curseur quitte Windows,
+   Synergy affiche cette fenêtre de 1×1 pixel au centre de l'écran principal (1280,720 ici) et la
+   cache au retour. Lu directement, instantané : c'est la méthode utilisée sur ce PC (vérifié :
+   fenêtre présente, cachée quand le curseur est sur Windows). Fiabilité : tient tant que Synergy
+   garde ce mécanisme (identique dans Synergy 1, Barrier, Deskflow) ; en cas de changement de
+   version, la fenêtre n'est plus trouvée et on passe aux replis.
+2. **Journaux de Synergy** (lignes « switch from "X" to "Y" », « leaving / entering screen ») :
+   `C:\Program Files\Synergy\synergy-daemon.log` et `C:\ProgramData\Synergy\logs\synergy.log`.
+   Constaté le 02/11/2026 : `synergy.log` n'avait rien reçu du 06/09 au 02/11 à 05:55 (réinstallation
+   du service Synergy 3.6.0, il est de nouveau écrit), alors que `synergy-daemon.log` recevait bien
+   les bascules d'écran. Les deux sont lus ; un journal n'est retenu que s'il a été écrit depuis le
+   lancement de Synergy (ou du démarrage de Windows), et la ligne la plus récente l'emporte. Ils
+   servent surtout à **nommer** la machine distante (« ubuntu-2823a28e ») ; ils ne décident de
+   l'écran que si la fenêtre SynergyDesk est introuvable. Sooavoice ne modifie jamais les fichiers
+   ni la configuration de Synergy (niveau de journal `INFO` dans `local.json`, laissé tel quel).
+3. **Curseur caché et immobile au centre** de l'écran principal : dernier repli, moins sûr (une
+   application qui cache le curseur pile au centre de l'écran tromperait la détection).
+
+Le **nom** de la machine distante vient des journaux s'ils sont à jour, sinon du bord de l'écran par
+lequel le curseur est sorti (gauche → `ubuntu-2823a28e`, droite → `laptop1-42e20686`, d'après
+`synergy.conf`) ; à défaut, « autre machine ». Ce nom ne sert qu'à l'historique pour l'instant
+(v1.1 : envoyer le texte dicté vers un agent sur la machine distante).
+
+#### Test en 30 s (Florent, avec le portable)
+
+1. Sur le portable, ouvrir le Bloc-notes (ou un éditeur) et cliquer dedans, curseur Synergy sur
+   le portable.
+2. Copier un mot (Ctrl+C) n'importe où, par exemple dans ce même Bloc-notes.
+3. Écoute Sooavoice active (Ctrl+Alt+Espace, depuis n'importe quelle machine), dire « Sooa colle »,
+   une pause.
+4. Résultat attendu : le mot copié est collé sur le portable. Menu **Historique…** sur Windows :
+   « [Sooa colle] → écran laptop1-42e20686 ».
+5. Même essai sur Ubuntu (dans un éditeur de texte ; dans un terminal, Ctrl+V ne colle pas,
+   c'est Ctrl+Maj+V), puis sur Windows (Bloc-notes) : « [Sooa colle] → ce PC (notepad.exe) ».
+
+Si rien n'est collé sur le portable :
+
+- L'historique dit « → ce PC » au lieu de l'écran distant : la détection s'est trompée (signaler,
+  avec l'heure ; le journal de Sooavoice note la méthode de détection utilisée).
+- L'historique dit bien « → écran laptop1-… » mais rien n'arrive : **Synergy ne relaie pas les
+  touches simulées** (il ignore les frappes « injectées »). Vérifier aussi que rien n'a été collé
+  dans la dernière fenêtre active de Windows. Dans ce cas, mettre `paste_remote = false` dans
+  `[commands]` (la commande ne marche alors que sur Windows, avec une bulle ailleurs). **Plan B
+  (v1.1)** : un petit agent sur chaque machine cliente (portable, Ubuntu) qui reçoit l'ordre
+  « coller » de Sooavoice par le réseau local et fait le Ctrl+V lui-même ; le même agent servira à
+  envoyer le texte dicté vers ces machines.
+
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
 - **Écoute active** : marche / arrêt (le raccourci actif est affiché à droite).
@@ -150,6 +227,7 @@ inaccessible, la bulle le dit et la phrase n'est que dans l'historique.
 - **Raccourcis…** : changer les deux raccourcis.
 - **Bouton flottant** : l'afficher ou le masquer.
 - **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
+- **Commande vocale « Sooa colle »** : active / désactive la commande (voir plus haut).
 - **Réessayer le GPU** : visible en mode CPU de secours ou si la transcription est indisponible.
 - **Ouvrir le dossier des données** : `%APPDATA%\Sooavoice`.
 - **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées.
@@ -319,6 +397,9 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères (voir ci-dessous) |
 | `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
 | `[history]` | `enabled`, `retention_days` | true, 30 | historique local (texte seul) ; 30 jours **au plus** |
+| `[commands]` | `paste_enabled` | true | commande vocale « Sooa colle » (aussi dans le menu) |
+| `[commands]` | `paste_remote` | true | false = pas de Ctrl+V quand le curseur Synergy est sur une autre machine |
+| `[commands]` | `paste_variants` | `[]` | transcriptions supplémentaires, ex. `["Sois colle"]` (3 mots au plus, relancer l'appli) |
 | `[log]` | `level`, `log_text` | `info`, false | journaux ; le texte dicté n'y est jamais écrit sauf `log_text = true` |
 
 Une configuration écrite par une version précédente avec `continuation_case = "keep"` (l'ancien
@@ -397,5 +478,11 @@ ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
   nom court 8.3 ; si les noms courts sont désactivés sur le disque, le chargement échoue avec un
   message clair (déplacer les modèles). Sans effet sur le PC de Florent.
 - **Historique non chiffré** (texte en clair dans `%LOCALAPPDATA%`).
+- **« Sooa colle » via Synergy** : pas encore essayé avec le portable ni Ubuntu (§ 2, test en
+  30 s). Si Synergy ignore les touches simulées, le Ctrl+V pourrait arriver dans la dernière
+  fenêtre active de Windows au lieu du portable ; `paste_remote = false` l'évite.
+- **Détection de l'écran Synergy** fondée sur un détail interne de Synergy (fenêtre SynergyDesk) :
+  à revérifier après une mise à jour de Synergy (`scripts\test-interactive.ps1 -Filter
+  win::synergy -IncludeIgnored -NoCapture` affiche ce qui est détecté).
 - **Couper l'écoute ne jette pas** la phrase en cours : elle est tapée (comportement voulu). Pour
   que rien de ce qui vient d'être dit ne soit tapé, verrouiller la session (Win+L) le garantit.

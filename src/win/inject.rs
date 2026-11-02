@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::{clipboard, foreground};
-use crate::types::{InjectMode, InjectOutcome, InjectionSettings, NotTyped, NotTypedReason, WindowInfo};
+use crate::types::{ActiveScreen, InjectMode, InjectOutcome, InjectionSettings, NotTyped, NotTypedReason, WindowInfo};
 
 /// Délai maximal d'attente de la lecture du presse-papiers par la cible après Ctrl+V.
 const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -65,6 +65,49 @@ pub fn inject_into(
     } else {
         type_unicode(text, settings, target.hwnd)
     }
+}
+
+/// Commande vocale « Sooa colle » : envoie Ctrl+V pour coller le contenu ACTUEL du presse-papiers,
+/// sans le lire ni le modifier. Codes de touches virtuelles (VK_CONTROL + 'V') et non
+/// KEYEVENTF_UNICODE : Synergy relaie des touches, pas des caractères Unicode.
+///
+/// Garde-fous : jamais sur l'écran verrouillé / l'invite UAC, ni avec Ctrl/Alt/Maj/Win enfoncé.
+/// Curseur sur Windows (`ActiveScreen::Local`) : mêmes refus que la dictée (fenêtres de
+/// Sooavoice, barre des tâches et bureau, menu ouvert, fenêtre administrateur). Curseur sur une
+/// autre machine : la fenêtre active de Windows ne reçoit pas les touches (Synergy les capte),
+/// ces refus-là n'ont pas de sens et ne sont pas appliqués.
+pub fn paste_shortcut(
+    screen: &ActiveScreen,
+    target: Option<&WindowInfo>,
+    details: Option<&foreground::TargetDetails>,
+    settings: &InjectionSettings,
+) -> Result<(), NotTypedReason> {
+    if !foreground::input_desktop_is_default() {
+        return Err(NotTypedReason::SecureDesktop);
+    }
+    if !foreground::wait_modifiers_released(ms(settings.modifier_wait_ms)) {
+        return Err(NotTypedReason::ModifiersHeld);
+    }
+    if let ActiveScreen::Local = screen {
+        let (Some(w), Some(d)) = (target, details) else {
+            return Err(NotTypedReason::NoWindow);
+        };
+        if let Some(r) = foreground::refuse_reason(w, d, std::process::id(), foreground::current_process_elevated()) {
+            return Err(r);
+        }
+    }
+    let combo = ctrl_combo(VIRTUAL_KEY(b'V' as u16));
+    let sent = send(&combo);
+    if sent as usize != combo.len() {
+        let err = windows::core::Error::from_thread();
+        if sent > 0 {
+            // Ctrl resté enfoncé (bas envoyé, haut refusé) : on tente de le relâcher.
+            let sc = scan_code(VK_CONTROL);
+            send(&[key(VK_CONTROL, sc, KEYEVENTF_KEYUP)]);
+        }
+        return Err(NotTypedReason::SendInputRefused(format!("Ctrl+V refusé ({sent}/4) : {}", err.message())));
+    }
+    Ok(())
 }
 
 /// Vrai si ce texte doit passer par le presse-papiers selon le mode.

@@ -14,6 +14,7 @@ pub mod inject;
 pub mod instance;
 pub mod selection;
 pub mod session;
+pub mod synergy;
 pub mod userinput;
 
 /// Alias : le découpage de la commande initiale appelait ce module `single_instance`.

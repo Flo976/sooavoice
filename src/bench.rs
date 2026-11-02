@@ -1017,6 +1017,7 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, colla
         log_text: false,
         events: p.sink.clone(),
         only_into: Some(hwnd.0 as isize),
+        paste: None,
     };
     let rx = p.transcripts.take().expect("transcriptions");
     let sent_w = sent.clone();

@@ -18,6 +18,7 @@ mod types;
 mod ui;
 mod vad;
 mod vocab;
+mod voicecmd;
 mod wer;
 mod win;
 

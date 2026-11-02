@@ -169,6 +169,31 @@ pub struct WindowInfo {
     pub elevated: Option<bool>,
 }
 
+/// Écran qui reçoit le clavier et la souris quand Synergy partage le clavier entre plusieurs
+/// machines (ce PC est le serveur Synergy). Réutilisable pour envoyer le texte dicté vers une
+/// autre machine (v1.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveScreen {
+    /// Le curseur est sur ce PC Windows (ou Synergy n'est pas utilisé).
+    Local,
+    /// Le curseur est sur une autre machine ; nom d'écran Synergy (ex. « ubuntu-2823a28e »),
+    /// ou « autre machine » s'il n'a pas pu être déterminé.
+    Remote(String),
+}
+
+impl ActiveScreen {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, ActiveScreen::Remote(_))
+    }
+    /// Libellé court pour l'historique et les bulles.
+    pub fn label(&self) -> String {
+        match self {
+            ActiveScreen::Local => "ce PC".into(),
+            ActiveScreen::Remote(name) => format!("écran {name}"),
+        }
+    }
+}
+
 /// Dernière injection réussie, pour décider de l'espace / de la majuscule de la suivante.
 #[derive(Debug, Clone)]
 pub struct LastInjection {
@@ -244,6 +269,9 @@ pub enum NotTypedReason {
     Clipboard(String),
     /// Banc d'essai : la fenêtre de test n'est plus au premier plan.
     TestWindowLost,
+    /// Commande « Sooa colle » : curseur Synergy sur une autre machine, collage à distance
+    /// désactivé (`commands.paste_remote = false`).
+    RemoteDisabled,
 }
 
 impl NotTypedReason {
@@ -262,6 +290,9 @@ impl NotTypedReason {
             NotTypedReason::PasteUnconfirmed => "collage non confirmé par l'application".into(),
             NotTypedReason::Clipboard(why) => format!("presse-papiers inaccessible ({why})"),
             NotTypedReason::TestWindowLost => "fenêtre de test plus au premier plan".into(),
+            NotTypedReason::RemoteDisabled => {
+                "curseur sur une autre machine (collage à distance désactivé dans config.toml)".into()
+            }
         }
     }
 }
@@ -352,6 +383,8 @@ pub struct MenuState {
     pub hotkey_toggle: String,
     pub backend: BackendState,
     pub last_error: Option<String>,
+    /// Commande vocale « Sooa colle » active.
+    pub paste_command: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -372,6 +405,8 @@ pub enum MenuAction {
     SelectDevice(Option<DeviceId>),
     RetryGpu,
     OpenDataDir,
+    /// Active / désactive la commande vocale « Sooa colle ».
+    TogglePasteCommand,
     Quit,
 }
 
@@ -535,6 +570,18 @@ pub struct HistorySettings {
     pub retention_days: u32,  // 30
 }
 
+/// Commandes vocales (`[commands]` de config.toml).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandSettings {
+    /// « Sooa colle » prononcé seul → Ctrl+V (colle le presse-papiers actuel, sans le modifier).
+    pub paste_enabled: bool,          // true
+    /// Envoyer aussi le Ctrl+V quand le curseur Synergy est sur une autre machine.
+    pub paste_remote: bool,           // true
+    /// Transcriptions supplémentaires à reconnaître comme « Sooa colle » (ex. ["Sois colle"]).
+    pub paste_variants: Vec<String>,  // []
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogSettings {
@@ -620,6 +667,12 @@ impl Default for UiSettings {
 impl Default for HistorySettings {
     fn default() -> Self {
         Self { enabled: true, retention_days: 30 }
+    }
+}
+
+impl Default for CommandSettings {
+    fn default() -> Self {
+        Self { paste_enabled: true, paste_remote: true, paste_variants: Vec::new() }
     }
 }
 

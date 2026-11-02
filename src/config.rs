@@ -37,6 +37,7 @@ pub struct Config {
     pub injection: InjectionSettings,
     pub ui: UiSettings,
     pub history: HistorySettings,
+    pub commands: CommandSettings,
     pub log: LogSettings,
     /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
     #[serde(skip)]
@@ -54,6 +55,7 @@ impl Default for Config {
             injection: Default::default(),
             ui: Default::default(),
             history: Default::default(),
+            commands: Default::default(),
             log: Default::default(),
             migrated: false,
         }
@@ -303,6 +305,27 @@ impl Config {
         // MVP : 30 jours au plus (un config.toml modifié ne doit pas garder le texte dicté des années).
         clamp_u32(&mut self.history.retention_days, 1, 30, "history.retention_days", &mut w);
 
+        // Variantes de « Sooa colle » : courtes (une commande seule, pas une phrase), sans doublon.
+        let mut kept: Vec<String> = Vec::new();
+        for v in std::mem::take(&mut self.commands.paste_variants) {
+            let v = v.trim().to_string();
+            let words = v.split_whitespace().count();
+            if v.is_empty() || words > 3 || v.chars().count() > 24 {
+                w.push(format!(
+                    "Configuration : commands.paste_variants « {v} » ignorée (3 mots et 24 caractères au plus)."
+                ));
+                continue;
+            }
+            if !kept.contains(&v) {
+                kept.push(v);
+            }
+        }
+        if kept.len() > 20 {
+            kept.truncate(20);
+            w.push("Configuration : commands.paste_variants limitée à 20 variantes.".to_string());
+        }
+        self.commands.paste_variants = kept;
+
         let lvl = self.log.level.to_ascii_lowercase();
         if !["error", "warn", "info", "debug", "trace"].contains(&lvl.as_str()) {
             self.log.level = d.log.level.clone();
@@ -393,6 +416,8 @@ mod tests {
         c.injection.mode = InjectMode::Auto;
         c.history.retention_days = 7;
         c.vad.threshold = 0.6;
+        c.commands.paste_enabled = false;
+        c.commands.paste_variants = vec!["Sois colle".into()];
         let text = c.to_toml_string().unwrap();
         let (back, warnings) = Config::from_toml_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -435,6 +460,18 @@ mod tests {
         let (c, w) = Config::from_toml_str(text).unwrap();
         assert_eq!(c.injection.continuation_case, "keep");
         assert!(!c.migrated && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn paste_command_settings() {
+        let c = Config::default();
+        assert!(c.commands.paste_enabled && c.commands.paste_remote);
+        assert!(c.commands.paste_variants.is_empty());
+        let text = "[commands]\npaste_variants = [\"Sois colle\", \" Sois colle \", \"\", \"une phrase beaucoup trop longue pour une commande\"]\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.commands.paste_variants, vec!["Sois colle".to_string()]);
+        assert!(c.commands.paste_enabled);
+        assert_eq!(w.len(), 2, "{w:?}");
     }
 
     #[test]
