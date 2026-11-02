@@ -230,9 +230,13 @@ Ajouts publics :
   verrou. Rétention N jours = on garde aujourd'hui et les N-1 jours précédents (fichier de J-N supprimé) :
   aucune entrée n'a plus de N jours. Les fichiers qui ne sont pas `AAAA-MM-JJ.jsonl` ne sont jamais touchés.
   Lignes corrompues (JSON invalide, non UTF-8, tronquées) ignorées à la lecture.
-- **Icônes** : dessinées en code par fonctions de distance + sur-échantillonnage 4×4 ; gris barré = coupé,
-  vert = écoute, bleu = transcription, rouge = erreur (ou moteur indisponible), gris clair = modèle en
-  chargement, anneau orange = CPU de secours (cumulable). Aucun fichier d'icône dans le dépôt.
+- **Icônes** (charte Sooatek) : tuile aux coins arrondis portant le « s » du logo Sooatek en blanc (glyphe extrait de
+  `assets/ui/wordmark-40`), dessinée à la taille système (`SM_CXSMICON`) : bleu nuit barré = coupé,
+  ardoise barrée = modèle en chargement, vert = écoute, bleu Sooatek = transcription, rouge = erreur,
+  cadre ambre = CPU de secours (cumulable). Bouton flottant : même tuile, ombre
+  douce, liseré clair. Bulles et dialogues à la charte (`ui::theme`, `ui::paint`, polices Inter /
+  JetBrains Mono embarquées, clair/sombre selon Windows) ; aperçus hors écran dans `target\apercus\`
+  (tests `icons::apercu_icones`, `toast::apercu_bulles`, `dialogs::apercu_dialogues`).
 - **Tray** : clic gauche relâché → `AppEvent::TrayClick`. Le menu est mis à jour sur place et n'est
   reconstruit que si la liste des micros ou la présence de « Réessayer le GPU » change ; l'ancien menu reste
   vivant une génération. Les coches sont réappliquées à chaque `set_menu_state` (muda inverse la coche au

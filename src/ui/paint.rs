@@ -354,14 +354,22 @@ pub fn capture_png(hwnd: HWND, path: &std::path::Path) -> std::io::Result<()> {
         let _ = DeleteDC(mdc);
         windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
     }
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for p in px.chunks_exact(4) {
+        rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+    }
+    write_png(path, w, h, &rgb)
+}
+
+/// Écrit une image RGB 8 bits (`w`×`h`, lignes de haut en bas) en PNG (aperçus de l'interface).
+#[cfg(test)]
+pub fn write_png(path: &std::path::Path, w: i32, h: i32, rgb: &[u8]) -> std::io::Result<()> {
     // PNG RGB 8 bits, sans compression (blocs « stored ») : suffisant pour un aperçu.
     let mut raw = Vec::with_capacity(((w * 3 + 1) * h) as usize);
     for y in 0..h {
         raw.push(0u8);
-        for x in 0..w {
-            let i = ((y * w + x) * 4) as usize;
-            raw.extend_from_slice(&[px[i + 2], px[i + 1], px[i]]);
-        }
+        let i = (y * w * 3) as usize;
+        raw.extend_from_slice(&rgb[i..i + (w * 3) as usize]);
     }
     let mut z = vec![0x78, 0x01];
     for (k, chunk) in raw.chunks(65_535).enumerate() {

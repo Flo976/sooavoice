@@ -200,7 +200,7 @@ En fonctionnement :
 - retour au GPU : élément de menu « Réessayer le GPU » + tentative automatique toutes les 10 min quand
   l'écoute est inactive et que la VRAM libre le permet.
 
-Événement `EngineEvent::Backend(BackendState)` → icône : anneau orange « CPU de secours » sur l'icône de
+Événement `EngineEvent::Backend(BackendState)` → icône : cadre ambre « CPU de secours » sur l'icône de
 zone de notification et sur le bouton flottant, infobulle « Mode CPU de secours : <raison> », ligne
 d'information grisée en tête du menu.
 
@@ -272,8 +272,10 @@ reportée (v2 si le cas se présente).
   et on utilise `tray_icon::menu::*` (pas de dépendance directe à `muda`, pour éviter deux versions).
 - `TrayIconBuilder::new().with_icon(..).with_tooltip(..).with_menu(..).with_menu_on_left_click(false)` ;
   clic gauche (`TrayIconEvent::Click { button: Left, button_state: Up, .. }`) = bascule de l'écoute.
-- Icônes générées en code (RGBA 32×32, `Icon::from_rgba`), pas de fichiers image : gris = coupé,
-  vert = écoute, bleu = transcription en cours, rouge = erreur, anneau orange = CPU de secours (cumulable).
+- Icônes générées en code (`Icon::from_rgba`, taille système), charte Sooatek : tuile aux coins arrondis portant le « s » du logo Sooatek en blanc (glyphe extrait de
+  `assets/ui/wordmark-40`), dessinée à la taille système (`SM_CXSMICON`) : bleu nuit barré = coupé,
+  ardoise barrée = modèle en chargement, vert = écoute, bleu Sooatek = transcription, rouge = erreur,
+  cadre ambre = CPU de secours (cumulable).
 - Menu clic droit :
   ```
   [info grisée : « GPU : RTX 5070 Ti » / « CPU de secours : <raison> » / « Erreur : … »]
@@ -302,8 +304,8 @@ reportée (v2 si le cas se présente).
   apporte un rendu OpenGL/wgpu et une seconde boucle d'événements (winit), et rend `WS_EX_NOACTIVATE`
   difficile à garantir. Une fenêtre « layered » de 48×48 suffit.
 - Création : `CreateWindowExW` avec `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`,
-  style `WS_POPUP`. Rendu : DIB 32 bits ARGB prémultiplié dessiné en Rust (disque coloré + pictogramme
-  micro), poussé par `UpdateLayeredWindow` (transparence par pixel, anti-crénelage maison).
+  style `WS_POPUP`. Rendu : DIB 32 bits ARGB prémultiplié dessiné en Rust (tuile Sooatek « s » à l'état
+  couleur, ombre douce), poussé par `UpdateLayeredWindow` (transparence par pixel, anti-crénelage maison).
 - **Jamais de focus** : `WM_MOUSEACTIVATE` → `MA_NOACTIVATE` ; affichage par `ShowWindow(SW_SHOWNOACTIVATE)`
   et `SetWindowPos(.., SWP_NOACTIVATE)` uniquement ; pas de glisser par `HTCAPTION` (qui peut activer) :
   déplacement manuel (`WM_LBUTTONDOWN` + `SetCapture`, `WM_MOUSEMOVE`, `WM_LBUTTONUP` + `ReleaseCapture`).
@@ -705,7 +707,7 @@ pub enum ListenState {
 }
 
 /// État affiché par l'icône et le bouton flottant.
-/// Priorité d'affichage : erreur > transcription > écoute > coupé ; CPU de secours = anneau orange en plus.
+/// Priorité d'affichage : erreur > transcription > écoute > coupé ; CPU de secours = cadre ambre en plus.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiStatus {
     pub listen: ListenState,

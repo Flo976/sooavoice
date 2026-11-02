@@ -1,5 +1,7 @@
-//! Petite bulle de notification maison : fenêtre topmost, non activante, 2,5 s, au-dessus du bouton
-//! flottant s'il est visible, sinon en bas à droite de la zone de travail. Une seule à la fois (la
+//! Petite bulle de notification maison, aux couleurs de la charte (surface, filet coloré selon le
+//! type, libellé JetBrains Mono, texte Inter ; clair ou sombre selon Windows ; coins arrondis sous
+//! Windows 11) : fenêtre topmost, non activante, 2,5 s, au-dessus du bouton flottant s'il est
+//! visible, sinon en bas à droite de la zone de travail. Une seule à la fois (la
 //! nouvelle remplace l'ancienne). Clic = fermeture. Thread principal uniquement.
 //!
 //! Pas de notifications système : tray-icon ne les gère pas sous Windows et les toasts WinRT
@@ -7,21 +9,19 @@
 
 use crate::types::ToastKind;
 use crate::ui::float::FLOAT_CLASS;
+use crate::ui::paint::{self, LEFT_WRAP};
+use crate::ui::theme::{self, FontKind, Palette, Rgb, size, space};
 use std::cell::Cell;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontIndirectW, CreateSolidBrush, DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, DeleteObject,
-    DrawTextW, EndPaint, FillRect, GetDC, HFONT, HGDIOBJ, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect,
-    IsWindow, IsWindowVisible, MA_NOACTIVATE, NONCLIENTMETRICSW, RegisterClassExW, SPI_GETNONCLIENTMETRICS,
-    SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW,
-    ShowWindow, SystemParametersInfoW, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW,
+    GetWindowRect, IsWindow, IsWindowVisible, MA_NOACTIVATE, RegisterClassExW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WM_ERASEBKGND,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -29,25 +29,39 @@ const TOAST_CLASS: PCWSTR = w!("SooavoiceToast");
 /// Durée d'affichage.
 pub const TOAST_MS: u32 = 2_500;
 const TIMER_ID: usize = 1;
+/// Largeur maximale du texte (px logiques).
+const TEXT_MAX_W: i32 = 340;
+/// Filet coloré à gauche (px logiques).
+const BAR_W: i32 = 4;
 
 thread_local! {
     static CURRENT: Cell<isize> = const { Cell::new(0) };
 }
 
 struct ToastData {
-    text: Vec<u16>,
+    text: String,
     kind: ToastKind,
-    font: HFONT,
-    pad: i32,
+    dpi: u32,
 }
 
-/// Couleurs (fond, texte) selon le type, en COLORREF 0x00BBGGRR.
-pub fn colors(kind: ToastKind) -> (u32, u32) {
-    let rgb = |r: u32, g: u32, b: u32| r | (g << 8) | (b << 16);
+/// Avertissement (clair, sombre) : ambre de la charte (contraste AA sur `surface`).
+const WARN: (Rgb, Rgb) = (Rgb::hex(0xa3480b), Rgb::hex(0xf5b25a));
+
+/// Couleur du filet et du libellé selon le type de bulle et le thème.
+pub fn accent(kind: ToastKind, p: &Palette) -> Rgb {
     match kind {
-        ToastKind::Info => (rgb(0x1F, 0x29, 0x37), rgb(0xFF, 0xFF, 0xFF)),
-        ToastKind::Warning => (rgb(0xB4, 0x53, 0x09), rgb(0xFF, 0xFF, 0xFF)),
-        ToastKind::Error => (rgb(0x99, 0x1B, 0x1B), rgb(0xFF, 0xFF, 0xFF)),
+        ToastKind::Info => p.accent_text,
+        ToastKind::Warning => if p.dark { WARN.1 } else { WARN.0 },
+        ToastKind::Error => p.danger,
+    }
+}
+
+/// Libellé court (police à chasse fixe) au-dessus du message.
+pub fn label(kind: ToastKind) -> &'static str {
+    match kind {
+        ToastKind::Info => "SOOAVOICE",
+        ToastKind::Warning => "SOOAVOICE · ATTENTION",
+        ToastKind::Error => "SOOAVOICE · ERREUR",
     }
 }
 
@@ -67,14 +81,25 @@ pub fn place(work: (i32, i32, i32, i32), anchor: Option<(i32, i32, i32, i32)>, w
     (x, y)
 }
 
+/// Géométrie (px physiques) : (largeur, hauteur) de la bulle pour un texte de hauteur `text_h`
+/// et de largeur `text_w`.
+fn toast_size(dpi: u32, text_w: i32, text_h: i32) -> (i32, i32) {
+    let p = |v: i32| theme::px(v, dpi);
+    let w = p(BAR_W) + p(space::S4) + text_w + p(space::S4);
+    let h = p(space::S3) + p(size::LABEL + 6) + p(space::S1) + text_h + p(space::S3) + p(2);
+    (w, h)
+}
+
 /// Petite bulle non activante, topmost, près du bouton flottant (ou en bas à droite), 2,5 s.
 /// Une seule à la fois (la nouvelle remplace l'ancienne). Thread principal uniquement.
 pub fn show(text: &str, kind: ToastKind) {
     close();
+    theme::load_fonts();
     unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else { return };
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DROPSHADOW,
             lpfnWndProc: Some(toast_wndproc),
             hInstance: hinst.into(),
             lpszClassName: TOAST_CLASS,
@@ -82,22 +107,19 @@ pub fn show(text: &str, kind: ToastKind) {
         };
         RegisterClassExW(&wc);
 
-        let dpi = GetDpiForSystem().max(96) as i32;
-        let s = |v: i32| v * dpi / 96;
-        let font = message_font();
-        let text16: Vec<u16> = text.encode_utf16().collect();
-
-        // Mesure du texte avec retour à la ligne, largeur max 360 px logiques.
-        let mut rc = RECT { left: 0, top: 0, right: s(360), bottom: 0 };
-        let dc = GetDC(None);
-        let old = SelectObject(dc, HGDIOBJ(font.0));
-        let mut measure = text16.clone();
-        DrawTextW(dc, &mut measure, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
-        SelectObject(dc, old);
-        ReleaseDC(None, dc);
-        let pad = s(12);
-        let w = (rc.right - rc.left) + 2 * pad;
-        let h = (rc.bottom - rc.top) + 2 * pad;
+        let dpi = GetDpiForSystem().max(96);
+        let p = |v: i32| theme::px(v, dpi);
+        // Mesure du texte (repli à la ligne) : largeur réelle si une ligne suffit.
+        let (tw, th) = {
+            let dc = GetDC(None);
+            let c = paint::Canvas { dc, dpi, pal: *theme::current() };
+            let one = c.text_width(text, FontKind::Text, size::BODY);
+            let tw = one.min(p(TEXT_MAX_W)).max(p(120));
+            let th = c.measure(text, tw, FontKind::Text, size::BODY);
+            ReleaseDC(None, dc);
+            (tw, th)
+        };
+        let (w, h) = toast_size(dpi, tw, th);
 
         let anchor = {
             let f = FindWindowW(FLOAT_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid());
@@ -107,15 +129,15 @@ pub fn show(text: &str, kind: ToastKind) {
                 (r.left, r.top, r.right, r.bottom)
             })
         };
-        let (x, y) = place(work_area(), anchor, w, h, s(8));
+        let (x, y) = place(work_area(), anchor, w, h, p(8));
 
-        let data = Box::into_raw(Box::new(ToastData { text: text16, kind, font, pad }));
+        let data = Box::into_raw(Box::new(ToastData { text: text.to_string(), kind, dpi }));
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             TOAST_CLASS,
             w!("Sooavoice"),
             WS_POPUP,
-            x,
+            paint::place_x(x),
             y,
             w,
             h,
@@ -126,16 +148,50 @@ pub fn show(text: &str, kind: ToastKind) {
         ) {
             Ok(h) if !h.is_invalid() => h,
             _ => {
-                let d = Box::from_raw(data);
-                let _ = DeleteObject(HGDIOBJ(d.font.0));
+                drop(Box::from_raw(data));
                 return;
             }
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
+        round_corners(hwnd);
         CURRENT.with(|c| c.set(hwnd.0 as isize));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), TIMER_ID, TOAST_MS, None);
     }
+}
+
+/// Coins arrondis (Windows 11 ; sans effet ailleurs) et bordure DWM au filet de la charte.
+fn round_corners(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
+    // SAFETY : valeurs locales de la taille annoncée.
+    unsafe {
+        let pref = DWMWCP_ROUNDSMALL.0;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const i32 as *const _, 4);
+        let border = border_color(theme::current()).colorref().0;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const u32 as *const _, 4);
+    }
+}
+
+fn border_color(p: &Palette) -> Rgb {
+    if p.dark { p.line_strong.mix(p.surface, 0.4) } else { p.line_strong.mix(p.surface, 0.35) }
+}
+
+/// Dessin de la bulle : surface, filet coloré à gauche, libellé (chasse fixe), message.
+fn paint_toast(c: &paint::Canvas, rc: RECT, d: &ToastData) {
+    let pal = c.pal;
+    let p = |v: i32| c.px(v);
+    c.fill(rc, pal.surface);
+    // Bordure 1 px (la bordure DWM la recouvre sous Windows 11).
+    c.round_rect(rc, 0, None, Some(border_color(&pal)));
+    let col = accent(d.kind, &pal);
+    c.fill(RECT { left: rc.left + 1, top: rc.top + 1, right: rc.left + 1 + p(BAR_W), bottom: rc.bottom - 1 }, col);
+    let left = rc.left + p(BAR_W) + p(space::S4);
+    let right = rc.right - p(space::S4);
+    let mut y = rc.top + p(space::S3);
+    let lh = p(size::LABEL + 6);
+    c.text(label(d.kind), RECT { left, top: y, right, bottom: y + lh }, FontKind::Mono, size::LABEL, col, paint::LINE);
+    y += lh + p(space::S1);
+    c.text(&d.text, RECT { left, top: y, right, bottom: rc.bottom - p(space::S3) }, FontKind::Text, size::BODY, pal.text, LEFT_WRAP);
 }
 
 /// Ferme la bulle affichée, s'il y en a une.
@@ -164,20 +220,6 @@ fn work_area() -> (i32, i32, i32, i32) {
     if ok.is_ok() { (r.left, r.top, r.right, r.bottom) } else { (0, 0, 1280, 720) }
 }
 
-/// Police des messages de Windows (Segoe UI 9 pt en général). À libérer par DeleteObject.
-pub(crate) fn message_font() -> HFONT {
-    unsafe {
-        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        let _ = SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
-            ncm.cbSize,
-            Some(&mut ncm as *mut NONCLIENTMETRICSW as *mut core::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-        CreateFontIndirectW(&ncm.lfMessageFont)
-    }
-}
-
 unsafe extern "system" fn toast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut ToastData;
     match msg {
@@ -191,39 +233,23 @@ unsafe extern "system" fn toast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT if !ptr.is_null() => {
             let d = unsafe { &*ptr };
-            unsafe {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(hwnd, &mut ps);
-                let (bg, fg) = colors(d.kind);
-                let mut rc = RECT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-                let brush = CreateSolidBrush(COLORREF(bg));
-                FillRect(dc, &rc, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, COLORREF(fg));
-                let old = SelectObject(dc, HGDIOBJ(d.font.0));
-                let mut text_rc = RECT {
-                    left: rc.left + d.pad,
-                    top: rc.top + d.pad,
-                    right: rc.right - d.pad,
-                    bottom: rc.bottom - d.pad,
-                };
-                let mut text = d.text.clone();
-                DrawTextW(dc, &mut text, &mut text_rc, DT_WORDBREAK | DT_NOPREFIX);
-                SelectObject(dc, old);
-                let _ = EndPaint(hwnd, &ps);
-            }
+            paint::paint_buffered(hwnd, d.dpi, *theme::current(), |c, rc| paint_toast(c, rc, d));
+            LRESULT(0)
+        }
+        WM_PRINTCLIENT if !ptr.is_null() => {
+            let d = unsafe { &*ptr };
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut core::ffi::c_void);
+            paint::render_to(hwnd, hdc, d.dpi, *theme::current(), |c, rc| paint_toast(c, rc, d));
             LRESULT(0)
         }
         WM_NCDESTROY => {
             if !ptr.is_null() {
                 unsafe {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    let d = Box::from_raw(ptr);
-                    let _ = DeleteObject(HGDIOBJ(d.font.0));
+                    drop(Box::from_raw(ptr));
                 }
             }
             if CURRENT.with(|c| c.get()) == hwnd.0 as isize {
@@ -253,10 +279,42 @@ mod tests {
     }
 
     #[test]
-    fn colors_are_distinct() {
-        let a = colors(ToastKind::Info).0;
-        let b = colors(ToastKind::Warning).0;
-        let c = colors(ToastKind::Error).0;
-        assert!(a != b && b != c && a != c);
+    fn couleurs_distinctes_et_lisibles() {
+        for p in [&theme::LIGHT, &theme::DARK] {
+            let (a, b, c) = (accent(ToastKind::Info, p), accent(ToastKind::Warning, p), accent(ToastKind::Error, p));
+            assert!(a != b && b != c && a != c);
+            for col in [a, b, c] {
+                assert!(theme::contrast(col, p.surface) >= 4.5, "{col:?} sur {:?}", p.surface);
+            }
+            assert!(theme::contrast(p.text, p.surface) >= 7.0);
+        }
+    }
+
+    /// Aperçu des trois bulles (clair et sombre), capturées hors écran dans target\\apercus.
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn apercu_bulles() {
+        use crate::ui::meeting_window::tests::{apercu_dir, pump};
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let cases = [
+            ("info", "Écoute activée.", ToastKind::Info),
+            ("attention", "Mode CPU de secours : mémoire vidéo insuffisante pour le modèle large-v3-turbo.", ToastKind::Warning),
+            ("erreur", "Écoute impossible : micro débranché.", ToastKind::Error),
+        ];
+        for dark in [false, true] {
+            theme::force_dark(Some(dark));
+            for (name, text, kind) in cases {
+                show(text, kind);
+                pump(200);
+                let h = HWND(CURRENT.with(|c| c.get()) as *mut core::ffi::c_void);
+                paint::capture_png(h, &apercu_dir().join(format!("bulle-{name}-{}.png", if dark { "sombre" } else { "clair" }))).unwrap();
+                close();
+            }
+        }
+        theme::force_dark(None);
+        paint::OFFSCREEN.with(|o| o.set(false));
     }
 }

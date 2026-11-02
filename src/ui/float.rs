@@ -1,7 +1,8 @@
 //! Bouton flottant : fenêtre Win32 « layered » toujours au-dessus, qui ne prend JAMAIS le focus.
 //!
 //! - Styles : `WS_POPUP`, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`.
-//! - Rendu : DIB 32 bits BGRA prémultiplié (`icons::float_bgra`) poussé par `UpdateLayeredWindow`.
+//! - Rendu : DIB 32 bits BGRA prémultiplié (`icons::float_bgra` : tuile Sooatek au « s » du logo,
+//!   ombre douce, liseré clair) poussé par `UpdateLayeredWindow`.
 //! - `WM_MOUSEACTIVATE` → `MA_NOACTIVATE` ; affichage par `SW_SHOWNOACTIVATE` et `SWP_NOACTIVATE` seulement.
 //! - Déplacement manuel (capture souris), pas de `HTCAPTION` : en dessous de 4 px c'est un clic
 //!   (`FloatEvent::Clicked`), au-delà un glisser (`FloatEvent::Moved` au relâchement).

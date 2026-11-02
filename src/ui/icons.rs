@@ -1,20 +1,34 @@
-//! Icônes dessinées en code (pas de fichier image) : disque coloré selon l'état + pictogramme micro,
-//! anneau orange en mode « CPU de secours », barre oblique quand l'écoute est coupée.
+//! Icônes dessinées en code (pas de fichier image), dérivées du logo Sooatek : tuile carrée aux
+//! coins arrondis, couleur selon l'état, et le « s » du logo (glyphe extrait du wordmark) en blanc ;
+//! barre oblique quand l'écoute est coupée, cadre ambre en mode « CPU de secours ».
 //!
-//! Couleurs : gris = coupé, vert = écoute, bleu = transcription, rouge = erreur.
+//! Couleurs : nuit Sooatek (dégradé) = coupé, ardoise = chargement, vert = écoute,
+//! bleu marque = transcription, rouge = erreur (`theme`).
 //! Priorité : erreur > transcription > écoute > coupé (cf. `types::UiStatus`).
 
 use crate::types::{BackendState, ListenState, UiStatus};
+use crate::ui::theme;
 
 /// Couleur RGB.
 pub type Rgb = (u8, u8, u8);
 
-pub const COLOR_OFF: Rgb = (0x6B, 0x72, 0x80);
-pub const COLOR_LISTENING: Rgb = (0x16, 0xA3, 0x4A);
-pub const COLOR_TRANSCRIBING: Rgb = (0x25, 0x63, 0xEB);
-pub const COLOR_ERROR: Rgb = (0xDC, 0x26, 0x26);
+const fn rgb(c: theme::Rgb) -> Rgb {
+    (c.0, c.1, c.2)
+}
+
+/// Coupé : dégradé nuit de la charte (haut → bas).
+pub const COLOR_OFF: Rgb = rgb(theme::brand::NIGHT_1);
+pub const COLOR_OFF_BOTTOM: Rgb = rgb(theme::brand::NIGHT_2);
+/// Écoute : vert de la charte (`ok` du thème clair, éclairci pour la petite taille).
+pub const COLOR_LISTENING: Rgb = (0x17, 0x8a, 0x5b);
+/// Transcription : bleu de la marque (`--brand`).
+pub const COLOR_TRANSCRIBING: Rgb = rgb(theme::brand::BRAND);
+/// Erreur : `danger` de la charte (thème clair).
+pub const COLOR_ERROR: Rgb = rgb(theme::LIGHT.danger);
+/// Cadre « CPU de secours » : ambre (avertissement).
 pub const COLOR_CPU_RING: Rgb = (0xF5, 0x9E, 0x0B);
-pub const COLOR_LOADING: Rgb = (0x8B, 0x93, 0xA1);
+/// Chargement du modèle : ardoise (`line_strong` du thème clair).
+pub const COLOR_LOADING: Rgb = rgb(theme::LIGHT.line_strong);
 
 /// Ce qui est réellement affiché, déduit de `UiStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,36 +51,69 @@ pub fn visual(status: &UiStatus) -> Visual {
     }
 }
 
-/// Vrai si l'anneau « CPU de secours » doit être dessiné.
+/// Vrai si le cadre « CPU de secours » doit être dessiné.
 pub fn cpu_fallback(status: &UiStatus) -> bool {
     matches!(status.backend, BackendState::CpuFallback { .. })
 }
 
-fn base_color(status: &UiStatus) -> Rgb {
-    match visual(status) {
-        Visual::Error => COLOR_ERROR,
-        Visual::Transcribing => COLOR_TRANSCRIBING,
-        Visual::Listening => COLOR_LISTENING,
-        Visual::Off if matches!(status.backend, BackendState::Loading) => COLOR_LOADING,
-        Visual::Off => COLOR_OFF,
+/// Remplissage de la tuile : uni, ou dégradé vertical (haut, bas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    Solid(Rgb),
+    Vertical(Rgb, Rgb),
+}
+
+impl Fill {
+    fn at(self, y: f32) -> Rgb {
+        match self {
+            Fill::Solid(c) => c,
+            Fill::Vertical(a, b) => {
+                let t = y.clamp(0.0, 1.0);
+                let m = |p: u8, q: u8| (p as f32 + (q as f32 - p as f32) * t).round() as u8;
+                (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+            }
+        }
     }
 }
 
-/// RGBA 32×32 pour tray_icon::Icon::from_rgba.
+fn base_fill(status: &UiStatus) -> Fill {
+    match visual(status) {
+        Visual::Error => Fill::Solid(COLOR_ERROR),
+        Visual::Transcribing => Fill::Solid(COLOR_TRANSCRIBING),
+        Visual::Listening => Fill::Solid(COLOR_LISTENING),
+        Visual::Off if matches!(status.backend, BackendState::Loading) => Fill::Solid(COLOR_LOADING),
+        Visual::Off => Fill::Vertical(COLOR_OFF, COLOR_OFF_BOTTOM),
+    }
+}
+
+/// Taille des petites icônes de Windows (zone de notification) au DPI système : 16 à 100 %,
+/// 20 à 125 %, 24 à 150 %, 32 à 200 %. L'icône est dessinée à cette taille exacte (net).
+pub fn tray_size() -> u32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    let s = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    if s <= 0 { 16 } else { (s as u32).clamp(16, 64) }
+}
+
+/// RGBA pour tray_icon::Icon::from_rgba, à la taille des petites icônes de Windows.
 pub fn tray_rgba(status: &UiStatus) -> (Vec<u8>, u32, u32) {
-    let size = 32;
-    let px = render(status, size, false);
+    tray_rgba_sized(status, tray_size())
+}
+
+/// RGBA `size`×`size` (non prémultiplié) de l'icône de notification.
+pub fn tray_rgba_sized(status: &UiStatus, size: u32) -> (Vec<u8>, u32, u32) {
+    let size = size.max(1);
+    let px = render(status, size, Style::Tray);
     let mut out = Vec::with_capacity(px.len() * 4);
     for p in px {
-        // Icône : RGBA non prémultiplié.
         out.extend_from_slice(&[p.r, p.g, p.b, p.a]);
     }
     (out, size, size)
 }
 
 /// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic.
+/// Tuile un peu en retrait, avec une ombre douce (le bouton flotte au-dessus des fenêtres).
 pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8> {
-    let px = render(status, size.max(1), pressed);
+    let px = render(status, size.max(1), Style::Float { pressed });
     let mut out = Vec::with_capacity(px.len() * 4);
     for p in px {
         let a = p.a as u32;
@@ -76,15 +123,10 @@ pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8> {
     out
 }
 
-/// Icône d'application (exe / fenêtres) : état « écoute », sans anneau.
-#[allow(dead_code)] // API publique non utilisée par l'appli (tests, démo, usages futurs)
+/// Icône d'application (exe / fenêtres) : tuile nuit et « s » du logo, sans barre ni cadre.
 pub fn app_rgba(size: u32) -> Vec<u8> {
-    let status = UiStatus {
-        listen: ListenState::Listening,
-        backend: BackendState::Gpu { device_name: String::new() },
-        error: None,
-    };
-    render(&status, size.max(1), false)
+    let status = UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: String::new() }, error: None };
+    render(&status, size.max(1), Style::App)
         .into_iter()
         .flat_map(|p| [p.r, p.g, p.b, p.a])
         .collect()
@@ -142,12 +184,12 @@ struct Acc {
 }
 
 impl Acc {
-    /// Composition « over » d'une couleur unie de couverture `cov` (0..1).
+    /// Composition « over » d'une couleur unie d'opacité `cov` (0..1).
     fn over(&mut self, c: Rgb, cov: f32) {
         if cov <= 0.0 {
             return;
         }
-        let sa = cov;
+        let sa = cov.min(1.0);
         let da = self.a;
         let oa = sa + da * (1.0 - sa);
         if oa <= 0.0 {
@@ -161,9 +203,81 @@ impl Acc {
     }
 }
 
+/// « s » du logo Sooatek : couverture (0-255) extraite du wordmark (`assets/ui/wordmark-40.rgba`,
+/// premier glyphe isolé par composante connexe), 24 × 31 px.
+const S_W: usize = 24;
+const S_H: usize = 31;
+const S_MASK: [&str; S_H] = [
+    "0000000000000f619fc0d5f1f1e0b77f3300000000000000",
+    "000000000e89f4ffffffffffffffffffffcf5a0100000000",
+    "00000034ddffffffffffffffffffffffffffffc52b000000",
+    "000047f7ffffffffffffffffffffffffffffffffef300000",
+    "001cecffffffffffffffffffffffffffffffffffffdc0800",
+    "00a2ffffffffffffffffffffffffffffffffffffffff6c00",
+    "18faffffffffffffffffffffffffffffffffffffffffbf00",
+    "5effffffffffffffffffe87f74dfffffffffffe0ad783600",
+    "7effffffffffffffffff6000001fc4b17e4a150000000000",
+    "78ffffffffffffffffff9800000000000000000000000000",
+    "4effffffffffffffffffffa1160000000000000000000000",
+    "0af1fffffffffffffffffffff39733000000000000000000",
+    "007dffffffffffffffffffffffffffcb6109000000000000",
+    "0005bbffffffffffffffffffffffffffffe9680400000000",
+    "000010b4ffffffffffffffffffffffffffffffd22b000000",
+    "0000000064f2fffffffffffffffffffffffffffff13b0000",
+    "0000000000198ff6ffffffffffffffffffffffffffeb1d00",
+    "00000000000000188ef5ffffffffffffffffffffffffab00",
+    "000000000000000000157eebfffffffffffffffffffffe1e",
+    "000000000000000000000013a9ffffffffffffffffffff64",
+    "00000000000000000000000000b8ffffffffffffffffff81",
+    "000000000b3f74a7c02000000095ffffffffffffffffff77",
+    "246297cefbffffffffeb7c5481f6ffffffffffffffffff4d",
+    "e6fffffffffffffffffffffffffffffffffffffffffff613",
+    "82ffffffffffffffffffffffffffffffffffffffffff9a00",
+    "06d3ffffffffffffffffffffffffffffffffffffffea1600",
+    "0033f5fffffffffffffffffffffffffffffffffff8470000",
+    "000044ebfffffffffffffffffffffffffffffff049000000",
+    "00000018a9fcfffffffffffffffffffffffcad1d00000000",
+    "00000000002076baeffffffffffff8c1791e000000000000",
+    "0000000000000000002f4442332003000000000000000000",
+];
+
+fn s_alpha(x: usize, y: usize) -> f32 {
+    let row = S_MASK[y].as_bytes();
+    let hex = |c: u8| match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        _ => 0,
+    };
+    (hex(row[2 * x]) * 16 + hex(row[2 * x + 1])) as f32 / 255.0
+}
+
+/// Intérieur du « s » : interpolation bilinéaire de la couverture, seuil à 50 % (agrandi ou réduit,
+/// le contour reste net ; l'anti-crénelage vient du sur-échantillonnage).
+fn in_glyph(u: f32, v: f32) -> bool {
+    // (u, v) en pixels de la source ; centres des pixels en k + 0,5.
+    let (fx, fy) = (u - 0.5, v - 0.5);
+    if fx < -1.0 || fy < -1.0 || fx > S_W as f32 || fy > S_H as f32 {
+        return false;
+    }
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (tx, ty) = (fx - x0, fy - y0);
+    let at = |x: f32, y: f32| {
+        if x < 0.0 || y < 0.0 || x >= S_W as f32 || y >= S_H as f32 { 0.0 } else { s_alpha(x as usize, y as usize) }
+    };
+    let a = at(x0, y0) * (1.0 - tx) + at(x0 + 1.0, y0) * tx;
+    let b = at(x0, y0 + 1.0) * (1.0 - tx) + at(x0 + 1.0, y0 + 1.0) * tx;
+    a * (1.0 - ty) + b * ty >= 0.5
+}
+
 // Fonctions de distance signée en coordonnées normalisées (0..1), négatif = à l'intérieur.
-fn sd_circle(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
-    ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - r
+
+/// Carré arrondi centré en (cx, cy), demi-côté `h`, rayon `r`.
+fn sd_round_box(x: f32, y: f32, cx: f32, cy: f32, h: f32, r: f32) -> f32 {
+    let qx = (x - cx).abs() - (h - r);
+    let qy = (y - cy).abs() - (h - r);
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
 }
 
 fn sd_segment(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
@@ -172,28 +286,8 @@ fn sd_segment(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32
     ((px - vx * h).powi(2) + (py - vy * h).powi(2)).sqrt() - r
 }
 
-/// Arc inférieur (demi-cercle, ouverture vers le haut) d'épaisseur 2w.
-fn sd_lower_arc(x: f32, y: f32, cx: f32, cy: f32, radius: f32, w: f32) -> f32 {
-    if y >= cy {
-        (sd_circle(x, y, cx, cy, radius)).abs() - w
-    } else {
-        let d1 = sd_circle(x, y, cx - radius, cy, 0.0);
-        let d2 = sd_circle(x, y, cx + radius, cy, 0.0);
-        d1.min(d2) - w
-    }
-}
-
-/// Pictogramme micro (capsule + arc + pied + socle).
-fn sd_mic(x: f32, y: f32) -> f32 {
-    let capsule = sd_segment(x, y, 0.5, 0.33, 0.5, 0.47, 0.095);
-    let arc = sd_lower_arc(x, y, 0.5, 0.47, 0.175, 0.032);
-    let stem = sd_segment(x, y, 0.5, 0.645, 0.5, 0.73, 0.032);
-    let base = sd_segment(x, y, 0.40, 0.73, 0.60, 0.73, 0.032);
-    capsule.min(arc).min(stem).min(base)
-}
-
 /// Couverture par sur-échantillonnage 4×4 (anti-crénelage simple et robuste).
-fn coverage(size: u32, px: u32, py: u32, f: &dyn Fn(f32, f32) -> f32) -> f32 {
+fn coverage(size: u32, px: u32, py: u32, f: &dyn Fn(f32, f32) -> bool) -> f32 {
     const N: u32 = 4;
     let s = size as f32;
     let mut inside = 0;
@@ -201,7 +295,7 @@ fn coverage(size: u32, px: u32, py: u32, f: &dyn Fn(f32, f32) -> f32) -> f32 {
         for i in 0..N {
             let x = (px as f32 + (i as f32 + 0.5) / N as f32) / s;
             let y = (py as f32 + (j as f32 + 0.5) / N as f32) / s;
-            if f(x, y) <= 0.0 {
+            if f(x, y) {
                 inside += 1;
             }
         }
@@ -214,36 +308,87 @@ fn darken(c: Rgb, k: f32) -> Rgb {
     (f(c.0), f(c.1), f(c.2))
 }
 
-fn render(status: &UiStatus, size: u32, pressed: bool) -> Vec<Px> {
-    let mut color = base_color(status);
-    if pressed {
-        color = darken(color, 0.78);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Tray,
+    App,
+    Float { pressed: bool },
+}
+
+const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+const SHADOW: Rgb = (0x0a, 0x1b, 0x3d);
+
+fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
+    let mut fill = base_fill(status);
+    let float = matches!(style, Style::Float { .. });
+    if let Style::Float { pressed: true } = style {
+        fill = match fill {
+            Fill::Solid(c) => Fill::Solid(darken(c, 0.8)),
+            Fill::Vertical(a, b) => Fill::Vertical(darken(a, 0.8), darken(b, 0.8)),
+        };
     }
-    let ring = cpu_fallback(status);
-    let slash = visual(status) == Visual::Off;
-    let white: Rgb = (0xFF, 0xFF, 0xFF);
-    // Le disque est un peu plus petit avec anneau, pour que l'anneau reste dans l'icône.
-    let disc_r = if ring { 0.40 } else { 0.47 };
+    let ring = style != Style::App && cpu_fallback(status);
+    let slash = style != Style::App && visual(status) == Visual::Off;
+    let s = size as f32;
+    // Demi-côté de la tuile : pleine taille (moins ½ px) pour l'icône ; en retrait pour le bouton
+    // flottant (place de l'ombre) ; plus petite quand le cadre ambre l'entoure.
+    let outer = if float { 0.43 } else { 0.5 - 0.5 / s };
+    let (cx, cy) = (0.5, if float { 0.47 } else { 0.5 });
+    let ring_w = (1.6 / s).max(0.085);
+    let tile = if ring { outer - ring_w - (0.8 / s).max(0.03) } else { outer };
+    let radius = |h: f32| h * 0.42;
+    // Glyphe : hauteur ≈ 62 % de la tuile, centré (léger décalage vers le haut, optique).
+    let gh = tile * 2.0 * 0.62;
+    let gw = gh * S_W as f32 / S_H as f32;
+    let (gx0, gy0) = (cx - gw / 2.0, cy - gh / 2.0 - 0.01);
+    // Barre oblique (coupé) : du coin haut-droit au coin bas-gauche de la tuile, en travers de la
+    // diagonale du « s » (parallèle, elle se confondrait avec le trait central du glyphe).
+    let k = tile * 0.62;
+    let (ax, ay, bx, by) = (cx + k, cy - k, cx - k, cy + k);
+    let bar_r = (0.8 / s).max(0.045) * (tile / 0.5);
+    let edge_r = bar_r + (0.9 / s).max(0.035);
 
     let mut out = Vec::with_capacity((size * size) as usize);
     for py in 0..size {
         for px in 0..size {
             let mut acc = Acc::default();
+            if float {
+                // Ombre douce sous la tuile (décalée vers le bas), pas d'anti-crénelage nécessaire.
+                let x = (px as f32 + 0.5) / s;
+                let y = (py as f32 + 0.5) / s;
+                let d = sd_round_box(x, y, cx, cy + 0.025, outer, radius(outer));
+                let t = (1.0 - (d / 0.06).clamp(0.0, 1.0)).powi(2);
+                acc.over(SHADOW, 0.30 * t);
+            }
             if ring {
-                let c = coverage(size, px, py, &|x, y| sd_circle(x, y, 0.5, 0.5, 0.485).max(-sd_circle(x, y, 0.5, 0.5, 0.425)));
+                let c = coverage(size, px, py, &|x, y| {
+                    let d = sd_round_box(x, y, cx, cy, outer, radius(outer));
+                    d <= 0.0 && d > -ring_w
+                });
                 acc.over(COLOR_CPU_RING, c);
             }
-            acc.over(color, coverage(size, px, py, &|x, y| sd_circle(x, y, 0.5, 0.5, disc_r)));
-            // Le pictogramme est mis à l'échelle du disque.
-            let k = disc_r / 0.47;
-            let mic = move |x: f32, y: f32| sd_mic(0.5 + (x - 0.5) / k, 0.5 + (y - 0.5) / k) * k;
-            acc.over(white, coverage(size, px, py, &mic));
+            let c = coverage(size, px, py, &|x, y| sd_round_box(x, y, cx, cy, tile, radius(tile)) <= 0.0);
+            let yy = ((py as f32 + 0.5) / s - (cy - tile)) / (2.0 * tile);
+            let base = fill.at(yy);
+            acc.over(base, c);
+            if float {
+                // Liseré clair à l'intérieur de la tuile : reste visible sur un bureau sombre.
+                let rim = (1.0 / s).max(0.02);
+                let c = coverage(size, px, py, &|x, y| {
+                    let d = sd_round_box(x, y, cx, cy, tile, radius(tile));
+                    d <= 0.0 && d > -rim
+                });
+                acc.over(WHITE, 0.22 * c);
+            }
+            let glyph = move |x: f32, y: f32| in_glyph((x - gx0) / gw * S_W as f32, (y - gy0) / gh * S_H as f32);
+            acc.over(WHITE, coverage(size, px, py, &glyph));
             if slash {
-                // Barre oblique bordée de la couleur du disque, pour rester lisible sur le micro.
-                let edge = move |x: f32, y: f32| sd_segment(x, y, 0.5 - 0.25 * k, 0.5 - 0.25 * k, 0.5 + 0.25 * k, 0.5 + 0.25 * k, 0.065 * k);
-                let bar = move |x: f32, y: f32| sd_segment(x, y, 0.5 - 0.25 * k, 0.5 - 0.25 * k, 0.5 + 0.25 * k, 0.5 + 0.25 * k, 0.032 * k);
-                acc.over(color, coverage(size, px, py, &edge));
-                acc.over(white, coverage(size, px, py, &bar));
+                // Barre blanche bordée de la couleur de la tuile, pour rester lisible sur le « s ».
+                let edge = move |x: f32, y: f32| sd_segment(x, y, ax, ay, bx, by, edge_r) <= 0.0;
+                let bar = move |x: f32, y: f32| sd_segment(x, y, ax, ay, bx, by, bar_r) <= 0.0;
+                let tile_in = move |x: f32, y: f32| sd_round_box(x, y, cx, cy, tile, radius(tile)) <= 0.0;
+                acc.over(base, coverage(size, px, py, &|x, y| edge(x, y) && tile_in(x, y)));
+                acc.over(WHITE, coverage(size, px, py, &|x, y| bar(x, y) && tile_in(x, y)));
             }
             out.push(Px {
                 r: acc.r.round().clamp(0.0, 255.0) as u8,
@@ -350,22 +495,49 @@ mod tests {
         assert!(!cpu_fallback(&st(ListenState::Off, gpu(), None)));
     }
 
+    fn px(buf: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * size + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    }
+
     #[test]
     fn tray_icon_buffer_and_colors() {
-        let (buf, w, h) = tray_rgba(&st(ListenState::Listening, gpu(), None));
+        let (buf, w, h) = tray_rgba_sized(&st(ListenState::Listening, gpu(), None), 32);
         assert_eq!((w, h), (32, 32));
         assert_eq!(buf.len(), 32 * 32 * 4);
-        // Coin : transparent. Bord gauche du disque (hors micro) : vert opaque.
+        // Coin : transparent (tuile aux coins arrondis). Bord gauche de la tuile : vert opaque.
         assert_eq!(buf[3], 0);
-        let i = ((16 * 32 + 3) * 4) as usize;
-        assert_eq!(&buf[i..i + 4], &[COLOR_LISTENING.0, COLOR_LISTENING.1, COLOR_LISTENING.2, 255]);
-        // Centre du micro : blanc.
-        let c = ((12 * 32 + 16) * 4) as usize;
-        assert_eq!(&buf[c..c + 3], &[255, 255, 255]);
-        // Anneau orange en CPU de secours.
-        let (buf, _, _) = tray_rgba(&st(ListenState::Listening, BackendState::CpuFallback { reason: "x".into() }, None));
-        let i = ((16 * 32) * 4 + 4) as usize; // pixel (1, 16)
-        assert_eq!(&buf[i..i + 3], &[COLOR_CPU_RING.0, COLOR_CPU_RING.1, COLOR_CPU_RING.2]);
+        let [r, g, b, a] = px(&buf, 32, 2, 16);
+        assert_eq!([r, g, b, a], [COLOR_LISTENING.0, COLOR_LISTENING.1, COLOR_LISTENING.2, 255]);
+        // Le « s » : du blanc au centre de l'icône (barre médiane du glyphe).
+        assert!((10..22).any(|x| px(&buf, 32, x, 16)[..3] == [255, 255, 255]));
+        // Cadre ambre en CPU de secours.
+        let (buf, _, _) = tray_rgba_sized(&st(ListenState::Listening, BackendState::CpuFallback { reason: "x".into() }, None), 32);
+        let c = px(&buf, 32, 1, 16);
+        assert_eq!(&c[..3], &[COLOR_CPU_RING.0, COLOR_CPU_RING.1, COLOR_CPU_RING.2]);
+        // Taille native 16 px : tuile pleine et glyphe présent.
+        let (buf, w, _) = tray_rgba_sized(&st(ListenState::Transcribing, gpu(), None), 16);
+        assert_eq!(w, 16);
+        assert_eq!(px(&buf, 16, 1, 8), [COLOR_TRANSCRIBING.0, COLOR_TRANSCRIBING.1, COLOR_TRANSCRIBING.2, 255]);
+        assert!(buf.chunks_exact(4).filter(|p| p[..3] == [255, 255, 255]).count() >= 12);
+    }
+
+    #[test]
+    fn etats_distincts() {
+        let states = [
+            st(ListenState::Off, gpu(), None),
+            st(ListenState::Off, BackendState::Loading, None),
+            st(ListenState::Listening, gpu(), None),
+            st(ListenState::Transcribing, gpu(), None),
+            st(ListenState::Listening, gpu(), Some("x")),
+            st(ListenState::Listening, BackendState::CpuFallback { reason: String::new() }, None),
+        ];
+        let imgs: Vec<Vec<u8>> = states.iter().map(|s| tray_rgba_sized(s, 16).0).collect();
+        for i in 0..imgs.len() {
+            for j in i + 1..imgs.len() {
+                assert_ne!(imgs[i], imgs[j], "états {i} et {j} identiques");
+            }
+        }
     }
 
     #[test]
@@ -376,10 +548,114 @@ mod tests {
         for p in buf.chunks_exact(4) {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "non prémultiplié : {p:?}");
         }
-        let i = ((24 * size + 3) * 4) as usize;
+        let i = ((22 * size + 6) * 4) as usize;
         assert_eq!(&buf[i..i + 4], &[COLOR_TRANSCRIBING.2, COLOR_TRANSCRIBING.1, COLOR_TRANSCRIBING.0, 255]);
+        // Ombre : sous la tuile, semi-transparente.
+        let j = ((45 * size + 24) * 4) as usize;
+        assert!(buf[j + 3] > 0 && buf[j + 3] < 120, "ombre : {:?}", &buf[j..j + 4]);
         let pressed = float_bgra(&st(ListenState::Transcribing, gpu(), None), size, true);
         assert!(pressed[i + 2] < buf[i + 2] || pressed[i] < buf[i]);
+    }
+
+    /// Planche d'aperçu : chaque état aux tailles natives 16/20/24/32 puis agrandi (×6, ×4), sur
+    /// barre des tâches claire et sombre ; bouton flottant (48 et 72 px, normal et enfoncé).
+    /// target\\apercus\\icones.png et bouton-flottant.png. Aucune fenêtre.
+    #[test]
+    #[ignore = "écrit des PNG d'aperçu dans target\\apercus"]
+    fn apercu_icones() {
+        use crate::ui::meeting_window::tests::apercu_dir;
+        use crate::ui::paint::write_png;
+        let states: Vec<UiStatus> = vec![
+            st(ListenState::Off, gpu(), None),
+            st(ListenState::Off, BackendState::Loading, None),
+            st(ListenState::Listening, gpu(), None),
+            st(ListenState::Transcribing, gpu(), None),
+            st(ListenState::Listening, gpu(), Some("micro")),
+            st(ListenState::Listening, BackendState::CpuFallback { reason: String::new() }, None),
+            st(ListenState::Off, BackendState::CpuFallback { reason: String::new() }, None),
+        ];
+        struct Sheet {
+            w: i32,
+            h: i32,
+            px: Vec<u8>,
+        }
+        impl Sheet {
+            fn new(w: i32, h: i32) -> Self {
+                Sheet { w, h, px: vec![255; (w * h * 3) as usize] }
+            }
+            fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
+                for yy in y..(y + h).min(self.h) {
+                    for xx in x..(x + w).min(self.w) {
+                        let i = ((yy * self.w + xx) * 3) as usize;
+                        self.px[i..i + 3].copy_from_slice(&[c.0, c.1, c.2]);
+                    }
+                }
+            }
+            /// RGBA non prémultiplié, agrandi `k` fois (plus proche voisin).
+            fn blit(&mut self, x: i32, y: i32, size: i32, rgba: &[u8], k: i32, premul_bgra: bool) {
+                for yy in 0..size * k {
+                    for xx in 0..size * k {
+                        let j = (((yy / k) * size + xx / k) * 4) as usize;
+                        let (r, g, b, a) = if premul_bgra {
+                            (rgba[j + 2] as f32, rgba[j + 1] as f32, rgba[j] as f32, rgba[j + 3] as f32 / 255.0)
+                        } else {
+                            let a = rgba[j + 3] as f32 / 255.0;
+                            (rgba[j] as f32 * a, rgba[j + 1] as f32 * a, rgba[j + 2] as f32 * a, a)
+                        };
+                        let i = (((y + yy) * self.w + x + xx) * 3) as usize;
+                        let d = &mut self.px[i..i + 3];
+                        d[0] = (r + d[0] as f32 * (1.0 - a)).round() as u8;
+                        d[1] = (g + d[1] as f32 * (1.0 - a)).round() as u8;
+                        d[2] = (b + d[2] as f32 * (1.0 - a)).round() as u8;
+                    }
+                }
+            }
+        }
+        let cells: [(u32, i32); 6] = [(16, 1), (20, 1), (24, 1), (32, 1), (16, 6), (32, 4)];
+        let panel_w: i32 = cells.iter().map(|(s, k)| *s as i32 * k + 8).sum::<i32>() + 8;
+        let row_h = 128 + 16;
+        let rows = states.len() as i32 + 1;
+        let mut sh = Sheet::new(panel_w * 2, row_h * rows);
+        for (pi, bg) in [(0x0e, 0x0e, 0x0e), (0xee, 0xee, 0xee)].iter().rev().enumerate() {
+            sh.rect(pi as i32 * panel_w, 0, panel_w, row_h * rows, *bg);
+        }
+        for r in 0..rows {
+            for pi in 0..2 {
+                let mut x = pi * panel_w + 8;
+                for (size, k) in cells {
+                    let rgba = if (r as usize) < states.len() {
+                        tray_rgba_sized(&states[r as usize], size).0
+                    } else {
+                        app_rgba(size)
+                    };
+                    let y = r * row_h + 8 + (128 - size as i32 * k) / 2;
+                    sh.blit(x, y, size as i32, &rgba, k, false);
+                    x += size as i32 * k + 8;
+                }
+            }
+        }
+        write_png(&apercu_dir().join("icones.png"), sh.w, sh.h, &sh.px).unwrap();
+
+        // Bouton flottant : 48 px (100 %) et 72 px (150 %), normal puis enfoncé, fond clair et sombre.
+        let sizes = [48u32, 72];
+        let col_w = 48 + 72 + 3 * 12;
+        let mut fl = Sheet::new(col_w * 2 * 2, (72 + 24) * states.len() as i32);
+        fl.rect(0, 0, col_w * 2, fl.h, (0xf3, 0xf5, 0xf9));
+        fl.rect(col_w * 2, 0, col_w * 2, fl.h, (0x07, 0x12, 0x2b));
+        for (r, stt) in states.iter().enumerate() {
+            for panel in 0..2 {
+                for (pi, pressed) in [false, true].iter().enumerate() {
+                    let mut x = panel * col_w * 2 + pi as i32 * col_w + 12;
+                    for s in sizes {
+                        let buf = float_bgra(stt, s, *pressed);
+                        let y = r as i32 * (72 + 24) + 12 + (72 - s as i32) / 2;
+                        fl.blit(x, y, s as i32, &buf, 1, true);
+                        x += s as i32 + 12;
+                    }
+                }
+            }
+        }
+        write_png(&apercu_dir().join("bouton-flottant.png"), fl.w, fl.h, &fl.px).unwrap();
     }
 
     #[test]

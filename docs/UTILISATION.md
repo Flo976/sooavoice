@@ -41,7 +41,7 @@ dossier** : un `cargo clean` ou une recompilation ne touche alors ni l'appli en 
 démarrage avec Windows. Pour mettre à jour : menu **Quitter**, relancer `install.ps1`, relancer.
 
 cuBLAS est chargé « en différé » : si les DLL manquent, l'appli démarre quand même, en CPU de
-secours (anneau orange, raison affichée dans le menu).
+secours (cadre ambre, raison affichée dans le menu).
 
 ### Télécharger les modèles
 
@@ -75,14 +75,14 @@ le surveillant.
 
 ### Couleurs de l'icône et du bouton
 
-| Couleur | État |
+| Couleur (tuile « s » Sooatek) | État |
 |---|---|
-| gris barré | écoute coupée |
+| bleu nuit barré | écoute coupée |
 | vert | écoute en cours |
-| bleu | transcription d'une phrase |
+| bleu clair | transcription d'une phrase |
 | rouge | erreur (micro absent, modèle introuvable…) : l'infobulle et la 1re ligne du menu disent pourquoi |
-| gris clair | chargement du modèle |
-| anneau orange autour | **mode CPU de secours** (GPU indisponible ou trop occupé) : plus lent, un peu moins précis |
+| ardoise barrée | chargement du modèle |
+| cadre ambre autour | **mode CPU de secours** (GPU indisponible ou trop occupé) : plus lent, un peu moins précis |
 
 ### Dicter
 
