@@ -1268,6 +1268,7 @@ impl App {
             settings: self.cfg.meeting.clone(),
             models_dir,
             prints,
+            sources: None,
         };
         match LiveSession::start(ctx, title.clone()) {
             Ok(live) => {
@@ -1284,7 +1285,16 @@ impl App {
                     Err(e) => error!("fenêtre réunion : {e:#}"),
                 }
                 info!(titre_caracteres = title.chars().count(), "réunion démarrée");
-                toast::show(&format!("Réunion « {title} » : enregistrement et transcription en cours."), ToastKind::Info);
+                match meeting::diarize::sherpa_status() {
+                    Ok(()) => toast::show(&format!("Réunion « {title} » : enregistrement et transcription en cours."), ToastKind::Info),
+                    Err(e) => {
+                        warn!("diarisation indisponible : {e}");
+                        toast::show(
+                            &format!("Réunion « {title} » en cours, mais les autres intervenants ne seront pas distingués : {e}"),
+                            ToastKind::Warning,
+                        );
+                    }
+                }
             }
             Err(e) => {
                 error!("démarrage de la réunion : {e:#}");

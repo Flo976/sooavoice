@@ -713,6 +713,17 @@ impl Core {
         }
     }
 
+    /// « ggml-large-v3-turbo.bin, GPU (…) » : modèle et backend actifs.
+    fn describe(&self) -> String {
+        let model = match self.active() {
+            Some(BackendKind::Gpu) => self.gpu.as_ref().map(|m| m.path.clone()),
+            Some(BackendKind::Cpu) => self.cpu.as_ref().map(|m| m.path.clone()),
+            None => None,
+        };
+        let name = model.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        format!("{name}, {}", self.state.label())
+    }
+
     fn retry_gpu(&mut self) {
         self.force_cpu = false;
         self.init();
@@ -920,11 +931,7 @@ impl OfflineEngine {
 
     /// Modèle et backend actifs (« ggml-large-v3-turbo.bin, GPU (…) »).
     pub fn describe(&self) -> String {
-        format!(
-            "{}, {}",
-            self.model_path().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default(),
-            self.core.state.label()
-        )
+        self.core.describe()
     }
 
     /// Texte final dans `text` ; segment jeté (silence, hallucination) → `text` vide.
@@ -953,6 +960,9 @@ fn audio_ms(n_samples: usize) -> u32 {
 }
 
 // ------------------------------------------------------------------ thread moteur
+
+/// Arrêt de l'appli demandé : une passe finale de réunion en cours s'interrompt au morceau suivant.
+static JOB_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Transcription d'un morceau par le modèle déjà chargé (passe finale de la réunion), avec le
 /// faisceau voulu sur GPU (None = celui de la dictée).
@@ -990,6 +1000,7 @@ impl EngineHandle {
         out: Sender<Transcript>,
         events: EventSink,
     ) -> Result<Self> {
+        JOB_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Cmd>();
         let thread = std::thread::Builder::new()
             .name("sv-engine".into())
@@ -1026,6 +1037,7 @@ impl EngineHandle {
     /// Arrête le thread après avoir transcrit les segments encore en file (au plus
     /// `SHUTDOWN_DRAIN`, jusqu'à la fermeture du canal par l'audio).
     pub fn shutdown(mut self) {
+        JOB_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.cmd.send(Cmd::Shutdown);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -1152,8 +1164,11 @@ fn engine_thread(
     // Tâche de la passe finale : chaque morceau est précédé des phrases dictées en attente, pour
     // que la dictée reprise pendant la passe finale ne prenne pas de retard.
     let run_job = |core: &mut Core, vocab: &Arc<VocabSnapshot>, job: EngineJob| {
-        let label = core.state.label();
+        let label = core.describe();
         let mut piece = |samples: &[f32], beam: Option<i32>| -> Result<Option<String>> {
+            if JOB_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("passe finale interrompue (arrêt de l'application)");
+            }
             while let Ok(seg) = segments.try_recv() {
                 process(&mut *core, vocab, seg);
             }

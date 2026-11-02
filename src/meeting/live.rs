@@ -130,6 +130,70 @@ impl LiveLabeler {
 mod tests {
     use super::*;
 
+    /// Réglage du seuil du direct : zones de parole de la piste système des réunions synthétiques,
+    /// regroupées en ligne comme pendant la réunion ; exactitude (appariement optimal) et nombre
+    /// d'intervenants provisoires selon le seuil.
+    #[test]
+    #[ignore = "nécessite les modèles et testdata/reunion-out (hors dépôt)"]
+    fn balayage_seuil_direct() {
+        whisper_rs::install_logging_hooks();
+        let models = crate::config::models_dir().unwrap();
+        let ms = crate::types::MeetingSettings::default();
+        let emb = super::super::diarize::Embedder::load(&models.join(&ms.embedding_model), 2).unwrap();
+        for n in ["1", "2"] {
+            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("reunion-out").join(n);
+            let sys = crate::audio::load_wav_16k_mono(&dir.join("systeme.wav")).unwrap();
+            let reference: super::super::eval::Reference = serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap()).unwrap();
+            let regions = super::super::final_pass::vad_regions(&models.join("ggml-silero-v6.2.0.bin"), &sys).unwrap();
+            // intervenant de référence dominant de chaque zone
+            let truth: Vec<String> = regions
+                .iter()
+                .map(|(a, b)| {
+                    reference
+                        .turns
+                        .iter()
+                        .filter(|t| t.track == "systeme")
+                        .max_by(|x, y| ov(x.start, x.end, *a, *b).total_cmp(&ov(y.start, y.end, *a, *b)))
+                        .map(|t| t.speaker.clone())
+                        .unwrap_or_default()
+                })
+                .collect();
+            let embs: Vec<(Option<Vec<f32>>, f32)> = regions
+                .iter()
+                .map(|(a, b)| {
+                    let x = &sys[(*a * 16_000.0) as usize..((*b * 16_000.0) as usize).min(sys.len())];
+                    ((x.len() >= MIN_EMBED_SAMPLES).then(|| emb.embed(x)).flatten(), (b - a) as f32)
+                })
+                .collect();
+            for th in [0.3f32, 0.35, 0.4, 0.45, 0.5, 0.6] {
+                let mut c = OnlineClusters::new(th);
+                let got: Vec<usize> = embs.iter().map(|(e, w)| c.assign(e.as_deref(), *w)).collect();
+                let mut counts: std::collections::BTreeMap<(usize, &str), f32> = Default::default();
+                for ((g, t), (_, w)) in got.iter().zip(&truth).zip(&embs) {
+                    *counts.entry((*g, t.as_str())).or_default() += w;
+                }
+                let mut pairs: Vec<_> = counts.iter().collect();
+                pairs.sort_by(|a, b| b.1.total_cmp(a.1));
+                let mut used: Vec<(usize, &str)> = Vec::new();
+                let mut ok = 0.0;
+                for ((g, t), w) in pairs {
+                    if used.iter().any(|(ug, ut)| ug == g || ut == t) {
+                        continue;
+                    }
+                    used.push((*g, t));
+                    ok += w;
+                }
+                let total: f32 = embs.iter().map(|e| e.1).sum();
+                let k = got.iter().collect::<std::collections::BTreeSet<_>>().len();
+                println!("réunion {n} seuil {th:.2} : {:.1} % du temps juste, {k} intervenants provisoires", 100.0 * ok / total);
+            }
+        }
+    }
+
+    fn ov(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
+        (a1.min(b1) - a0.max(b0)).max(0.0)
+    }
+
     #[test]
     fn regroupement_en_ligne() {
         let mut c = OnlineClusters::new(0.7);

@@ -148,9 +148,20 @@ pub fn windows_prefers_dark() -> bool {
         .unwrap_or(false)
 }
 
+thread_local! {
+    /// Thème imposé (aperçus) ; None = celui de Windows.
+    static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Impose le thème sombre / clair (aperçus et essais) ; None = suivre Windows.
+pub fn force_dark(v: Option<bool>) {
+    FORCED.with(|f| f.set(v));
+}
+
 /// Palette du thème Windows courant (relue à chaque appel : suit un changement de thème).
 pub fn current() -> &'static Palette {
-    if windows_prefers_dark() { &DARK } else { &LIGHT }
+    let dark = FORCED.with(|f| f.get()).unwrap_or_else(windows_prefers_dark);
+    if dark { &DARK } else { &LIGHT }
 }
 
 // ======================================================================= intervenants

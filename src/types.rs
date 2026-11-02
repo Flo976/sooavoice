@@ -629,7 +629,8 @@ pub struct MeetingSettings {
     pub live_threshold: f32,
     /// Threads CPU de la diarisation.
     pub diarization_threads: u32,
-    /// Faisceau de Whisper pour la passe finale sur GPU (1 = glouton ; None = celui de la dictée).
+    /// Faisceau de Whisper pour la passe finale sur GPU (1 = glouton, mesuré aussi juste et ~15 %
+    /// plus rapide sur 1 h ; None ou 0 = celui de la dictée).
     pub final_beam_size: Option<u32>,
 }
 
@@ -649,7 +650,7 @@ impl Default for MeetingSettings {
             voiceprint_threshold: 0.6,
             live_threshold: 0.5,
             diarization_threads: 4,
-            final_beam_size: None,
+            final_beam_size: Some(1),
         }
     }
 }

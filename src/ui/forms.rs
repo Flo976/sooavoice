@@ -259,6 +259,7 @@ pub fn open_naming(d: &NamingData, sink: EventSink) {
     let mut consents = Vec::new();
     for sp in &d.speakers {
         let top = l.y;
+        let card_at = l.items.len();
         let cx = pad + space::S4;
         let cw = inner - space::S4 * 2;
         l.y += space::S4;
@@ -309,7 +310,8 @@ pub fn open_naming(d: &NamingData, sink: EventSink) {
             l.y += 24;
         }
         l.y += space::S4;
-        l.items.push(Item::Card { r: RECT { left: pad, top, right: pad + inner, bottom: l.y } });
+        // La carte est dessinée SOUS son contenu.
+        l.items.insert(card_at, Item::Card { r: RECT { left: pad, top, right: pad + inner, bottom: l.y } });
         l.y += space::S3;
     }
     // pied
@@ -360,6 +362,7 @@ pub fn open_voiceprints(rows: &[VoiceprintRow], folder: &str, sink: EventSink) {
     }
     for r in rows {
         let top = l.y;
+        let card_at = l.items.len();
         l.y += space::S3;
         l.items.push(Item::Text { r: RECT { left: pad + space::S4, top: l.y, right: pad + inner - 140, bottom: l.y + 20 }, s: r.name.clone(), kind: FontKind::Strong, size: size::BODY, color: Color::Text, wrap: false, right: false });
         l.items.push(Item::Text { r: RECT { left: pad + space::S4, top: l.y + 22, right: pad + inner - 140, bottom: l.y + 40 }, s: r.detail.clone(), kind: FontKind::Mono, size: size::LABEL, color: Color::Text3, wrap: false, right: false });
@@ -373,7 +376,7 @@ pub fn open_voiceprints(rows: &[VoiceprintRow], folder: &str, sink: EventSink) {
             None,
         );
         l.y += 40 + space::S3;
-        l.items.push(Item::Card { r: RECT { left: pad, top, right: pad + inner, bottom: l.y } });
+        l.items.insert(card_at, Item::Card { r: RECT { left: pad, top, right: pad + inner, bottom: l.y } });
         l.y += space::S2;
     }
     l.y += space::S3;
@@ -410,6 +413,7 @@ fn create_form(kind: Kind, title: &str, sub: &str, l: Layout, consents: Vec<(i32
             Some(r) => (r.left, r.top),
             None => ((work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2),
         };
+        let x = paint::place_x(x);
         let form = Box::into_raw(Box::new(RefCell::new(Form {
             kind: kind.clone(),
             sink,
@@ -546,9 +550,9 @@ fn scroll_to(hwnd: HWND, f: &mut Form, target: i32) {
     update_scrollbar(hwnd, f);
 }
 
-fn paint_form(hwnd: HWND, f: &Form) {
+fn paint_form(hwnd: HWND, f: &Form, target: Option<HDC>) {
     let pal = *theme::current();
-    paint::paint_buffered(hwnd, f.dpi, pal, |c, rc| {
+    let draw = |c: &Canvas, rc: RECT| {
         let p = |v: i32| c.px(v);
         let off = f.scroll;
         let tr = |r: RECT| RECT { left: p(r.left), top: p(r.top) - off, right: p(r.right), bottom: p(r.bottom) - off };
@@ -567,7 +571,7 @@ fn paint_form(hwnd: HWND, f: &Form) {
                         Color::Speaker(0) => theme::SELF_CHIP,
                         other => other.rgb(&pal),
                     };
-                    c.round_rect(tr(*r), 5, Some(col), Some(col));
+                    c.dot(tr(*r), col);
                 }
                 Item::Text { r, s, kind, size, color, wrap, right } => {
                     let flags = if *right {
@@ -581,7 +585,11 @@ fn paint_form(hwnd: HWND, f: &Form) {
                 }
             }
         }
-    });
+    };
+    match target {
+        Some(hdc) => paint::render_to(hwnd, hdc, f.dpi, pal, draw),
+        None => paint::paint_buffered(hwnd, f.dpi, pal, draw),
+    }
 }
 
 fn draw_button(f: &Form, dis: &DRAWITEMSTRUCT) {
@@ -658,9 +666,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 if let Ok(f) = cell.try_borrow() {
-                    paint_form(hwnd, &f);
+                    paint_form(hwnd, &f, None);
                 } else {
                     return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+                LRESULT(0)
+            }
+            WM_PRINTCLIENT => {
+                if let Ok(f) = cell.try_borrow() {
+                    paint_form(hwnd, &f, Some(HDC(wp.0 as *mut core::ffi::c_void)));
                 }
                 LRESULT(0)
             }
@@ -822,6 +836,112 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Écran de nommage piloté par messages (hors écran, sans activation) : nom saisi, case de
+    /// consentement cochée pour un seul intervenant, validation → résultat attendu.
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn nommage_saisie_case_et_validation() {
+        use crate::ui::meeting_window::tests::pump;
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let sp = |i: usize| NamingSpeaker {
+            id: format!("s{i}"),
+            label: format!("Intervenant {i}"),
+            color_index: i,
+            name: String::new(),
+            matched: None,
+            best_score: None,
+            has_embedding: true,
+            excerpt: "Bonjour.".into(),
+            can_listen: false,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        open_naming(&NamingData { title: "Réunion".into(), summary: "1 min".into(), speakers: vec![sp(1), sp(2)] }, EventSink::detached(tx));
+        pump(150);
+        let h = OPEN.with(|o| o.borrow().last().map(|(_, h)| *h)).unwrap();
+        let (edits, consents) = {
+            let cell = form_of(h).unwrap();
+            let f = cell.borrow();
+            (f.edits.clone(), f.consents.clone())
+        };
+        unsafe {
+            for (k, e) in &edits {
+                let v = match k.as_str() { "titre" => "Point budget", "s1" => "Marc", _ => "Léa" };
+                let _ = SetWindowTextW(*e, &HSTRING::from(v));
+            }
+            // Case de s2 cochée (clic simulé), puis Valider (Entrée = IDOK).
+            let (id, _) = consents.iter().find(|(_, s)| s == "s2").cloned().unwrap();
+            SendMessageW(h, WM_COMMAND, Some(WPARAM(id as usize)), Some(LPARAM(0)));
+            SendMessageW(h, WM_COMMAND, Some(WPARAM(ID_OK as usize)), Some(LPARAM(0)));
+        }
+        pump(50);
+        paint::OFFSCREEN.with(|o| o.set(false));
+        let got = rx.try_iter().find_map(|e| match e {
+            AppEvent::Form(FormResult::Named(n)) => Some(n),
+            _ => None,
+        });
+        assert_eq!(
+            got,
+            Some(NamingResult {
+                title: "Point budget".into(),
+                entries: vec![("s1".into(), "Marc".into(), false), ("s2".into(), "Léa".into(), true)],
+            })
+        );
+        assert!(OPEN.with(|o| o.borrow().is_empty()), "l'écran de nommage doit être fermé");
+    }
+
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn apercu_ecran_de_nommage() {
+        use crate::ui::meeting_window::tests::{apercu_dir, pump};
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let sp = |i: usize, name: &str, matched: Option<(&str, f32)>, best: Option<f32>, emb: bool, ex: &str| NamingSpeaker {
+            id: format!("s{i}"),
+            label: format!("Intervenant {i}"),
+            color_index: i,
+            name: name.into(),
+            matched: matched.map(|(n, s)| (n.to_string(), s)),
+            best_score: best,
+            has_embedding: emb,
+            excerpt: ex.into(),
+            can_listen: true,
+        };
+        let data = NamingData {
+            title: "Point hebdo produit".into(),
+            summary: "52 min · 3 intervenants".into(),
+            speakers: vec![
+                sp(1, "Marc", Some(("Marc", 0.91)), Some(0.91), true, "Pour le développement, on a pris un peu de retard sur le formulaire de contact."),
+                sp(2, "", None, Some(0.43), true, "J'ai fait trois propositions de bannières. Je les présente en fin de semaine, avec deux variantes de couleurs pour chacune."),
+                sp(3, "", None, None, false, "Oui."),
+            ],
+        };
+        for dark in [false, true] {
+            theme::force_dark(Some(dark));
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            open_naming(&data, EventSink::detached(tx.clone()));
+            pump(400);
+            let h = OPEN.with(|o| o.borrow().last().map(|(_, h)| *h)).unwrap();
+            paint::capture_png(h, &apercu_dir().join(format!("nommage-{}.png", if dark { "sombre" } else { "clair" }))).unwrap();
+            open_voiceprints(
+                &[VoiceprintRow { id: "a".into(), name: "Marc".into(), detail: "3 réunions · mise à jour le 02/11/2026".into() }],
+                r"C:\Users\…\AppData\Local\Sooavoice\voix",
+                EventSink::detached(tx),
+            );
+            pump(300);
+            let h = OPEN.with(|o| o.borrow().last().map(|(_, h)| *h)).unwrap();
+            paint::capture_png(h, &apercu_dir().join(format!("empreintes-{}.png", if dark { "sombre" } else { "clair" }))).unwrap();
+            close_all();
+            pump(50);
+        }
+        theme::force_dark(None);
+        paint::OFFSCREEN.with(|o| o.set(false));
+    }
 
     #[test]
     fn score_a_la_francaise() {

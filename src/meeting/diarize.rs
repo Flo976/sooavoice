@@ -5,22 +5,47 @@
 //! - Empreinte d'un intervenant : moyenne des empreintes de ses tours de parole
 //!   (`SpeakerEmbeddingExtractor`, même modèle), pour l'appariement aux voix mémorisées.
 //!
-//! La DLL `sherpa-onnx-c-api.dll` est chargée en différé : [`sherpa_available`] doit être vrai
+//! La DLL `sherpa-onnx-c-api.dll` est chargée en différé : [`sherpa_status`] doit réussir
 //! avant tout appel (sinon le premier appel ferait planter le processus).
 
 use anyhow::{Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
 pub const SHERPA_DLL: &str = "sherpa-onnx-c-api.dll";
+pub const ORT_DLL: &str = "onnxruntime.dll";
 
-/// Vrai si la DLL sherpa-onnx (et donc onnxruntime) se charge.
-pub fn sherpa_available() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let w = crate::win::wide(SHERPA_DLL);
-        // SAFETY : nom terminé par zéro ; la DLL reste chargée (celle qu'utilisera le chargement différé).
-        unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(w.as_ptr())).is_ok() }
+/// Charge sherpa-onnx et SON onnxruntime depuis le dossier de l'exécutable (sinon : raison).
+///
+/// Windows fournit un autre `onnxruntime.dll` (1.17) dans System32, que le chargeur prendrait
+/// pour la dépendance de sherpa si la bonne DLL n'est pas à côté de l'exe (plantage à la
+/// première diarisation). Les deux DLL sont donc chargées par CHEMIN COMPLET, onnxruntime
+/// d'abord : les chargements par nom qui suivent (dépendance, chargement différé) les
+/// retrouvent déjà en mémoire.
+/// Raison de l'indisponibilité de sherpa-onnx, le cas échéant.
+pub fn sherpa_status() -> Result<(), String> {
+    static OK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    OK.get_or_init(|| {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dir = exe.parent().ok_or("dossier de l'exécutable inconnu")?.to_path_buf();
+        // Binaires de test (target\release\deps) : DLL dans le dossier parent.
+        let mut dirs = vec![dir.clone()];
+        if dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(p) = dir.parent()
+        {
+            dirs.push(p.to_path_buf());
+        }
+        let found = dirs.into_iter().find(|d| d.join(ORT_DLL).is_file() && d.join(SHERPA_DLL).is_file()).ok_or_else(|| {
+            format!("{ORT_DLL} et {SHERPA_DLL} introuvables à côté de l'exécutable (relancer scripts\\build.ps1 puis scripts\\install.ps1)")
+        })?;
+        for name in [ORT_DLL, SHERPA_DLL] {
+            let w = crate::win::wide(&found.join(name).to_string_lossy());
+            // SAFETY : chemin terminé par zéro ; la DLL reste chargée pour la durée du processus.
+            unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(w.as_ptr())) }
+                .map_err(|e| format!("chargement de {name} : {e}"))?;
+        }
+        Ok(())
     })
+    .clone()
 }
 
 /// Tour de parole d'un intervenant (secondes de piste).
@@ -58,8 +83,8 @@ pub struct Embedder {
 
 impl Embedder {
     pub fn load(model: &Path, threads: i32) -> Result<Self> {
-        if !sherpa_available() {
-            bail!("{SHERPA_DLL} introuvable à côté de l'exécutable (relancer scripts\\build.ps1 ou install.ps1)");
+        if let Err(e) = sherpa_status() {
+            bail!("{e}");
         }
         let cfg = sherpa_onnx::SpeakerEmbeddingExtractorConfig {
             model: Some(model_str(model)?),
@@ -91,8 +116,8 @@ pub fn model_file_name(p: &Path) -> String {
 /// Diarisation complète d'une piste 16 kHz : tours de parole triés, intervenants numérotés
 /// 0, 1, 2… dans l'ordre de première prise de parole.
 pub fn diarize(samples: &[f32], s: &DiarSettings) -> Result<Vec<Turn>> {
-    if !sherpa_available() {
-        bail!("{SHERPA_DLL} introuvable à côté de l'exécutable");
+    if let Err(e) = sherpa_status() {
+        bail!("{e}");
     }
     if samples.len() < crate::types::SAMPLE_RATE as usize {
         return Ok(Vec::new());

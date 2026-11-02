@@ -388,6 +388,7 @@ pub fn run(
             },
             None => (format!("Intervenant {}", c + 1), false, None, None),
         };
+        let score = score.map(|s| (s * 1000.0).round() / 1000.0);
         speakers.push(Speaker { id: id.clone(), name, is_self: false, voiceprint_matched: matched, score });
         let mine: Vec<&TrackSegment> = sys_segs.iter().filter(|s| s.speaker_id == id).collect();
         let best = mine.iter().max_by(|a, b| a.text.chars().count().cmp(&b.text.chars().count()));
@@ -399,15 +400,20 @@ pub fn run(
 
     timings.total = t_all.elapsed();
     let recorded = timings.audio_seconds;
-    let duration = (input.end - input.start).num_milliseconds() as f64 / 1000.0;
+    // Heures à la seconde ; durées à la milliseconde.
+    use chrono::Timelike;
+    let start = input.start.with_nanosecond(0).unwrap_or(input.start);
+    let end = input.end.with_nanosecond(0).unwrap_or(input.end);
+    let duration = (end - start).num_milliseconds() as f64 / 1000.0;
+    let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
     let doc = MeetingDoc {
         schema_version: doc::SCHEMA_VERSION,
         meeting: MeetingInfo {
             title: input.title.clone(),
-            start: input.start,
-            end: input.end,
-            duration: duration.max(recorded),
-            recorded_duration: recorded,
+            start,
+            end,
+            duration: r3(duration.max(recorded)),
+            recorded_duration: r3(recorded),
             language: "fr".into(),
         },
         speakers,

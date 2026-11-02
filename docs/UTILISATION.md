@@ -142,6 +142,8 @@ inaccessible, la bulle le dit et la phrase n'est que dans l'historique.
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
 - **Écoute active** : marche / arrêt (le raccourci actif est affiché à droite).
+- **Démarrer une réunion** / **Arrêter la réunion**, **Mettre la réunion en pause**,
+  **Empreintes vocales…**, **Ouvrir le dossier des réunions** : voir § 7.
 - **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
   un mot (voir § 4).
 - **Remplacements…** : corrige automatiquement une transcription récurrente (voir § 5).
@@ -300,7 +302,152 @@ Sans micro, des sessions de test en voix de synthèse se fabriquent avec
 `scripts\make-bench-long.ps1` (phrase continue de 25 s et pauses d'hésitation,
 `testdata\banc-long`), non versionnés.
 
-## 7. Réglages (`%APPDATA%\Sooavoice\config.toml`)
+## 7. Mode réunion
+
+Le mode réunion transcrit une visio (Meet, Teams, Zoom, WhatsApp…) qui passe par le son de **ce
+PC**, en direct puis proprement à la fin, avec qui a dit quoi. Tout reste sur le PC.
+
+- **Votre micro** (celui choisi dans le menu « Micro ») = **« Moi »** : attribué sans
+  reconnaissance de voix. Le nom affiché se règle dans `config.toml` (`[meeting] self_name`).
+- **Le son de l'ordinateur** (capture « loopback » de la **sortie audio par défaut** de Windows)
+  = les autres participants, séparés par reconnaissance des voix.
+- Prévu pour un **casque** : avec des haut-parleurs, votre micro capterait aussi les autres (pas
+  de suppression d'écho).
+
+### Démarrer, mettre en pause, arrêter
+
+| Action | Menu de l'icône | Raccourci par défaut | Fenêtre réunion |
+|---|---|---|---|
+| Démarrer / arrêter | **Démarrer une réunion** / **Arrêter la réunion** | **Ctrl+Alt+Maj+R** | bouton **Arrêter** |
+| Pause / reprise | **Mettre la réunion en pause** / **Reprendre la réunion** | **Ctrl+Alt+Maj+P** | **Pause** / **Reprendre** |
+
+- **Au démarrage**, la dictée est suspendue (la phrase en cours est d'abord tapée) ; à l'arrêt,
+  elle revient comme elle était. Pendant la réunion, le raccourci de dictée affiche une bulle et ne
+  fait rien.
+- **Titre** : repris du titre de la fenêtre de visio (Meet dans Chrome ou Edge, Teams, Zoom,
+  WhatsApp, Webex… ; au premier plan d'abord, sinon la première fenêtre de visio trouvée), sinon
+  « Réunion ». Modifiable pendant la réunion (bouton **Titre…**) et à la fin.
+- **Pause** : rien n'est enregistré ni transcrit ; la transcription porte « [pause HH:MM–HH:MM] ».
+  Arrêter pendant une pause compte la pause jusqu'à l'arrêt.
+- Les raccourcis se changent dans `config.toml` (`[meeting] hotkey_toggle`, `hotkey_pause`, même
+  format que les autres raccourcis ; vide = aucun). S'ils sont déjà pris, une bulle le dit au
+  démarrage et le menu reste utilisable.
+
+### Pendant la réunion : la fenêtre latérale
+
+Elle s'ouvre au bord droit de l'écran, **sans jamais prendre le focus** (vous continuez à taper
+dans la visio ou ailleurs) ; on peut la déplacer et la redimensionner (position retenue).
+
+- Chaque phrase s'affiche avec son heure et son intervenant : **Moi**, **Intervenant 1**,
+  **Intervenant 2**… (provisoires : regroupement des voix au fil de l'eau), ou le **nom** d'une voix
+  mémorisée reconnue. La passe finale refait l'attribution proprement.
+- **Au-dessus** : toujours au-dessus des autres fenêtres (activé par défaut, retenu).
+- La fermer (×) pendant la réunion la **réduit** seulement : la réunion continue.
+- Si la **sortie audio par défaut change** (casque branché, autre appareil choisi dans Windows),
+  une bulle et une note dans la fenêtre le signalent ; la capture suit la nouvelle sortie.
+- Seul le son de la **sortie par défaut** est capté : si Teams envoie le son vers un autre appareil
+  (réglage « Haut-parleur » de Teams différent du périphérique par défaut de Windows), les autres ne
+  seront pas entendus. Garder la visio sur la sortie par défaut.
+
+### À l'arrêt : transcription finale et nommage
+
+1. La fenêtre affiche l'avancement (« transcription 12/38… »). Toute la réunion est retranscrite
+   avec le même modèle (large-v3-turbo, déjà chargé), les voix des autres sont séparées (sherpa-onnx,
+   sur le processeur), puis les deux pistes sont fusionnées. Compter **environ 2 min pour 1 h**
+   de réunion (mesuré : 117 s ; plus si la carte graphique est occupée, voir docs/MESURES.md). La dictée, revenue entre-temps, reste prioritaire.
+2. La transcription est **aussitôt écrite** (rien n'est perdu si le PC s'arrête ensuite), puis
+   l'**écran de nommage** s'ouvre, sans prendre le focus : cliquez dedans quand vous êtes prêt.
+3. Pour chaque intervenant : un extrait de ce qu'il a dit, **▶ Écouter** (court extrait, tant que
+   l'audio temporaire existe), un champ **Nom**, et la case **« Cette personne a accepté que sa voix
+   soit mémorisée »**. Une voix reconnue est pré-remplie avec son score (« Voix reconnue : Marc ·
+   0,91 ») ; une voix non reconnue montre son meilleur score.
+4. **Valider** (ou Entrée, Échap, ×, qui valident aussi ce qui est saisi) : les noms remplacent
+   « Intervenant N », le titre est appliqué (le dossier est renommé), les empreintes des seules
+   cases cochées sont créées ou mises à jour, puis **l'audio temporaire est supprimé**.
+
+Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarrer (le menu le dit).
+
+### Empreintes vocales (opt-in par personne)
+
+- Seule une **case cochée** crée ou met à jour une empreinte : la moyenne des empreintes de la
+  personne, réunion après réunion. Une voix reconnue mais non cochée sert à nommer, sans mise à jour.
+- Stockées dans `%LOCALAPPDATA%\Sooavoice\voix\` (un fichier `.empreinte` par personne),
+  **chiffrées pour votre compte Windows** (DPAPI) : illisibles depuis un autre compte ou un autre PC.
+  Jamais envoyées ailleurs.
+- Menu **Empreintes vocales…** : la liste (nom, nombre de réunions, date) et **Supprimer**.
+- Reconnaissance : similarité cosinus ≥ **0,60** (`voiceprint_threshold`, réglage prudent : en
+  dessous, « Intervenant N » ; le score est toujours affiché). Chaque empreinte n'est attribuée
+  qu'à un seul intervenant par réunion.
+
+### Ce qui est écrit
+
+`Documents\Sooavoice\Réunions\AAAA-MM-JJ HHhMM - <titre>\` (menu **Ouvrir le dossier des
+réunions**), jamais purgé automatiquement :
+
+- `transcription.md` : en-tête (titre, date, durée, participants), puis un paragraphe par tour de
+  parole : « **14:03 Marc :** … », pauses marquées « *[pause 14:20–14:25]* ».
+- `transcription.json` : structure stable et **versionnée** (`schema_version` = 1), pensée pour un
+  envoi ultérieur à app.sooatek.com :
+
+```json
+{
+  "schema_version": 1,
+  "meeting": { "title": "…", "start": "2026-11-02T14:00:00+01:00", "end": "…",
+               "duration": 3720.0, "recorded_duration": 3420.0, "language": "fr" },
+  "speakers": [ { "id": "moi", "name": "Moi", "is_self": true, "voiceprint_matched": false, "score": null },
+                { "id": "s1", "name": "Marc", "is_self": false, "voiceprint_matched": true, "score": 0.91 } ],
+  "segments": [ { "start": 183.2, "end": 187.9, "speaker_id": "s1", "text": "…" } ],
+  "pauses": [ { "start": 1200.0, "end": 1500.0 } ],
+  "generator": { "app": "sooavoice", "version": "0.1.0", "asr_model": "…", "diarization": "…", "final_pass_seconds": 128.4 }
+}
+```
+
+Temps en secondes depuis le début de la réunion (pauses comprises) ; `duration` = fin − début,
+`recorded_duration` = hors pauses ; `score` = meilleure similarité avec une voix mémorisée (null si
+non calculée). Changement incompatible = `schema_version` incrémenté ; ajout de champ = non.
+
+**Audio** : les deux pistes sont écrites en temporaire dans
+`%LOCALAPPDATA%\Sooavoice\reunion-temp\` (passe finale, écoute des extraits), puis supprimées à la
+validation du nommage, à la fermeture de l'appli, ou au démarrage suivant après un plantage.
+Quitter pendant une réunion ou avant le nommage demande confirmation (l'audio serait supprimé).
+
+### Réglages (`[meeting]` de `config.toml`)
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `self_name` | `Moi` | nom de la piste micro |
+| `hotkey_toggle`, `hotkey_pause` | `Ctrl+Alt+Shift+R`, `Ctrl+Alt+Shift+P` | raccourcis |
+| `always_on_top` | true | fenêtre réunion au-dessus |
+| `output_dir` | (absent) | dossier des transcriptions (défaut : Documents\Sooavoice\Réunions) |
+| `cluster_threshold` | 0.6 | regroupement des voix (plus petit = plus d'intervenants) |
+| `segmentation_step` | 0.25 | pas de la segmentation (plus grand = plus rapide, moins précis) |
+| `voiceprint_threshold` | 0.6 | reconnaissance des voix mémorisées |
+| `live_threshold` | 0.5 | regroupement provisoire en direct |
+| `final_beam_size` | 1 | faisceau de la passe finale : 1 = glouton (même WER mesuré, 117 s au lieu de 137 s pour 1 h) ; 0 = celui de la dictée |
+| `diarization_threads` | 4 | threads processeur de la diarisation |
+| `segmentation_model`, `embedding_model` | pyannote 3.0, 3D-Speaker CAM++ | modèles (dossier des modèles) |
+
+### Modèles et DLL
+
+`scripts\fetch-models.ps1` télécharge aussi `pyannote-segmentation-3-0.onnx` (6 Mo) et
+`3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` (27 Mo), SHA-256 vérifiés.
+`scripts\install.ps1` copie `sherpa-onnx-c-api.dll`, `onnxruntime.dll` et
+`onnxruntime_providers_shared.dll` à côté de l'exe : ils **doivent** y être (Windows a un autre
+`onnxruntime.dll` dans System32, incompatible). Sans eux, la dictée marche, et la réunion aussi,
+mais sans distinguer les autres intervenants (bulle au démarrage de la réunion).
+
+### Rejouer une réunion enregistrée (essais, mesures)
+
+```powershell
+sooavoice.exe reunion-fichier micro.wav systeme.wav [--titre T] [--sortie DOSSIER] [--reference reference.json]
+              [--empreintes DOSSIER] [--memoriser "s1=Marc,s2=Léa"] [--faisceau 1] [--seuil-diarisation 0.6] [--cpu]
+```
+
+Même chaîne que la passe finale de l'appli ; affiche la durée de chaque étape, les intervenants
+(score, extrait) et, avec `--reference`, le WER et la part du temps attribuée au bon intervenant.
+`--memoriser` équivaut aux cases cochées. Réunions synthétiques : `scripts\make-reunion-tts.ps1`.
+
+## 8. Réglages (`%APPDATA%\Sooavoice\config.toml`)
 
 Modifiable au Bloc-notes, appli fermée. Un réglage absent reprend sa valeur par défaut ; un
 fichier illisible est mis de côté (`config.toml.invalide-<date>`) et une bulle le signale ; une
@@ -332,7 +479,7 @@ distance lent), rien n'est restauré : le texte reste à coller (bulle), votre a
 perdu mais jamais collé à la place de la phrase. Limite : après un collage, un contenu copié
 depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 
-## 8. Où sont les fichiers
+## 9. Où sont les fichiers
 
 | Quoi | Où |
 |---|---|
@@ -343,6 +490,9 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |
 | Enregistrements du banc | `%LOCALAPPDATA%\Sooavoice\banc\` |
 | Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |
+| Transcriptions de réunion | `Documents\Sooavoice\Réunions\` |
+| Empreintes vocales (chiffrées) | `%LOCALAPPDATA%\Sooavoice\voix\` |
+| Audio temporaire d'une réunion (supprimé après le nommage) | `%LOCALAPPDATA%\Sooavoice\reunion-temp\` |
 
 L'historique et les textes personnels sont dans `%LOCALAPPDATA%` (« Local ») : ils ne suivent pas
 un profil itinérant ni une synchronisation du profil. Ils ne sont pas chiffrés. L'ancien
@@ -350,7 +500,7 @@ historique de `%APPDATA%` est déplacé automatiquement au premier lancement de 
 
 Rien de personnel n'est écrit dans le dépôt.
 
-## 9. Dépannage
+## 10. Dépannage
 
 | Symptôme | Cause probable et solution |
 |---|---|
@@ -373,13 +523,17 @@ Rien de personnel n'est écrit dans le dépôt.
 | Des mots inventés sur un bruit ou une toux | Monter `threshold` dans `[vad]` (0.6). |
 | Une phrase dictée n'apparaît pas | Le journal note « segment jeté » avec le motif (pas de parole, hallucination connue, recopie du prompt), jamais le texte. Le signaler : les filtres sont réglés sans votre voix. |
 | Comprendre ce qui s'est passé | Journal du jour dans `%LOCALAPPDATA%\Sooavoice\logs\` (latences, résultat de la frappe, erreurs ; jamais le texte ; l'application cible seulement au niveau `debug`). |
+| Réunion : les autres participants ne sont pas transcrits | Le son de la visio ne sort pas par la sortie par défaut de Windows (réglage audio de Teams/Zoom) : choisir le périphérique par défaut dans la visio. |
+| Réunion : bulle « les autres intervenants ne seront pas distingués » | `sherpa-onnx-c-api.dll` / `onnxruntime.dll` absents à côté de l'exe : relancer `scripts\install.ps1`. Modèles absents : `scripts\fetch-models.ps1`. |
+| Réunion : une même personne apparaît en deux intervenants (ou deux en un) | Monter (ou baisser) `cluster_threshold` dans `[meeting]` par pas de 0,05. |
+| Réunion : une voix mémorisée n'est pas reconnue | Score affiché à l'écran de nommage ; cocher la case à chaque réunion affine l'empreinte. Baisser `voiceprint_threshold` avec prudence (risque de confondre deux personnes). |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 
 Lancé depuis WSL, l'exe tourne dans la session 0 de Windows (sans bureau) : ni icône, ni frappe,
 ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
 `scripts\essai-appli.ps1` le lancent dans la session de l'utilisateur.
 
-## 10. Limites connues
+## 11. Limites connues
 
 - **Pas mesuré avec votre voix** : tous les chiffres de `docs/MESURES.md` viennent de voix de
   synthèse. Faire le banc (§ 6), hésitations comprises.
@@ -397,5 +551,9 @@ ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
   nom court 8.3 ; si les noms courts sont désactivés sur le disque, le chargement échoue avec un
   message clair (déplacer les modèles). Sans effet sur le PC de Florent.
 - **Historique non chiffré** (texte en clair dans `%LOCALAPPDATA%`).
+- **Réunion** : non testée sur une vraie visio (voir docs/MESURES.md) ; intervenants en direct
+  provisoires (une phrase qui contient deux voix prend une seule étiquette) ; deux personnes qui
+  parlent en même temps sur la piste système : une seule est retenue par morceau ; son capté
+  seulement sur la sortie par défaut ; pas d'écho géré (casque requis).
 - **Couper l'écoute ne jette pas** la phrase en cours : elle est tapée (comportement voulu). Pour
   que rien de ce qui vient d'être dit ne soit tapé, verrouiller la session (Win+L) le garantit.

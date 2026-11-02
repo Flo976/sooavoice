@@ -9,6 +9,96 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
+## Mode réunion (2 novembre 2026)
+
+Même PC (RTX 5070 Ti, Core Ultra 7 265K), build release. Carte graphique **partagée** pendant
+les mesures (instance de dictée de Florent, Premiere Pro, DJI Studio ouverts). Réglages par
+défaut : large-v3-turbo f16 + flash attention, passe finale en **glouton** (`final_beam_size = 1`),
+diarisation sherpa-onnx 2.0.1 sur CPU (pyannote segmentation 3.0, empreintes 3D-Speaker CAM++
+zh/en « advanced », seuil de regroupement 0,6, pas 0,25, 4 threads), reconnaissance des voix ≥ 0,6.
+
+**Limite principale : tout vient de voix de synthèse Windows** (Hortense, Julie, Paul ; « Moi » =
+Paul plus grave par SSML ; voix inconnue = Zira, anglaise, qui lit du français). Il n'y a que trois
+voix fr-FR sur ce PC. Aucune vraie visio, aucune vraie voix : les critères de Florent (< 10 % de
+WER sur un extrait relu, bon intervenant > 90 % du temps, < 3 min pour 1 h) restent à vérifier
+sur 2-3 vraies réunions.
+
+### Réunions synthétiques
+
+`scripts\make-reunion-tts.ps1` : dialogue versionné (`testdata\reunion\dialogue-N.txt`, texte
+inventé), un WAV par tour, montage en deux pistes (`sooavoice.exe reunion-montage`) avec 250 à
+900 ms entre les tours et un chevauchement de 400 ms ; référence exacte (bornes de parole des
+clips). Rejeu : `sooavoice.exe reunion-fichier` (même code que la passe finale de l'appli) ;
+tout l'essai : `scripts\essai-reunion.ps1 [-Heure]`.
+
+| Réunion | Durée | Piste système | Intervenants trouvés | WER | Bon intervenant (temps) | Passe finale |
+|---|---|---|---|---|---|---|
+| n° 1 | 5 min 13 s, 50 tours, 753 mots | 3 voix | **3 / 3** | **1,73 %** (glouton) · 2,12 % (faisceau 5) | **99,6 %** | 10,8 s (glouton) · 12,2 s (faisceau 5) |
+| n° 2, après mémorisation des 3 voix de la n° 1 | 2 min 09 s, 21 tours | 3 voix connues + Zira | **4 / 4** | 15,2 % (Zira lit le français avec l'accent anglais) | **100 %** ; noms justes pour les 3 voix connues | 5,7 s |
+| n° 1 répétée 12 fois | **62 min**, 600 tours, 9 036 mots | 3 voix | 4 (un 4e de 0,3 s : « Oui. ») | **1,81 %** (glouton) · 1,80 % (faisceau 5) | **99,4 %** | **116,7 s** (glouton) · 137,1 et 136,4 s (faisceau 5) |
+
+« Bon intervenant » = part du temps de parole de référence attribuée au bon intervenant (micro
+compris), après appariement des étiquettes ; la parole couverte par un segment est de 100 %.
+
+**Empreintes (réunion n° 2)** : Paul 0,981, Hortense 0,981, Julie 0,975 → reconnus et nommés ;
+Zira 0,432 → « Intervenant 1 » (seuil 0,6). Attention : des voix de synthèse sont très stables
+d'une phrase à l'autre ; de vraies voix (micros, pièces, humeur différents) donneront des scores
+plus bas et plus proches les uns des autres. Le seuil de 0,6 est à revoir avec les scores affichés
+à l'écran de nommage des premières vraies réunions.
+
+**Durée pour 1 h (62 min d'audio)**, glouton : VAD des deux pistes 30 s, diarisation 78 s (en
+parallèle du VAD et de la transcription micro), transcription 53 s, empreintes 1,6 s → **117 s**
+(critère < 3 min tenu avec ~60 s de marge). En faisceau 5 : 137 s (deux mesures à 1 s près). Un
+3e passage en faisceau 5, pendant que la carte servait à d'autres logiciels, a pris **209 s**
+(transcription 152 s au lieu de 80 s) : sur une carte occupée, le critère peut sauter. D'où le
+glouton par défaut, qui a donné le même WER sur ces voix.
+
+**Réglages comparés** (réunion n° 1, 5 min) :
+
+| Modèle d'empreinte | Seuil | Intervenants (3 attendus) | Bon intervenant |
+|---|---|---|---|
+| 3D-Speaker ERes2Net base | 0,6 / 0,75 / 0,9 | 4 / 3 / 2 | 88 % / 90,5 % / 71 % |
+| WeSpeaker ResNet34 (VoxCeleb) | 0,6 / 0,75 / 0,9 | 2 / 2 / 1 | 71 % / 71 % / 51 % |
+| **3D-Speaker CAM++ zh/en** | 0,6 / 0,75 | **3 / 3** | **≈ 99 %** |
+
+Pas de segmentation 0,1 / 0,25 / 0,5 : diarisation 15,8 / 6,9 / 3,8 s pour 5 min, même exactitude
+à 0,1 et 0,25, un intervenant de trop à 0,5 → 0,25. Seuil 0,7 : Julie et Hortense fusionnées dans
+la réunion n° 2 ; 0,5–0,65 : correct partout → 0,6.
+
+### Chaîne de l'appli et capture réelle
+
+- **Réunion rejouée par la chaîne de l'appli** (test `meeting::session::tests::reunion_rejouee_…`,
+  ~2 min 20) : les deux pistes de la réunion n° 2 rejouées au rythme réel par deux threads audio
+  « réunion » → étiquetage en direct → moteur GPU → routage ; puis enregistrement temporaire,
+  passe finale par une **tâche du thread moteur** (modèle déjà chargé), suppression de l'audio
+  temporaire. 34 phrases en direct (10 au micro), **aucune passée par la frappe**, 130,1 s
+  enregistrées pour 129 s de réunion, passe finale 5,7 s, bon intervenant 100 %. En direct, 5
+  intervenants provisoires pour 4 réels (une phrase courte isolée ouvre un intervenant) : c'est
+  l'affichage provisoire, la passe finale fait foi.
+- **Capture loopback réelle** (`audio::tests::loopback_capte_un_son_joue`, dans la session de
+  Florent) : 1,2 s d'un son de 1 234 Hz à −34 dBFS joué sur la sortie par défaut (« Haut-parleurs
+  (K66) ») → capté (énergie à 1 234 Hz nette, nulle avant la lecture) ; 3,8 s de piste continue
+  pour 4,2 s écoulées (silence injecté quand rien ne joue).
+- **Interface** : aperçus de la fenêtre réunion et de l'écran de nommage, clair et sombre, rendus
+  hors écran et vérifiés à l'œil (`apercu_*`) ; écran de nommage piloté par messages (nom saisi,
+  case cochée, validation → résultat attendu).
+- **Tests** : 163 tests unitaires verts (dont fusion des pistes, marqueurs de pause, format md/json,
+  appariement des empreintes, chiffrement DPAPI aller-retour, titre de visio, alignement de
+  l'enregistrement, contrastes AA de la charte), + les tests ignorés ci-dessus lancés à part.
+
+### Non testé (à faire par Florent)
+
+- **Une vraie visio** (Meet, Teams, Zoom, WhatsApp) : ni le titre réel des fenêtres, ni la capture
+  pendant un appel, ni de vraies voix, ni la diarisation sur des voix humaines et du son compressé.
+- **L'appli complète** (menu, raccourcis Ctrl+Alt+Maj+R / P, fenêtre réunion à l'écran, nommage
+  cliqué, écoute d'un extrait, liste des empreintes) : impossible sans fermer l'instance de Florent
+  (instance unique) ; seuls les composants l'ont été, séparément.
+- Pause / reprise en conditions réelles (la logique d'enregistrement l'est par test unitaire),
+  changement de sortie audio pendant une réunion, micro débranché pendant une réunion.
+- Réunion de plus d'une heure en usage réel (mémoire, VRAM, fenêtre avec des centaines de lignes).
+- Retour de la dictée pendant la passe finale (codé : les phrases dictées passent avant chaque
+  morceau ; non exercé).
+
 ## 0. Après les corrections de la revue (1er novembre, 19 h – 20 h)
 
 Mêmes WAV que ci-dessous, binaire corrigé. Le WER du verdict est désormais le WER « chiffres

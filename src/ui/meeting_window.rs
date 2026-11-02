@@ -121,6 +121,7 @@ impl MeetingWindow {
             };
             RegisterClassExW(&wc);
             let (x, y, wdt, hgt) = place.filter(|p| on_screen(*p)).unwrap_or_else(default_place);
+            let x = paint::place_x(x);
             let state = Box::into_raw(Box::new(RefCell::new(State {
                 sink,
                 title: title.to_string(),
@@ -331,10 +332,10 @@ fn speaker_colors(index: usize, p: &theme::Palette) -> (Rgb, Rgb) {
 
 // ======================================================================= dessin
 
-fn paint(hwnd: HWND, s: &mut State) {
+fn paint(hwnd: HWND, s: &mut State, target: Option<windows::Win32::Graphics::Gdi::HDC>) {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let pal = *theme::current();
-    paint::paint_buffered(hwnd, dpi, pal, |c, rc| {
+    let draw = |c: &paint::Canvas, rc: RECT| {
         let p = |v| c.px(v);
         s.buttons.clear();
         // --- en-tête nuit
@@ -430,7 +431,7 @@ fn paint(hwnd: HWND, s: &mut State) {
                     let cx = hr.left + tw + p(space::S2);
                     let d = p(8);
                     let cy = y + (p(20) - d) / 2;
-                    c.round_rect(RECT { left: cx, top: cy, right: cx + d, bottom: cy + d }, 4, Some(chip), Some(chip));
+                    c.dot(RECT { left: cx, top: cy, right: cx + d, bottom: cy + d }, chip);
                     let nr = RECT { left: cx + d + p(space::S2), top: y, right: hr.right, bottom: hr.bottom };
                     c.text(&speaker.label, nr, FontKind::Strong, size::SMALL, lc, LINE);
                     y += p(22);
@@ -465,10 +466,13 @@ fn paint(hwnd: HWND, s: &mut State) {
                 }
             }
         }
-        // Le contenu défile sous l'en-tête : on repeint l'en-tête et la barre par-dessus.
         let _ = area;
         s.content_h = y + s.scroll - top;
-    });
+    };
+    match target {
+        Some(hdc) => paint::render_to(hwnd, hdc, dpi, pal, draw),
+        None => paint::paint_buffered(hwnd, dpi, pal, draw),
+    }
 }
 
 /// Repeint en deux temps si le contenu a changé de hauteur (barre de défilement, suivi du bas).
@@ -543,11 +547,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let Ok(mut s) = cell.try_borrow_mut() else {
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 };
-                paint(hwnd, &mut s);
+                paint(hwnd, &mut s, None);
                 let before = s.scroll;
                 update_scroll(hwnd, &mut s);
                 if s.scroll != before {
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_PRINTCLIENT => {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    paint(hwnd, &mut s, Some(windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut core::ffi::c_void)));
                 }
                 LRESULT(0)
             }
@@ -694,8 +704,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Pompe les messages ~`ms` millisecondes (peinture des fenêtres d'aperçu).
+    pub(crate) fn pump(ms: u64) {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        let mut msg = MSG::default();
+        while std::time::Instant::now() < end {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+
+    pub(crate) fn apercu_dir() -> std::path::PathBuf {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("apercus");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+
+    /// Aperçu de la fenêtre réunion (clair et sombre), capturé hors écran en PNG dans
+    /// target\apercus. Fenêtre sans activation, < 1 s, hors de l'écran.
+    /// scripts\test-interactive.ps1 -Filter apercu -IncludeIgnored
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn apercu_fenetre_reunion() {
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        for dark in [false, true] {
+            theme::force_dark(Some(dark));
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let w = MeetingWindow::create("Point hebdo produit", Some((0, 0, 420, 760)), true, EventSink::detached(tx)).unwrap();
+            let t = |h: u32, m: u32| chrono::Local::now().date_naive().and_hms_opt(h, m, 0).unwrap().and_local_timezone(chrono::Local).unwrap();
+            w.push_entry(t(14, 3), LiveSpeaker { index: 0, label: "Moi".into() }, "Bonjour à tous, merci d'être là. On fait le point sur la refonte du site.");
+            w.push_entry(t(14, 3), LiveSpeaker { index: 1, label: "Intervenant 1".into() }, "Bonjour. Les maquettes de la page d'accueil sont terminées depuis jeudi.");
+            w.push_entry(t(14, 4), LiveSpeaker { index: 2, label: "Marc".into() }, "Pour le développement, on a pris un peu de retard sur le formulaire de contact.");
+            w.push_pause_start("14:05");
+            w.push_pause_end("14:12");
+            w.push_notice("La sortie audio par défaut a changé : Casque (USB). La capture du son de l'ordinateur suit la nouvelle sortie.");
+            w.push_entry(t(14, 12), LiveSpeaker { index: 3, label: "Intervenant 3".into() }, "J'ai relu les textes de la section services, il reste deux paragraphes à valider.");
+            pump(400);
+            let hwnd = w.hwnd;
+            paint::capture_png(hwnd, &apercu_dir().join(format!("reunion-{}.png", if dark { "sombre" } else { "clair" }))).unwrap();
+            w.set_phase(Phase::Finalizing("transcription 12/38…".into()));
+            pump(250);
+            paint::capture_png(hwnd, &apercu_dir().join(format!("reunion-fin-{}.png", if dark { "sombre" } else { "clair" }))).unwrap();
+            drop(w);
+            pump(50);
+        }
+        theme::force_dark(None);
+        paint::OFFSCREEN.with(|o| o.set(false));
+    }
 
     #[test]
     fn chronometre() {

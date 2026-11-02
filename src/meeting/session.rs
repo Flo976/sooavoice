@@ -27,6 +27,9 @@ pub struct StartCtx {
     pub settings: MeetingSettings,
     pub models_dir: PathBuf,
     pub prints: Vec<Voiceprint>,
+    /// Sources (micro, système) imposées : rejeu de fichiers pour les essais. None = micro et
+    /// sortie audio par défaut.
+    pub sources: Option<(CaptureSource, CaptureSource)>,
 }
 
 /// Réunion en cours (enregistrement ou pause).
@@ -37,7 +40,7 @@ pub struct LiveSession {
     pub paused: Option<(Instant, chrono::DateTime<chrono::Local>)>,
     mic: Option<AudioHandle>,
     sys: Option<AudioHandle>,
-    mic_device: Option<DeviceId>,
+    sources: (CaptureSource, CaptureSource),
     recorder: Option<RecorderHandle>,
     pub labels: Arc<Mutex<HashMap<u64, LiveLabel>>>,
     forwarder: Option<std::thread::JoinHandle<()>>,
@@ -104,8 +107,9 @@ impl LiveSession {
             None,
             AudioOptions { origin: AudioOrigin::Loopback, meeting: true, timeline_tap: Some(recorder.track_sender(Track::Sys)), wrap: wrap_sys },
         )?;
-        mic.start(CaptureSource::Microphone(ctx.mic_device.clone()));
-        sys.start(CaptureSource::Loopback(None));
+        let sources = ctx.sources.unwrap_or((CaptureSource::Microphone(ctx.mic_device), CaptureSource::Loopback(None)));
+        mic.start(sources.0.clone());
+        sys.start(sources.1.clone());
         tracing::info!("réunion démarrée (micro + son de l'ordinateur)");
         Ok(Self {
             title,
@@ -113,7 +117,7 @@ impl LiveSession {
             paused: None,
             mic: Some(mic),
             sys: Some(sys),
-            mic_device: ctx.mic_device,
+            sources,
             recorder: Some(recorder),
             labels,
             forwarder: Some(fwd),
@@ -148,10 +152,10 @@ impl LiveSession {
             r.resume(Instant::now());
         }
         if let Some(m) = &self.mic {
-            m.start(CaptureSource::Microphone(self.mic_device.clone()));
+            m.start(self.sources.0.clone());
         }
         if let Some(s) = &self.sys {
-            s.start(CaptureSource::Loopback(None));
+            s.start(self.sources.1.clone());
         }
         tracing::info!("réunion reprise");
     }
@@ -245,7 +249,7 @@ impl PieceTranscriber for EngineAsr {
     }
 
     fn describe(&self) -> String {
-        format!("ggml-large-v3-turbo / {}", self.label)
+        self.label.clone()
     }
 }
 
@@ -300,4 +304,117 @@ pub fn spawn_final_pass(
 /// Récupère le résultat transporté par `AppEvent::MeetingFinal`.
 pub fn take_finished(o: &Opaque) -> Option<Finished> {
     o.0.downcast_ref::<Mutex<Option<Finished>>>()?.lock().ok()?.take()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::EngineHandle;
+
+    /// Chaîne de l'appli de bout en bout, sans micro ni sortie audio : les deux pistes de la
+    /// réunion synthétique n° 2 (scripts\make-reunion-tts.ps1 -Dialogue 2) sont rejouées AU
+    /// RYTHME RÉEL par deux threads audio « réunion » → étiquetage en direct → moteur (GPU) →
+    /// routage des phrases réunion ; puis enregistrement temporaire, passe finale par une tâche
+    /// du thread moteur, mesures. ~2 min 30.
+    #[test]
+    #[ignore = "nécessite les modèles et testdata/reunion-out/2 (hors dépôt) ; ~2 min 30"]
+    fn reunion_rejouee_par_la_chaine_de_l_appli() {
+        whisper_rs::install_logging_hooks();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("reunion-out").join("2");
+        let cfg = crate::config::Config::default();
+        let models = crate::config::models_dir().unwrap();
+        let (tx, rx) = unbounded();
+        let sink = EventSink::detached(tx);
+        let (seg_tx, seg_rx) = bounded::<SpeechSegment>(16);
+        let (tr_tx, tr_rx) = unbounded::<Transcript>();
+        let engine = EngineHandle::spawn(cfg.engine.clone(), models.clone(), Arc::new(VocabSnapshot::default()), seg_rx, tr_tx, sink.clone()).unwrap();
+        // Sortie : comme `app::deliver` pour les phrases de réunion (jamais tapées).
+        let s2 = sink.clone();
+        let out = std::thread::spawn(move || {
+            let mut other = 0;
+            for t in tr_rx {
+                if t.meeting { s2.send(AppEvent::MeetingLive(t)) } else { other += 1 }
+            }
+            other
+        });
+        let vad_model = models.join(&cfg.engine.vad_model);
+        let ctx = StartCtx {
+            vad_model: vad_model.clone(),
+            vad: cfg.vad.clone(),
+            mic_device: None,
+            segments: seg_tx.clone(),
+            sink: sink.clone(),
+            settings: cfg.meeting.clone(),
+            models_dir: models.clone(),
+            prints: Vec::new(),
+            sources: Some((
+                CaptureSource::WavFile { path: dir.join("micro.wav"), realtime: true },
+                CaptureSource::WavFile { path: dir.join("systeme.wav"), realtime: true },
+            )),
+        };
+        let start = chrono::Local::now();
+        let live = LiveSession::start(ctx, "Essai".into()).unwrap();
+        // Fin des deux rejeux.
+        let mut stopped = 0;
+        let mut lives: Vec<(AudioOrigin, String, Option<LiveLabel>)> = Vec::new();
+        let deadline = Instant::now() + std::time::Duration::from_secs(400);
+        while stopped < 2 && Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(AppEvent::MeetingAudio(_, AudioEvent::Stopped)) => stopped += 1,
+                Ok(AppEvent::MeetingAudio(o, AudioEvent::Error(e))) => panic!("audio {o:?} : {e}"),
+                Ok(AppEvent::MeetingLive(t)) => {
+                    let l = live.labels.lock().unwrap().get(&t.segment_id).cloned();
+                    lives.push((t.origin, t.text, l));
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        while let Ok(ev) = rx.try_recv() {
+            if let AppEvent::MeetingLive(t) = ev {
+                let l = live.labels.lock().unwrap().get(&t.segment_id).cloned();
+                lives.push((t.origin, t.text, l));
+            }
+        }
+        let (rec, end) = live.stop().unwrap();
+        let mic_n = lives.iter().filter(|l| l.0 == AudioOrigin::Microphone).count();
+        let sys_labels: std::collections::BTreeSet<usize> = lives.iter().filter_map(|l| l.2.as_ref().map(|x| x.index)).collect();
+        println!("direct : {} phrases ({} micro), intervenants provisoires {:?}, enregistré {:.1} s", lives.len(), mic_n, sys_labels, rec.seconds);
+        for (o, t, l) in lives.iter().take(6) {
+            println!("  {:?} {:?} {}", o, l.as_ref().map(|l| l.display()), t);
+        }
+        assert!(mic_n >= 5 && lives.len() >= 15, "trop peu de phrases en direct");
+        assert!(sys_labels.len() >= 2, "un seul intervenant provisoire");
+        assert!(rec.seconds > 120.0, "enregistrement trop court : {:.1} s", rec.seconds);
+        // Passe finale par une tâche du thread moteur (comme dans l'appli).
+        let settings = crate::meeting::final_settings(&cfg.meeting, &models, vad_model);
+        let rec_dir = rec.dir.clone();
+        spawn_final_pass(rec, "Essai".into(), start, end, settings, Vec::new(), EngineAsr::new(engine.job_sender(), None), sink.clone());
+        let fin = loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(120)).expect("passe finale trop longue") {
+                AppEvent::MeetingFinal(Ok(o)) => break take_finished(&o).unwrap(),
+                AppEvent::MeetingFinal(Err(e)) => panic!("passe finale : {e}"),
+                _ => {}
+            }
+        };
+        drop(seg_tx);
+        engine.shutdown();
+        let other = out.join().unwrap();
+        assert_eq!(other, 0, "des phrases de réunion seraient passées par la frappe");
+        let reference: crate::meeting::eval::Reference = serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap()).unwrap();
+        let s = crate::meeting::eval::score(&fin.out.doc, &reference);
+        println!(
+            "passe finale {:.1} s | WER {:.2} % | bon intervenant {:.1} % | couverture {:.1} % | {}",
+            fin.out.timings.total.as_secs_f64(),
+            s.wer * 100.0,
+            s.attribution * 100.0,
+            s.coverage * 100.0,
+            fin.out.doc.generator.asr_model
+        );
+        super::super::recorder::delete_recording(&rec_dir);
+        assert!(!rec_dir.exists(), "audio temporaire non supprimé");
+        assert!(s.attribution > 0.9, "attribution {:.1} %", s.attribution * 100.0);
+        // La voix anglaise (Zira) tire le WER vers le haut ; borne large.
+        assert!(s.wer < 0.25, "WER {:.1} %", s.wer * 100.0);
+    }
 }

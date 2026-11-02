@@ -1315,19 +1315,35 @@ But : vérifier les deux critères (< 1 s, < 5 % WER) sur ~10 min de lecture (�
 - Rapport : console + `rapport.md` et `rapport.json` dans le dossier de la session ; les 10 phrases les plus
   fautives avec référence / hypothèse alignées.
 
-## 6. Préparation v2 (réunion) — non implémentée
+## 6. Mode réunion (implémenté le 2 novembre 2026)
 
-- **Capture loopback** : `CaptureSource::Loopback` (déjà dans `types.rs`) ; cpal construit un flux d'entrée sur le
-  périphérique de **sortie** WASAPI. La v2 lancera deux `AudioHandle` (micro + loopback), chacun avec son
-  `Segmenter` et son `AudioOrigin`, vers la même file de segments.
-- **Diarisation** : niveau 0 gratuit = origine (micro = Florent, loopback = les autres). Niveau 1 : un trait
-  `Diarizer` inséré entre moteur et sortie, `fn label(&mut self, seg: &SpeechSegment, t: &Transcript) -> SpeakerId`,
-  implémenté par des empreintes de locuteur (ex. modèles ONNX de sherpa-onnx) — choix reporté.
-- **Sortie** : en v2 le thread `sv-output` devient un `TranscriptSink` (trait) : `DictationSink` (injection, MVP)
-  ou `MeetingSink` (document horodaté, `no_context = false`, segments plus longs, résumé ultérieur).
-  Le MVP code directement l'injection ; l'extraction du trait est un refactor local à `app.rs`.
-- **Mode** : `enum Mode { Dictation, Meeting }` ajouté à `types.rs` le moment venu ; le menu gagnera
-  « Démarrer une réunion ». Rien de tout cela n'entre dans le MVP.
+La conception initiale (deux `AudioHandle`, origine micro / loopback, diarisation sherpa-onnx)
+a été suivie ; ce qui a été réellement fait :
+
+- **Capture** : `CaptureSource::Loopback(None)` = flux d'entrée cpal sur la sortie par défaut
+  (WASAPI loopback). WASAPI ne livre rien quand rien ne joue : `audio.rs` injecte du silence au-delà
+  de 300 ms (découpage et enregistrement continuent) et élague le bloc réel qui chevauche ce
+  silence. Changement de sortie par défaut : réouverture + `AudioEvent::OutputChanged`.
+  `AudioHandle::spawn_with(AudioOptions)` : origine, marqueur `meeting` sur les segments, copie
+  horodatée (`TapChunk`) pour l'enregistrement, événements emballés en `AppEvent::MeetingAudio`.
+- **Pas de `TranscriptSink`** : `SpeechSegment.meeting` / `Transcript.meeting` suffisent ; le thread
+  de sortie envoie ces phrases à l'App (`AppEvent::MeetingLive`), jamais à la frappe ni à
+  l'historique. La piste système passe par un thread d'étiquetage en direct (empreinte CAM++ +
+  regroupement en ligne + voix mémorisées) avant le moteur.
+- **Enregistrement temporaire** (`meeting/recorder.rs`) : deux WAV 16 kHz alignés sur l'horloge,
+  pauses exclues et notées dans une `Timeline` (conversion temps de piste → horloge).
+- **Passe finale** (`meeting/final_pass.rs`) sur le **modèle déjà chargé** : `EngineHandle::job_sender`
+  → `Cmd::Job` exécuté par le thread moteur, les phrases de dictée en attente passant avant chaque
+  morceau ; faisceau propre, pas de bascule « GPU trop occupé » pendant la tâche, annulation à
+  l'arrêt. Diarisation sherpa-onnx (CPU) lancée en premier, en parallèle du VAD et de la
+  transcription micro ; morceaux d'un seul intervenant ≤ 25 s.
+- **sherpa-onnx** : crate officiel `sherpa-onnx 2.0.1`, variante DLL (l'archive statique est en
+  /MT, incompatible avec whisper.cpp en /MD), `/DELAYLOAD`, onnxruntime chargé par chemin complet
+  avant sherpa (`diarize::sherpa_status`).
+- **Empreintes** (`meeting/voiceprint.rs`) : DPAPI utilisateur + entropie applicative, un fichier
+  par personne, appariement cosinus un-pour-un avec seuil.
+- **Interface** : `ui/meeting_window.rs` (aucun contrôle enfant, `WS_EX_NOACTIVATE`),
+  `ui/forms.rs` (EDIT natifs + boutons `BS_OWNERDRAW`), `ui/paint.rs` et `ui/theme.rs` (charte).
 
 ## 7. Dépendances Cargo (compatibles rustc 1.89)
 

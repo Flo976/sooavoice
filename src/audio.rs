@@ -1143,6 +1143,116 @@ mod tests {
         assert_eq!(tapped, sig.len() + REPLAY_TAIL_SILENCE);
     }
 
+    /// Puissance d'une fréquence dans un signal (algorithme de Goertzel), normalisée.
+    fn goertzel(x: &[f32], freq: f32) -> f32 {
+        let w = 2.0 * std::f32::consts::PI * freq / SAMPLE_RATE as f32;
+        let c = 2.0 * w.cos();
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        for &v in x {
+            let s0 = v + c * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - c * s1 * s2) / (x.len().max(1) as f32).powi(2)
+    }
+
+    #[test]
+    fn goertzel_trouve_la_frequence() {
+        let tone: Vec<f32> = (0..16_000).map(|i| (2.0 * std::f32::consts::PI * 1234.0 * i as f32 / 16_000.0).sin() * 0.02).collect();
+        assert!(goertzel(&tone, 1234.0) > 100.0 * goertzel(&tone, 700.0));
+    }
+
+    /// Capture du son de l'ordinateur (loopback WASAPI de la sortie par défaut) : joue 1,2 s d'un
+    /// son de 1 234 Hz TRÈS FAIBLE (−34 dBFS) et vérifie qu'il est capté, puis que la capture
+    /// continue (silence injecté) quand rien ne joue. Rien n'est écrit.
+    /// À lancer dans la session de l'utilisateur :
+    /// scripts\test-interactive.ps1 -Filter audio::tests::loopback -IncludeIgnored -NoCapture
+    #[test]
+    #[ignore = "joue un son discret sur la sortie par défaut"]
+    fn loopback_capte_un_son_joue() {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+        whisper_rs::install_logging_hooks();
+        let (seg_tx, _seg_rx) = bounded(16);
+        let (ev_tx, ev_rx) = unbounded();
+        let (tt_tx, tt_rx) = unbounded::<TapChunk>();
+        let h = AudioHandle::spawn_with(
+            models_dir().join("ggml-silero-v6.2.0.bin"),
+            VadSettings::default(),
+            seg_tx,
+            EventSink::detached(ev_tx),
+            None,
+            AudioOptions { origin: AudioOrigin::Loopback, meeting: true, timeline_tap: Some(tt_tx), wrap: AppEvent::Audio },
+        )
+        .unwrap();
+        h.start(CaptureSource::Loopback(None));
+        std::thread::sleep(Duration::from_millis(1500));
+        let t_play = Instant::now();
+        // WAV 48 kHz mono 16 bits en mémoire : 1,2 s de 1 234 Hz à 2 % de la pleine échelle.
+        let sr = 48_000u32;
+        let n = (sr as f32 * 1.2) as usize;
+        let mut wav: Vec<u8> = Vec::new();
+        let data_len = (n * 2) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..n {
+            let fade = ((i.min(n - i)) as f32 / 480.0).min(1.0);
+            let v = (2.0 * std::f32::consts::PI * 1234.0 * i as f32 / sr as f32).sin() * 0.02 * fade;
+            wav.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+        }
+        // SAFETY : tampon valide pendant la lecture synchrone.
+        let played = unsafe { PlaySoundW(windows::core::PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_SYNC | SND_NODEFAULT) }.as_bool();
+        let t_end = Instant::now();
+        std::thread::sleep(Duration::from_millis(1500));
+        h.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        h.shutdown();
+        let events: Vec<_> = ev_rx.try_iter().collect();
+        for e in &events {
+            if let AppEvent::Audio(AudioEvent::Started(i)) = e {
+                println!("sortie capturée : {}", i.name);
+            }
+        }
+        assert!(played, "PlaySound a échoué");
+        assert!(events.iter().any(|e| matches!(e, AppEvent::Audio(AudioEvent::Started(_)))), "{events:?}");
+        let chunks: Vec<TapChunk> = tt_rx.try_iter().collect();
+        let total: usize = chunks.iter().map(|c| c.samples.len()).sum();
+        // Audio pendant la lecture (bornes élargies de 100 ms) et avant la lecture.
+        let mut during = Vec::new();
+        let mut before = Vec::new();
+        for c in &chunks {
+            let dur = Duration::from_secs_f64(c.samples.len() as f64 / SAMPLE_RATE as f64);
+            let start = c.end_at.checked_sub(dur).unwrap_or(c.end_at);
+            if start + Duration::from_millis(100) >= t_play && c.end_at <= t_end + Duration::from_millis(300) {
+                during.extend_from_slice(&c.samples);
+            } else if c.end_at < t_play {
+                before.extend_from_slice(&c.samples);
+            }
+        }
+        let p_during = goertzel(&during, 1234.0);
+        let p_before = goertzel(&before, 1234.0);
+        let rms = (during.iter().map(|x| x * x).sum::<f32>() / during.len().max(1) as f32).sqrt();
+        println!(
+            "capté : {:.2} s au total ({} blocs) | pendant la lecture : {:.2} s, RMS {rms:.4}, 1234 Hz {p_during:.3e} | avant : {p_before:.3e}",
+            total as f32 / 16_000.0,
+            chunks.len(),
+            during.len() as f32 / 16_000.0
+        );
+        assert!(during.len() > 16_000, "trop peu d'audio capté pendant la lecture");
+        assert!(p_during > 1e-6 && p_during > 20.0 * p_before.max(1e-12), "son de 1 234 Hz non capté");
+        // Timeline continue (silence injecté quand rien ne joue) : ≥ 80 % du temps écoulé.
+        assert!(total as f32 / 16_000.0 > 0.8 * 4.2, "capture discontinue : {:.2} s", total as f32 / 16_000.0);
+    }
+
     /// Ouvre le micro par défaut 3 s : vérifie que le flux démarre, que l'audio arrive, et qu'il se ferme.
     /// L'audio n'est ni conservé ni écrit.
     #[test]

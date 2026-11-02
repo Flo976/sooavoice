@@ -55,6 +55,23 @@ impl Canvas {
         }
     }
 
+    /// Pastille ronde pleine.
+    pub fn dot(&self, r: RECT, c: Rgb) {
+        use windows::Win32::Graphics::Gdi::Ellipse;
+        // SAFETY : objets GDI créés, sélectionnés puis restaurés et détruits.
+        unsafe {
+            let b = CreateSolidBrush(c.colorref());
+            let p = CreatePen(PS_SOLID, 1, c.colorref());
+            let ob = SelectObject(self.dc, b.into());
+            let op = SelectObject(self.dc, p.into());
+            let _ = Ellipse(self.dc, r.left, r.top, r.right, r.bottom);
+            SelectObject(self.dc, ob);
+            SelectObject(self.dc, op);
+            let _ = DeleteObject(b.into());
+            let _ = DeleteObject(p.into());
+        }
+    }
+
     /// Texte dans `r` ; renvoie la hauteur utilisée.
     pub fn text(&self, s: &str, r: RECT, kind: FontKind, size: i32, color: Rgb, flags: DRAW_TEXT_FORMAT) -> i32 {
         let mut w: Vec<u16> = s.encode_utf16().collect();
@@ -214,10 +231,19 @@ pub enum ButtonStyle {
 
 /// Peint toute la zone client par `f` dans un tampon mémoire puis la copie (pas de scintillement).
 pub fn paint_buffered(hwnd: HWND, dpi: u32, pal: Palette, f: impl FnOnce(&Canvas, RECT)) {
-    // SAFETY : BeginPaint/EndPaint appariés ; objets mémoire créés et détruits ici.
+    // SAFETY : BeginPaint/EndPaint appariés.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
+        render_to(hwnd, hdc, dpi, pal, f);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Dessine toute la zone client dans `hdc` via un tampon mémoire (WM_PAINT, WM_PRINTCLIENT).
+pub fn render_to(hwnd: HWND, hdc: HDC, dpi: u32, pal: Palette, f: impl FnOnce(&Canvas, RECT)) {
+    // SAFETY : objets mémoire créés et détruits ici.
+    unsafe {
         let mut rc = RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
         let (w, h) = (rc.right.max(1), rc.bottom.max(1));
@@ -231,7 +257,6 @@ pub fn paint_buffered(hwnd: HWND, dpi: u32, pal: Palette, f: impl FnOnce(&Canvas
         SelectObject(mdc, old);
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mdc);
-        let _ = EndPaint(hwnd, &ps);
     }
 }
 
@@ -289,6 +314,95 @@ pub fn app_hicon(size: u32) -> Option<windows::Win32::UI::WindowsAndMessaging::H
         let _ = DeleteObject(mask.into());
         icon
     }
+}
+
+thread_local! {
+    /// Aperçus (essais) : fenêtres créées hors de l'écran.
+    pub static OFFSCREEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Position de création : hors écran pendant les aperçus.
+pub fn place_x(x: i32) -> i32 {
+    if OFFSCREEN.with(|o| o.get()) { -20_000 } else { x }
+}
+
+/// Capture d'une fenêtre (même hors écran) en PNG (aperçus de l'interface).
+#[cfg(test)]
+pub fn capture_png(hwnd: HWND, path: &std::path::Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut r = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut r);
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        let screen = windows::Win32::Graphics::Gdi::GetDC(None);
+        let mdc = CreateCompatibleDC(Some(screen));
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(screen), &bi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let old = SelectObject(mdc, dib.into());
+        let _ = PrintWindow(hwnd, mdc, PRINT_WINDOW_FLAGS(0));
+        std::ptr::copy_nonoverlapping(bits as *const u8, px.as_mut_ptr(), px.len());
+        SelectObject(mdc, old);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mdc);
+        windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
+    }
+    // PNG RGB 8 bits, sans compression (blocs « stored ») : suffisant pour un aperçu.
+    let mut raw = Vec::with_capacity(((w * 3 + 1) * h) as usize);
+    for y in 0..h {
+        raw.push(0u8);
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            raw.extend_from_slice(&[px[i + 2], px[i + 1], px[i]]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    for (k, chunk) in raw.chunks(65_535).enumerate() {
+        let last = (k + 1) * 65_535 >= raw.len();
+        z.push(last as u8);
+        z.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        z.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &v in &raw {
+        a = (a + v as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &d in data {
+            c ^= d as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |t: &[u8], d: &[u8]| {
+        png.extend_from_slice(&(d.len() as u32).to_be_bytes());
+        let mut td = t.to_vec();
+        td.extend_from_slice(d);
+        png.extend_from_slice(&td);
+        png.extend_from_slice(&crc(&td).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    std::fs::write(path, png)
 }
 
 /// Point dans un rectangle.
