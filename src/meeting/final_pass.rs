@@ -9,6 +9,7 @@
 //! 5. fusion des pistes → [`MeetingDoc`].
 
 use super::diarize::{self, DiarSettings, Embedder, Turn};
+use super::regroup::{self, RegroupSettings, Unit};
 use super::doc::{self, Generator, MeetingDoc, MeetingInfo, SELF_ID, Speaker, Timeline, TrackSegment};
 use super::voiceprint::{self, Voiceprint};
 use crate::types::SAMPLE_RATE;
@@ -24,8 +25,8 @@ pub const MERGE_GAP_S: f64 = 1.0;
 /// Morceau d'un autre intervenant plus court que ça, à l'intérieur d'une zone de parole : rattaché
 /// au voisin (bruit de la diarisation).
 const MIN_RUN_S: f64 = 0.4;
-/// Durée d'audio utilisée au plus pour l'empreinte d'un intervenant.
-const EMBED_MAX_AUDIO_S: f64 = 90.0;
+/// Morceau plus court que ça : pas d'empreinte (trop peu fiable), il suit son groupe.
+const UNIT_EMBED_MIN_S: f64 = 1.0;
 
 /// Transcription d'un lot de morceaux (16 kHz) : dans l'appli, par le thread moteur (modèle déjà
 /// chargé) ; en ligne de commande, par un moteur hors ligne.
@@ -43,6 +44,10 @@ pub struct FinalSettings {
     /// Seuil de similarité cosinus pour reconnaître une voix mémorisée.
     pub voiceprint_threshold: f32,
     pub self_name: String,
+    /// Regroupement automatique après la diarisation (re-fusion, absorption).
+    pub regroup: RegroupSettings,
+    /// Nombre d'interlocuteurs distants connu (None = automatique).
+    pub remote_speakers: Option<usize>,
 }
 
 /// Entrée de la passe finale.
@@ -84,6 +89,8 @@ pub struct FinalOutput {
     pub details: Vec<SpeakerDetail>,
     pub timings: Timings,
     pub embedding_model: String,
+    /// De quoi refaire le regroupement (« Ils étaient N ») jusqu'à la validation du nommage.
+    pub grouping: Grouping,
 }
 
 /// Étape en cours (affichée dans la fenêtre réunion).
@@ -281,7 +288,9 @@ pub fn run(
         let h = sys_audible.then(|| {
             scope.spawn(|| {
                 let t = Instant::now();
-                let r = diarize::diarize(&input.sys, &settings.diar);
+                let mut diar = settings.diar.clone();
+                diar.num_clusters = settings.remote_speakers;
+                let r = diarize::diarize(&input.sys, &diar);
                 (r, t.elapsed())
             })
         });
@@ -323,7 +332,6 @@ pub fn run(
             sys_regions.iter().map(|&(s, e)| Turn { start: s, end: e, cluster: 0 }).collect()
         }
     };
-    let n_clusters = turns.iter().map(|t| t.cluster + 1).max().unwrap_or(0);
     let label = |c: usize| format!("s{}", c + 1);
     let sys_pieces = split_long(merge_pieces(assign_regions(&sys_regions, &turns, &label), MERGE_GAP_S, MAX_PIECE_S), MAX_PIECE_S);
 
@@ -337,27 +345,26 @@ pub fn run(
     timings.asr += t.elapsed();
     timings.pieces = mic_pieces.len() + sys_pieces.len();
 
-    // Empreintes et appariement aux voix mémorisées.
+    // Empreinte de chaque morceau de la piste système : regroupement et voix mémorisées.
     progress(Progress::Voiceprints);
     let t = Instant::now();
     let embedding_model = diarize::model_file_name(&settings.diar.embedding_model);
-    let mut embeddings: Vec<Option<Vec<f32>>> = vec![None; n_clusters];
-    if n_clusters > 0 {
+    let mut units: Vec<Unit> = sys_pieces
+        .iter()
+        .map(|p| Unit { start: p.start, end: p.end, label: label_index(&p.speaker), embedding: None })
+        .collect();
+    if !units.is_empty() {
         match Embedder::load(&settings.diar.embedding_model, settings.diar.threads) {
             Ok(emb) => {
-                for (c, slot) in embeddings.iter_mut().enumerate() {
-                    *slot = diarize::cluster_embedding(&emb, &input.sys, &turns, c, EMBED_MAX_AUDIO_S);
+                for u in units.iter_mut().filter(|u| u.seconds() >= UNIT_EMBED_MIN_S) {
+                    u.embedding = emb.embed(&slice(&input.sys, u.start, u.end));
                 }
             }
             Err(e) => tracing::warn!("empreintes non calculées : {e:#}"),
         }
     }
-    let present: Vec<usize> = (0..n_clusters).filter(|c| embeddings[*c].is_some()).collect();
-    let present_emb: Vec<Vec<f32>> = present.iter().map(|c| embeddings[*c].clone().unwrap_or_default()).collect();
-    let matches = voiceprint::match_speakers(&present_emb, prints, &embedding_model, settings.voiceprint_threshold);
     timings.embeddings = t.elapsed();
 
-    // Segments de piste
     let to_segs = |pieces: &[Piece], texts: &[Option<String>]| -> Vec<TrackSegment> {
         pieces
             .iter()
@@ -366,37 +373,6 @@ pub fn run(
             .collect()
     };
     let mic_segs = to_segs(&mic_pieces, &mic_texts);
-    let sys_segs = to_segs(&sys_pieces, &sys_texts);
-    let segments = doc::merge_tracks(&mic_segs, &sys_segs, &input.timeline);
-
-    // Intervenants
-    let mut speakers = vec![Speaker {
-        id: SELF_ID.into(),
-        name: if settings.self_name.trim().is_empty() { "Moi".into() } else { settings.self_name.trim().to_string() },
-        is_self: true,
-        voiceprint_matched: false,
-        score: None,
-    }];
-    let mut details = Vec::new();
-    for c in 0..n_clusters {
-        let id = label(c);
-        let m = present.iter().position(|p| *p == c).map(|i| matches[i].clone());
-        let (name, matched, score, matched_id) = match &m {
-            Some(r) => match &r.matched {
-                Some((pid, pname)) => (pname.clone(), true, r.best_score, Some(pid.clone())),
-                None => (format!("Intervenant {}", c + 1), false, r.best_score, None),
-            },
-            None => (format!("Intervenant {}", c + 1), false, None, None),
-        };
-        let score = score.map(|s| (s * 1000.0).round() / 1000.0);
-        speakers.push(Speaker { id: id.clone(), name, is_self: false, voiceprint_matched: matched, score });
-        let mine: Vec<&TrackSegment> = sys_segs.iter().filter(|s| s.speaker_id == id).collect();
-        let best = mine.iter().max_by(|a, b| a.text.chars().count().cmp(&b.text.chars().count()));
-        let excerpt = best.map(|s| excerpt_text(&s.text, 220)).unwrap_or_default();
-        let excerpt_audio = best.map(|s| (s.start, s.end.min(s.start + 10.0)));
-        let speech_seconds: f64 = turns.iter().filter(|t| t.cluster == c).map(|t| t.end - t.start).sum();
-        details.push(SpeakerDetail { id, embedding: embeddings[c].clone(), matched_id, excerpt, excerpt_audio, speech_seconds });
-    }
 
     timings.total = t_all.elapsed();
     let recorded = timings.audio_seconds;
@@ -416,34 +392,198 @@ pub fn run(
             recorded_duration: r3(recorded),
             language: "fr".into(),
         },
-        speakers,
-        segments,
+        speakers: Vec::new(),
+        segments: Vec::new(),
         pauses: input.timeline.wall_pauses(),
         generator: Generator {
             app: "sooavoice".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             asr_model: asr.describe(),
-            diarization: format!(
-                "sherpa-onnx {} + {} (seuil {:.2})",
-                diarize::model_file_name(&settings.diar.segmentation_model),
-                embedding_model,
-                settings.diar.cluster_threshold
-            ),
+            diarization: String::new(),
             final_pass_seconds: (timings.total.as_secs_f64() * 10.0).round() / 10.0,
         },
     };
+    let grouping = Grouping {
+        units,
+        sys_texts,
+        mic_segs,
+        timeline: input.timeline.clone(),
+        prints: prints.to_vec(),
+        settings: settings.clone(),
+        embedding_model: embedding_model.clone(),
+        remote: settings.remote_speakers,
+        labels: Vec::new(),
+    };
+    let mut out = FinalOutput { doc, details: Vec::new(), timings, embedding_model, grouping };
+    out.regroup(settings.remote_speakers);
+    let t = &out.timings;
     tracing::info!(
-        audio_s = format!("{:.0}", timings.audio_seconds),
-        vad_ms = timings.vad.as_millis() as u64,
-        diarisation_ms = timings.diarization.as_millis() as u64,
-        transcription_ms = timings.asr.as_millis() as u64,
-        empreintes_ms = timings.embeddings.as_millis() as u64,
-        total_ms = timings.total.as_millis() as u64,
-        morceaux = timings.pieces,
-        intervenants = n_clusters,
+        audio_s = format!("{:.0}", t.audio_seconds),
+        vad_ms = t.vad.as_millis() as u64,
+        diarisation_ms = t.diarization.as_millis() as u64,
+        transcription_ms = t.asr.as_millis() as u64,
+        empreintes_ms = t.embeddings.as_millis() as u64,
+        total_ms = t.total.as_millis() as u64,
+        morceaux = t.pieces,
+        groupes_diarisation = out.grouping.sherpa_groups(),
+        intervenants = out.details.len(),
         "passe finale de la réunion terminée"
     );
-    Ok(FinalOutput { doc, details, timings, embedding_model })
+    Ok(out)
+}
+
+/// « s3 » → 2.
+fn label_index(id: &str) -> usize {
+    id.trim_start_matches('s').parse::<usize>().unwrap_or(1).saturating_sub(1)
+}
+
+/// Ce qu'il faut garder (en mémoire, jusqu'à la validation du nommage) pour refaire le
+/// regroupement des intervenants sans refaire la segmentation ni la transcription.
+#[derive(Debug, Clone)]
+pub struct Grouping {
+    /// Morceaux de la piste système, avec le groupe de la diarisation et leur empreinte.
+    pub units: Vec<Unit>,
+    sys_texts: Vec<Option<String>>,
+    mic_segs: Vec<TrackSegment>,
+    timeline: Timeline,
+    prints: Vec<Voiceprint>,
+    settings: FinalSettings,
+    embedding_model: String,
+    /// Nombre d'interlocuteurs distants imposé (None = automatique).
+    pub remote: Option<usize>,
+    /// Groupe courant de chaque morceau.
+    pub labels: Vec<usize>,
+}
+
+impl Grouping {
+    pub fn regroup_settings(&self) -> RegroupSettings {
+        self.settings.regroup
+    }
+
+    /// Change les réglages du regroupement automatique (essais, calibration).
+    pub fn set_regroup_settings(&mut self, r: RegroupSettings) {
+        self.settings.regroup = r;
+    }
+
+    /// Groupes trouvés par la diarisation seule (avant regroupement).
+    pub fn sherpa_groups(&self) -> usize {
+        regroup::count(&self.units.iter().map(|u| u.label).collect::<Vec<_>>())
+    }
+
+    /// Calcule le regroupement : automatique (re-fusion + absorption) ou nombre fixé.
+    fn compute(&self, remote: Option<usize>) -> Vec<usize> {
+        let base: Vec<usize> = self.units.iter().map(|u| u.label).collect();
+        if self.units.is_empty() {
+            return base;
+        }
+        match remote {
+            Some(n) => regroup::fixed(&self.units, &base, n, self.settings.regroup.min_group_s),
+            None => regroup::auto(&self.units, &base, &self.settings.regroup),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let d = &self.settings.diar;
+        let mode = match self.remote {
+            Some(n) => format!("{n} interlocuteur{} distant{} imposé{}", s(n), s(n), s(n)),
+            None => format!(
+                "regroupement automatique : fusion ≥ {:.2}, groupes < {:.0} s absorbés",
+                self.settings.regroup.merge_similarity, self.settings.regroup.min_group_s
+            ),
+        };
+        format!(
+            "sherpa-onnx {} + {} (seuil {:.2}) ; {}",
+            diarize::model_file_name(&d.segmentation_model),
+            self.embedding_model,
+            d.cluster_threshold,
+            mode
+        )
+    }
+}
+
+fn s(n: usize) -> &'static str {
+    if n > 1 { "s" } else { "" }
+}
+
+impl FinalOutput {
+    /// (Re)fait le regroupement des intervenants distants (None = automatique, Some(n) = n
+    /// interlocuteurs) et reconstruit intervenants, segments et détails du document. Le titre
+    /// et le reste du document sont gardés.
+    pub fn regroup(&mut self, remote: Option<usize>) {
+        let g = &mut self.grouping;
+        g.remote = remote.filter(|n| *n > 0);
+        g.labels = g.compute(g.remote);
+        let labels = g.labels.clone();
+        let n = labels.iter().map(|l| l + 1).max().unwrap_or(0);
+        let id = |c: usize| format!("s{}", c + 1);
+
+        // Segments de la piste système, relabellisés.
+        let sys_segs: Vec<TrackSegment> = g
+            .units
+            .iter()
+            .zip(&g.sys_texts)
+            .zip(&labels)
+            .filter_map(|((u, t), l)| t.as_ref().map(|t| TrackSegment { start: u.start, end: u.end, speaker_id: id(*l), text: t.clone() }))
+            .collect();
+        self.doc.segments = doc::merge_tracks(&g.mic_segs, &sys_segs, &g.timeline);
+
+        // Empreinte de chaque intervenant : moyenne des morceaux pondérée par la durée.
+        let embeddings: Vec<Option<Vec<f32>>> = (0..n)
+            .map(|c| {
+                let items: Vec<(Vec<f32>, f32)> = g
+                    .units
+                    .iter()
+                    .zip(&labels)
+                    .filter(|(_, l)| **l == c)
+                    .filter_map(|(u, _)| u.embedding.clone().map(|e| (e, u.seconds() as f32)))
+                    .collect();
+                voiceprint::mean_embedding(&items)
+            })
+            .collect();
+        let present: Vec<usize> = (0..n).filter(|c| embeddings[*c].is_some()).collect();
+        let present_emb: Vec<Vec<f32>> = present.iter().map(|c| embeddings[*c].clone().unwrap_or_default()).collect();
+        let matches = voiceprint::match_speakers(&present_emb, &g.prints, &g.embedding_model, g.settings.voiceprint_threshold);
+
+        let mut speakers = vec![Speaker {
+            id: SELF_ID.into(),
+            name: if g.settings.self_name.trim().is_empty() { "Moi".into() } else { g.settings.self_name.trim().to_string() },
+            is_self: true,
+            voiceprint_matched: false,
+            score: None,
+        }];
+        let mut details = Vec::new();
+        for c in 0..n {
+            let sid = id(c);
+            let m = present.iter().position(|p| *p == c).map(|i| matches[i].clone());
+            let (name, matched, score, matched_id) = match &m {
+                Some(r) => match &r.matched {
+                    Some((pid, pname)) => (pname.clone(), true, r.best_score, Some(pid.clone())),
+                    None => (format!("Intervenant {}", c + 1), false, r.best_score, None),
+                },
+                None => (format!("Intervenant {}", c + 1), false, None, None),
+            };
+            let score = score.map(|s| (s * 1000.0).round() / 1000.0);
+            speakers.push(Speaker { id: sid.clone(), name, is_self: false, voiceprint_matched: matched, score });
+            let mine: Vec<&TrackSegment> = sys_segs.iter().filter(|s| s.speaker_id == sid).collect();
+            let best = mine.iter().max_by(|a, b| a.text.chars().count().cmp(&b.text.chars().count()));
+            let excerpt = best.map(|s| excerpt_text(&s.text, 220)).unwrap_or_default();
+            let excerpt_audio = best.map(|s| (s.start, s.end.min(s.start + 10.0)));
+            let speech_seconds: f64 = g.units.iter().zip(&labels).filter(|(_, l)| **l == c).map(|(u, _)| u.seconds()).sum();
+            details.push(SpeakerDetail { id: sid, embedding: embeddings[c].clone(), matched_id, excerpt, excerpt_audio, speech_seconds });
+        }
+        self.doc.speakers = speakers;
+        self.doc.generator.diarization = g.describe();
+        self.details = details;
+        let mut secs: Vec<f64> = self.details.iter().map(|d| d.speech_seconds).collect();
+        secs.sort_by(|a, b| b.total_cmp(a));
+        tracing::info!(
+            groupes_diarisation = g.sherpa_groups(),
+            intervenants = n,
+            impose = g.remote.map(|n| n as i64).unwrap_or(-1),
+            durees_s = secs.iter().take(8).map(|s| format!("{s:.0}")).collect::<Vec<_>>().join("/"),
+            "regroupement des intervenants distants"
+        );
+    }
 }
 
 /// Extrait de texte coupé proprement sur un mot.

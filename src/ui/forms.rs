@@ -48,6 +48,8 @@ pub struct NamingSpeaker {
     pub excerpt: String,
     /// Extrait audio disponible (avant suppression de l'audio temporaire).
     pub can_listen: bool,
+    /// Temps de parole attribué (secondes).
+    pub speech_seconds: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,7 +58,14 @@ pub struct NamingData {
     /// « 52 min · 3 intervenants ».
     pub summary: String,
     pub speakers: Vec<NamingSpeaker>,
+    /// Nombre d'interlocuteurs distants imposé pour le regroupement affiché (None = automatique).
+    pub remote: Option<usize>,
+    /// Le regroupement peut être refait (« Ils étaient N »).
+    pub can_regroup: bool,
 }
+
+/// Choix « Ils étaient N » proposés à l'écran de nommage.
+pub const REGROUP_CHOICES: [usize; 4] = [1, 2, 3, 4];
 
 /// Résultat du nommage : (id, nom saisi, consentement à la mémorisation).
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +90,8 @@ pub enum FormResult {
     /// Écouter l'extrait de cet intervenant.
     Listen(String),
     DeleteVoiceprint { id: String, name: String },
+    /// « Ils étaient N » (None = revenir au regroupement automatique), avec le titre déjà saisi.
+    Regroup { remote: Option<usize>, title: String },
 }
 
 // ======================================================================= description du formulaire
@@ -140,6 +151,7 @@ enum BtnAction {
     Toggle,
     Listen(String),
     Delete(String, String),
+    Regroup(Option<usize>),
 }
 
 struct Form {
@@ -255,6 +267,27 @@ pub fn open_naming(d: &NamingData, sink: EventSink) {
     if d.speakers.is_empty() {
         let h = l.text("Aucun autre intervenant n'a été entendu sur le son de l'ordinateur.", pad, inner, FontKind::Text, size::BODY, Color::Text2);
         l.y += h + space::S4;
+    } else if d.can_regroup {
+        // « Ils étaient N » : refait le regroupement des voix sur les empreintes déjà calculées.
+        let found = d.speakers.len();
+        let how = match d.remote {
+            Some(n) => format!("{n} interlocuteur{} distant{} imposé{}.", plural(n), plural(n), plural(n)),
+            None => format!("{found} voix distincte{} trouvée{} automatiquement.", plural(found), plural(found)),
+        };
+        let h = l.text(&format!("{how} Si ce n'est pas le bon nombre de personnes au bout du fil :"), pad, inner, FontKind::Text, size::SMALL, Color::Text2);
+        l.y += h + space::S2;
+        let mut x = pad;
+        for n in REGROUP_CHOICES {
+            let label = format!("Ils étaient {n}");
+            let bw = 112;
+            let style = if d.remote == Some(n) { ButtonStyle::Primary } else { ButtonStyle::Secondary };
+            l.button(RECT { left: x, top: l.y, right: x + bw, bottom: l.y + 32 }, &label, style, BtnAction::Regroup(Some(n)), None, None);
+            x += bw + space::S2;
+        }
+        if d.remote.is_some() {
+            l.button(RECT { left: x, top: l.y, right: x + 72, bottom: l.y + 32 }, "Auto", ButtonStyle::Quiet, BtnAction::Regroup(None), None, None);
+        }
+        l.y += 32 + space::S4;
     }
     let mut consents = Vec::new();
     for sp in &d.speakers {
@@ -265,7 +298,8 @@ pub fn open_naming(d: &NamingData, sink: EventSink) {
         l.y += space::S4;
         // ligne 1 : pastille, étiquette, état de la reconnaissance
         l.items.push(Item::Chip { r: RECT { left: cx, top: l.y + 6, right: cx + 10, bottom: l.y + 16 }, color: Color::Speaker(sp.color_index) });
-        l.items.push(Item::Text { r: RECT { left: cx + 18, top: l.y, right: cx + cw / 2, bottom: l.y + 22 }, s: sp.label.clone(), kind: FontKind::Strong, size: size::BODY, color: Color::Speaker(sp.color_index), wrap: false, right: false });
+        let label = format!("{} · {}", sp.label, fmt_duration(sp.speech_seconds));
+        l.items.push(Item::Text { r: RECT { left: cx + 18, top: l.y, right: cx + cw / 2, bottom: l.y + 22 }, s: label, kind: FontKind::Strong, size: size::BODY, color: Color::Speaker(sp.color_index), wrap: false, right: false });
         let (status, col) = match (&sp.matched, sp.best_score, sp.has_embedding) {
             (Some((n, s)), _, _) => (format!("Voix reconnue : {n} · {}", fmt_score(*s)), Color::Ok),
             (None, Some(s), _) => (format!("Voix non reconnue · meilleur score {}", fmt_score(s)), Color::Text3),
@@ -320,6 +354,16 @@ pub fn open_naming(d: &NamingData, sink: EventSink) {
     l.button(RECT { left: pad + inner - 120, top: l.y, right: pad + inner, bottom: l.y + 36 }, "Valider", ButtonStyle::Primary, BtnAction::Submit, None, Some(ID_OK));
     l.y += 36 + space::S5;
     create_form(Kind::Naming, "Nommez les intervenants", &format!("FIN DE LA RÉUNION · {}", d.summary), l, consents, prev, sink);
+}
+
+/// « 8 min 34 s », « 45 s » (durée de parole d'un intervenant).
+fn fmt_duration(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    if s >= 60 { format!("{} min {:02} s", s / 60, s % 60) } else { format!("{s} s") }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n > 1 { "s" } else { "" }
 }
 
 fn fmt_score(s: f32) -> String {
@@ -396,7 +440,8 @@ fn create_form(kind: Kind, title: &str, sub: &str, l: Layout, consents: Vec<(i32
             hInstance: hinst.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: paint::app_hicon(32).unwrap_or_default(),
+            hIcon: paint::exe_hicon(paint::icon_sizes().0).unwrap_or_default(),
+            hIconSm: paint::exe_hicon(paint::icon_sizes().1).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassExW(&wc);
@@ -745,6 +790,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             let _ = InvalidateRect(Some(h), None, false);
                         }
                     }
+                    Some(BtnAction::Regroup(n)) => {
+                        // L'App rouvre l'écran (à la même place) avec le nouveau regroupement.
+                        if let Ok(f) = cell.try_borrow() {
+                            let title = f.edits.iter().find(|(k, _)| k == "titre").map(|(_, h)| window_text(*h).trim().to_string()).unwrap_or_default();
+                            f.sink.send(AppEvent::Form(FormResult::Regroup { remote: n, title }));
+                        }
+                    }
                     Some(BtnAction::Listen(sp)) => {
                         if let Ok(f) = cell.try_borrow() {
                             f.sink.send(AppEvent::Form(FormResult::Listen(sp)));
@@ -857,9 +909,10 @@ mod tests {
             has_embedding: true,
             excerpt: "Bonjour.".into(),
             can_listen: false,
+            speech_seconds: 12.0,
         };
         let (tx, rx) = crossbeam_channel::unbounded();
-        open_naming(&NamingData { title: "Réunion".into(), summary: "1 min".into(), speakers: vec![sp(1), sp(2)] }, EventSink::detached(tx));
+        open_naming(&NamingData { title: "Réunion".into(), summary: "1 min".into(), speakers: vec![sp(1), sp(2)], remote: None, can_regroup: true }, EventSink::detached(tx));
         pump(150);
         let h = OPEN.with(|o| o.borrow().last().map(|(_, h)| *h)).unwrap();
         let (edits, consents) = {
@@ -893,6 +946,56 @@ mod tests {
         assert!(OPEN.with(|o| o.borrow().is_empty()), "l'écran de nommage doit être fermé");
     }
 
+    /// « Ils étaient 1 » : renvoie le regroupement demandé avec le titre déjà saisi, sans fermer
+    /// l'écran (l'App le rouvre à la même place).
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn nommage_ils_etaient_n() {
+        use crate::ui::meeting_window::tests::pump;
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let sp = |i: usize| NamingSpeaker {
+            id: format!("s{i}"),
+            label: format!("Intervenant {i}"),
+            color_index: i,
+            name: String::new(),
+            matched: None,
+            best_score: None,
+            has_embedding: true,
+            excerpt: "Bonjour.".into(),
+            can_listen: false,
+            speech_seconds: 30.0,
+        };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        open_naming(&NamingData { title: "Réunion".into(), summary: "1 min".into(), speakers: vec![sp(1), sp(2), sp(3)], remote: None, can_regroup: true }, EventSink::detached(tx));
+        pump(150);
+        let h = OPEN.with(|o| o.borrow().last().map(|(_, h)| *h)).unwrap();
+        let (edits, regroup_id) = {
+            let cell = form_of(h).unwrap();
+            let f = cell.borrow();
+            let id = f.buttons.iter().find(|(_, b)| b.action == BtnAction::Regroup(Some(1))).map(|(id, _)| *id);
+            (f.edits.clone(), id)
+        };
+        let regroup_id = regroup_id.expect("bouton « Ils étaient 1 » absent");
+        unsafe {
+            let (_, t) = edits.iter().find(|(k, _)| k == "titre").unwrap();
+            let _ = SetWindowTextW(*t, &HSTRING::from("Point Marc"));
+            SendMessageW(h, WM_COMMAND, Some(WPARAM(regroup_id as usize)), Some(LPARAM(0)));
+        }
+        pump(50);
+        let got = rx.try_iter().find_map(|e| match e {
+            AppEvent::Form(f @ FormResult::Regroup { .. }) => Some(f),
+            _ => None,
+        });
+        assert_eq!(got, Some(FormResult::Regroup { remote: Some(1), title: "Point Marc".into() }));
+        assert!(OPEN.with(|o| !o.borrow().is_empty()), "l'écran reste ouvert jusqu'à sa réouverture");
+        close_all();
+        pump(50);
+        paint::OFFSCREEN.with(|o| o.set(false));
+    }
+
     #[test]
     #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
     fn apercu_ecran_de_nommage() {
@@ -911,6 +1014,7 @@ mod tests {
             has_embedding: emb,
             excerpt: ex.into(),
             can_listen: true,
+            speech_seconds: 95.0 * i as f64,
         };
         let data = NamingData {
             title: "Point hebdo produit".into(),
@@ -920,6 +1024,8 @@ mod tests {
                 sp(2, "", None, Some(0.43), true, "J'ai fait trois propositions de bannières. Je les présente en fin de semaine, avec deux variantes de couleurs pour chacune."),
                 sp(3, "", None, None, false, "Oui."),
             ],
+            remote: None,
+            can_regroup: true,
         };
         for dark in [false, true] {
             theme::force_dark(Some(dark));
@@ -946,5 +1052,7 @@ mod tests {
     #[test]
     fn score_a_la_francaise() {
         assert_eq!(fmt_score(0.8149), "0,81");
+        assert_eq!(fmt_duration(514.4), "8 min 34 s");
+        assert_eq!(fmt_duration(9.6), "10 s");
     }
 }

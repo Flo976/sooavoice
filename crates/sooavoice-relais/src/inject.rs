@@ -234,6 +234,7 @@ impl Injector {
         match req {
             Request::Text { text, joined, epoch, .. } => self.text(text, joined.as_deref(), *epoch),
             Request::Paste { .. } => self.paste_cmd(),
+            Request::Key { key, .. } => self.key_cmd(key),
             Request::Ping { .. } => (Outcome::Simulated, String::new()),
             Request::Erase { words, epoch, .. } => self.erase(EraseScope::Words((*words).clamp(1, 50) as usize), *epoch),
             Request::EraseAll { epoch, .. } => self.erase(EraseScope::All, *epoch),
@@ -415,6 +416,38 @@ impl Injector {
         st.typed.truncate(p.keep, ctx);
         st.last = Some(Last { win: w.id, end: Instant::now() });
         (Outcome::Erased, all_label(&p, done))
+    }
+
+    /// « Sooa valide » : touche Entrée réelle au curseur (`xdotool key --clearmodifiers Return`),
+    /// mêmes garde-fous que la frappe (écran verrouillé, Wayland, pas de fenêtre, terminal sans
+    /// `allow_terminals`, bureau à distance). Seule `Return` est acceptée. Ligne validée : le
+    /// tampon d'effacement et la jonction repartent de zéro.
+    fn key_cmd(&self, key_name: &str) -> (Outcome, String) {
+        if key_name != sooavoice_proto::KEY_RETURN {
+            return (Outcome::Refused, format!("touche non autorisée : {key_name}"));
+        }
+        {
+            let mut st = self.state();
+            st.last = None;
+            st.typed.clear();
+        }
+        if self.dry_run {
+            return (Outcome::Simulated, "Entrée".into());
+        }
+        let kind = session_kind();
+        let win = if kind == SessionKind::X11 { x11::active_window().ok() } else { None };
+        match decide(&self.cfg, screen_locked(), kind == SessionKind::Wayland, win.as_ref(), 0) {
+            Decision::ClipboardOnly(why) => {
+                if why != Why::Locked {
+                    self.notify(&format!("« Sooa valide » non exécuté : {}.", why.label()));
+                }
+                (Outcome::Refused, why.label().to_string())
+            }
+            _ => match key(sooavoice_proto::KEY_RETURN) {
+                Ok(()) => (Outcome::Typed, "Entrée".into()),
+                Err(e) => (Outcome::Refused, e),
+            },
+        }
     }
 
     /// « Sooa colle » : Ctrl+V au curseur (Ctrl+Maj+V dans un terminal autorisé).
@@ -617,6 +650,19 @@ mod tests {
 
     fn w(instance: &str, class: &str, comm: &str) -> x11::ActiveWin {
         x11::ActiveWin { id: 42, instance: instance.into(), class: class.into(), pid: Some(1), comm: comm.into() }
+    }
+
+    /// « Sooa valide » en mode essai : Entrée simulée, tampon d'effacement vidé ; autre touche refusée.
+    #[test]
+    fn touche_entree_en_essai() {
+        let inj = Injector::new(Config::default(), true, false);
+        let _ = inj.handle(&Request::Text { id: 1, text: "ls -la".into(), joined: None, epoch: Some(1) });
+        assert_eq!(inj.handle(&Request::Key { id: 2, key: "Return".into() }), (Outcome::Simulated, "Entrée".into()));
+        let (o, _) = inj.handle(&Request::Erase { id: 3, words: 5, epoch: Some(1) });
+        assert_eq!(o, Outcome::Refused, "rien d'effaçable après une ligne validée");
+        let (o, d) = inj.handle(&Request::Key { id: 4, key: "ctrl+alt+Delete".into() });
+        assert_eq!(o, Outcome::Refused);
+        assert!(d.contains("non autorisée"), "{d}");
     }
 
     #[test]

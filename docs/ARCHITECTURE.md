@@ -1433,6 +1433,50 @@ a été suivie ; ce qui a été réellement fait :
 - **Interface** : `ui/meeting_window.rs` (aucun contrôle enfant, `WS_EX_NOACTIVATE`),
   `ui/forms.rs` (EDIT natifs + boutons `BS_OWNERDRAW`), `ui/paint.rs` et `ui/theme.rs` (charte).
 
+### 6.1 Diarisation réelle (2 novembre 2026, après la première vraie réunion)
+
+Première vraie visio (Google Meet, 54 min, **un seul** interlocuteur distant) : 50 intervenants.
+Cause : `FastClustering` de sherpa-onnx 2.0.1 (`csrc/fast-clustering.cc`) normalise les
+empreintes des paires (fenêtre de 10 s, intervenant local), calcule la **distance** cosinus
+1 − cos, fait un regroupement hiérarchique à **lien complet** (fastcluster
+`HCLUST_METHOD_COMPLETE`) et coupe l'arbre à `threshold` (`cutree_cdist` ; `num_clusters > 0` :
+`cutree_k`, le seuil est ignoré). Défaut de sherpa : 0,5 (exemples Python : 0,5, « plus petit =
+plus de groupes ») ; aucune valeur propre à CAM++. Avec le lien complet, aucune paire d'un groupe
+ne doit dépasser la distance seuil : sur ~1 300 fenêtres d'une vraie voix compressée, il y a
+toujours une paire trop éloignée, et la voix est émiettée. Sur voix dégradée, sherpa forme aussi
+des groupes qui mélangent deux personnes (deux voix féminines).
+
+Ce qui est fait maintenant (`meeting/regroup.rs`, `final_pass::Grouping`) :
+
+- sherpa sert à **découper** (zones d'un seul intervenant) ; chaque morceau transcrit (≥ 1 s)
+  reçoit sa propre empreinte CAM++ ;
+- **auto** : regroupement hiérarchique des morceaux à lien **moyen** pondéré par la durée,
+  arrêté sous `merge_similarity` (0,65, calibré) ; nombre de voix = groupes ≥
+  `min_group_seconds` (20 s) ; puis attribution comme pour N fixé ;
+- **N fixé** (`remote_speakers`, fenêtre réunion, ou « Ils étaient N ») : `num_clusters = N`
+  passé à sherpa si connu avant l'arrêt ; même regroupement des morceaux poursuivi jusqu'à N
+  grands groupes (≥ `min_group_seconds`), les petits rattachés au groupe le plus proche
+  (absorption), puis 5 passes de réaffectation de chaque morceau au centroïde le plus proche ;
+  les morceaux sans empreinte suivent le groupe majoritaire de leur groupe sherpa ;
+- `FinalOutput::regroup(n)` refait tout cela sur les empreintes gardées en mémoire (quelques
+  millisecondes) et reconstruit intervenants, segments, extraits, empreintes moyennes ;
+- **fusion par nom** (`meeting/naming.rs`) : homonymes (`voiceprint::name_key`) fondus dans le
+  premier, une empreinte par personne (moyenne des groupes consentis pondérée par la durée) ;
+  doublons déjà sur disque fusionnés par `VoiceprintStore::list` (appelé au démarrage).
+
+Calibration : `scripts\make-reunion-degradee.ps1` + `reunion-fichier --diarisation-seule
+--balayage …`, résultats dans docs/MESURES.md.
+
+### 6.2 Icône et identité de l'exe
+
+`res/sooavoice.ico` (16 à 256 px, rendu de `ui::icons::app_rgba`, régénéré par le test
+`genere_icone_exe`, vérifié par `icone_exe_a_jour`) est compilée par `build.rs` (`.rc` généré
+dans OUT_DIR, `rc.exe` du Windows SDK) en ressource ICON 1 + VERSIONINFO, liée à l'exe ; le
+manifeste reste passé à l'éditeur de liens (`/MANIFESTINPUT`), donc un seul RT_MANIFEST. Les
+classes de fenêtre chargent cette ressource (`paint::exe_hicon`, tailles système). Au démarrage
+en mode appli, `SetCurrentProcessExplicitAppUserModelID("Sooatek.Sooavoice")` (surveillant
+compris, qui ne crée aucune fenêtre).
+
 ## 7. Dépendances Cargo (compatibles rustc 1.89)
 
 Relevé crates.io du 01/11/2026. Les versions les plus récentes de `tray-icon` (0.26.1), `muda` (0.21.2),

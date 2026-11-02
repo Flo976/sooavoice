@@ -132,6 +132,24 @@ enum Cmd {
         /// Faisceau de Whisper pour la passe finale (1 = glouton ; défaut : config)
         #[arg(long)]
         faisceau: Option<u32>,
+        /// Interlocuteurs distants connus (0 = automatique ; défaut : config)
+        #[arg(long)]
+        interlocuteurs: Option<u32>,
+        /// Similarité de re-fusion des groupes (défaut : config)
+        #[arg(long)]
+        seuil_fusion: Option<f32>,
+        /// Groupe plus court (secondes) rattaché au grand groupe le plus proche (défaut : config)
+        #[arg(long)]
+        groupe_min: Option<f32>,
+        /// Sans transcription : mesure de l'attribution seule (rapide)
+        #[arg(long)]
+        diarisation_seule: bool,
+        /// Balayage de réglages de regroupement, ex. « fusion=0.4,0.5;groupe=0,20;n=1,2,3 »
+        #[arg(long)]
+        balayage: Option<String>,
+        /// Fichier JSONL où ajouter les résultats du balayage
+        #[arg(long)]
+        balayage_sortie: Option<PathBuf>,
     },
     /// Assemble une réunion synthétique : plan.json → micro.wav, systeme.wav, reference.json
     #[command(hide = true)]
@@ -307,7 +325,16 @@ fn main() -> std::process::ExitCode {
     let app_mode = args.is_empty()
         || args.iter().all(|a| a == "--autostart" || a.starts_with("--apres-plantage"))
         || args.first().map(String::as_str) == Some("run");
+    if app_mode {
+        // Identité explicite pour la barre des tâches : fenêtres regroupées et épingle stables
+        // (icône de l'exe), quel que soit le processus (surveillant ou appli) qui les crée.
+        // SAFETY : chaîne statique terminée par zéro ; appelé avant toute fenêtre.
+        if let Err(e) = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!("Sooatek.Sooavoice")) } {
+            eprintln!("AppUserModelID non défini : {e}");
+        }
+    }
     // Mode application : ce processus surveille une copie de lui-même (relance après un abort CUDA).
+    // Le surveillant ne crée aucune fenêtre : pas d'entrée séparée dans la barre des tâches.
     if app_mode && supervisor::should_supervise() {
         let code = supervisor::run(&args);
         return std::process::ExitCode::from((code as u32).min(255) as u8);
@@ -436,6 +463,12 @@ fn real_main() -> Result<i32> {
             modele_empreinte,
             pas_segmentation,
             faisceau,
+            interlocuteurs,
+            seuil_fusion,
+            groupe_min,
+            diarisation_seule,
+            balayage,
+            balayage_sortie,
         }) => {
             return meeting::eval::run_files(&meeting::eval::FileRunArgs {
                 mic: micro,
@@ -451,6 +484,12 @@ fn real_main() -> Result<i32> {
                 embedding_model: modele_empreinte,
                 segmentation_step: pas_segmentation,
                 beam: faisceau,
+                remote_speakers: interlocuteurs,
+                merge_similarity: seuil_fusion,
+                min_group_seconds: groupe_min,
+                diar_only: diarisation_seule,
+                sweep: balayage,
+                sweep_out: balayage_sortie,
             });
         }
         Some(Cmd::ReunionMontage { plan, dossier }) => {

@@ -499,8 +499,8 @@ impl Builder {
                     hInstance: hinst.into(),
                     lpszClassName: DIALOG_CLASS,
                     hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                    hIcon: paint::app_hicon(32).unwrap_or_default(),
-                    hIconSm: paint::app_hicon(16).unwrap_or_default(),
+                    hIcon: paint::exe_hicon(paint::icon_sizes().0).unwrap_or_default(),
+                    hIconSm: paint::exe_hicon(paint::icon_sizes().1).unwrap_or_default(),
                     ..Default::default()
                 };
                 RegisterClassExW(&wc);

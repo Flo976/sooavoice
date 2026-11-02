@@ -53,6 +53,7 @@ fn main() {
         paste_command: true,
         clean_command: true,
         clean_all_command: true,
+        enter_command: true,
         clean_words: 5,
         meeting: Default::default(),
     };

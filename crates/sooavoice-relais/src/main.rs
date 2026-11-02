@@ -258,6 +258,7 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
             let kind = match req {
                 Request::Text { text, .. } => format!("phrase ({} car.)", text.chars().count()),
                 Request::Paste { .. } => "coller".into(),
+                Request::Key { key, .. } => format!("touche {key}"),
                 Request::Ping { .. } => "ping".into(),
                 Request::Erase { words, .. } => format!("effacer {words} mots"),
                 Request::EraseAll { .. } => "tout effacer".into(),

@@ -274,7 +274,29 @@ pub fn style_caption(hwnd: HWND, dark: bool) {
     }
 }
 
-/// Icône de l'appli (même dessin que l'icône de notification au repos) pour les fenêtres.
+/// Icône des fenêtres : la ressource ICON 1 de l'exe (res/sooavoice.ico, celle de l'Explorateur et
+/// de la barre des tâches) à la taille demandée, sinon le même dessin rendu à la volée (exemples,
+/// tests : pas de ressource).
+pub fn exe_hicon(size: u32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW};
+    // SAFETY : ressource du module courant ; l'icône (LR_SHARED absent) appartient à l'appelant,
+    // gardée pour la durée du processus par la classe de fenêtre.
+    let h = unsafe {
+        let m = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+        LoadImageW(Some(m.into()), windows::core::PCWSTR(1 as *const u16), IMAGE_ICON, size as i32, size as i32, LR_DEFAULTCOLOR).ok()
+    };
+    h.map(|h| HICON(h.0)).or_else(|| app_hicon(size))
+}
+
+/// Tailles système des icônes (grande, petite) au DPI du système.
+pub fn icon_sizes() -> (u32, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXICON, SM_CXSMICON};
+    // SAFETY : simple lecture de métriques.
+    let (big, small) = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CXSMICON)) };
+    (big.max(16) as u32, small.max(16) as u32)
+}
+
+/// Icône de l'appli (même dessin que l'icône de notification au repos) rendue à la volée.
 pub fn app_hicon(size: u32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     use windows::Win32::Graphics::Gdi::{CreateBitmap, GetDC, ReleaseDC};
     use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};

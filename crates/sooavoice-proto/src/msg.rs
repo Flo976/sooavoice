@@ -24,6 +24,9 @@ pub enum Request {
     Paste { id: u64 },
     /// Test de présence et de latence.
     Ping { id: u64 },
+    /// « Sooa valide » : une touche au curseur du relais, sans modificateur. Seule `Return`
+    /// ([`crate::KEY_RETURN`]) est acceptée par le relais (liste blanche).
+    Key { id: u64, key: String },
     /// « Sooaclean » : efface les `words` derniers mots que le relais a tapés dans le contexte
     /// courant (même fenêtre, aucune frappe ni aucun clic depuis), jamais au-delà.
     Erase {
@@ -47,6 +50,7 @@ impl Request {
             Request::Text { id, .. }
             | Request::Paste { id }
             | Request::Ping { id }
+            | Request::Key { id, .. }
             | Request::Erase { id, .. }
             | Request::EraseAll { id, .. } => *id,
         }
@@ -164,6 +168,11 @@ mod tests {
         assert_eq!(serde_json::from_str::<Request>(&j).unwrap(), r);
         assert_eq!(serde_json::to_string(&Request::Paste { id: 4 }).unwrap(), r#"{"type":"paste","id":4}"#);
         assert_eq!(serde_json::to_string(&Request::Ping { id: 5 }).unwrap(), r#"{"type":"ping","id":5}"#);
+        // « Sooa valide ».
+        let k = Request::Key { id: 9, key: crate::KEY_RETURN.into() };
+        assert_eq!(serde_json::to_string(&k).unwrap(), r#"{"type":"key","id":9,"key":"Return"}"#);
+        assert_eq!(serde_json::from_str::<Request>(r#"{"type":"key","id":9,"key":"Return"}"#).unwrap(), k);
+        assert_eq!(k.id(), 9);
         let r2 = Request::Text { id: 6, text: "suite".into(), joined: Some(" suite".into()), epoch: Some(2) };
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&r2).unwrap()).unwrap(), r2);
         assert!(serde_json::from_str::<Request>(r#"{"type":"rm","id":1}"#).is_err());

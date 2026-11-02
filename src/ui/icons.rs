@@ -251,8 +251,10 @@ fn s_alpha(x: usize, y: usize) -> f32 {
     (hex(row[2 * x]) * 16 + hex(row[2 * x + 1])) as f32 / 255.0
 }
 
-/// Intérieur du « s » : interpolation bilinéaire de la couverture, seuil à 50 % (agrandi ou réduit,
-/// le contour reste net ; l'anti-crénelage vient du sur-échantillonnage).
+/// Intérieur du « s » : couverture lissée par B-spline cubique, seuil à 50 %.
+/// Agrandi (icône 256 px de l'exe) le contour reste lisse, sans les facettes d'une interpolation
+/// bilinéaire du masque 24 × 31 ; réduit, il reste net (même rendu à 16-32 px). L'anti-crénelage vient du
+/// sur-échantillonnage.
 fn in_glyph(u: f32, v: f32) -> bool {
     // (u, v) en pixels de la source ; centres des pixels en k + 0,5.
     let (fx, fy) = (u - 0.5, v - 0.5);
@@ -264,9 +266,23 @@ fn in_glyph(u: f32, v: f32) -> bool {
     let at = |x: f32, y: f32| {
         if x < 0.0 || y < 0.0 || x >= S_W as f32 || y >= S_H as f32 { 0.0 } else { s_alpha(x as usize, y as usize) }
     };
-    let a = at(x0, y0) * (1.0 - tx) + at(x0 + 1.0, y0) * tx;
-    let b = at(x0, y0 + 1.0) * (1.0 - tx) + at(x0 + 1.0, y0 + 1.0) * tx;
-    a * (1.0 - ty) + b * ty >= 0.5
+    // Poids de la B-spline cubique pour les échantillons -1, 0, 1, 2 (lissante : gomme les bosses
+    // du masque rastérisé, sans déplacer le contour de plus d'une fraction de pixel source).
+    let w = |t: f32| {
+        let (t2, t3) = (t * t, t * t * t);
+        let u = 1.0 - t;
+        [u * u * u / 6.0, (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0, (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0, t3 / 6.0]
+    };
+    let (wx, wy) = (w(tx), w(ty));
+    let mut acc = 0.0;
+    for (j, wyj) in wy.iter().enumerate() {
+        let mut row = 0.0;
+        for (i, wxi) in wx.iter().enumerate() {
+            row += wxi * at(x0 + i as f32 - 1.0, y0 + j as f32 - 1.0);
+        }
+        acc += wyj * row;
+    }
+    acc >= 0.5
 }
 
 // Fonctions de distance signée en coordonnées normalisées (0..1), négatif = à l'intérieur.
@@ -399,6 +415,17 @@ fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
         }
     }
     out
+}
+
+/// Tailles de `res/sooavoice.ico` (icône de l'exe : Explorateur, barre des tâches, épingle) :
+/// 100 % à 250 % d'échelle pour la barre des tâches (16-40), grandes icônes (48-64), 256.
+#[cfg(test)]
+pub const EXE_ICON_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
+
+/// Contenu de `res/sooavoice.ico` : la tuile de l'appli, rendue nette à chaque taille.
+#[cfg(test)]
+pub fn exe_ico() -> Vec<u8> {
+    encode_ico(&EXE_ICON_SIZES.iter().map(|&s| (s, app_rgba(s))).collect::<Vec<_>>())
 }
 
 /// Encode des images RGBA carrées en fichier .ico (PNG non compressé n'étant pas trivial sans
@@ -656,6 +683,28 @@ mod tests {
             }
         }
         write_png(&apercu_dir().join("bouton-flottant.png"), fl.w, fl.h, &fl.px).unwrap();
+    }
+
+    fn res_ico() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("res").join("sooavoice.ico")
+    }
+
+    /// Régénère res/sooavoice.ico (après un changement du dessin de l'icône) :
+    /// scripts\test-interactive.ps1 -Filter genere_icone_exe -IncludeIgnored
+    #[test]
+    #[ignore = "écrit res/sooavoice.ico"]
+    fn genere_icone_exe() {
+        std::fs::write(res_ico(), exe_ico()).unwrap();
+    }
+
+    /// L'icône intégrée à l'exe est à jour avec le dessin de la charte, et contient toutes les tailles.
+    #[test]
+    fn icone_exe_a_jour() {
+        let ico = std::fs::read(res_ico()).expect("res/sooavoice.ico absent : lancer le test genere_icone_exe");
+        assert!(ico == exe_ico(), "res/sooavoice.ico périmé : relancer le test genere_icone_exe");
+        let n = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        let dims: Vec<u32> = (0..n).map(|i| match ico[6 + 16 * i] { 0 => 256, d => d as u32 }).collect();
+        assert_eq!(dims, EXE_ICON_SIZES.to_vec());
     }
 
     #[test]

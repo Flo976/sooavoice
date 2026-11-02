@@ -1,5 +1,5 @@
-//! Commandes vocales : reconnaissance de « Sooa colle », « Sooaclean » et « Sooaclean full » dans
-//! un segment transcrit.
+//! Commandes vocales : reconnaissance de « Sooa colle », « Sooaclean », « Sooaclean full » et
+//! « Sooa valide » dans un segment transcrit.
 //!
 //! Un segment n'est une commande que s'il ne contient QUE la commande (prononcée seule, entre deux
 //! pauses ; ponctuation, casse et accents ignorés). Une phrase normale qui contient « colle »,
@@ -21,6 +21,15 @@
 //! (clean, cline, clin, kleen…) et <full> de « full » (full, ful, foule, fool…). « client » n'est
 //! accepté qu'avec un appel EXACT (sooa, soa, swa…, jamais à une lettre près) : « Sooa client »
 //! oui, « Sooi client » non. Variantes de la configuration : `clean_variants`, `clean_all_variants`.
+//!
+//! « Sooa valide » (`EnterCommand`, touche Entrée) : même méthode, au plus 3 mots, <appel> +
+//! <valide> (valide, valider, valid, validee… ; « validé » après normalisation).
+//!
+//! « Soit » (et « sois », « soie », « soi ») : Whisper transcrit souvent « Sooa » ainsi (« Soit
+//! clean. », « Soit col. »). Ces mots sont courants : ils ne valent « Sooa » que s'ils forment le
+//! PREMIER mot d'un segment de 2 ou 3 mots dont le reste est exactement la commande (« Soit
+//! clean full. » oui ; « Soit, d'accord », « Soit tu valides », « soit le client », « Ainsi
+//! soit-il », « soit colle soit agrafe » non). Jamais avec « client ».
 
 use serde::{Deserialize, Serialize};
 
@@ -35,13 +44,15 @@ pub enum Command {
     Clean { words: u32 },
     /// « Sooaclean full » : efface tout ce que Sooavoice a tapé dans le contexte courant.
     CleanAll,
+    /// « Sooa valide » : touche Entrée.
+    Enter,
 }
 
 /// Transcriptions connues de « Sooa » (forme compacte, normalisée).
 const CALL_FORMS: &[&str] = &["sooa", "soa", "soua", "swa", "sowa", "soha", "sooha", "soah", "sooah", "zooa", "zoa"];
 
 /// Transcriptions connues de « colle » (dernier élément de la forme compacte).
-const VERB_FORMS: &[&str] = &["colle", "colles", "coll", "col", "cole", "coles", "kolle", "kole", "kol"];
+const VERB_FORMS: &[&str] = &["colle", "colles", "coll", "col", "cole", "coles", "kolle", "kole", "kol", "colla"];
 
 /// Mots français (ou fréquents dans les transcriptions) à une lettre d'un appel connu, qui ne
 /// doivent jamais être pris pour « Sooa » : « Sa colle. », « Son col. », « Soi, colle… ».
@@ -59,6 +70,28 @@ const CLEAN_FORMS: &[&str] = &[
 const CLIENT_FORMS: &[&str] = &["client"];
 /// Transcriptions connues de « full ».
 const FULL_FORMS: &[&str] = &["full", "ful", "fulle", "foule", "fool", "foul"];
+/// Transcriptions connues de « valide » (accents retirés : « validé » → « valide »).
+const VALID_FORMS: &[&str] = &["valide", "valider", "valid", "validee", "valides", "validez"];
+/// « Soit » et ses homophones : appel accepté seulement en premier mot, segment de 2-3 mots.
+const SOIT_FORMS: &[&str] = &["soit", "sois", "soie", "soi"];
+
+/// Le segment normalisé commence-t-il par un mot « soit » (2 ou 3 mots en tout ; 4 si le
+/// deuxième est « a ») ? Renvoie la forme compacte de la suite (« soit clean full » → « cleanfull »).
+/// « Sooa » prononcé en deux syllabes donne aussi « Soit à colle », « Sois avalide » : un « a »
+/// collé ou isolé en tête de la suite est retiré, mais alors les infinitifs (« Soit à valider »,
+/// « Soit à coller », du français courant) ne comptent pas.
+fn soit_rest(norm: &str) -> Option<String> {
+    let words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
+    let max = if words.get(1) == Some(&"a") { 4 } else { 3 };
+    if !(2..=max).contains(&words.len()) || !SOIT_FORMS.contains(&words[0]) {
+        return None;
+    }
+    let rest = words[1..].concat();
+    match rest.strip_prefix('a') {
+        Some(r) if r.len() > 2 && !r.ends_with("er") => Some(r.to_string()),
+        _ => Some(rest),
+    }
+}
 
 /// Au-delà, ce n'est pas une commande seule (« So a colle » = 3 mots).
 const MAX_WORDS: usize = 3;
@@ -100,6 +133,9 @@ impl PasteCommand {
             return false;
         }
         if self.extra.iter().any(|e| *e == c) {
+            return true;
+        }
+        if soit_rest(&norm).is_some_and(|rest| VERB_FORMS.contains(&rest.as_str())) {
             return true;
         }
         VERB_FORMS
@@ -156,6 +192,15 @@ impl CleanCommand {
         if self.extra_words.iter().any(|e| *e == c) {
             return Some(CleanKind::Words);
         }
+        // « Soit clean », « Soit clean full » (2-3 mots, « soit » en premier).
+        if let Some(rest) = soit_rest(&norm) {
+            if CLEAN_FORMS.contains(&rest.as_str()) {
+                return Some(CleanKind::Words);
+            }
+            if FULL_FORMS.iter().filter_map(|f| rest.strip_suffix(f)).any(|r| CLEAN_FORMS.contains(&r)) {
+                return Some(CleanKind::All);
+            }
+        }
         let full_rest = FULL_FORMS.iter().filter_map(|f| c.strip_suffix(f)).map(|r| (r, CleanKind::All));
         for (rest, kind) in full_rest.chain(std::iter::once((c.as_str(), CleanKind::Words))) {
             if CLEAN_FORMS.iter().filter_map(|v| rest.strip_suffix(v)).any(call_ok) {
@@ -166,6 +211,41 @@ impl CleanCommand {
             }
         }
         None
+    }
+}
+
+/// Reconnaisseur de « Sooa valide » (touche Entrée), variantes de la configuration comprises.
+#[derive(Debug, Clone, Default)]
+pub struct EnterCommand {
+    extra: Vec<String>,
+}
+
+impl EnterCommand {
+    pub fn new(extra_variants: &[String]) -> Self {
+        let mut extra: Vec<String> = extra_variants.iter().map(|v| compact(&normalize(v))).filter(|c| !c.is_empty()).collect();
+        extra.sort();
+        extra.dedup();
+        Self { extra }
+    }
+
+    /// Vrai si le segment entier est la commande « Sooa valide ».
+    pub fn matches(&self, text: &str) -> bool {
+        let norm = normalize(text);
+        let words = norm.split(' ').filter(|w| !w.is_empty()).count();
+        if words == 0 || words > MAX_WORDS {
+            return false;
+        }
+        let c = compact(&norm);
+        if c.chars().count() > MAX_COMPACT_CHARS + 2 {
+            return false;
+        }
+        if self.extra.iter().any(|e| *e == c) {
+            return true;
+        }
+        if soit_rest(&norm).is_some_and(|rest| VALID_FORMS.contains(&rest.as_str())) {
+            return true;
+        }
+        VALID_FORMS.iter().filter_map(|v| c.strip_suffix(v)).any(call_ok)
     }
 }
 
@@ -329,8 +409,6 @@ mod tests {
             "On colle.",
             "Son col.",
             "Sous colle.",
-            "Soit, colle.",
-            "Soi colle.",
             "Sol colle.",
             "Sur colle.",
             "Super colle.",
@@ -383,8 +461,8 @@ mod tests {
         assert!(!c.matches("Sois colle le texte."));
         // Une variante vide n'a pas d'effet.
         assert!(!c.matches(""));
-        // Sans variantes supplémentaires, « Sois colle » n'est pas reconnu (« soi » est un mot).
-        assert!(!cmd().matches("Sois colle."));
+        // « Sois colle » est aussi reconnu sans variante (homophone « soit », segment de 2 mots).
+        assert!(cmd().matches("Sois colle."));
     }
 
     #[test]
@@ -461,8 +539,6 @@ mod tests {
             "Sa clean.",
             "Ça clean.",
             "Si clean.",
-            "Soit clean.",
-            "Soi clean.",
             "Sous clean.",
             "Sur clean.",
             "Super clean.",
@@ -537,7 +613,6 @@ mod tests {
         assert_eq!(c.matches("Sois clean tout !"), Some(CleanKind::All));
         assert_eq!(c.matches("Sois clean le texte."), None);
         assert_eq!(c.matches(""), None);
-        assert_eq!(clean().matches("Sois clean."), None);
     }
 
     #[test]
@@ -546,12 +621,182 @@ mod tests {
         assert_eq!(clean().matches(&long), None);
     }
 
+    // ------------------------------------------------------------ « Soit » (Whisper pour « Sooa »)
+
+    #[test]
+    fn soit_vrais_positifs() {
+        let (p, c, e) = (cmd(), clean(), enter());
+        // Historique réel de Florent, puis variantes.
+        for t in ["Soit col.", "Soit colle.", "Soit, colle.", "Soit cole.", "Soit collé.", "Sois colle.", "Soie colle.", "Soi col."] {
+            assert!(p.matches(t), "« Sooa colle » : {t:?}");
+        }
+        for t in ["Soit clean.", "Soit cline.", "Soit clin.", "Sois clean.", "Soi clean !"] {
+            assert_eq!(c.matches(t), Some(CleanKind::Words), "« Sooaclean » : {t:?}");
+        }
+        for t in ["Soit Clean Full.", "Soit clean foule.", "Soit clean fool.", "Soit clean ful.", "Soit cleanfull."] {
+            assert_eq!(c.matches(t), Some(CleanKind::All), "« Sooaclean full » : {t:?}");
+        }
+        // « Sooa » en deux syllabes (transcriptions réelles de voix de synthèse).
+        for t in ["Soit à colle.", "Sois à colle.", "Soit à col.", "Soi a colle"] {
+            assert!(p.matches(t), "« Sooa colle » : {t:?}");
+        }
+        for t in ["Sois avalide.", "Soit A valide.", "Soit Avalide."] {
+            assert!(e.matches(t), "« Sooa valide » : {t:?}");
+        }
+        assert_eq!(c.matches("Soit à clean full."), Some(CleanKind::All));
+        for t in ["Soit valide.", "Soit valider.", "Soit validé.", "Soit valid.", "Sois valide !"] {
+            assert!(e.matches(t), "« Sooa valide » : {t:?}");
+        }
+    }
+
+    #[test]
+    fn soit_faux_positifs() {
+        let (p, c, e) = (cmd(), clean(), enter());
+        for t in [
+            "Soit.",
+            "Soit",
+            "Soit dit en passant",
+            "Soit dit en passant, c'est clean.",
+            "Soit, d'accord",
+            "Soit tu valides",
+            "Soit tu valides, soit tu refuses.",
+            "soit le client",
+            "Soit le client.",
+            "soit colle soit agrafe",
+            "Ainsi soit-il",
+            "Ainsi soit-il.",
+            "soit 10 euros",
+            "Soit dix euros.",
+            "Soit clean le code.",
+            "Soit valide le devis.",
+            "Soit colle le texte.",
+            "Soit, valide-le.",
+            "Qu'il soit valide.",
+            "Il faut que ce soit clean.",
+            "Que ce soit collé.",
+            "Soit client.",
+            "Soit full.",
+            "Soit foule.",
+            "Soit à valider.",
+            "Soit à coller.",
+            "Soit à colle le texte.",
+            "Soit avalide le devis.",
+            "Soit à vous.",
+            "Soit a.",
+        ] {
+            assert!(!p.matches(t), "pas « Sooa colle » : {t:?}");
+            assert_eq!(c.matches(t), None, "pas « Sooaclean » : {t:?}");
+            assert!(!e.matches(t), "pas « Sooa valide » : {t:?}");
+        }
+    }
+
+    // ------------------------------------------------------------ « Sooa valide »
+
+    fn enter() -> EnterCommand {
+        EnterCommand::new(&[])
+    }
+
+    #[test]
+    fn sooa_valide_vrais_positifs() {
+        let e = enter();
+        for t in [
+            "Sooa valide",
+            "Sooa valide.",
+            "Sooa, valide.",
+            "SOOA VALIDE !",
+            "Soa valide.",
+            "Swa valide.",
+            "Sou a valide.",
+            "So a valide.",
+            "Sooa valider.",
+            "Sooa validé.",
+            "Sooa valid.",
+            "Sooavalide.",
+            "Sooa-valide.",
+            "Sooia valide.",
+        ] {
+            assert!(e.matches(t), "devrait être « Sooa valide » : {t:?}");
+        }
+    }
+
+    #[test]
+    fn sooa_valide_faux_positifs() {
+        let e = enter();
+        for t in [
+            "Valide.",
+            "valide",
+            "Je valide.",
+            "Je valide le devis.",
+            "On valide ?",
+            "C'est valide.",
+            "Ça valide.",
+            "Sa valide.",
+            "Si valide.",
+            "Sooatek valide.",
+            "Sooatek, valide.",
+            "Sooavoice valide.",
+            "Sooa valide le devis.",
+            "Sooa, valide ça.",
+            "Alors Sooa valide.",
+            "Le ticket est valide.",
+            "Valider la commande.",
+            "Sooa validation.",
+            "Sooa.",
+            "Sooa colle.",
+            "Sooa clean.",
+            "",
+            "…",
+        ] {
+            assert!(!e.matches(t), "ne doit PAS être « Sooa valide » : {t:?}");
+        }
+        // Et les autres commandes ne prennent pas « Sooa valide ».
+        for t in ["Sooa valide.", "Soit valide."] {
+            assert!(!cmd().matches(t) && clean().matches(t).is_none(), "{t:?}");
+        }
+        let v = EnterCommand::new(&["Zwa, entrée !".into()]);
+        assert!(v.matches("zwa entree"));
+        assert!(!v.matches("zwa"));
+    }
+
+    /// Mesure : transcriptions de commandes synthétisées (testdata/commandes/res-<réglage>.txt, une
+    /// ligne par fichier de liste.tsv) passées aux reconnaisseurs. Hors dépôt (docs/MESURES.md).
+    #[test]
+    #[ignore = "nécessite testdata/commandes (hors dépôt)"]
+    fn mesure_commandes_transcrites() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("commandes");
+        let liste = std::fs::read_to_string(dir.join("liste.tsv")).unwrap();
+        let attendu: Vec<String> = liste.lines().map(|l| l.split('\t').nth(2).unwrap_or("").to_string()).collect();
+        let (p, c, e) = (cmd(), clean(), enter());
+        for reglage in ["sans", "A", "B"] {
+            let Ok(t) = std::fs::read_to_string(dir.join(format!("res-{reglage}.txt"))) else { continue };
+            let (mut ok, mut soit) = (0, 0);
+            for (got, want) in t.lines().zip(&attendu) {
+                let reconnu = if want.ends_with("clean full") {
+                    c.matches(got) == Some(CleanKind::All)
+                } else if want.ends_with("clean") {
+                    c.matches(got) == Some(CleanKind::Words)
+                } else if want.ends_with("valide") {
+                    e.matches(got)
+                } else {
+                    p.matches(got)
+                };
+                ok += usize::from(reconnu);
+                soit += usize::from(normalize(got).starts_with("soi"));
+                if !reconnu {
+                    println!("{reglage} : non reconnu {got:?} (dit : {want:?})");
+                }
+            }
+            println!("RÉGLAGE {reglage} : {ok}/{} reconnues, {soit} commencent par « soi(t/s) »", attendu.len());
+        }
+    }
+
     #[test]
     fn commande_transportable() {
         let j = serde_json::to_string(&Command::Clean { words: 5 }).unwrap();
         assert_eq!(j, r#"{"type":"clean","words":5}"#);
         assert_eq!(serde_json::to_string(&Command::CleanAll).unwrap(), r#"{"type":"clean_all"}"#);
         assert_eq!(serde_json::to_string(&Command::Paste).unwrap(), r#"{"type":"paste"}"#);
+        assert_eq!(serde_json::to_string(&Command::Enter).unwrap(), r#"{"type":"enter"}"#);
         let back: Command = serde_json::from_str(r#"{"type":"clean","words":4}"#).unwrap();
         assert_eq!(back, Command::Clean { words: 4 });
     }

@@ -25,6 +25,9 @@ pub struct PlanTurn {
     /// Silence avant ce tour (ms) ; négatif = chevauchement avec le tour précédent.
     #[serde(default)]
     pub gap_ms: i64,
+    /// Gain appliqué au clip (dB) : variations de volume d'une visio réelle.
+    #[serde(default)]
+    pub gain_db: f32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,7 +64,13 @@ pub fn montage(plan_path: &Path, out_dir: &Path) -> Result<Reference> {
     let mut cursor = plan.lead_ms as f64 / 1000.0;
     let mut turns = Vec::new();
     for t in &plan.turns {
-        let audio = crate::audio::load_wav_16k_mono(&base.join(&t.wav))?;
+        let mut audio = crate::audio::load_wav_16k_mono(&base.join(&t.wav))?;
+        // Bornes de parole mesurées avant le gain (même référence quel que soit le volume).
+        let (lead, tail) = speech_bounds(&audio);
+        if t.gain_db != 0.0 {
+            let g = 10f32.powf(t.gain_db / 20.0);
+            audio.iter_mut().for_each(|x| *x *= g);
+        }
         let start = (cursor + t.gap_ms as f64 / 1000.0).max(0.0);
         let a = (start * sr) as usize;
         let track = match t.track.as_str() {
@@ -77,7 +86,6 @@ pub fn montage(plan_path: &Path, out_dir: &Path) -> Result<Reference> {
         }
         let end = start + audio.len() as f64 / sr;
         // Référence au plus juste : silences de tête et de fin du clip de synthèse retirés.
-        let (lead, tail) = speech_bounds(&audio);
         turns.push(RefTurn {
             start: start + lead as f64 / sr,
             end: start + tail as f64 / sr,
@@ -123,6 +131,14 @@ pub struct Scores {
     pub coverage: f64,
     /// Correspondance étiquette trouvée → intervenant de référence.
     pub mapping: Vec<(String, String)>,
+    /// Exactitude d'attribution sur la seule piste système (les autres participants), même
+    /// appariement un-pour-un : un intervenant éclaté en plusieurs groupes ne compte juste que
+    /// pour son groupe principal.
+    pub attribution_sys: f64,
+    /// Intervenants distincts trouvés sur la piste système.
+    pub found_sys: usize,
+    /// Intervenants de la piste système dans la référence.
+    pub expected_sys: usize,
 }
 
 /// Mesure un document par rapport à la référence (temps de piste = temps du document : pas de
@@ -145,6 +161,7 @@ pub fn score(doc: &MeetingDoc, reference: &Reference) -> Scores {
     let mut overlap: std::collections::BTreeMap<(String, String), f64> = Default::default();
     let mut total = 0.0;
     let mut frames: Vec<(String, Option<String>)> = Vec::new();
+    let mut sys_frame: Vec<bool> = Vec::new();
     for t in &rt {
         let mut x = t.start + step / 2.0;
         while x < t.end {
@@ -153,6 +170,7 @@ pub fn score(doc: &MeetingDoc, reference: &Reference) -> Scores {
                 *overlap.entry((h.clone(), t.speaker.clone())).or_default() += step;
             }
             frames.push((t.speaker.clone(), h));
+            sys_frame.push(t.track == "systeme");
             total += step;
             x += step;
         }
@@ -176,6 +194,24 @@ pub fn score(doc: &MeetingDoc, reference: &Reference) -> Scores {
     let by_name = frames.iter().filter(|(r, h)| h.as_deref().map(name_of).as_deref() == Some(r.as_str())).count();
     let n = covered.max(1) as f64;
     let _ = total;
+    let sys_cov = frames.iter().zip(&sys_frame).filter(|((_, h), s)| **s && h.is_some()).count();
+    let sys_ok = frames
+        .iter()
+        .zip(&sys_frame)
+        .filter(|((r, h), s)| **s && h.as_deref().and_then(mapped) == Some(r.as_str()))
+        .count();
+    let found_sys = {
+        let mut v: Vec<&str> = doc.segments.iter().filter(|g| g.speaker_id != SELF_ID).map(|g| g.speaker_id.as_str()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len()
+    };
+    let expected_sys = {
+        let mut v: Vec<&str> = reference.turns.iter().filter(|t| t.track == "systeme").map(|t| t.speaker.as_str()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len()
+    };
     Scores {
         wer: if r.is_empty() { 0.0 } else { errors as f64 / r.len() as f64 },
         ref_words: r.len(),
@@ -184,6 +220,9 @@ pub fn score(doc: &MeetingDoc, reference: &Reference) -> Scores {
         attribution_by_name: by_name as f64 / n,
         coverage: covered as f64 / frames.len().max(1) as f64,
         mapping: mapping.into_iter().map(|(h, r)| (format!("{} ({})", name_of(&h), h), r)).collect(),
+        attribution_sys: sys_ok as f64 / sys_cov.max(1) as f64,
+        found_sys,
+        expected_sys,
     }
 }
 
@@ -226,6 +265,47 @@ pub struct FileRunArgs {
     pub segmentation_step: Option<f32>,
     /// Faisceau de la passe finale (défaut : config).
     pub beam: Option<u32>,
+    /// Interlocuteurs distants connus (0 = automatique ; défaut : config).
+    pub remote_speakers: Option<u32>,
+    /// Seuil de re-fusion des centroïdes (défaut : config).
+    pub merge_similarity: Option<f32>,
+    /// Durée minimale d'un groupe avant absorption (défaut : config).
+    pub min_group_seconds: Option<f32>,
+    /// Pas de transcription (texte factice) : mesure de la seule attribution, rapide.
+    pub diar_only: bool,
+    /// Balayage de réglages de regroupement sur les mêmes empreintes, ex.
+    /// « fusion=0.4,0.5;groupe=0,20;n=1,2,3 » ; une ligne par réglage (et en JSON si `sweep_out`).
+    pub sweep: Option<String>,
+    pub sweep_out: Option<PathBuf>,
+}
+
+/// Transcription factice (mesure de l'attribution seule).
+struct NoAsr;
+
+impl PieceTranscriber for NoAsr {
+    fn transcribe_all(&mut self, pieces: Vec<Vec<f32>>, progress: &mut dyn FnMut(usize)) -> Result<Vec<Option<String>>> {
+        progress(pieces.len());
+        Ok(pieces.iter().map(|_| Some("x".to_string())).collect())
+    }
+    fn describe(&self) -> String {
+        "aucune (diarisation seule)".into()
+    }
+}
+
+/// « fusion=0.4,0.5;groupe=0,20;n=1,2 » → (fusions, groupes, n).
+pub fn parse_sweep(s: &str) -> (Vec<f32>, Vec<f32>, Vec<usize>) {
+    let (mut f, mut g, mut n) = (Vec::new(), Vec::new(), Vec::new());
+    for part in s.split(';') {
+        let Some((k, v)) = part.split_once('=') else { continue };
+        let vals = v.split(',').map(str::trim).filter(|x| !x.is_empty());
+        match k.trim() {
+            "fusion" => f.extend(vals.filter_map(|x| x.parse::<f32>().ok())),
+            "groupe" => g.extend(vals.filter_map(|x| x.parse::<f32>().ok())),
+            "n" => n.extend(vals.filter_map(|x| x.parse::<usize>().ok())),
+            _ => {}
+        }
+    }
+    (f, g, n)
 }
 
 /// `reunion-fichier` : renvoie le code de sortie.
@@ -244,6 +324,15 @@ pub fn run_files(a: &FileRunArgs) -> Result<i32> {
     if let Some(m) = &a.embedding_model {
         ms.embedding_model = m.clone();
     }
+    if let Some(n) = a.remote_speakers {
+        ms.remote_speakers = n;
+    }
+    if let Some(m) = a.merge_similarity {
+        ms.merge_similarity = m;
+    }
+    if let Some(g) = a.min_group_seconds {
+        ms.min_group_seconds = g;
+    }
     let models_dir = crate::config::models_dir()?;
     let vad_model = if cfg.engine.vad_model.is_absolute() { cfg.engine.vad_model.clone() } else { models_dir.join(&cfg.engine.vad_model) };
     let settings = super::final_settings(&ms, &models_dir, vad_model);
@@ -256,12 +345,17 @@ pub fn run_files(a: &FileRunArgs) -> Result<i32> {
     let (mut mic, mut sys) = (mic, sys);
     mic.resize(n, 0.0);
     sys.resize(n, 0.0);
-    let vocab = crate::vocab::VocabStore::load(&crate::config::data_dir()?)?.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize);
-    let engine = crate::engine::OfflineEngine::load(&cfg.engine, &models_dir, a.cpu)?;
-    eprintln!("Moteur : {} (chargement {:.1} s)", engine.describe(), t_load.elapsed().as_secs_f64());
-    let beam = a.beam.or(ms.final_beam_size.filter(|b| *b > 0)).map(|b| b as i32);
-    eprintln!("Faisceau de la passe finale : {}", beam.map(|b| b.to_string()).unwrap_or_else(|| format!("{} (dictée)", cfg.engine.gpu_beam_size)));
-    let mut asr = OfflineAsr { engine, vocab, beam };
+    let mut asr: Box<dyn PieceTranscriber> = if a.diar_only {
+        eprintln!("Diarisation seule : pas de transcription (texte factice), WER non mesuré");
+        Box::new(NoAsr)
+    } else {
+        let vocab = crate::vocab::VocabStore::load(&crate::config::data_dir()?)?.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize);
+        let engine = crate::engine::OfflineEngine::load(&cfg.engine, &models_dir, a.cpu)?;
+        eprintln!("Moteur : {} (chargement {:.1} s)", engine.describe(), t_load.elapsed().as_secs_f64());
+        let beam = a.beam.or(ms.final_beam_size.filter(|b| *b > 0)).map(|b| b as i32);
+        eprintln!("Faisceau de la passe finale : {}", beam.map(|b| b.to_string()).unwrap_or_else(|| format!("{} (dictée)", cfg.engine.gpu_beam_size)));
+        Box::new(OfflineAsr { engine, vocab, beam })
+    };
 
     let store = match &a.voiceprints_dir {
         Some(d) => VoiceprintStore::open(d)?,
@@ -280,7 +374,8 @@ pub fn run_files(a: &FileRunArgs) -> Result<i32> {
         start,
         end: start + chrono::Duration::milliseconds((secs * 1000.0) as i64),
     };
-    let out = final_pass::run(&input, &settings, &prints, &mut asr, &mut |p| eprintln!("  … {}", p.label()))?;
+    let mut out = final_pass::run(&input, &settings, &prints, asr.as_mut(), &mut |p| eprintln!("  … {}", p.label()))?;
+    println!("Diarisation : {} groupes (sherpa, seuil {:.2}) → {} intervenants après regroupement ({})", out.grouping.sherpa_groups(), ms.cluster_threshold, out.details.len(), out.doc.generator.diarization);
     let t = &out.timings;
     println!("Audio : {:.1} s ({:.1} min) | morceaux : {}", t.audio_seconds, t.audio_seconds / 60.0, t.pieces);
     println!(
@@ -307,24 +402,28 @@ pub fn run_files(a: &FileRunArgs) -> Result<i32> {
             d.map(|d| final_pass::excerpt_text(&d.excerpt, 60)).unwrap_or_default()
         );
     }
+    // Noms et mémorisation (équivalent de l'écran de nommage, cases cochées) : les homonymes
+    // sont fusionnés, une seule empreinte par personne.
+    if !a.remember.is_empty() {
+        for (id, _) in &a.remember {
+            if !out.details.iter().any(|d| &d.id == id) {
+                eprintln!("Intervenant inconnu : {id}");
+            }
+        }
+        let entries: Vec<super::naming::Entry> =
+            a.remember.iter().map(|(id, name)| super::naming::Entry { id: id.clone(), name: name.clone(), consent: true }).collect();
+        let applied = super::naming::apply(&mut out.doc, &out.details, &entries);
+        if applied.merged > 0 {
+            println!("Fusion par nom : {} intervenant(s) fondu(s) dans un homonyme", applied.merged);
+        }
+        for r in &applied.remember {
+            let v = store.remember(&r.name, r.matched_id.as_deref(), &r.embedding, &out.embedding_model)?;
+            println!("Empreinte mémorisée : {} ← {} (réunions : {})", v.name, r.from.join("+"), v.count);
+        }
+    }
     let root = super::output::meetings_root(a.out_root.as_deref());
     let dir = super::output::write(&out.doc, &root, None)?;
     println!("Transcription : {}", dir.display());
-
-    // Mémorisation (équivalent des cases cochées de l'écran de nommage).
-    for (id, name) in &a.remember {
-        let Some(d) = out.details.iter().find(|d| &d.id == id) else {
-            eprintln!("Intervenant inconnu : {id}");
-            continue;
-        };
-        match &d.embedding {
-            Some(e) => {
-                let v = store.remember(name, d.matched_id.as_deref(), e, &out.embedding_model)?;
-                println!("Empreinte mémorisée : {} ← {} (réunions : {})", v.name, id, v.count);
-            }
-            None => eprintln!("Pas d'empreinte pour {id} (trop peu de parole)"),
-        }
-    }
 
     if let Some(rp) = &a.reference {
         let reference: Reference = serde_json::from_str(&std::fs::read_to_string(rp)?)?;
@@ -344,6 +443,57 @@ pub fn run_files(a: &FileRunArgs) -> Result<i32> {
         let speakers_ref: std::collections::BTreeSet<&str> = reference.turns.iter().filter(|t| t.track == "systeme").map(|t| t.speaker.as_str()).collect();
         let found = out.doc.speakers.iter().filter(|s| s.id != SELF_ID && out.doc.segments.iter().any(|g| g.speaker_id == s.id)).count();
         println!("Intervenants (piste système) : {} attendus, {} trouvés", speakers_ref.len(), found);
+        println!("Bon intervenant sur la piste système : {:.1} % du temps", s.attribution_sys * 100.0);
+
+        // Balayage de réglages de regroupement sur les mêmes empreintes (calibration).
+        if let Some(sw) = &a.sweep {
+            let (fusions, groups, ns) = parse_sweep(sw);
+            let base = out.grouping.regroup_settings();
+            let mut lines = Vec::new();
+            let mut run = |out: &mut final_pass::FinalOutput, remote: Option<usize>, r: super::regroup::RegroupSettings| {
+                out.grouping.set_regroup_settings(r);
+                out.regroup(remote);
+                let s = score(&out.doc, &reference);
+                let mode = remote.map(|n| format!("n={n}")).unwrap_or_else(|| format!("auto fusion={:.2} groupe={:.0}", r.merge_similarity, r.min_group_s));
+                println!(
+                    "BALAYAGE {mode:<32} trouvés {:>3} / {} | système juste {:>5.1} % | tout {:>5.1} %",
+                    s.found_sys,
+                    s.expected_sys,
+                    s.attribution_sys * 100.0,
+                    s.attribution * 100.0
+                );
+                lines.push(serde_json::json!({
+                    "mode": if remote.is_some() { "fixe" } else { "auto" },
+                    "n": remote,
+                    "fusion": r.merge_similarity,
+                    "groupe_s": r.min_group_s,
+                    "trouves": s.found_sys,
+                    "attendus": s.expected_sys,
+                    "juste_systeme": s.attribution_sys,
+                    "juste_tout": s.attribution,
+                    "groupes_sherpa": out.grouping.sherpa_groups(),
+                }));
+            };
+            let fusions = if fusions.is_empty() { vec![base.merge_similarity] } else { fusions };
+            let groups = if groups.is_empty() { vec![base.min_group_s as f32] } else { groups };
+            for &f in &fusions {
+                for &g in &groups {
+                    run(&mut out, None, super::regroup::RegroupSettings { merge_similarity: f, min_group_s: g as f64 });
+                }
+            }
+            for &n in &ns {
+                run(&mut out, Some(n), base);
+            }
+            if let Some(p) = &a.sweep_out {
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+                use std::io::Write;
+                for mut l in lines {
+                    l["essai"] = serde_json::Value::String(a.title.clone());
+                    l["seuil_sherpa"] = serde_json::json!(ms.cluster_threshold);
+                    writeln!(f, "{l}")?;
+                }
+            }
+        }
     }
     Ok(0)
 }

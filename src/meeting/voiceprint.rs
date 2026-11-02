@@ -98,6 +98,49 @@ impl Voiceprint {
     }
 }
 
+/// Nom comparable : espaces de bord retirés, espaces internes réduits à un seul, minuscules.
+/// « Marc », « marc », « Marc  » et « MARC » sont la même personne.
+pub fn name_key(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Fusionne les empreintes qui portent le même nom (au sens de [`name_key`]) pour le même modèle :
+/// moyenne pondérée par le nombre de réunions, réunions additionnées, identifiant de la plus
+/// ancienne gardé, nom de la plus récente. Renvoie les empreintes résultantes (triées par nom) et,
+/// pour chaque fusion, (empreinte gardée, identifiants retirés).
+pub fn merge_duplicates(prints: Vec<Voiceprint>) -> (Vec<Voiceprint>, Vec<(Voiceprint, Vec<String>)>) {
+    let mut groups: Vec<Vec<Voiceprint>> = Vec::new();
+    for v in prints {
+        match groups.iter_mut().find(|g| g[0].model == v.model && name_key(&g[0].name) == name_key(&v.name)) {
+            Some(g) => g.push(v),
+            None => groups.push(vec![v]),
+        }
+    }
+    let mut out = Vec::new();
+    let mut merged = Vec::new();
+    for mut g in groups {
+        if g.len() == 1 {
+            out.extend(g);
+            continue;
+        }
+        g.sort_by_key(|v| v.created);
+        let newest_name = g.iter().max_by_key(|v| v.updated).map(|v| v.name.clone()).unwrap_or_default();
+        let items: Vec<(Vec<f32>, f32)> = g.iter().map(|v| (v.embedding.clone(), v.count.max(1) as f32)).collect();
+        let mut keep = g[0].clone();
+        if let Some(e) = mean_embedding(&items) {
+            keep.embedding = e;
+        }
+        keep.name = newest_name;
+        keep.count = g.iter().map(|v| v.count.max(1)).sum();
+        keep.updated = g.iter().map(|v| v.updated).max().unwrap_or(keep.updated);
+        let gone: Vec<String> = g[1..].iter().map(|v| v.id.clone()).collect();
+        merged.push((keep.clone(), gone));
+        out.push(keep);
+    }
+    out.sort_by_key(|v| v.name.to_lowercase());
+    (out, merged)
+}
+
 /// Résultat de l'appariement d'un intervenant.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchResult {
@@ -231,7 +274,21 @@ impl VoiceprintStore {
                 }
             }
         }
-        out.sort_by_key(|v| v.name.to_lowercase());
+        // Une seule empreinte par personne : les doublons (même nom) sont fusionnés sur disque.
+        let (out, merged) = merge_duplicates(out);
+        for (keep, gone) in &merged {
+            match self.save(keep) {
+                Ok(()) => {
+                    for id in gone {
+                        if let Err(e) = self.delete(id) {
+                            tracing::warn!("empreinte en double non supprimée : {e:#}");
+                        }
+                    }
+                    tracing::info!(fusionnees = gone.len() + 1, reunions = keep.count, "empreintes vocales en double fusionnées (même nom)");
+                }
+                Err(e) => tracing::warn!("fusion d'empreintes en double impossible : {e:#}"),
+            }
+        }
         (out, bad)
     }
 
@@ -267,7 +324,7 @@ impl VoiceprintStore {
         let same_model = |v: &&Voiceprint| v.model == model;
         let existing = matched_id
             .and_then(|id| all.iter().find(|v| v.id == id))
-            .or_else(|| all.iter().filter(same_model).find(|v| v.name.to_lowercase() == name.to_lowercase()))
+            .or_else(|| all.iter().filter(same_model).find(|v| name_key(&v.name) == name_key(name)))
             .cloned();
         let v = match existing {
             Some(mut v) => {
@@ -333,6 +390,37 @@ mod tests {
     }
 
     #[test]
+    fn noms_comparables() {
+        assert_eq!(name_key("  Marc  Dupont "), "marc dupont");
+        assert_eq!(name_key("MARC"), name_key("marc"));
+    }
+
+    #[test]
+    fn fusion_des_empreintes_en_double() {
+        let t0 = chrono::Local::now() - chrono::Duration::days(3);
+        let mut a = vp("a", "Marc", vec![1.0, 0.0]);
+        a.count = 3;
+        a.created = t0;
+        a.updated = t0;
+        let mut b = vp("b", "marc ", vec![0.0, 1.0]);
+        b.count = 1;
+        let c = vp("c", "Léa", vec![0.0, 1.0]);
+        let mut d = vp("d", "Marc", vec![0.0, 1.0]);
+        d.model = "autre".into(); // autre modèle : jamais fusionné
+        let (all, merged) = merge_duplicates(vec![b, c, a, d]);
+        assert_eq!(all.len(), 3);
+        assert_eq!(merged.len(), 1);
+        let (keep, gone) = &merged[0];
+        assert_eq!(keep.id, "a", "la plus ancienne est gardée");
+        assert_eq!(gone, &vec!["b".to_string()]);
+        assert_eq!(keep.count, 4);
+        assert_eq!(keep.name, "marc ", "nom de la plus récente");
+        // moyenne pondérée 3:1 → plus proche de (1, 0)
+        assert!(keep.embedding[0] > keep.embedding[1] * 2.5, "{:?}", keep.embedding);
+        assert!((keep.embedding.iter().map(|x| x * x).sum::<f32>() - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
     fn dpapi_aller_retour() {
         let plain = "empreinte de test : é à ü".as_bytes();
         let blob = dpapi_protect(plain).unwrap();
@@ -369,6 +457,16 @@ mod tests {
         assert!(!store.delete(&b.id).unwrap());
         assert!(store.delete("../x").is_err());
         assert_eq!(store.list().0.len(), 1);
+        // doublon écrit sur disque (ancienne version) : fusionné au chargement
+        let mut dup = a3.clone();
+        dup.id = "0123456789abcdef".into();
+        dup.name = "marc d.".into();
+        dup.created = a3.created + chrono::Duration::seconds(1);
+        store.save(&dup).unwrap();
+        let (all, _) = store.list();
+        assert_eq!(all.len(), 1, "doublon fusionné");
+        assert_eq!(all[0].id, a.id);
+        assert!(!dir.join(format!("0123456789abcdef.{EXT}")).exists(), "doublon supprimé du disque");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

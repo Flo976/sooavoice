@@ -22,7 +22,8 @@
 //!    cette connexion ou une autre (autres nonces, donc autres clés), est refusée.
 //!
 //! Requêtes : `{"type":"text","id":…,"text":…}`, `{"type":"paste","id":…}`, `{"type":"ping","id":…}`,
-//! `{"type":"erase","id":…,"words":N}` et `{"type":"erase_all","id":…}` (« Sooaclean »).
+//! `{"type":"erase","id":…,"words":N}` et `{"type":"erase_all","id":…}` (« Sooaclean »),
+//! `{"type":"key","id":…,"key":"Return"}` (« Sooa valide »).
 //! Réponses : `ack` dès réception authentifiée, puis `done` avec le résultat de la frappe (`pong`
 //! pour un ping).
 
@@ -35,6 +36,9 @@ pub mod net;
 pub use code::{CodeError, Secret};
 pub use msg::{Outcome, PeerInfo, Reply, Request};
 pub use net::{Client, Handler, ProtoError};
+
+/// Touche Entrée (nom de touche X11, `xdotool key`) : seule touche de `Request::Key`.
+pub const KEY_RETURN: &str = "Return";
 
 /// Port TCP (et UDP pour la découverte) par défaut du relais.
 pub const DEFAULT_PORT: u16 = 47310;

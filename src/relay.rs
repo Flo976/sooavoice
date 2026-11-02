@@ -259,6 +259,17 @@ impl RelayHub {
         r
     }
 
+    /// « Sooa valide » sur l'autre machine : touche `key` (Entrée). Ligne validée : pas de
+    /// jonction avec la phrase suivante.
+    pub fn send_key(&self, screen: &str, key: &str) -> SendResult {
+        let r = self.with_conn(screen, |c| c.send_key(key, remaining_budget(), Duration::from_secs(3)));
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = g.iter_mut().find(|e| e.cfg.screen.eq_ignore_ascii_case(screen)) {
+            e.last_text = None;
+        }
+        r
+    }
+
     /// « Sooa colle » sur l'autre machine.
     pub fn send_paste(&self, screen: &str) -> SendResult {
         let r = self.with_conn(screen, |c| c.send_paste(remaining_budget(), Duration::from_secs(3)));
@@ -674,6 +685,14 @@ mod tests {
         assert!(matches!(hub.send_text("ubuntu-2823a28e", "Avant.", Some(1), |_| None), SendResult::Done { .. }));
         let (o, d) = detail(hub.send_erase("ubuntu-2823a28e", Some(5), Some(2)));
         assert!(o == Outcome::Refused, "{d}");
+        // « Sooa valide » : Entrée, puis plus rien d'effaçable d'avant la ligne validée.
+        assert!(matches!(hub.send_text("ubuntu-2823a28e", "ls -la", Some(3), |_| None), SendResult::Done { .. }));
+        let (o, d) = detail(hub.send_key("ubuntu-2823a28e", sooavoice_proto::KEY_RETURN));
+        assert!(o == Outcome::Simulated && d == "Entrée", "{d}");
+        let (o, d) = detail(hub.send_erase("ubuntu-2823a28e", Some(5), Some(3)));
+        assert!(o == Outcome::Refused && d.contains("rien à effacer"), "{d}");
+        let (o, _) = detail(hub.send_key("ubuntu-2823a28e", "Delete"));
+        assert_eq!(o, Outcome::Refused, "seule Entrée est autorisée");
         assert!(rtts[100] < 100.0);
         // Appairage comme depuis le dialogue (adresse saisie) : relais trouvé, authentifié, nommé.
         let (tx, rx) = crossbeam_channel::unbounded();

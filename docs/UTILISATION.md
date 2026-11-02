@@ -118,9 +118,9 @@ Bon à savoir :
 - **Verrouillage de la session** (Win+L), déconnexion du Bureau à distance : l'écoute est coupée
   aussitôt, et ce qui était en cours de transcription est **jeté** (rien n'est tapé ni inscrit
   dans l'historique). Au retour, l'écoute reste coupée et une bulle le rappelle.
-- Trois commandes vocales : **« Sooa colle »** (colle le presse-papiers), **« Sooaclean »**
-  (efface les 5 derniers mots dictés) et **« Sooaclean full »** (efface tout ce qui vient d'être
-  dicté ici), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
+- Quatre commandes vocales : **« Sooa colle »** (colle le presse-papiers), **« Sooaclean »**
+  (efface les 5 derniers mots dictés), **« Sooaclean full »** (efface tout ce qui vient d'être
+  dicté ici) et **« Sooa valide »** (touche Entrée), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
 
 ### Quand le texte n'est pas tapé
 
@@ -177,6 +177,14 @@ avez copié vous-même (Ctrl+C), pas le texte dicté.
   « Sooatek colle »… sont tapés normalement. Une commande au milieu d'une longue phrase sans pause
   n'est pas reconnue non plus (segment coupé de force). Si Whisper l'écrit autrement chez vous
   (regardez l'historique), ajoutez la transcription à `paste_variants` (§ 7).
+- **« Soit » pour « Sooa »** : Whisper écrit souvent « Soit col. », « Soit clean. », « Soit à
+  colle. ». « Soit », « Sois », « Soie », « Soi » valent « Sooa » **seulement** en premier mot
+  d'un segment de 2 ou 3 mots qui n'est que la commande (« Soit col. », « Soit Clean Full. »,
+  « Soit valide. ») ; jamais dans une phrase (« Soit dit en passant », « Soit, d'accord », « Soit
+  tu valides », « soit le client », « Ainsi soit-il », « soit 10 euros », « Soit à valider. »).
+  Pour que Whisper écrive plutôt « Sooa », le prompt de vocabulaire commence par « Sooa colle,
+  Sooa clean, Sooa valide, Sooavoice, Sooatek » (mesure : docs/MESURES.md). « Soit Voice » est
+  corrigé en « Sooavoice » (remplacements de base).
 - **Curseur sur une autre machine** (Synergy) : l'ordre « coller » est envoyé au **relais** de
   cette machine, qui fait Ctrl+V à son curseur (Ctrl+Maj+V dans un terminal autorisé). Sans
   relais appairé : **rien n'est fait** sur ce PC (bulle). Avant le 02/11/2026, Ctrl+V était
@@ -217,6 +225,28 @@ lequel le curseur est sorti (gauche → `ubuntu-2823a28e`, le portable Linux ; d
 (jamais envoyé à un relais : presse-papiers). Ce nom choisit le relais (§ 2 bis).
 
 Test : voir § 2 bis (« Test en 30 s »).
+
+### Commande vocale « Sooa valide » (touche Entrée)
+
+Dites **« Sooa valide »**, seul, entre deux pauses : Sooavoice appuie sur **Entrée** (une vraie
+touche, sans Ctrl/Alt/Maj) là où est le curseur. C'est la façon de valider une commande dans un
+**terminal**, où la dictée n'envoie jamais d'Entrée (si `allow_terminals = true`), ou d'envoyer un
+message.
+
+- **Reconnaissance** : comme « Sooa colle » (« Sooa valide », « Soa valide », « Swa valide »,
+  « Sooa, valide. », « Sooa valider », « Sooa validé », « Soit valide »…). Jamais : « je valide »,
+  « Sooatek valide », « Sooa valide le devis », une phrase qui contient « valide ».
+- **Ce PC** : mêmes garde-fous que la dictée (écran verrouillé, invite UAC, Ctrl/Alt/Maj/Win
+  tenu, fenêtres de Sooavoice, barre des tâches ou bureau, menu ouvert, fenêtre administrateur) ;
+  dans un terminal seulement si `allow_terminals = true` (sinon bulle, rien n'est envoyé).
+- **Autre machine** (Synergy) : envoyé au relais (`xdotool key --clearmodifiers Return`, mêmes
+  garde-fous, terminaux si `allow_terminals` du relais). Sans relais : bulle, rien n'est envoyé.
+- Après Entrée, la ligne est **validée** : « Sooaclean » n'efface plus rien d'avant, et la phrase
+  suivante ne commence pas par une espace de jonction.
+- **Historique** : « [Sooa valide] → ce PC » (avec l'application) ou « [Sooa valide] → écran
+  ubuntu-… ».
+- **Désactiver** : menu **Commande vocale « Sooa valide » (Entrée)**, ou `enter_enabled = false`
+  dans `[commands]` ; transcriptions supplémentaires : `enter_variants`.
 
 ### Commandes vocales « Sooaclean » et « Sooaclean full »
 
@@ -305,6 +335,7 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
 - **Appairer une machine Linux (relais)…** : code à saisir sur le portable Linux (§ 2 bis).
 - **Commande vocale « Sooaclean »**, **Commande vocale « Sooaclean full »** : activent /
   désactivent chaque commande ; **« Sooaclean » efface** : 3, 4, 5 (défaut) ou 6 mots.
+- **Commande vocale « Sooa valide » (Entrée)** : active / désactive la touche Entrée vocale.
 - **Réessayer le GPU** : visible en mode CPU de secours ou si la transcription est indisponible.
 - **Ouvrir le dossier des données** : `%APPDATA%\Sooavoice`.
 - **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées.
@@ -359,6 +390,8 @@ garde-fous :
 - phrase de plus de 400 caractères : collée (même collage, presse-papiers restauré) ;
 - « Sooa colle » : Ctrl+V au curseur du portable (Ctrl+Maj+V dans un terminal autorisé ; refusé
   dans un terminal non autorisé) ;
+- « Sooa valide » : touche Entrée au curseur du portable (refusée dans un terminal non autorisé) ;
+  le relais doit être à jour (message `key` ; un relais plus ancien répond « requête inconnue ») ;
 - **« Sooaclean » / « Sooaclean full »** : le relais garde le texte exact qu'il a tapé ou collé
   dans le contexte courant ; ce contexte recommence à zéro au changement de fenêtre active, à la
   moindre frappe ou au moindre clic sur le portable (temps d'inactivité X11), à un collage
@@ -433,8 +466,9 @@ sooavoice-relais etat | grep Terminaux     # « Terminaux autorisés : true »
 
 (Le service lit la configuration au démarrage : redémarrage nécessaire.) Dans un terminal
 autorisé : la phrase est tapée (ou collée par **Ctrl+Maj+V** si elle contient un caractère hors
-clavier), retours à la ligne remplacés par une espace, **jamais de touche Entrée** ; « Sooa colle »
-envoie Ctrl+Maj+V ; « Sooaclean » efface par Retour arrière dans la ligne en cours.
+clavier), retours à la ligne remplacés par une espace, **jamais de touche Entrée** dans le texte
+dicté ; seule la commande **« Sooa valide »** envoie Entrée ; « Sooa colle » envoie Ctrl+Maj+V ;
+« Sooaclean » efface par Retour arrière dans la ligne en cours.
 
 ### Test en 30 s
 
@@ -476,6 +510,7 @@ texte ») ; gedit n'y est plus installé.
 | Lettres manquantes ou accents faux | `sooavoice-relais etat` (ligne « Clavier ») : un caractère tapé alors qu'il n'est pas sur le clavier ? Augmenter `type_delay_ms` (défaut et minimum 8) dans `relais.json`, ou `"mode": "clipboard"` (tout collé). |
 | Notification « aucune fenêtre n'a le focus » | `_NET_ACTIVE_WINDOW` = 0 : cliquer dans la fenêtre où écrire (la phrase est dans le presse-papiers). |
 | Le presse-papiers de Windows change pendant une dictée sur le portable | Normal pour une phrase collée (caractère hors clavier, phrase longue) : Synergy partage le presse-papiers ; l'ancien contenu revient 0,5 s après. |
+| « Sooa valide » sur le portable : « requête inconnue » | Relais antérieur au 02/11/2026 (pas de message `key`) : `git pull`, `bash scripts/install-relais-linux.sh`. |
 | « Sooaclean » sur le portable : « requête inconnue » | Relais d'une version antérieure : le mettre à jour (`git pull`, `bash scripts/install-relais-linux.sh`). |
 | Le PC fixe ne trouve pas le relais | Saisir l'adresse du portable (192.168.3.44) dans le dialogue, puis Rechercher. |
 
@@ -676,6 +711,11 @@ dans la visio ou ailleurs) ; on peut la déplacer et la redimensionner (position
 - Chaque phrase s'affiche avec son heure et son intervenant : **Moi**, **Intervenant 1**,
   **Intervenant 2**… (provisoires : regroupement des voix au fil de l'eau), ou le **nom** d'une voix
   mémorisée reconnue. La passe finale refait l'attribution proprement.
+- **Interlocuteurs distants : auto / 1 / 2 / 3 / 4 / 5** (sous les boutons) : combien de
+  personnes parlent au bout du fil. Le plus fréquent, une visio à deux : cliquez **1**, et tout le
+  son de l'ordinateur sera attribué à une seule personne. **auto** (défaut, réglable par
+  `remote_speakers`) laisse Sooavoice compter les voix. Modifiable jusqu'à l'arrêt ; c'est la
+  valeur au moment de l'arrêt qui compte pour la transcription finale.
 - **Au-dessus** : toujours au-dessus des autres fenêtres (activé par défaut, retenu).
 - La fermer (×) pendant la réunion la **réduit** seulement : la réunion continue.
 - Si la **sortie audio par défaut change** (casque branché, autre appareil choisi dans Windows),
@@ -692,13 +732,24 @@ dans la visio ou ailleurs) ; on peut la déplacer et la redimensionner (position
    de réunion (mesuré : 117 s ; plus si la carte graphique est occupée, voir docs/MESURES.md). La dictée, revenue entre-temps, reste prioritaire.
 2. La transcription est **aussitôt écrite** (rien n'est perdu si le PC s'arrête ensuite), puis
    l'**écran de nommage** s'ouvre, sans prendre le focus : cliquez dedans quand vous êtes prêt.
-3. Pour chaque intervenant : un extrait de ce qu'il a dit, **▶ Écouter** (court extrait, tant que
+3. En haut, le nombre de voix trouvées et les boutons **Ils étaient 1 / 2 / 3 / 4** (et **Auto**
+   si un nombre a été imposé) : si le compte est faux, un clic refait le regroupement des voix
+   en une seconde (les empreintes de chaque morceau sont gardées en mémoire jusqu'à la
+   validation : ni nouvelle analyse ni nouvelle transcription), réécrit la transcription
+   provisoire et rouvre l'écran à la même place (le titre saisi est gardé, les noms sont à
+   saisir à nouveau).
+4. Pour chaque intervenant : sa durée de parole, un extrait de ce qu'il a dit, **▶ Écouter** (court extrait, tant que
    l'audio temporaire existe), un champ **Nom**, et la case **« Cette personne a accepté que sa voix
    soit mémorisée »**. Une voix reconnue est pré-remplie avec son score (« Voix reconnue : Marc ·
    0,91 ») ; une voix non reconnue montre son meilleur score.
-4. **Valider** (ou Entrée, Échap, ×, qui valident aussi ce qui est saisi) : les noms remplacent
+5. **Valider** (ou Entrée, Échap, ×, qui valident aussi ce qui est saisi) : les noms remplacent
    « Intervenant N », le titre est appliqué (le dossier est renommé), les empreintes des seules
    cases cochées sont créées ou mises à jour, puis **l'audio temporaire est supprimé**.
+   **Même nom = même personne** : les intervenants qui reçoivent le même nom (majuscules et
+   espaces ignorées : « Marc », « marc ») sont fusionnés en un seul dans les fichiers (un seul
+   identifiant, ses tours de parole consécutifs réunis en un paragraphe), avec **une seule
+   empreinte** : la moyenne des groupes cochés, pondérée par leur durée de parole, qui met à
+   jour l'empreinte existante de cette personne.
 
 Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarrer (le menu le dit).
 
@@ -706,6 +757,9 @@ Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarr
 
 - Seule une **case cochée** crée ou met à jour une empreinte : la moyenne des empreintes de la
   personne, réunion après réunion. Une voix reconnue mais non cochée sert à nommer, sans mise à jour.
+- **Une empreinte par personne** : deux empreintes du même nom (laissées par une version
+  précédente) sont fusionnées au démarrage de l'appli (moyenne pondérée par le nombre de
+  réunions ; ligne « empreintes vocales en double fusionnées » dans le journal).
 - Stockées dans `%LOCALAPPDATA%\Sooavoice\voix\` (un fichier `.empreinte` par personne),
   **chiffrées pour votre compte Windows** (DPAPI) : illisibles depuis un autre compte ou un autre PC.
   Jamais envoyées ailleurs.
@@ -754,7 +808,10 @@ Quitter pendant une réunion ou avant le nommage demande confirmation (l'audio s
 | `hotkey_toggle`, `hotkey_pause` | `Ctrl+Alt+Shift+R`, `Ctrl+Alt+Shift+P` | raccourcis |
 | `always_on_top` | true | fenêtre réunion au-dessus |
 | `output_dir` | (absent) | dossier des transcriptions (défaut : Documents\Sooavoice\Réunions) |
-| `cluster_threshold` | 0.6 | regroupement des voix (plus petit = plus d'intervenants) |
+| `remote_speakers` | 0 | interlocuteurs distants au démarrage d'une réunion (0 = auto) ; modifiable dans la fenêtre réunion |
+| `cluster_threshold` | 0.6 | 1re étape de sherpa-onnx : distance cosinus maximale entre deux fenêtres d'un même groupe (plus petit = plus de groupes) ; sert surtout à couper aux changements de voix |
+| `merge_similarity` | 0.65 | regroupement des voix : similarité moyenne au-dessus de laquelle deux groupes sont la même personne (plus grand = plus d'intervenants) |
+| `min_group_seconds` | 20 | une voix de moins de N secondes de parole en tout est rattachée à la voix la plus proche (0 = jamais) |
 | `segmentation_step` | 0.25 | pas de la segmentation (plus grand = plus rapide, moins précis) |
 | `voiceprint_threshold` | 0.6 | reconnaissance des voix mémorisées |
 | `live_threshold` | 0.5 | regroupement provisoire en direct |
@@ -776,11 +833,17 @@ mais sans distinguer les autres intervenants (bulle au démarrage de la réunion
 ```powershell
 sooavoice.exe reunion-fichier micro.wav systeme.wav [--titre T] [--sortie DOSSIER] [--reference reference.json]
               [--empreintes DOSSIER] [--memoriser "s1=Marc,s2=Léa"] [--faisceau 1] [--seuil-diarisation 0.6] [--cpu]
+              [--interlocuteurs N] [--seuil-fusion S] [--groupe-min SECONDES]
+              [--diarisation-seule] [--balayage "fusion=0.4,0.5;groupe=10,20;n=1,2,3"] [--balayage-sortie F.jsonl]
 ```
 
 Même chaîne que la passe finale de l'appli ; affiche la durée de chaque étape, les intervenants
 (score, extrait) et, avec `--reference`, le WER et la part du temps attribuée au bon intervenant.
-`--memoriser` équivaut aux cases cochées. Réunions synthétiques : `scripts\make-reunion-tts.ps1`.
+`--memoriser` équivaut aux cases cochées (même nom donné à deux intervenants = fusion).
+`--diarisation-seule` saute la transcription (mesure de l'attribution en quelques secondes) ;
+`--balayage` refait le regroupement avec plusieurs réglages sur les mêmes empreintes et affiche
+une ligne par réglage. Réunions synthétiques : `scripts\make-reunion-tts.ps1` (voix propres),
+`scripts\make-reunion-degradee.ps1` (voix colorées, codec Opus, bruit : voir docs/MESURES.md).
 
 ## 8. Réglages (`%APPDATA%\Sooavoice\config.toml`)
 
@@ -806,6 +869,8 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[commands]` | `paste_remote` | true | false = « Sooa colle » jamais envoyé à une autre machine (relais) |
 | `[commands]` | `paste_variants` | `[]` | transcriptions supplémentaires, ex. `["Sois colle"]` (3 mots au plus, relancer l'appli) |
 | `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Sooaclean », « Sooaclean full » (aussi dans le menu) |
+| `[commands]` | `enter_enabled` | true | commande vocale « Sooa valide » = touche Entrée (aussi dans le menu) |
+| `[commands]` | `enter_variants` | `[]` | transcriptions supplémentaires de « Sooa valide » |
 | `[commands]` | `clean_words` | 5 | mots effacés par « Sooaclean » (1 à 10 ; menu : 3 à 6) |
 | `[commands]` | `clean_fallback_ctrl_backspace` | false | contexte perdu : Ctrl+Retour arrière × `clean_words` (efface aussi VOTRE texte) au lieu de ne rien faire |
 | `[commands]` | `clean_variants`, `clean_all_variants` | `[]` | transcriptions supplémentaires (4 mots au plus, relancer l'appli) |
@@ -850,6 +915,7 @@ Rien de personnel n'est écrit dans le dépôt.
 |---|---|
 | Rien ne se passe au double-clic, ou boîte « n'a pas pu démarrer » | Lire le message ; relancer `scripts\install.ps1`. |
 | Anneau orange « … cublas64_13.dll introuvable » | Les DLL cuBLAS manquent à côté de l'exe : relancer `scripts\install.ps1`. |
+| Sooavoice épinglé dans la barre des tâches : icône blanche ou vide | Les versions d'avant le 02/11/2026 n'avaient pas d'icône dans l'exe. Après la mise à jour : désépingler puis réépingler Sooavoice (Windows garde l'ancienne icône en cache) ; si elle reste blanche, `ie4uinit.exe -show` ou redémarrer l'Explorateur. |
 | Icône rouge, « modèle VAD introuvable » | Lancer `scripts\fetch-models.ps1`, puis réactiver l'écoute. |
 | Anneau orange « CPU de secours : VRAM insuffisante » | Un autre programme (ComfyUI, jeu…) occupe la carte. Libérer la VRAM puis menu **Réessayer le GPU** ; l'appli réessaie aussi seule après 10 min sans dictée, écoute coupée. |
 | Anneau orange « GPU trop occupé » | Pas de retour automatique (il ferait des va-et-vient) : menu **Réessayer le GPU** quand la carte est libre. |
@@ -869,7 +935,7 @@ Rien de personnel n'est écrit dans le dépôt.
 | Comprendre ce qui s'est passé | Journal du jour dans `%LOCALAPPDATA%\Sooavoice\logs\` (latences, résultat de la frappe, erreurs ; jamais le texte ; l'application cible seulement au niveau `debug`). |
 | Réunion : les autres participants ne sont pas transcrits | Le son de la visio ne sort pas par la sortie par défaut de Windows (réglage audio de Teams/Zoom) : choisir le périphérique par défaut dans la visio. |
 | Réunion : bulle « les autres intervenants ne seront pas distingués » | `sherpa-onnx-c-api.dll` / `onnxruntime.dll` absents à côté de l'exe : relancer `scripts\install.ps1`. Modèles absents : `scripts\fetch-models.ps1`. |
-| Réunion : une même personne apparaît en deux intervenants (ou deux en un) | Monter (ou baisser) `cluster_threshold` dans `[meeting]` par pas de 0,05. |
+| Réunion : une même personne apparaît en deux intervenants (ou deux en un) | À l'écran de nommage : **Ils étaient N** ; ou donner le même nom aux deux (fusion). Pour la suite : annoncer le nombre dans la fenêtre réunion, ou baisser (monter) `merge_similarity` par pas de 0,05. |
 | Réunion : une voix mémorisée n'est pas reconnue | Score affiché à l'écran de nommage ; cocher la case à chaque réunion affine l'empreinte. Baisser `voiceprint_threshold` avec prudence (risque de confondre deux personnes). |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 
@@ -909,7 +975,7 @@ ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
   quelques caractères. Pas de souci dans le Bloc-notes, les navigateurs, VS Code, les terminaux.
 - **« Sooaclean » sur une autre machine (Synergy)** : pas encore pris en charge (bulle, rien
   n'est effacé) ; prévu avec le relais.
-- **Réunion** : non testée sur une vraie visio (voir docs/MESURES.md) ; intervenants en direct
+- **Réunion** : une seule vraie visio à ce jour (voir docs/MESURES.md) ; intervenants en direct
   provisoires (une phrase qui contient deux voix prend une seule étiquette) ; deux personnes qui
   parlent en même temps sur la piste système : une seule est retenue par morceau ; son capté
   seulement sur la sortie par défaut ; pas d'écho géré (casque requis).

@@ -9,6 +9,11 @@
 # Ne mettre ici que des remplacements SÛRS : jamais un mot français courant à gauche
 # (ex. « symphonie », « super base », « happiness » sont volontairement absents).
 
+# --- Sooavoice (« Soit Voice » : Whisper entend « Sooa » comme « Soit ») ---
+soit voice	Sooavoice
+sois voice	Sooavoice
+soi voice	Sooavoice
+soit voix	Sooavoice
 # --- Sooatek ---
 soatek	Sooatek
 soatech	Sooatek

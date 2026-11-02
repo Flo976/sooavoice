@@ -60,8 +60,12 @@ pub struct Turn {
 pub struct DiarSettings {
     pub segmentation_model: PathBuf,
     pub embedding_model: PathBuf,
-    /// Seuil de regroupement (distance cosinus) : plus petit = plus d'intervenants.
+    /// Seuil de regroupement de sherpa-onnx : DISTANCE cosinus (1 − similarité) maximale entre
+    /// deux fenêtres d'un même groupe, lien complet (`FastClustering`, fastcluster
+    /// `HCLUST_METHOD_COMPLETE` + `cutree_cdist`). Plus petit = plus d'intervenants.
     pub cluster_threshold: f32,
+    /// Nombre d'intervenants connu (sherpa `num_clusters` ; le seuil est alors ignoré).
+    pub num_clusters: Option<usize>,
     /// Pas de la fenêtre glissante de segmentation (fraction de la fenêtre de 10 s).
     pub window_shift: f32,
     pub threads: i32,
@@ -128,7 +132,7 @@ pub fn diarize(samples: &[f32], s: &DiarSettings) -> Result<Vec<Turn>> {
     cfg.segmentation.pyannote.window_shift_ratio = s.window_shift.clamp(0.05, 1.0);
     cfg.embedding.model = Some(model_str(&s.embedding_model)?);
     cfg.embedding.num_threads = s.threads.max(1);
-    cfg.clustering.num_clusters = -1;
+    cfg.clustering.num_clusters = s.num_clusters.filter(|n| *n > 0).map(|n| n as i32).unwrap_or(-1);
     cfg.clustering.threshold = s.cluster_threshold;
     cfg.min_duration_on = 0.3;
     cfg.min_duration_off = 0.5;
@@ -160,31 +164,6 @@ pub fn renumber(mut turns: Vec<Turn>) -> Vec<Turn> {
         t.cluster = n;
     }
     turns
-}
-
-/// Empreinte moyenne d'un intervenant à partir de ses tours (les plus longs d'abord, au plus
-/// `max_audio_s` secondes au total, tours de moins de 1 s ignorés).
-pub fn cluster_embedding(emb: &Embedder, samples: &[f32], turns: &[Turn], cluster: usize, max_audio_s: f64) -> Option<Vec<f32>> {
-    let sr = crate::types::SAMPLE_RATE as f64;
-    let mut mine: Vec<&Turn> = turns.iter().filter(|t| t.cluster == cluster && t.end - t.start >= 1.0).collect();
-    mine.sort_by(|a, b| (b.end - b.start).total_cmp(&(a.end - a.start)));
-    let mut items: Vec<(Vec<f32>, f32)> = Vec::new();
-    let mut used = 0.0;
-    for t in mine {
-        if used >= max_audio_s {
-            break;
-        }
-        let a = ((t.start * sr) as usize).min(samples.len());
-        let b = ((t.end * sr) as usize).min(samples.len());
-        if b <= a {
-            continue;
-        }
-        if let Some(e) = emb.embed(&samples[a..b]) {
-            items.push((e, (t.end - t.start) as f32));
-            used += t.end - t.start;
-        }
-    }
-    super::voiceprint::mean_embedding(&items)
 }
 
 #[cfg(test)]
