@@ -94,7 +94,7 @@ sleep 1
 systemctl --user --no-pager --lines=8 status sooavoice-relais.service || true
 
 # 4. Pare-feu
-if command -v ufw >/dev/null && sudo -n true 2>/dev/null && sudo ufw status 2>/dev/null | grep -q "Status: active"; then
+if command -v ufw >/dev/null && sudo -n true 2>/dev/null && sudo env LC_ALL=C ufw status 2>/dev/null | grep -q "Status: active"; then
     if [ $do_ufw -eq 1 ]; then
         sudo ufw allow from "$pc_fixe" to any port 47310 proto tcp
         sudo ufw allow from "$pc_fixe" to any port 47310 proto udp

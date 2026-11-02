@@ -90,7 +90,8 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
         let args: Vec<String> = std::env::args().skip(1).collect();
         let (cmd, rest) = match args.first().map(String::as_str) {
             None => ("servir", &args[..]),
-            Some(a) if a.starts_with("--") => ("servir", &args[..]),
+            // --version / --help sont des commandes ; les autres options « -- » vont au service.
+            Some(a) if a.starts_with("--") && !matches!(a, "--version" | "--help") => ("servir", &args[..]),
             Some(a) => (a, &args[1..]),
         };
         let r = match cmd {
