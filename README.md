@@ -12,7 +12,8 @@ NVIDIA (CUDA), avec repli automatique sur un modèle plus petit sur CPU. Rien ne
 > opt-in chiffrées, sorties Markdown et JSON ; la dictée et les commandes vocales sont suspendues
 > pendant la réunion). **Relais Synergy** : quand le curseur Synergy est sur une autre machine, rien
 > n'est tapé sur Windows ; la phrase part au relais Linux de cette machine
-> (`crates/sooavoice-relais`, chiffré et authentifié), sinon au presse-papiers. Guide :
+> (`crates/sooavoice-relais`, chiffré et authentifié, « Sooaclean » compris), sinon au
+> presse-papiers. Terminaux protégés par défaut ; avec `allow_terminals`, jamais de touche Entrée. Guide :
 > [docs/UTILISATION.md](docs/UTILISATION.md).
 > Mesures : [docs/MESURES.md](docs/MESURES.md). Architecture : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

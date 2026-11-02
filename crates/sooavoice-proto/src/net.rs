@@ -200,9 +200,26 @@ impl Client {
 
     /// Envoie une phrase. `ack` : délai pour l'accusé de réception ; `done` : délai, après l'accusé,
     /// pour le résultat de la frappe.
-    pub fn send_text(&mut self, text: &str, joined: Option<&str>, ack: Duration, done: Duration) -> Result<(Outcome, String), ProtoError> {
+    pub fn send_text(
+        &mut self,
+        text: &str,
+        joined: Option<&str>,
+        epoch: Option<u64>,
+        ack: Duration,
+        done: Duration,
+    ) -> Result<(Outcome, String), ProtoError> {
         let id = self.take_id();
-        self.call(Request::Text { id, text: text.to_string(), joined: joined.map(str::to_string) }, ack, done)
+        self.call(Request::Text { id, text: text.to_string(), joined: joined.map(str::to_string), epoch }, ack, done)
+    }
+
+    /// « Sooaclean » (`words` = Some(n)) ou « Sooaclean full » (None) au curseur du relais.
+    pub fn send_erase(&mut self, words: Option<u32>, epoch: Option<u64>, ack: Duration, done: Duration) -> Result<(Outcome, String), ProtoError> {
+        let id = self.take_id();
+        let req = match words {
+            Some(words) => Request::Erase { id, words, epoch },
+            None => Request::EraseAll { id, epoch },
+        };
+        self.call(req, ack, done)
     }
 
     pub fn send_paste(&mut self, ack: Duration, done: Duration) -> Result<(Outcome, String), ProtoError> {
@@ -538,14 +555,18 @@ mod tests {
         let (addr, f) = start(vec![Secret::generate().unwrap(), s.clone()]);
         let mut c = Client::connect(addr, &s, T).unwrap();
         assert_eq!(c.peer.screen, "ubuntu-2823a28e");
-        assert_eq!(c.send_text("Bonjour Nosy Be.", None, T, T).unwrap().0, Outcome::Simulated);
-        assert_eq!(c.send_text("Suite", Some(" suite"), T, T).unwrap().0, Outcome::Simulated);
+        assert_eq!(c.send_text("Bonjour Nosy Be.", None, None, T, T).unwrap().0, Outcome::Simulated);
+        assert_eq!(c.send_text("Suite", Some(" suite"), None, T, T).unwrap().0, Outcome::Simulated);
         assert_eq!(c.send_paste(T, T).unwrap().0, Outcome::Simulated);
         let rtt = c.ping(T).unwrap();
         assert!(rtt < Duration::from_millis(100), "{rtt:?}");
+        assert_eq!(c.send_erase(Some(5), Some(1), T, T).unwrap().0, Outcome::Simulated);
+        assert_eq!(c.send_erase(None, None, T, T).unwrap().0, Outcome::Simulated);
         let seen = f.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 3);
-        assert_eq!(seen[0], Request::Text { id: 1, text: "Bonjour Nosy Be.".into(), joined: None });
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[3], Request::Erase { id: 5, words: 5, epoch: Some(1) });
+        assert_eq!(seen[4], Request::EraseAll { id: 6, epoch: None });
+        assert_eq!(seen[0], Request::Text { id: 1, text: "Bonjour Nosy Be.".into(), joined: None, epoch: None });
         assert_eq!(seen[2], Request::Paste { id: 3 });
     }
 

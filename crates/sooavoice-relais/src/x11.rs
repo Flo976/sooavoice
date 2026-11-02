@@ -1,11 +1,13 @@
 //! X11 (x11rb, protocole en Rust pur, sans libX11) : fenêtre active (_NET_ACTIVE_WINDOW), sa
 //! classe (WM_CLASS) et son processus (_NET_WM_PID), et temps depuis la dernière saisie de
-//! l'utilisateur (extension MIT-SCREEN-SAVER).
+//! l'utilisateur (extension MIT-SCREEN-SAVER), table du clavier et groupe XKB actif (disposition
+//! réellement utilisée pour taper).
 
 use std::sync::Mutex;
 
 use x11rb::connection::Connection;
 use x11rb::protocol::screensaver::ConnectionExt as _;
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
@@ -25,6 +27,8 @@ struct Conn {
     root: Window,
     active_atom: u32,
     pid_atom: u32,
+    /// Extension XKB disponible (groupe actif lisible).
+    xkb: bool,
 }
 
 static CONN: Mutex<Option<Conn>> = Mutex::new(None);
@@ -52,9 +56,13 @@ fn open() -> Result<Conn, String> {
     };
     let active_atom = atom(b"_NET_ACTIVE_WINDOW")?;
     let pid_atom = atom(b"_NET_WM_PID")?;
-    Ok(Conn { c, root, active_atom, pid_atom })
+    let xkb = c.xkb_use_extension(1, 0).ok().and_then(|ck| ck.reply().ok()).is_some_and(|r| r.supported);
+    Ok(Conn { c, root, active_atom, pid_atom, xkb })
 }
 
+/// Fenêtre active. `_NET_ACTIVE_WINDOW` vaut 0 (fenêtre « 0x0 ») quand AUCUNE fenêtre n'a le
+/// focus clavier (clic sur le bureau, fenêtre qui vient de se fermer, menu du tableau de bord) :
+/// `id == 0`, la phrase va alors au presse-papiers avec une notification.
 pub fn active_window() -> Result<ActiveWin, String> {
     with_conn(|k| {
         let e = |x: &dyn std::fmt::Display| x.to_string();
@@ -90,4 +98,24 @@ pub fn idle_ms() -> Option<u32> {
         Ok(r.ms_since_user_input)
     })
     .ok()
+}
+
+/// Symboles des niveaux 1 à 4 du GROUPE XKB ACTIF (pas l'union des groupes) et numéro de ce groupe
+/// (0 = premier). Erreur si la table ou le groupe sont illisibles (ou plus de deux groupes).
+pub fn active_group_keysyms() -> Result<(Vec<u32>, u8), String> {
+    with_conn(|k| {
+        let e = |x: &dyn std::fmt::Display| x.to_string();
+        let group = if k.xkb {
+            let st = k.c.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).map_err(|x| e(&x))?.reply().map_err(|x| e(&x))?;
+            u8::from(st.group)
+        } else {
+            0
+        };
+        let setup = k.c.setup();
+        let (min, max) = (setup.min_keycode, setup.max_keycode);
+        let map = k.c.get_keyboard_mapping(min, max - min + 1).map_err(|x| e(&x))?.reply().map_err(|x| e(&x))?;
+        let syms = crate::keymap::group_keysyms(&map.keysyms, map.keysyms_per_keycode as usize, group)
+            .ok_or_else(|| format!("groupe XKB {} : emplacement inconnu dans la table du clavier", group + 1))?;
+        Ok((syms, group))
+    })
 }

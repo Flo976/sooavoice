@@ -14,4 +14,4 @@ serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
+x11rb = { version = "0.13", default-features = false, features = ["screensaver", "xkb"] }

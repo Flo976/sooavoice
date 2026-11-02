@@ -292,9 +292,6 @@ pub enum NotTypedReason {
     /// « Sooaclean » : le suivi des frappes de l'utilisateur ne fonctionne pas (crochets refusés) ;
     /// impossible de savoir si le curseur a bougé.
     InputTrackingOff,
-    /// « Sooaclean » : curseur Synergy sur une autre machine (effacement à distance non pris en
-    /// charge avant le relais).
-    RemoteErase,
 }
 
 impl NotTypedReason {
@@ -329,9 +326,6 @@ impl NotTypedReason {
                 .into(),
             NotTypedReason::InputTrackingOff => {
                 "suivi de vos frappes indisponible, impossible de savoir où est le curseur".into()
-            }
-            NotTypedReason::RemoteErase => {
-                "curseur sur une autre machine (effacement à distance pas encore pris en charge)".into()
             }
         }
     }

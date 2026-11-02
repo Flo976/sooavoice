@@ -133,7 +133,7 @@ Dans certains cas Sooavoice ne peut pas taper, ou s'arrête en cours de phrase :
 | Ctrl, Alt ou Win enfoncé **pendant** la frappe d'une longue phrase, ou changement de fenêtre | la frappe s'arrête proprement |
 | Barre des tâches, fenêtre de Sooavoice, menu ouvert | rien n'est tapé |
 | Écran verrouillé, fenêtre de sécurité Windows (UAC) | rien n'est tapé |
-| **Terminal** (Windows Terminal, cmd, PowerShell, WSL, mintty, Alacritty, WezTerm, PuTTY…) | rien n'est tapé : une ligne dictée pourrait y être **exécutée** (`allow_terminals = true` dans `[injection]` pour l'autoriser) |
+| **Terminal** (Windows Terminal, cmd, PowerShell, WSL, mintty, Alacritty, WezTerm, PuTTY…) | par défaut rien n'est tapé : une ligne dictée pourrait y être **exécutée** (`allow_terminals = true` dans `[injection]` pour l'autoriser, voir ci-dessous) |
 | **Curseur Synergy sur une autre machine** | rien n'est tapé sur ce PC : relais de cette machine (§ 2 bis), sinon presse-papiers |
 
 Dans tous ces cas, le texte (ou **la partie non tapée**) est mis dans le presse-papiers et une
@@ -142,6 +142,27 @@ Collez avec Ctrl+V. Attention : **le contenu précédent du presse-papiers est r
 plusieurs phrases ne sont pas tapées de suite, seule la dernière y est). Toutes les phrases restent
 dans l'**historique** (menu Historique…, marquées « non tapé »). Si même le presse-papiers est
 inaccessible, la bulle le dit et la phrase n'est que dans l'historique.
+
+#### Dicter dans un terminal (`allow_terminals = true`)
+
+Pour travailler dans un terminal (Claude Code, PowerShell, WSL…), mettre `allow_terminals = true`
+dans `[injection]` de `config.toml` (puis relancer l'appli). Le texte est alors tapé dans le
+terminal comme ailleurs, avec ces règles :
+
+- **jamais de touche Entrée** : un retour à la ligne ou une tabulation dans le texte transcrit est
+  remplacé par une espace ; une phrase dictée ne s'exécute **jamais** toute seule, c'est vous qui
+  validez avec Entrée ;
+- frappe Unicode (Windows Terminal, console classique, mintty l'acceptent) ; les phrases longues
+  (mode `auto`, plus de 400 caractères) sont **collées par Maj+Inser**, le raccourci de collage
+  commun à tous les terminaux Windows (Windows Terminal, console cmd/PowerShell, mintty, PuTTY),
+  alors que Ctrl+V n'y colle pas partout ; le presse-papiers est restauré après lecture ;
+- « Sooa colle » envoie aussi **Maj+Inser** dans un terminal (Ctrl+V ailleurs) ; attention : ce
+  que vous aviez copié est collé tel quel, retours à la ligne compris (Windows Terminal demande
+  confirmation pour un collage de plusieurs lignes) ;
+- « Sooaclean » efface par Retour arrière dans la ligne en cours (voir plus bas).
+
+Le terminal intégré d'un éditeur (VS Code) n'est pas reconnu comme terminal : il reçoit le texte
+comme un éditeur (tapé), retours à la ligne compris.
 
 ### Commande vocale « Sooa colle »
 
@@ -241,12 +262,15 @@ premier mot effacé aussi : la phrase dictée ensuite se raccroche normalement.
   Ctrl/Alt/Maj/Win tenu, ni dans une fenêtre administrateur, la barre des tâches, une fenêtre de
   Sooavoice ou avec un menu ouvert. Les Retour arrière partent par paquets ; si la fenêtre active
   change ou si Ctrl/Alt est enfoncé entre deux paquets, l'effacement s'arrête (bulle « effacement
-  interrompu ») et plus rien n'est effaçable ensuite. **Curseur Synergy sur une autre machine** :
-  rien n'est fait (bulle), ni là-bas ni sur ce PC ; ce sera le rôle du relais vers les machines
-  distantes.
-- **Terminaux** (Windows Terminal, PowerShell, Claude Code…) : la commande marche comme la
-  dictée (Retour arrière dans la ligne en cours). Un retour à la ligne dicté termine le contexte :
-  on n'efface jamais une ligne déjà envoyée.
+  interrompu ») et plus rien n'est effaçable ensuite.
+- **Curseur Synergy sur une autre machine** : rien n'est fait sur ce PC. Si la machine a un relais
+  appairé (§ 2 bis), la commande lui est envoyée et **c'est le relais qui efface ce qu'il a tapé
+  lui-même** (même règle : même fenêtre, aucune frappe ni aucun clic sur cette machine depuis,
+  même écoute) ; sinon bulle « rien effacé : … sans relais appairé ». Historique :
+  « [Sooaclean] → écran ubuntu-2823a28e : 5 mots effacés ».
+- **Terminaux** (si `allow_terminals = true` : Windows Terminal, PowerShell, Claude Code…) : la
+  commande marche comme la dictée (Retour arrière dans la ligne en cours). Jamais de retour à la
+  ligne tapé dans un terminal, donc on n'efface jamais une ligne déjà envoyée.
 - **Historique** : « [Sooaclean] 5 mots effacés », « [Sooaclean] 2 mots effacés (tout ce que
   Sooavoice avait tapé ici) », « [Sooaclean full] 23 mots effacés », ou « [Sooaclean] rien
   effacé : … » (marqué « non tapé »).
@@ -295,7 +319,7 @@ est sur le portable, la phrase dictée doit être tapée **là-bas**, pas sur Wi
 
 | Curseur | Relais appairé et joignable | Résultat |
 |---|---|---|
-| Sur ce PC | — | tapé ici (garde-fous habituels, terminaux refusés) |
+| Sur ce PC | — | tapé ici (garde-fous habituels, terminaux refusés sauf `allow_terminals`) |
 | Sur le portable | oui | envoyé au relais (quelques millisecondes de réseau en Wi-Fi), qui le tape au curseur du portable |
 | Sur le portable | non, ou pas de réponse en 500 ms | **rien n'est tapé nulle part** ; phrase dans le presse-papiers (partagé par Synergy : Ctrl+V sur le portable), bulle « Curseur sur l'écran ubuntu-2823a28e : phrase copiée (relais non configuré) » ; plusieurs phrases de suite sont cumulées |
 | Sur `laptop1-42e20686` (PC Windows, sans relais) | — | presse-papiers + bulle |
@@ -304,20 +328,44 @@ est sur le portable, la phrase dictée doit être tapée **là-bas**, pas sur Wi
 Historique : « → écran ubuntu-2823a28e : envoyé au relais (tapé) », « … : copié ».
 
 Le **relais** est un petit programme Linux (`sooavoice-relais`, sans modèle ni micro) lancé avec
-la session graphique (service systemd --user). Il tape avec `xdotool` (frappe Unicode : accents,
-« », ’, ✓…), avec ses propres garde-fous :
+la session graphique (service systemd --user). Il écrit au curseur du portable, avec ses propres
+garde-fous :
 
+- **frappe ou collage selon le clavier** : la phrase est tapée par `xdotool type` (8 ms au moins
+  entre deux caractères) seulement si **chacun** de ses caractères est sur une touche du **groupe
+  XKB actif** de la disposition (niveaux 1 à 4 : seul, Maj, AltGr, AltGr+Maj). En AZERTY : é è à
+  ç ù ’ « » € passent ; **ô ê î œ É À ✓ …, emojis** non (touche morte ou aucune touche : xdotool
+  devrait remapper une touche libre le temps de la frappe, et l'application lit parfois la
+  mauvaise table : « à côté » devenait « à cbté », « ✓ » disparaissait). Une telle phrase est
+  **collée** : presse-papiers (xclip) + Ctrl+V, puis l'ancien texte du presse-papiers est remis
+  après `paste_restore_delay_ms` (500 ms). **Synergy partage le presse-papiers** : la phrase y
+  passe aussi côté Windows le temps du collage, puis l'ancien contenu revient ; un contenu qui
+  n'est pas du texte (image, fichiers copiés) est remplacé par la phrase. `sooavoice-relais etat`
+  affiche le groupe actif et ce qui sera tapé ou collé (ligne « Clavier ») ;
 - **terminal** au premier plan (GNOME Terminal, Console, Konsole, xterm, Alacritty, kitty,
-  WezTerm, Tilix, Terminator…, d'après la classe de la fenêtre) : pas de frappe, phrase dans le
-  presse-papiers + notification (« Ctrl+Maj+V pour coller ») ; `allow_terminals: true` dans
-  `~/.config/sooavoice-relais/relais.json` pour l'autoriser ;
+  WezTerm, Tilix, Terminator…, d'après la classe de la fenêtre) : par défaut pas de frappe, phrase
+  dans le presse-papiers + notification (« Ctrl+Maj+V pour coller »). Pour l'autoriser :
+  `"allow_terminals": true` dans `~/.config/sooavoice-relais/relais.json` (voir « Terminaux » plus
+  bas). Dans un terminal autorisé, jamais de touche Entrée (retours à la ligne → espace), collage
+  par **Ctrl+Maj+V** ;
 - **bureau à distance** au premier plan (NoMachine `nxplayer.bin`/`nxrunner.bin`, Remmina, VNC,
   RDP, AnyDesk…) : même chose (`allow_remote_desktop`) ;
 - **écran verrouillé** : rien n'est tapé (presse-papiers, sans notification) ;
 - **espace entre les phrases** : seulement si la fenêtre est la même qu'à la phrase précédente et
   que vous n'avez rien tapé ni cliqué entre-temps (comme sur Windows) ;
-- phrase de plus de 400 caractères : collée (xclip + Ctrl+V) plutôt que tapée ;
-- « Sooa colle » : Ctrl+V au curseur du portable (refusé dans un terminal non autorisé).
+- **aucune fenêtre active** (`_NET_ACTIVE_WINDOW` = 0 : aucune fenêtre n'a le focus clavier, par
+  exemple après un clic sur le bureau ou la fermeture d'une fenêtre) : presse-papiers +
+  notification « cliquer dans la fenêtre où écrire » ;
+- phrase de plus de 400 caractères : collée (même collage, presse-papiers restauré) ;
+- « Sooa colle » : Ctrl+V au curseur du portable (Ctrl+Maj+V dans un terminal autorisé ; refusé
+  dans un terminal non autorisé) ;
+- **« Sooaclean » / « Sooaclean full »** : le relais garde le texte exact qu'il a tapé ou collé
+  dans le contexte courant ; ce contexte recommence à zéro au changement de fenêtre active, à la
+  moindre frappe ou au moindre clic sur le portable (temps d'inactivité X11), à un collage
+  « Sooa colle », à une remise en route de l'écoute sur le PC fixe, et après un retour à la ligne.
+  L'effacement se fait par `xdotool key --clearmodifiers BackSpace` par paquets de 10, avec arrêt
+  si la fenêtre active change ou si vous tapez entre deux paquets. Jamais au-delà de ce que le
+  relais a tapé.
 
 Wayland n'est **pas couvert** par ce MVP (presse-papiers seulement) ; le portable est en X11.
 
@@ -327,7 +375,7 @@ Dans un terminal du portable (dépôt cloné, ou binaire copié depuis le PC fix
 
 ```bash
 git clone https://github.com/Flo976/sooavoice.git ~/dev/sooavoice   # dépôt privé : gh auth login avant
-cd ~/dev/sooavoice && git checkout relais-synergy
+cd ~/dev/sooavoice && git checkout main
 bash scripts/install-relais-linux.sh
 # ou, avec un binaire compilé ailleurs (WSL du PC fixe : même glibc 2.39 qu'Ubuntu 24.04) :
 bash scripts/install-relais-linux.sh --binaire /chemin/sooavoice-relais
@@ -366,18 +414,52 @@ le PC fixe : il ne fait que des connexions sortantes.
 Côté portable, le secret est dans `~/.config/sooavoice-relais/relais.json` (droits 0600, dossier
 0700). Le service le voit sans redémarrer.
 
+### Terminaux sur le portable (`allow_terminals`)
+
+Par défaut, rien n'est tapé dans un terminal du portable. Pour y dicter (Claude Code…) :
+
+```bash
+f=~/.config/sooavoice-relais/relais.json
+cp "$f" "$f.bak"
+python3 - "$f" <<'PY'
+import json, sys
+p = sys.argv[1]; c = json.load(open(p)); c["allow_terminals"] = True
+json.dump(c, open(p, "w"), indent=2, ensure_ascii=False)
+PY
+chmod 600 "$f"
+systemctl --user restart sooavoice-relais
+sooavoice-relais etat | grep Terminaux     # « Terminaux autorisés : true »
+```
+
+(Le service lit la configuration au démarrage : redémarrage nécessaire.) Dans un terminal
+autorisé : la phrase est tapée (ou collée par **Ctrl+Maj+V** si elle contient un caractère hors
+clavier), retours à la ligne remplacés par une espace, **jamais de touche Entrée** ; « Sooa colle »
+envoie Ctrl+Maj+V ; « Sooaclean » efface par Retour arrière dans la ligne en cours.
+
 ### Test en 30 s
 
+L'éditeur de texte d'Ubuntu 24.04 est **GNOME Text Editor** (`gnome-text-editor`, « Éditeur de
+texte ») ; gedit n'y est plus installé.
+
 1. Portable : `sooavoice-relais etat` → « service à l'écoute » sur 192.168.3.x, session X11, 1
-   appairage. `sooavoice-relais essai-frappe` puis cliquer dans gedit : la phrase d'essai arrive.
-2. Portable : ouvrir gedit (ou un éditeur de texte), cliquer dedans, curseur Synergy sur le portable.
-3. Écoute Sooavoice active (Ctrl+Alt+Espace), dicter deux phrases avec une pause.
-4. Attendu : les deux phrases dans gedit, séparées par une espace ; **rien** sur Windows.
-   Historique (PC fixe) : « → écran ubuntu-2823a28e : envoyé au relais (tapé) ».
-5. Copier un mot, dire « Sooa colle » : il est collé dans gedit.
-6. Cliquer dans GNOME Terminal, dicter : rien n'est tapé, notification « Phrase copiée dans le
-   presse-papiers (fenêtre active = terminal…) ».
-7. Arrêter le service (`systemctl --user stop sooavoice-relais`), dicter : bulle sur le PC fixe
+   appairage, ligne « Clavier : groupe XKB actif … ; collés : ô ê œ ✓ ». Ouvrir l'Éditeur de texte
+   (`gnome-text-editor &`), lancer `sooavoice-relais essai-frappe` et cliquer dans l'éditeur dans
+   les 3 s : attendu « Essai Sooavoice : l’été, « ça » à côté » (première partie tapée, « à côté ✓ »
+   collé, puis « ✓ » effacé par « Sooaclean »), et le presse-papiers d'avant remis.
+2. Curseur Synergy sur le portable, cliquer dans l'éditeur.
+3. Écoute Sooavoice active (Ctrl+Alt+Espace), dicter deux phrases avec une pause (dont une avec
+   « côté » ou « œuvre »).
+4. Attendu : les deux phrases dans l'éditeur, séparées par une espace, accents exacts ; **rien**
+   sur Windows. Historique (PC fixe) : « → écran ubuntu-2823a28e : envoyé au relais (tapé) » ou
+   « (collé) ».
+5. Dire « Sooaclean » : les 5 derniers mots dictés disparaissent ; « Sooaclean full » : tout ce qui
+   a été dicté depuis le dernier clic. Cliquer dans l'éditeur puis « Sooaclean » : rien n'est
+   effacé, bulle « rien à effacer » sur le PC fixe.
+6. Copier un mot, dire « Sooa colle » : il est collé dans l'éditeur.
+7. Cliquer dans GNOME Terminal, dicter : sans `allow_terminals`, rien n'est tapé, notification
+   « Phrase copiée dans le presse-papiers (fenêtre active = terminal…) » ; avec
+   `allow_terminals: true`, la phrase est tapée **sans** être exécutée (pas d'Entrée).
+8. Arrêter le service (`systemctl --user stop sooavoice-relais`), dicter : bulle sur le PC fixe
    « … phrase copiée (relais injoignable : …) », rien de tapé ; `systemctl --user start
    sooavoice-relais` pour le relancer.
 
@@ -391,7 +473,10 @@ Côté portable, le secret est dans `~/.config/sooavoice-relais/relais.json` (dr
 | Rien n'est tapé, notification « terminal » | Voulu. `allow_terminals: true` dans `relais.json` pour l'autoriser. |
 | Notification « bureau à distance » | Fenêtre NoMachine au premier plan : cliquer dans une fenêtre du portable, ou `allow_remote_desktop: true`. |
 | Le service ne démarre pas (« DISPLAY absent ») | Lancer depuis la session graphique : `systemctl --user import-environment DISPLAY XAUTHORITY && systemctl --user restart sooavoice-relais`. |
-| Lettres manquantes ou accents faux | `type_delay_ms` (défaut 2) à 8 dans `relais.json`, ou `"mode": "clipboard"`. |
+| Lettres manquantes ou accents faux | `sooavoice-relais etat` (ligne « Clavier ») : un caractère tapé alors qu'il n'est pas sur le clavier ? Augmenter `type_delay_ms` (défaut et minimum 8) dans `relais.json`, ou `"mode": "clipboard"` (tout collé). |
+| Notification « aucune fenêtre n'a le focus » | `_NET_ACTIVE_WINDOW` = 0 : cliquer dans la fenêtre où écrire (la phrase est dans le presse-papiers). |
+| Le presse-papiers de Windows change pendant une dictée sur le portable | Normal pour une phrase collée (caractère hors clavier, phrase longue) : Synergy partage le presse-papiers ; l'ancien contenu revient 0,5 s après. |
+| « Sooaclean » sur le portable : « requête inconnue » | Relais d'une version antérieure : le mettre à jour (`git pull`, `bash scripts/install-relais-linux.sh`). |
 | Le PC fixe ne trouve pas le relais | Saisir l'adresse du portable (192.168.3.44) dans le dialogue, puis Rechercher. |
 
 **Sécurité** : le relais n'accepte que des messages authentifiés (HMAC-SHA256 avec les clés
@@ -715,7 +800,7 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[engine]` | `language` | `fr` | **toujours `fr`** : toute autre valeur est ramenée à `fr` |
 | `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères (voir ci-dessous) |
 | `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
-| `[injection]` | `allow_terminals` | false | true = taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL…) ; sinon presse-papiers + bulle |
+| `[injection]` | `allow_terminals` | false | true = taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL…), jamais de touche Entrée, collage par Maj+Inser ; sinon presse-papiers + bulle |
 | `[history]` | `enabled`, `retention_days` | true, 30 | historique local (texte seul) ; 30 jours **au plus** |
 | `[commands]` | `paste_enabled` | true | commande vocale « Sooa colle » (aussi dans le menu) |
 | `[commands]` | `paste_remote` | true | false = « Sooa colle » jamais envoyé à une autre machine (relais) |

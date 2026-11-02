@@ -17,6 +17,8 @@ mod identity;
 #[cfg(unix)]
 mod inject;
 #[cfg(unix)]
+mod keymap;
+#[cfg(unix)]
 mod netif;
 #[cfg(unix)]
 mod store;
@@ -80,7 +82,9 @@ sooavoice-relais : tape sur cette machine le texte dicté sur le PC fixe (Sooavo
   sooavoice-relais etat
       Configuration, appairages, adresse d'écoute, session graphique, fenêtre active.
   sooavoice-relais essai-frappe
-      Tape « Essai Sooavoice : à côté, l’été, « ça » ✓ » dans la fenêtre active après 3 s.
+      Après 3 s, tape dans la fenêtre active « Essai Sooavoice : l’été, « ça » » (tapé : tout est
+      sur le clavier), puis « à côté ✓ » (collé : ô et ✓ ne sont pas sur le clavier AZERTY), puis
+      efface le dernier mot (« Sooaclean »). Attendu : « Essai Sooavoice : l’été, « ça » à côté ».
   sooavoice-relais oublier
       Efface tous les appairages.
 
@@ -196,6 +200,7 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
         }
         let env = inject::session_summary();
         println!("Session : {env}");
+        println!("Clavier : {}", inject::keyboard_summary());
         println!("Terminaux autorisés : {} ; bureau à distance autorisé : {}", cfg.allow_terminals, cfg.allow_remote_desktop);
         Ok(())
     }
@@ -206,11 +211,20 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
 
     fn essai() -> Result<(), String> {
         let cfg = store::load()?;
-        eprintln!("Cliquez dans un éditeur de texte : frappe dans 3 s…");
+        eprintln!("Cliquez dans un éditeur de texte (Éditeur de texte GNOME, gnome-text-editor) : frappe dans 3 s…");
         std::thread::sleep(Duration::from_secs(3));
         let inj = inject::Injector::new(cfg, false, true);
-        let (o, d) = inj.handle(&Request::Text { id: 1, text: "Essai Sooavoice : à côté, l’été, « ça » ✓".into(), joined: None });
-        println!("Résultat : {} {}", o.label(), d);
+        let steps = [
+            Request::Text { id: 1, text: "Essai Sooavoice : l’été, « ça »".into(), joined: None, epoch: None },
+            Request::Text { id: 2, text: "À côté ✓".into(), joined: Some(" à côté ✓".into()), epoch: None },
+            Request::Erase { id: 3, words: 1, epoch: None },
+        ];
+        for (req, what) in steps.iter().zip(["phrase tapée", "phrase collée", "« Sooaclean » 1 mot"]) {
+            let (o, d) = inj.handle(req);
+            println!("{what} : {}{}{}", o.label(), if d.is_empty() { "" } else { " — " }, d);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        println!("Attendu dans l'éditeur : « Essai Sooavoice : l’été, « ça » à côté »");
         Ok(())
     }
 
@@ -245,6 +259,8 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
                 Request::Text { text, .. } => format!("phrase ({} car.)", text.chars().count()),
                 Request::Paste { .. } => "coller".into(),
                 Request::Ping { .. } => "ping".into(),
+                Request::Erase { words, .. } => format!("effacer {words} mots"),
+                Request::EraseAll { .. } => "tout effacer".into(),
             };
             log!(
                 "{kind} : {}{}{} en {} ms",

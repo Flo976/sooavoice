@@ -6,6 +6,7 @@
 //! - [`code`] : secret d'appairage de 128 bits et son écriture en code lisible ;
 //! - [`crypto`] : dérivation des clés (HKDF-SHA256), HMAC-SHA256, chiffrement ChaCha20-Poly1305,
 //!   compteurs anti-rejeu ;
+//! - [`erase`] : calcul de l'effacement de « Sooaclean » (commun au PC fixe et au relais) ;
 //! - [`msg`] : messages JSON (une ligne par message) ;
 //! - [`net`] : client (PC fixe), serveur (relais) et découverte UDP sur le réseau local.
 //!
@@ -20,12 +21,14 @@
 //!    (compteur, chiffré). Le compteur doit être exactement le suivant : une trame rejouée, dans
 //!    cette connexion ou une autre (autres nonces, donc autres clés), est refusée.
 //!
-//! Requêtes : `{"type":"text","id":…,"text":…}`, `{"type":"paste","id":…}`, `{"type":"ping","id":…}`.
+//! Requêtes : `{"type":"text","id":…,"text":…}`, `{"type":"paste","id":…}`, `{"type":"ping","id":…}`,
+//! `{"type":"erase","id":…,"words":N}` et `{"type":"erase_all","id":…}` (« Sooaclean »).
 //! Réponses : `ack` dès réception authentifiée, puis `done` avec le résultat de la frappe (`pong`
 //! pour un ping).
 
 pub mod code;
 pub mod crypto;
+pub mod erase;
 pub mod msg;
 pub mod net;
 

@@ -4,12 +4,13 @@
 //! accents, apostrophe typographique, guillemets et emojis passent sans dépendre de la disposition
 //! du clavier). Mode presse-papiers : écriture privée + Ctrl+V simulé + restauration.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
-    VK_RETURN, VK_TAB,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_INSERT, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 
 use super::{clipboard, foreground};
@@ -63,12 +64,25 @@ pub fn inject_into(
     if let Some(r) = terminal_refusal(settings, target, details) {
         return leave_in_clipboard(text, r, 0, 0);
     }
-    // 5. Frappe ou collage.
-    if use_clipboard(text, settings) {
-        paste(text, settings)
+    // 5. Terminal autorisé : jamais de fin de ligne ni de tabulation (une phrase dictée ne doit
+    //    jamais s'exécuter ni déclencher une complétion toute seule).
+    let terminal = foreground::is_terminal(&target.process_name, &details.class);
+    let text = if terminal { terminal_safe(text) } else { Cow::Borrowed(text) };
+    // 6. Frappe ou collage.
+    if use_clipboard(&text, settings) {
+        paste(&text, settings, terminal)
     } else {
-        type_unicode(text, settings, target.hwnd)
+        type_unicode(&text, settings, target.hwnd)
     }
+}
+
+/// Texte pour un terminal : retours à la ligne et tabulations remplacés par une espace (« \r\n »
+/// compte pour une). Aucune touche Entrée n'est donc jamais envoyée à un terminal.
+pub fn terminal_safe(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\n', '\r', '\t']) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " "))
 }
 
 /// Refus « terminal » (`allow_terminals = false`, défaut).
@@ -113,16 +127,21 @@ pub fn paste_shortcut(
             return Err(r);
         }
     }
-    let combo = ctrl_combo(VIRTUAL_KEY(b'V' as u16));
+    let terminal = target.zip(details).is_some_and(|(w, d)| foreground::is_terminal(&w.process_name, &d.class));
+    let combo = paste_combo(terminal);
     let sent = send(&combo);
     if sent as usize != combo.len() {
         let err = windows::core::Error::from_thread();
         if sent > 0 {
-            // Ctrl resté enfoncé (bas envoyé, haut refusé) : on tente de le relâcher.
-            let sc = scan_code(VK_CONTROL);
-            send(&[key(VK_CONTROL, sc, KEYEVENTF_KEYUP)]);
+            // Modificateur resté enfoncé (bas envoyé, haut refusé) : on tente de le relâcher.
+            let m = if terminal { VK_SHIFT } else { VK_CONTROL };
+            send(&[key(m, scan_code(m), KEYEVENTF_KEYUP)]);
         }
-        return Err(NotTypedReason::SendInputRefused(format!("Ctrl+V refusé ({sent}/4) : {}", err.message())));
+        return Err(NotTypedReason::SendInputRefused(format!(
+            "{} refusé ({sent}/4) : {}",
+            paste_combo_label(terminal),
+            err.message()
+        )));
     }
     Ok(())
 }
@@ -299,6 +318,28 @@ pub(crate) fn ctrl_combo(vk: VIRTUAL_KEY) -> Vec<INPUT> {
     ]
 }
 
+/// Séquence Maj+Inser (bas, bas, haut, haut ; Inser est une touche étendue) : le collage commun à
+/// tous les terminaux Windows (Windows Terminal, console classique, mintty, PuTTY), alors que
+/// Ctrl+V n'y colle pas toujours (mintty, PuTTY : non par défaut).
+pub(crate) fn shift_insert_combo() -> Vec<INPUT> {
+    let (sc_shift, sc_ins) = (scan_code(VK_SHIFT), scan_code(VK_INSERT));
+    vec![
+        key(VK_SHIFT, sc_shift, KEYBD_EVENT_FLAGS(0)),
+        key(VK_INSERT, sc_ins, KEYEVENTF_EXTENDEDKEY),
+        key(VK_INSERT, sc_ins, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+        key(VK_SHIFT, sc_shift, KEYEVENTF_KEYUP),
+    ]
+}
+
+/// Raccourci de collage : Maj+Inser dans un terminal, Ctrl+V ailleurs.
+pub(crate) fn paste_combo(terminal: bool) -> Vec<INPUT> {
+    if terminal { shift_insert_combo() } else { ctrl_combo(VIRTUAL_KEY(b'V' as u16)) }
+}
+
+fn paste_combo_label(terminal: bool) -> &'static str {
+    if terminal { "Maj+Inser" } else { "Ctrl+V" }
+}
+
 /// Envoie une séquence d'un seul bloc (non entrelacée avec la frappe de l'utilisateur).
 /// Renvoie le nombre d'événements acceptés.
 pub(crate) fn send(inputs: &[INPUT]) -> u32 {
@@ -357,7 +398,7 @@ fn type_unicode(text: &str, settings: &InjectionSettings, target_hwnd: isize) ->
 /// cible l'a lu ; le presse-papiers d'origine n'est restauré qu'APRÈS cette preuve. Sans preuve
 /// dans le délai, le texte reste dans le presse-papiers (rien n'est restauré : jamais de risque de
 /// coller l'ancien contenu, par exemple un mot de passe, à la place de la phrase).
-fn paste(text: &str, settings: &InjectionSettings) -> InjectOutcome {
+fn paste(text: &str, settings: &InjectionSettings, terminal: bool) -> InjectOutcome {
     let total = text.chars().count();
     // Sauvegarde best effort : si elle échoue on colle quand même, sans restaurer.
     let saved = clipboard::backup().ok();
@@ -372,13 +413,13 @@ fn paste(text: &str, settings: &InjectionSettings) -> InjectOutcome {
             });
         }
     };
-    let combo = ctrl_combo(VIRTUAL_KEY(b'V' as u16));
+    let combo = paste_combo(terminal);
     owner.arm();
     if send(&combo) as usize != combo.len() {
         let err = windows::core::Error::from_thread();
         let in_clipboard = owner.render_now();
         return InjectOutcome::NotTyped(NotTyped {
-            reason: NotTypedReason::SendInputRefused(format!("Ctrl+V refusé : {}", err.message())),
+            reason: NotTypedReason::SendInputRefused(format!("{} refusé : {}", paste_combo_label(terminal), err.message())),
             typed_chars: 0,
             total_chars: total,
             in_clipboard,
@@ -531,6 +572,25 @@ mod tests {
         let order: Vec<(u16, bool)> = d.iter().map(|x| (x.0, x.2)).collect();
         assert_eq!(order, vec![(VK_CONTROL.0, false), (0x56, false), (0x56, true), (VK_CONTROL.0, true)]);
         assert!(d.iter().all(|x| !x.3 && x.1 != 0));
+    }
+
+    #[test]
+    fn collage_dans_un_terminal() {
+        let d = decode(&shift_insert_combo());
+        let order: Vec<(u16, bool)> = d.iter().map(|x| (x.0, x.2)).collect();
+        assert_eq!(order, vec![(VK_SHIFT.0, false), (VK_INSERT.0, false), (VK_INSERT.0, true), (VK_SHIFT.0, true)]);
+        assert_eq!(decode(&paste_combo(false)), decode(&ctrl_combo(VIRTUAL_KEY(b'V' as u16))));
+    }
+
+    #[test]
+    fn jamais_d_entree_dans_un_terminal() {
+        assert_eq!(terminal_safe("ls -la"), "ls -la");
+        assert!(matches!(terminal_safe("sans saut"), Cow::Borrowed(_)));
+        assert_eq!(terminal_safe("rm -rf /\n"), "rm -rf / ");
+        assert_eq!(terminal_safe("un\r\ndeux\rtrois\tquatre"), "un deux trois quatre");
+        // Aucune touche Entrée ni Tab dans la séquence tapée.
+        let d = decode(&build_inputs(&terminal_safe("ligne 1\nligne 2\t")));
+        assert!(d.iter().all(|x| x.0 != VK_RETURN.0 && x.0 != VK_TAB.0), "{d:?}");
     }
 
     /// Injection réelle dans une zone de texte créée par le test, dans la session de

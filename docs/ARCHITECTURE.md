@@ -422,6 +422,16 @@ ne relaie pas les frappes simulées. Correctifs :
   deux) ; tampon tronqué et `LastInjection` recalculée (jonction de la phrase suivante). Après
   chaque phrase tapée, `CleanCtx::after_delivery` ajoute le texte envoyé au tampon (ou le vide si
   la phrase n'est pas passée entièrement ou si l'utilisateur a tapé pendant).
+- Écran Synergy distant : `RelayHub::send_erase` → requêtes `erase` / `erase_all` du protocole ;
+  le tampon vit côté Linux (`sooavoice-relais`, contexte = fenêtre X11 active + inactivité X11 +
+  numéro d'écoute `epoch`), calcul commun `sooavoice_proto::erase` (voir NOTES-MODULES).
+
+### 2.15 Terminaux autorisés et disposition du clavier du relais
+
+- `injection.allow_terminals = true` (défaut false) : texte tapé dans les terminaux, jamais de
+  touche Entrée (`inject::terminal_safe`), collage Maj+Inser (Ctrl+Maj+V côté relais).
+- Relais : frappe `xdotool type` seulement si chaque caractère est dans le groupe XKB actif
+  (`keymap.rs`), sinon collage avec restauration du presse-papiers.
 
 ## 3. Arborescence et répartition
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test d'intégration : le VRAI relais Linux (compilé ici, sous WSL) en mode essai (--dry-run : il
-# journalise au lieu de taper), et l'émetteur Windows (sooavoice, test ignoré
+# journalise au lieu de taper ou d'effacer), et l'émetteur Windows (sooavoice, test ignoré
 # relay::tests::integration_relais_linux_wsl) qui s'y connecte par 127.0.0.1 (WSL en réseau
 # « mirrored »). Rien n'est tapé dans aucune fenêtre ; la configuration du relais est dans un
 # dossier temporaire (pas celle de l'utilisateur).
@@ -37,4 +37,8 @@ cat "$log"
 grep -q 'aurait tapé : "Bonjour depuis Windows."' "$log"
 grep -q 'aurait tapé : " Sooatek à Nosy Be"' "$log"
 grep -q "coller : simulé" "$log"
-echo "OK : phrases reçues, authentifiées, déchiffrées et journalisées par le relais Linux."
+# « Sooaclean » : tampon tenu par le relais, effacement calculé côté Linux.
+grep -q 'aurait effacé 10 caractères : " deux mots"' "$log"
+grep -q 'aurait effacé 38 caractères : "Une phrase à effacer en partie. Encore"' "$log"
+grep -q "tout effacer : refusé — rien à effacer" "$log"
+echo "OK : phrases et commandes « Sooaclean » reçues, authentifiées, déchiffrées et journalisées par le relais Linux."

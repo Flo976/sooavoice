@@ -253,6 +253,10 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         smart,
         &snap.words,
     );
+    // Terminal (autorisé par allow_terminals) : jamais d'Entrée ni de Tab, le texte dicté ne
+    // s'exécute pas tout seul. Le tampon de « Sooaclean » garde le texte réellement envoyé.
+    let terminal = fg.as_ref().is_some_and(|w| foreground::is_terminal(&w.process_name, &details.class));
+    let text = if terminal { inject::terminal_safe(&text).into_owned() } else { text };
     let outcome = match (ctx.only_into, fg.as_ref()) {
         (Some(h), _) if h != hwnd => InjectOutcome::not_typed(NotTypedReason::TestWindowLost, false),
         (_, Some(w)) => inject::inject_into(&text, &ctx.injection, w, &details),
@@ -339,8 +343,9 @@ fn deliver_remote(t: &Transcript, ctx: &OutputCtx, screen: &str, source: synergy
     let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
     let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     let window = Duration::from_secs(ctx.injection.join_window_s as u64);
+    let epoch = ctx.clean.as_ref().map(|c| c.epoch.load(Ordering::Relaxed));
     let result = match ctx.relays.as_ref() {
-        Some(h) if h.has(screen) => h.send_text(screen, &t.text, |prev| {
+        Some(h) if h.has(screen) => h.send_text(screen, &t.text, epoch, |prev| {
             // Variante avec espace de jonction, calculée comme ici ; le relais ne la prend que si
             // son curseur n'a pas bougé.
             let (at, last_char) = prev?;
@@ -518,11 +523,14 @@ enum CleanDone {
     Erased { words: usize, chars: usize, backspaces: usize, all_typed: bool },
     /// Repli configuré : Ctrl+Retour arrière × N.
     Fallback { words: u32 },
+    /// Effacé par le relais de l'autre machine (`simulated` : relais en mode essai).
+    Remote { simulated: bool },
 }
 
 /// « Sooaclean » / « Sooaclean full » : efface, par des Retour arrière, ce que Sooavoice a tapé
 /// dans le contexte courant (jamais au-delà). Rien n'est tapé ; historique ; bulle si rien n'a été
-/// effacé. Curseur Synergy sur une autre machine : rien en local (le relais s'en chargera).
+/// effacé. Curseur Synergy sur une autre machine : jamais rien ici ; le relais de cette machine
+/// efface ce qu'IL a tapé (son tampon, son contexte : fenêtre X11, frappes et clics là-bas).
 fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Command, last: &mut Option<LastInjection>) {
     let label = if cmd == Command::CleanAll { CLEAN_ALL_COMMAND_LABEL } else { CLEAN_COMMAND_LABEL };
     let det = synergy::active_screen();
@@ -530,9 +538,33 @@ fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Comman
     let details = fg.as_ref().map(foreground::target_details);
     let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
     let mut interrupted = false;
+    let mut remote_detail = String::new();
     let result: Result<CleanDone, NotTypedReason> = (|| {
-        if det.screen.is_remote() {
-            return Err(NotTypedReason::RemoteErase);
+        if let ActiveScreen::Remote(name) = &det.screen {
+            // Le curseur de ce PC n'a pas bougé, mais la phrase suivante ici ne continue pas.
+            *last = None;
+            let Some(h) = ctx.relays.as_ref().filter(|h| h.has(name)) else {
+                return Err(NotTypedReason::RemoteNoRelay(name.clone()));
+            };
+            let words = match cmd {
+                Command::Clean { words } => Some(words),
+                _ => None,
+            };
+            return match h.send_erase(name, words, Some(cc.epoch.load(Ordering::Relaxed))) {
+                SendResult::Done { outcome, detail, .. } if outcome.delivered() => {
+                    remote_detail = detail;
+                    Ok(CleanDone::Remote { simulated: outcome == sooavoice_proto::Outcome::Simulated })
+                }
+                SendResult::Received { .. } => {
+                    remote_detail = "reçu par le relais, résultat inconnu".into();
+                    Ok(CleanDone::Remote { simulated: false })
+                }
+                SendResult::Done { outcome, detail, .. } => {
+                    Err(NotTypedReason::RelayFailed(if detail.is_empty() { outcome.label().into() } else { detail }))
+                }
+                SendResult::Failed(e) => Err(NotTypedReason::RelayFailed(e)),
+                SendResult::NoRelay => Err(NotTypedReason::RemoteNoRelay(name.clone())),
+            };
         }
         if let Some(h) = ctx.only_into
             && h != hwnd
@@ -597,6 +629,12 @@ fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Comman
             s
         }
         Ok(CleanDone::Fallback { words }) => format!("{label} Ctrl+Retour arrière ×{words} (repli : contexte perdu)"),
+        Ok(CleanDone::Remote { simulated }) => format!(
+            "{label} → écran {} : {}{}",
+            det.screen.label(),
+            if remote_detail.is_empty() { "effacé par le relais" } else { &remote_detail },
+            if *simulated { " (relais en mode essai)" } else { "" }
+        ),
         Err(r) if interrupted => format!("{label} effacement interrompu : {}", r.describe()),
         Err(r) => format!("{label} rien effacé : {}", r.describe()),
     };
@@ -608,6 +646,7 @@ fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Comman
         resultat = %match &result {
             Ok(CleanDone::Erased { words, chars, backspaces, .. }) => format!("{words} mots, {chars} caractères, {backspaces} Retour arrière"),
             Ok(CleanDone::Fallback { words }) => format!("repli Ctrl+Retour arrière ×{words}"),
+            Ok(CleanDone::Remote { .. }) => format!("relais : {remote_detail}"),
             Err(r) => format!("refusé : {}", r.describe()),
         },
         "commande vocale « Sooaclean »"

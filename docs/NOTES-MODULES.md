@@ -454,21 +454,43 @@ que de `Busy`, file des segments vide, 600 ms de calme.
   Sooavoice le voie ; non détectable sans lire le texte de la fenêtre (UI Automation, piste
   possible : vérifier la fin du texte avant d'effacer quand le contrôle l'expose).
 
-### Sooaclean et le relais (à ajouter par l'agent du relais, non fait ici)
+### Sooaclean et le relais (fait, branche integration)
 
-La commande reconnue est exposée sous forme transportable : `voicecmd::Command`
-(`{"type":"paste"}`, `{"type":"clean","words":5}`, `{"type":"clean_all"}` en JSON). Aujourd'hui,
-curseur Synergy sur une autre machine → `NotTypedReason::RemoteErase` (rien n'est fait, bulle).
-Pour le relais :
+- Calcul commun : `sooavoice_proto::erase` (`plan`, `clusters`, `EraseScope`, `ContextBuffer<C>`
+  générique : texte tapé dans un contexte, frontières `\n`/`\t`, borne de 10 000 caractères).
+  `src/erase.rs` (Windows) n'ajoute que `TypingContext` et la jonction (`before`).
+- Protocole : `{"type":"erase","id":…,"words":N}` et `{"type":"erase_all","id":…}`, champ
+  facultatif `epoch` (aussi sur `text`) = numéro de mise en route de l'écoute du PC fixe ; réponse
+  `done` avec `result: "erased"` (détail « 5 mots effacés ») ou `refused` (« rien à effacer : … »).
+  Un relais ancien répond `error` « requête inconnue » → bulle « relais : … ».
+- Relais : `inject::State { last, typed: ContextBuffer<EraseCtx { win, epoch }> }` sous un seul
+  verrou (frappe et effacement jamais entrelacés). Contexte valable si même fenêtre active et
+  aucune saisie depuis la fin de la dernière frappe (`no_input_since` : temps d'inactivité
+  MIT-SCREEN-SAVER ≥ temps écoulé − 400 ms, nos propres frappes comptant comme saisies). Tampon vidé
+  par « Sooa colle », presse-papiers seul (refus), échec, nouvelle écoute. Effacement :
+  `xdotool key --clearmodifiers --delay 8 BackSpace…` par paquets de 10, fenêtre et inactivité
+  vérifiées avant chaque paquet ; mêmes garde-fous que la frappe (`decide`).
+- Windows : `app::run_clean_command`, écran distant → `RelayHub::send_erase` (budget 500 ms jusqu'à
+  l'accusé, 8 s pour le résultat) ; `CleanDone::Remote` ; sans relais → `RemoteNoRelay`.
 
-- Messages à ajouter au protocole : `{"type":"erase","words":N}` et
-  `{"type":"erase_all","chars":C}`, où `C` = nombre de caractères que Windows a envoyés à cette
-  machine dans le contexte courant (borne haute, indicative).
-- **Le tampon doit vivre côté Linux** : seul l'agent distant voit les changements de fenêtre et les
-  frappes / clics de l'utilisateur sous X11 (XInput2 / XRecord, `_NET_ACTIVE_WINDOW`). Il applique
-  les mêmes règles (`erase::TypedBuffer` et `erase::plan` sont purs et réutilisables tels quels) et
-  efface `min(C, son tampon)` ; tampon vide ou contexte perdu → rien, et une réponse « rien
-  effacé » pour l'historique et la bulle côté Windows.
-- Envoi des Retour arrière : `xdotool key --clearmodifiers BackSpace` × n (ou XTest), même
-  comptage par groupe.
-- Point de branchement côté Windows : `app::run_clean_command`, branche `det.screen.is_remote()`.
+### Terminaux autorisés (`allow_terminals`)
+
+- Windows : `inject::terminal_safe` (`\r\n`, `\n`, `\r`, `\t` → espace) appliqué dans
+  `app::deliver` (le tampon de « Sooaclean » garde le texte réellement envoyé) et de nouveau dans
+  `inject_into` ; collage par **Maj+Inser** (`shift_insert_combo`, Inser = touche étendue) dans un
+  terminal, pour `paste` (mode auto) comme pour « Sooa colle » : seul raccourci commun à Windows
+  Terminal, conhost, mintty et PuTTY. Tests : `jamais_d_entree_dans_un_terminal`,
+  `collage_dans_un_terminal`.
+- Relais : `inject::terminal_safe`, collage Ctrl+Maj+V.
+
+### Relais : frappe seulement des caractères du clavier (`keymap.rs`)
+
+Constat du portable (AZERTY, deux groupes XKB « fr » et « fr(oss) » ajoutés par Synergy
+--sync-language) : `xdotool type` remappe un code de touche libre pour « ô » / « ✓ » et
+l'application lit parfois l'ancienne table (« à cbté », « ✓ » perdu). `x11::active_group_keysyms`
+lit le groupe XKB actif (`xkb GetState`) et la table cœur (`GetKeyboardMapping`, ordre
+G1N1 G1N2 G2N1 G2N2 G1N3 G1N4 G2N3 G2N4) ; `keymap::Typable` = caractères des niveaux 1 à 4 de CE
+groupe seulement. Un caractère absent (ou table illisible, plus de deux groupes) → collage
+(xclip + Ctrl+V, presse-papiers texte sauvegardé puis remis après `paste_restore_delay_ms` si
+personne n'y a écrit). `type_delay_ms` ≥ 8. Test : `azerty_tapable_ou_a_coller` (table AZERTY
+standard), `groupe_actif_seulement`.

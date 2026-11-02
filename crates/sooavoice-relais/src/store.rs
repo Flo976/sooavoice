@@ -30,8 +30,11 @@ pub struct Config {
     pub allow_remote_desktop: bool,
     /// "type" (frappe xdotool) ou "clipboard" (presse-papiers + Ctrl+V).
     pub mode: String,
-    /// Délai entre deux caractères pour xdotool (ms).
+    /// Délai entre deux caractères pour xdotool (ms ; 8 au moins, imposé).
     pub type_delay_ms: u32,
+    /// Collage d'une phrase (caractère hors disposition, phrase longue) : délai avant de remettre
+    /// l'ancien contenu du presse-papiers, le temps que l'application ait lu la phrase (ms).
+    pub paste_restore_delay_ms: u32,
     /// Au-delà de ce nombre de caractères, collage plutôt que frappe (0 = jamais).
     pub paste_threshold_chars: u32,
     /// Notifications de bureau (notify-send).
@@ -48,7 +51,8 @@ impl Default for Config {
             allow_terminals: false,
             allow_remote_desktop: false,
             mode: "type".into(),
-            type_delay_ms: 2,
+            type_delay_ms: 8,
+            paste_restore_delay_ms: 500,
             paste_threshold_chars: 400,
             notifications: true,
         }

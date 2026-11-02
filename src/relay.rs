@@ -234,7 +234,14 @@ impl RelayHub {
 
     /// Envoie une phrase. `joined` reçoit l'instant et le dernier caractère de la phrase
     /// précédente tapée par ce relais, et renvoie la variante avec espace de jonction.
-    pub fn send_text(&self, screen: &str, text: &str, joined: impl FnOnce(Option<(Instant, Option<char>)>) -> Option<String>) -> SendResult {
+    /// `epoch` : numéro de mise en route de l'écoute (tampon de « Sooaclean » du relais).
+    pub fn send_text(
+        &self,
+        screen: &str,
+        text: &str,
+        epoch: Option<u64>,
+        joined: impl FnOnce(Option<(Instant, Option<char>)>) -> Option<String>,
+    ) -> SendResult {
         let chars = text.chars().count() as u64;
         let done = Duration::from_millis(2_500 + chars * 15);
         let prev = {
@@ -242,7 +249,7 @@ impl RelayHub {
             g.iter().find(|e| e.cfg.screen.eq_ignore_ascii_case(screen)).and_then(|e| e.last_text)
         };
         let j = joined(prev);
-        let r = self.with_conn(screen, |c| c.send_text(text, j.as_deref(), remaining_budget(), done));
+        let r = self.with_conn(screen, |c| c.send_text(text, j.as_deref(), epoch, remaining_budget(), done));
         if let SendResult::Done { outcome, .. } = &r {
             let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(e) = g.iter_mut().find(|e| e.cfg.screen.eq_ignore_ascii_case(screen)) {
@@ -260,6 +267,13 @@ impl RelayHub {
             e.last_text = None;
         }
         r
+    }
+
+    /// « Sooaclean » (`words` = Some(n)) ou « Sooaclean full » (None) sur l'autre machine : le relais
+    /// efface ce qu'il a tapé lui-même dans son contexte courant (tampon tenu côté Linux).
+    pub fn send_erase(&self, screen: &str, words: Option<u32>, epoch: Option<u64>) -> SendResult {
+        // Retour arrière par paquets côté relais : jusqu'à quelques secondes pour un long texte.
+        self.with_conn(screen, |c| c.send_erase(words, epoch, remaining_budget(), Duration::from_secs(8)))
     }
 
     /// Mesure d'aller-retour (connexion déjà établie ou nouvelle) : essais et diagnostics.
@@ -567,13 +581,13 @@ mod tests {
         std::thread::spawn(move || pnet::serve(l, h));
         let hub = RelayHub::new(&[settings(&s, addr)], None);
         assert!(hub.has("Ubuntu-2823a28e"));
-        assert_eq!(hub.send_text("laptop1-42e20686", "x", |_| None), SendResult::NoRelay);
-        let r = hub.send_text("ubuntu-2823a28e", "Bonjour.", |prev| {
+        assert_eq!(hub.send_text("laptop1-42e20686", "x", None, |_| None), SendResult::NoRelay);
+        let r = hub.send_text("ubuntu-2823a28e", "Bonjour.", None, |prev| {
             assert!(prev.is_none());
             None
         });
         assert!(matches!(r, SendResult::Done { outcome: Outcome::Simulated, .. }), "{r:?}");
-        let r = hub.send_text("ubuntu-2823a28e", "Suite", |prev| {
+        let r = hub.send_text("ubuntu-2823a28e", "Suite", None, |prev| {
             assert_eq!(prev.map(|p| p.1), Some(Some('.')));
             Some(" Suite".into())
         });
@@ -581,8 +595,13 @@ mod tests {
         assert!(matches!(hub.send_paste("ubuntu-2823a28e"), SendResult::Done { .. }));
         let rtt = hub.ping("ubuntu-2823a28e").unwrap();
         assert!(rtt < Duration::from_millis(50), "{rtt:?}");
+        assert!(matches!(hub.send_erase("ubuntu-2823a28e", Some(4), Some(2)), SendResult::Done { .. }));
+        assert!(matches!(hub.send_erase("ubuntu-2823a28e", None, Some(2)), SendResult::Done { .. }));
+        assert_eq!(hub.send_erase("laptop1-42e20686", None, None), SendResult::NoRelay);
         let seen = fake.1.lock().unwrap().clone();
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 5);
+        assert!(matches!(&seen[3], Request::Erase { words: 4, epoch: Some(2), .. }));
+        assert!(matches!(&seen[4], Request::EraseAll { epoch: Some(2), .. }));
         assert!(matches!(&seen[1], Request::Text { joined: Some(j), .. } if j == " Suite"));
     }
 
@@ -596,7 +615,7 @@ mod tests {
         drop(l);
         let hub = RelayHub::new(&[settings(&s, addr)], None);
         let t = Instant::now();
-        let r = hub.send_text("ubuntu-2823a28e", "x", |_| None);
+        let r = hub.send_text("ubuntu-2823a28e", "x", None, |_| None);
         assert!(matches!(r, SendResult::Failed(_)), "{r:?}");
         assert!(t.elapsed() < Duration::from_millis(700), "{:?}", t.elapsed());
     }
@@ -625,7 +644,7 @@ mod tests {
         let hub = RelayHub::new(&[settings(&s, addr)], None);
         let mut lat = Vec::new();
         for (i, phrase) in ["Bonjour depuis Windows.", "Deuxième phrase, accents : « été », ✓", "Sooatek à Nosy Be"].iter().enumerate() {
-            let r = hub.send_text("ubuntu-2823a28e", phrase, |prev| prev.map(|_| format!(" {phrase}")));
+            let r = hub.send_text("ubuntu-2823a28e", phrase, None, |prev| prev.map(|_| format!(" {phrase}")));
             eprintln!("phrase {i} : {r:?}");
             match r {
                 SendResult::Done { outcome: Outcome::Simulated, ms, .. } => lat.push(ms),
@@ -634,6 +653,27 @@ mod tests {
         }
         assert!(matches!(hub.send_paste("ubuntu-2823a28e"), SendResult::Done { outcome: Outcome::Simulated, .. }));
         eprintln!("latence phrase → résultat (ms) : {lat:?}");
+        // « Sooaclean » : le tampon vit côté Linux (vidé par le collage ci-dessus).
+        let detail = |r: SendResult| match r {
+            SendResult::Done { outcome, detail, .. } => (outcome, detail),
+            other => panic!("{other:?}"),
+        };
+        for phrase in ["Une phrase à effacer en partie.", "Encore deux mots"] {
+            let r = hub.send_text("ubuntu-2823a28e", phrase, Some(1), |prev| prev.map(|_| format!(" {phrase}")));
+            assert!(matches!(r, SendResult::Done { outcome: Outcome::Simulated, .. }), "{r:?}");
+        }
+        let (o, d) = detail(hub.send_erase("ubuntu-2823a28e", Some(2), Some(1)));
+        eprintln!("Sooaclean 2 : {o:?} {d}");
+        assert!(o == Outcome::Simulated && d.starts_with("2 mots effacés"), "{d}");
+        let (o, d) = detail(hub.send_erase("ubuntu-2823a28e", None, Some(1)));
+        eprintln!("Sooaclean full : {o:?} {d}");
+        assert!(o == Outcome::Simulated && d.starts_with("7 mots effacés"), "{d}");
+        let (o, d) = detail(hub.send_erase("ubuntu-2823a28e", None, Some(1)));
+        assert!(o == Outcome::Refused && d.contains("rien à effacer"), "{d}");
+        // Écoute relancée sur le PC fixe (autre numéro) : rien de l'écoute précédente n'est effaçable.
+        assert!(matches!(hub.send_text("ubuntu-2823a28e", "Avant.", Some(1), |_| None), SendResult::Done { .. }));
+        let (o, d) = detail(hub.send_erase("ubuntu-2823a28e", Some(5), Some(2)));
+        assert!(o == Outcome::Refused, "{d}");
         assert!(rtts[100] < 100.0);
         // Appairage comme depuis le dialogue (adresse saisie) : relais trouvé, authentifié, nommé.
         let (tx, rx) = crossbeam_channel::unbounded();
