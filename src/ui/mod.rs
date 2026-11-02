@@ -4,7 +4,11 @@
 
 pub mod dialogs;
 pub mod float;
+pub mod forms;
 pub mod icons;
+pub mod meeting_window;
 pub mod msgloop;
+pub mod paint;
+pub mod theme;
 pub mod toast;
 pub mod tray;

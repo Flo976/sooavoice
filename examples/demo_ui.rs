@@ -54,6 +54,7 @@ fn main() {
         clean_command: true,
         clean_all_command: true,
         clean_words: 5,
+        meeting: Default::default(),
     };
     let tray = Rc::new(RefCell::new(Tray::new(&status, &menu, sink.clone()).expect("icône de notification")));
     let float = Rc::new(RefCell::new(FloatButton::create(None, 48, &status, sink.clone()).expect("bouton flottant")));

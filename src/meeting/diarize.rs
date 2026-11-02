@@ -1,0 +1,200 @@
+//! Diarisation de la piste « les autres » et empreintes de locuteur, avec sherpa-onnx (CPU).
+//!
+//! - Segmentation pyannote 3.0 (ONNX) + empreintes 3D-Speaker / WeSpeaker + regroupement
+//!   (`OfflineSpeakerDiarization`).
+//! - Empreinte d'un intervenant : moyenne des empreintes de ses tours de parole
+//!   (`SpeakerEmbeddingExtractor`, même modèle), pour l'appariement aux voix mémorisées.
+//!
+//! La DLL `sherpa-onnx-c-api.dll` est chargée en différé : [`sherpa_status`] doit réussir
+//! avant tout appel (sinon le premier appel ferait planter le processus).
+
+use anyhow::{Result, anyhow, bail};
+use std::path::{Path, PathBuf};
+
+pub const SHERPA_DLL: &str = "sherpa-onnx-c-api.dll";
+pub const ORT_DLL: &str = "onnxruntime.dll";
+
+/// Charge sherpa-onnx et SON onnxruntime depuis le dossier de l'exécutable (sinon : raison).
+///
+/// Windows fournit un autre `onnxruntime.dll` (1.17) dans System32, que le chargeur prendrait
+/// pour la dépendance de sherpa si la bonne DLL n'est pas à côté de l'exe (plantage à la
+/// première diarisation). Les deux DLL sont donc chargées par CHEMIN COMPLET, onnxruntime
+/// d'abord : les chargements par nom qui suivent (dépendance, chargement différé) les
+/// retrouvent déjà en mémoire.
+/// Raison de l'indisponibilité de sherpa-onnx, le cas échéant.
+pub fn sherpa_status() -> Result<(), String> {
+    static OK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    OK.get_or_init(|| {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let dir = exe.parent().ok_or("dossier de l'exécutable inconnu")?.to_path_buf();
+        // Binaires de test (target\release\deps) : DLL dans le dossier parent.
+        let mut dirs = vec![dir.clone()];
+        if dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(p) = dir.parent()
+        {
+            dirs.push(p.to_path_buf());
+        }
+        let found = dirs.into_iter().find(|d| d.join(ORT_DLL).is_file() && d.join(SHERPA_DLL).is_file()).ok_or_else(|| {
+            format!("{ORT_DLL} et {SHERPA_DLL} introuvables à côté de l'exécutable (relancer scripts\\build.ps1 puis scripts\\install.ps1)")
+        })?;
+        for name in [ORT_DLL, SHERPA_DLL] {
+            let w = crate::win::wide(&found.join(name).to_string_lossy());
+            // SAFETY : chemin terminé par zéro ; la DLL reste chargée pour la durée du processus.
+            unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(w.as_ptr())) }
+                .map_err(|e| format!("chargement de {name} : {e}"))?;
+        }
+        Ok(())
+    })
+    .clone()
+}
+
+/// Tour de parole d'un intervenant (secondes de piste).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Turn {
+    pub start: f64,
+    pub end: f64,
+    pub cluster: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiarSettings {
+    pub segmentation_model: PathBuf,
+    pub embedding_model: PathBuf,
+    /// Seuil de regroupement (distance cosinus) : plus petit = plus d'intervenants.
+    pub cluster_threshold: f32,
+    /// Pas de la fenêtre glissante de segmentation (fraction de la fenêtre de 10 s).
+    pub window_shift: f32,
+    pub threads: i32,
+}
+
+fn model_str(p: &Path) -> Result<String> {
+    if !p.is_file() {
+        bail!("modèle introuvable : {} (lancer scripts\\fetch-models.ps1)", p.display());
+    }
+    // sherpa-onnx ouvre les fichiers avec la page de code ANSI : nom court 8.3 si accents.
+    crate::win::ansi_safe_path(p)
+}
+
+/// Extracteur d'empreintes de locuteur.
+pub struct Embedder {
+    ex: sherpa_onnx::SpeakerEmbeddingExtractor,
+    pub model_name: String,
+}
+
+impl Embedder {
+    pub fn load(model: &Path, threads: i32) -> Result<Self> {
+        if let Err(e) = sherpa_status() {
+            bail!("{e}");
+        }
+        let cfg = sherpa_onnx::SpeakerEmbeddingExtractorConfig {
+            model: Some(model_str(model)?),
+            num_threads: threads.max(1),
+            debug: false,
+            provider: Some("cpu".into()),
+        };
+        let ex = sherpa_onnx::SpeakerEmbeddingExtractor::create(&cfg)
+            .ok_or_else(|| anyhow!("chargement du modèle d'empreinte {} impossible", model.display()))?;
+        Ok(Self { ex, model_name: model_file_name(model) })
+    }
+
+    /// Empreinte d'un extrait 16 kHz (None s'il est trop court pour le modèle).
+    pub fn embed(&self, samples: &[f32]) -> Option<Vec<f32>> {
+        let stream = self.ex.create_stream()?;
+        stream.accept_waveform(crate::types::SAMPLE_RATE as i32, samples);
+        stream.input_finished();
+        if !self.ex.is_ready(&stream) {
+            return None;
+        }
+        self.ex.compute(&stream)
+    }
+}
+
+pub fn model_file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Diarisation complète d'une piste 16 kHz : tours de parole triés, intervenants numérotés
+/// 0, 1, 2… dans l'ordre de première prise de parole.
+pub fn diarize(samples: &[f32], s: &DiarSettings) -> Result<Vec<Turn>> {
+    if let Err(e) = sherpa_status() {
+        bail!("{e}");
+    }
+    if samples.len() < crate::types::SAMPLE_RATE as usize {
+        return Ok(Vec::new());
+    }
+    let mut cfg = sherpa_onnx::OfflineSpeakerDiarizationConfig::default();
+    cfg.segmentation.pyannote.model = Some(model_str(&s.segmentation_model)?);
+    cfg.segmentation.num_threads = s.threads.max(1);
+    cfg.segmentation.pyannote.window_shift_ratio = s.window_shift.clamp(0.05, 1.0);
+    cfg.embedding.model = Some(model_str(&s.embedding_model)?);
+    cfg.embedding.num_threads = s.threads.max(1);
+    cfg.clustering.num_clusters = -1;
+    cfg.clustering.threshold = s.cluster_threshold;
+    cfg.min_duration_on = 0.3;
+    cfg.min_duration_off = 0.5;
+    let sd = sherpa_onnx::OfflineSpeakerDiarization::create(&cfg)
+        .ok_or_else(|| anyhow!("initialisation de la diarisation impossible (modèles invalides ?)"))?;
+    let res = sd.process(samples).ok_or_else(|| anyhow!("échec de la diarisation"))?;
+    let raw: Vec<Turn> = res
+        .sort_by_start_time()
+        .into_iter()
+        .filter(|t| t.end > t.start)
+        .map(|t| Turn { start: t.start as f64, end: t.end as f64, cluster: t.speaker.max(0) as usize })
+        .collect();
+    Ok(renumber(raw))
+}
+
+/// Renumérote les intervenants dans l'ordre de première prise de parole.
+pub fn renumber(mut turns: Vec<Turn>) -> Vec<Turn> {
+    turns.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    for t in &mut turns {
+        let n = match map.iter().find(|(old, _)| *old == t.cluster) {
+            Some((_, n)) => *n,
+            None => {
+                let n = map.len();
+                map.push((t.cluster, n));
+                n
+            }
+        };
+        t.cluster = n;
+    }
+    turns
+}
+
+/// Empreinte moyenne d'un intervenant à partir de ses tours (les plus longs d'abord, au plus
+/// `max_audio_s` secondes au total, tours de moins de 1 s ignorés).
+pub fn cluster_embedding(emb: &Embedder, samples: &[f32], turns: &[Turn], cluster: usize, max_audio_s: f64) -> Option<Vec<f32>> {
+    let sr = crate::types::SAMPLE_RATE as f64;
+    let mut mine: Vec<&Turn> = turns.iter().filter(|t| t.cluster == cluster && t.end - t.start >= 1.0).collect();
+    mine.sort_by(|a, b| (b.end - b.start).total_cmp(&(a.end - a.start)));
+    let mut items: Vec<(Vec<f32>, f32)> = Vec::new();
+    let mut used = 0.0;
+    for t in mine {
+        if used >= max_audio_s {
+            break;
+        }
+        let a = ((t.start * sr) as usize).min(samples.len());
+        let b = ((t.end * sr) as usize).min(samples.len());
+        if b <= a {
+            continue;
+        }
+        if let Some(e) = emb.embed(&samples[a..b]) {
+            items.push((e, (t.end - t.start) as f32));
+            used += t.end - t.start;
+        }
+    }
+    super::voiceprint::mean_embedding(&items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renumerotation_ordre_de_parole() {
+        let t = |s: f64, c: usize| Turn { start: s, end: s + 1.0, cluster: c };
+        let r = renumber(vec![t(5.0, 0), t(1.0, 3), t(3.0, 0), t(7.0, 1)]);
+        assert_eq!(r.iter().map(|t| t.cluster).collect::<Vec<_>>(), vec![0, 1, 1, 2]);
+    }
+}

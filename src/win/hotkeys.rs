@@ -333,6 +333,11 @@ fn with_dispatch<R>(f: impl FnOnce(&mut Dispatch) -> R) -> R {
     f(g.get_or_insert_with(|| Dispatch { sink: None, actions: HashMap::new() }))
 }
 
+/// Actions de la dictée (gérées par `apply`), par opposition à celles de la réunion.
+fn is_dictation(a: HotkeyAction) -> bool {
+    matches!(a, HotkeyAction::ToggleListening | HotkeyAction::AddSelectionToVocab)
+}
+
 /// À créer et utiliser sur le thread principal uniquement (celui qui fait tourner la boucle
 /// de messages : `WM_HOTKEY` arrive sur la fenêtre cachée créée par `global-hotkey`).
 pub struct Hotkeys {
@@ -379,8 +384,14 @@ impl Hotkeys {
             check_altgr(p)?;
         }
 
-        // Retrait des anciens, puis enregistrement des nouveaux.
-        let previous = std::mem::take(&mut self.active);
+        // Un raccourci de la réunion ne peut pas servir aussi à la dictée.
+        for (_, p) in &wanted {
+            if let Some((a, _)) = self.active.iter().find(|(a, h)| !is_dictation(**a) && **h == p.hotkey()) {
+                return Err(HotkeyError::Parse(format!("{} sert déjà à la réunion ({a:?})", p.display())));
+            }
+        }
+        // Retrait des anciens (dictée seulement), puis enregistrement des nouveaux.
+        let previous = self.take_dictation();
         for hk in previous.values() {
             let _ = self.manager.unregister(*hk);
         }
@@ -393,7 +404,7 @@ impl Hotkeys {
                 for d in &done {
                     let _ = self.manager.unregister(*d);
                 }
-                self.active.clear();
+                self.active.retain(|a, _| !is_dictation(*a));
                 for (a, old) in &previous {
                     if self.manager.register(*old).is_ok() {
                         self.active.insert(*a, *old);
@@ -414,8 +425,40 @@ impl Hotkeys {
     pub fn apply_single(&mut self, action: HotkeyAction, spec: &str) -> Result<(), HotkeyError> {
         let p = parse_hotkey(spec)?;
         check_altgr(&p)?;
-        for hk in std::mem::take(&mut self.active).values() {
+        for hk in self.take_dictation().values() {
             let _ = self.manager.unregister(*hk);
+        }
+        let hk = p.hotkey();
+        let r = self.manager.register(hk).map_err(|e| HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));
+        if r.is_ok() {
+            self.active.insert(action, hk);
+        }
+        self.publish();
+        r
+    }
+
+    /// Retire de `active` les raccourcis de la dictée (ceux de la réunion restent).
+    fn take_dictation(&mut self) -> HashMap<HotkeyAction, HotKey> {
+        let (dict, rest): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(&mut self.active).into_iter().partition(|(a, _)| is_dictation(*a));
+        self.active = rest;
+        dict
+    }
+
+    /// Raccourci d'une action du mode réunion (indépendant des deux raccourcis de la dictée).
+    /// Chaîne vide = aucun raccourci. En cas d'échec, l'ancien raccourci de l'action est retiré.
+    pub fn set_extra(&mut self, action: HotkeyAction, spec: &str) -> Result<(), HotkeyError> {
+        if let Some(old) = self.active.remove(&action) {
+            let _ = self.manager.unregister(old);
+        }
+        if spec.trim().is_empty() {
+            self.publish();
+            return Ok(());
+        }
+        let p = parse_hotkey(spec)?;
+        check_altgr(&p)?;
+        if let Some((a, _)) = self.active.iter().find(|(_, h)| **h == p.hotkey()) {
+            self.publish();
+            return Err(HotkeyError::Parse(format!("{} est déjà utilisé ({a:?})", p.display())));
         }
         let hk = p.hotkey();
         let r = self.manager.register(hk).map_err(|e| HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));

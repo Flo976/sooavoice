@@ -9,6 +9,9 @@
   d'usage ni le démarrage avec Windows (la clé Run désigne l'exe copié ici).
   cuBLAS (cublas64_13.dll, cublasLt64_13.dll, ~500 Mo) est chargé en différé : sans ces DLL l'appli
   démarre quand même, en CPU de secours.
+  Mode réunion : sherpa-onnx-c-api.dll et SON onnxruntime.dll (+ providers_shared) doivent être à
+  côté de l'exe (Windows a un autre onnxruntime.dll dans System32, incompatible). Sans elles, la
+  dictée marche et la réunion est refusée avec un message.
   Refuse de copier si Sooavoice tourne depuis ce dossier (le quitter d'abord : menu > Quitter).
 
 .EXAMPLE
@@ -25,7 +28,7 @@ $running = Get-Process -Name sooavoice -ErrorAction SilentlyContinue | Where-Obj
 }
 if ($running) { throw "Sooavoice tourne depuis $dest : le quitter d'abord (menu > Quitter)." }
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-foreach ($f in @('sooavoice.exe', 'cublas64_13.dll', 'cublasLt64_13.dll')) {
+foreach ($f in @('sooavoice.exe', 'cublas64_13.dll', 'cublasLt64_13.dll', 'sherpa-onnx-c-api.dll', 'onnxruntime.dll', 'onnxruntime_providers_shared.dll')) {
     $from = Join-Path $src $f
     if (-not (Test-Path $from)) { Write-Host "Absent (ignoré) : $f"; continue }
     $to = Join-Path $dest $f

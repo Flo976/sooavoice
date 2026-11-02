@@ -197,6 +197,11 @@ pub fn modifiers_down() -> bool {
         .any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) } as u16 & 0x8000 != 0)
 }
 
+/// Nom de l'exécutable du processus `pid` ("" si illisible).
+pub fn process_name_of(pid: u32) -> String {
+    process_info(pid).0
+}
+
 /// Nom de l'exécutable et élévation du processus `pid`.
 fn process_info(pid: u32) -> (String, Option<bool>) {
     if pid == 0 {

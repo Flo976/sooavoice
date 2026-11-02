@@ -180,6 +180,8 @@ pub struct Segmenter {
     fc: FrameCfg,
     prob: Box<dyn SpeechProb>,
     origin: AudioOrigin,
+    /// Segments du mode réunion.
+    meeting: bool,
     /// Échantillons en attente d'une trame complète.
     pending: Vec<f32>,
     /// Au repos : dernières trames (marge avant).
@@ -202,6 +204,7 @@ impl Segmenter {
             cfg,
             prob,
             origin,
+            meeting: false,
             pending: Vec::with_capacity(FRAME_SAMPLES),
             pre: VecDeque::new(),
             seg: Vec::new(),
@@ -408,6 +411,11 @@ impl Segmenter {
         }
     }
 
+    /// Marque les segments produits comme appartenant au mode réunion.
+    pub fn set_meeting(&mut self, on: bool) {
+        self.meeting = on;
+    }
+
     fn make_segment(
         &self,
         samples: Vec<f32>,
@@ -422,6 +430,7 @@ impl Segmenter {
             speech_end_at,
             detected_at,
             forced_cut,
+            meeting: self.meeting,
         }
     }
 }

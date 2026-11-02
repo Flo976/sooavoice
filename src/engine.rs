@@ -559,6 +559,9 @@ struct Core {
     listening: bool,
     /// Segments jetés par motif (journal et banc), sans jamais le texte.
     pub discards: std::collections::BTreeMap<String, u32>,
+    /// Passe finale de réunion en cours : faisceau propre (GPU) et pas de bascule « GPU trop
+    /// occupé » (des morceaux de 25 s sont normalement plus longs à transcrire qu'une phrase).
+    job_beam: Option<i32>,
 }
 
 impl Core {
@@ -576,6 +579,7 @@ impl Core {
             fallback_kind: None,
             listening: false,
             discards: Default::default(),
+            job_beam: None,
         }
     }
 
@@ -709,6 +713,17 @@ impl Core {
         }
     }
 
+    /// « ggml-large-v3-turbo.bin, GPU (…) » : modèle et backend actifs.
+    fn describe(&self) -> String {
+        let model = match self.active() {
+            Some(BackendKind::Gpu) => self.gpu.as_ref().map(|m| m.path.clone()),
+            Some(BackendKind::Cpu) => self.cpu.as_ref().map(|m| m.path.clone()),
+            None => None,
+        };
+        let name = model.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        format!("{name}, {}", self.state.label())
+    }
+
     fn retry_gpu(&mut self) {
         self.force_cpu = false;
         self.init();
@@ -755,7 +770,12 @@ impl Core {
         if let Some(m) = &marker {
             let _ = std::fs::write(m, std::process::id().to_string());
         }
+        let saved = model.opts.beam_size;
+        if let (Some(b), BackendKind::Gpu) = (self.job_beam, kind) {
+            model.opts.beam_size = b;
+        }
         let r = model.run(samples, prompt, &lang);
+        model.opts.beam_size = saved;
         if let Some(m) = &marker {
             let _ = std::fs::remove_file(m);
         }
@@ -783,6 +803,7 @@ impl Core {
         let (raw, fitted) = res?;
 
         if kind == BackendKind::Gpu
+            && self.job_beam.is_none()
             && let Some(med) = self.slow.push(inference_ms)
         {
             self.to_cpu(format!("GPU trop occupé (médiane {med} ms sur {SLOW_WINDOW} phrases)"), FallbackKind::Other);
@@ -899,6 +920,20 @@ impl OfflineEngine {
         model.map(|m| m.prompt_for(&vocab.prompt)).unwrap_or_default()
     }
 
+    /// Texte d'un morceau (passe finale de la réunion) : None = jeté (silence, hallucination).
+    /// `beam` : faisceau sur GPU pour cette passe (None = réglage de la dictée).
+    pub fn transcribe_piece(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot, beam: Option<i32>) -> Result<Option<String>> {
+        self.core.job_beam = Some(beam.unwrap_or(self.core.settings.gpu_beam_size as i32));
+        let r = self.core.transcribe(samples_16k, vocab, false).map(|o| o.text);
+        self.core.job_beam = None;
+        r
+    }
+
+    /// Modèle et backend actifs (« ggml-large-v3-turbo.bin, GPU (…) »).
+    pub fn describe(&self) -> String {
+        self.core.describe()
+    }
+
     /// Texte final dans `text` ; segment jeté (silence, hallucination) → `text` vide.
     pub fn transcribe(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot) -> Result<Transcript> {
         let start = Instant::now();
@@ -915,6 +950,7 @@ impl OfflineEngine {
             inference_ms: out.inference_ms,
             backend: out.backend,
             forced_cut: false,
+            meeting: false,
         })
     }
 }
@@ -925,7 +961,18 @@ fn audio_ms(n_samples: usize) -> u32 {
 
 // ------------------------------------------------------------------ thread moteur
 
+/// Arrêt de l'appli demandé : une passe finale de réunion en cours s'interrompt au morceau suivant.
+static JOB_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Transcription d'un morceau par le modèle déjà chargé (passe finale de la réunion), avec le
+/// faisceau voulu sur GPU (None = celui de la dictée).
+pub type PieceFn<'a> = dyn FnMut(&[f32], Option<i32>) -> Result<Option<String>> + 'a;
+/// Tâche exécutée sur le thread moteur : reçoit la fonction de transcription et la description
+/// du modèle actif. Entre deux morceaux, les phrases dictées en attente passent d'abord.
+pub type EngineJob = Box<dyn FnOnce(&mut PieceFn<'_>, String) + Send>;
+
 enum Cmd {
+    Job(EngineJob),
     UpdateVocab(Arc<VocabSnapshot>),
     RetryGpu,
     ForceCpu(bool),
@@ -953,6 +1000,7 @@ impl EngineHandle {
         out: Sender<Transcript>,
         events: EventSink,
     ) -> Result<Self> {
+        JOB_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Cmd>();
         let thread = std::thread::Builder::new()
             .name("sv-engine".into())
@@ -981,13 +1029,32 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::SetListening(on));
     }
 
+    /// Envoi de tâches au thread moteur depuis un autre thread (passe finale de la réunion).
+    pub fn job_sender(&self) -> JobSender {
+        JobSender { cmd: self.cmd.clone() }
+    }
+
     /// Arrête le thread après avoir transcrit les segments encore en file (au plus
     /// `SHUTDOWN_DRAIN`, jusqu'à la fermeture du canal par l'audio).
     pub fn shutdown(mut self) {
+        JOB_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = self.cmd.send(Cmd::Shutdown);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Envoi de tâches au thread moteur (clonable, utilisable depuis n'importe quel thread).
+#[derive(Clone)]
+pub struct JobSender {
+    cmd: Sender<Cmd>,
+}
+
+impl JobSender {
+    /// Faux si le moteur est arrêté.
+    pub fn submit(&self, job: EngineJob) -> bool {
+        self.cmd.send(Cmd::Job(job)).is_ok()
     }
 }
 
@@ -1030,6 +1097,8 @@ fn engine_thread(
             }
             Cmd::ForceCpu(on) => core.set_force_cpu(on),
             Cmd::SetListening(on) => core.listening = on,
+            // Traitée dans la boucle (elle a besoin de la file des segments).
+            Cmd::Job(_) => {}
             Cmd::Shutdown => return false,
         }
         true
@@ -1059,6 +1128,7 @@ fn engine_thread(
                             inference_ms: o.inference_ms,
                             backend: o.backend,
                             forced_cut: seg.forced_cut,
+                            meeting: seg.meeting,
                         });
                     }
                     None => {
@@ -1091,11 +1161,37 @@ fn engine_thread(
         }
     };
 
+    // Tâche de la passe finale : chaque morceau est précédé des phrases dictées en attente, pour
+    // que la dictée reprise pendant la passe finale ne prenne pas de retard.
+    let run_job = |core: &mut Core, vocab: &Arc<VocabSnapshot>, job: EngineJob| {
+        let label = core.describe();
+        let mut piece = |samples: &[f32], beam: Option<i32>| -> Result<Option<String>> {
+            if JOB_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                bail!("passe finale interrompue (arrêt de l'application)");
+            }
+            while let Ok(seg) = segments.try_recv() {
+                process(&mut *core, vocab, seg);
+            }
+            core.job_beam = Some(beam.unwrap_or(core.settings.gpu_beam_size as i32));
+            let r = core.transcribe(samples, vocab, false).map(|o| o.text);
+            core.job_beam = None;
+            flush(&mut *core);
+            r
+        };
+        job(&mut piece, label);
+        emit(EngineEvent::Idle);
+    };
+
     loop {
         // Les commandes passent avant le segment suivant (vocabulaire à jour, arrêt).
         while let Ok(cmd) = cmd_rx.try_recv() {
             if let Cmd::SetListening(on) = cmd {
                 core.listening = on;
+                continue;
+            }
+            if let Cmd::Job(job) = cmd {
+                run_job(&mut core, &vocab, job);
+                last_activity = Instant::now();
                 continue;
             }
             if !apply(&mut core, &mut vocab, cmd) {
@@ -1108,6 +1204,10 @@ fn engine_thread(
         crossbeam_channel::select! {
             recv(cmd_rx) -> cmd => match cmd {
                 Ok(Cmd::SetListening(on)) => core.listening = on,
+                Ok(Cmd::Job(job)) => {
+                    run_job(&mut core, &vocab, job);
+                    last_activity = Instant::now();
+                }
                 Ok(cmd) => {
                     if !apply(&mut core, &mut vocab, cmd) {
                         drain(&mut core, &vocab);
