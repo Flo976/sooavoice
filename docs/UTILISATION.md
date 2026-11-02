@@ -444,7 +444,7 @@ texte ») ; gedit n'y est plus installé.
 1. Portable : `sooavoice-relais etat` → « service à l'écoute » sur 192.168.3.x, session X11, 1
    appairage, ligne « Clavier : groupe XKB actif … ; collés : ô ê œ ✓ ». Ouvrir l'Éditeur de texte
    (`gnome-text-editor &`), lancer `sooavoice-relais essai-frappe` et cliquer dans l'éditeur dans
-   les 3 s : attendu « Essai Sooavoice : l’été, « ça » à côté » (première partie tapée, « à côté ✓ »
+   les 3 s : attendu « Essai Sooavoice : l'été, ça à côté » (première partie tapée, « à côté ✓ »
    collé, puis « ✓ » effacé par « Sooaclean »), et le presse-papiers d'avant remis.
 2. Curseur Synergy sur le portable, cliquer dans l'éditeur.
 3. Écoute Sooavoice active (Ctrl+Alt+Espace), dicter deux phrases avec une pause (dont une avec

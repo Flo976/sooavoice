@@ -82,9 +82,9 @@ sooavoice-relais : tape sur cette machine le texte dicté sur le PC fixe (Sooavo
   sooavoice-relais etat
       Configuration, appairages, adresse d'écoute, session graphique, fenêtre active.
   sooavoice-relais essai-frappe
-      Après 3 s, tape dans la fenêtre active « Essai Sooavoice : l’été, « ça » » (tapé : tout est
+      Après 3 s, tape dans la fenêtre active « Essai Sooavoice : l'été, ça » (tapé : tout est
       sur le clavier), puis « à côté ✓ » (collé : ô et ✓ ne sont pas sur le clavier AZERTY), puis
-      efface le dernier mot (« Sooaclean »). Attendu : « Essai Sooavoice : l’été, « ça » à côté ».
+      efface le dernier mot (« Sooaclean »). Attendu : « Essai Sooavoice : l'été, ça à côté ».
   sooavoice-relais oublier
       Efface tous les appairages.
 
@@ -215,7 +215,7 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
         std::thread::sleep(Duration::from_secs(3));
         let inj = inject::Injector::new(cfg, false, true);
         let steps = [
-            Request::Text { id: 1, text: "Essai Sooavoice : l’été, « ça »".into(), joined: None, epoch: None },
+            Request::Text { id: 1, text: "Essai Sooavoice : l'été, ça".into(), joined: None, epoch: None },
             Request::Text { id: 2, text: "À côté ✓".into(), joined: Some(" à côté ✓".into()), epoch: None },
             Request::Erase { id: 3, words: 1, epoch: None },
         ];
@@ -224,7 +224,7 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
             println!("{what} : {}{}{}", o.label(), if d.is_empty() { "" } else { " — " }, d);
             std::thread::sleep(Duration::from_millis(700));
         }
-        println!("Attendu dans l'éditeur : « Essai Sooavoice : l’été, « ça » à côté »");
+        println!("Attendu dans l'éditeur : « Essai Sooavoice : l'été, ça à côté »");
         Ok(())
     }
 

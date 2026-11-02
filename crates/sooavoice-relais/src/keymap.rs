@@ -21,7 +21,7 @@ pub struct Typable {
 }
 
 impl Typable {
-    /// `keysyms` : symboles des niveaux 1 à 4 du groupe actif, toutes touches confondues.
+    /// `keysyms` : symboles des niveaux 1 et 2 du groupe actif, toutes touches confondues.
     pub fn from_keysyms(keysyms: impl IntoIterator<Item = u32>) -> Self {
         Self { chars: keysyms.into_iter().filter_map(keysym_to_char).collect() }
     }
@@ -51,7 +51,11 @@ pub fn group_keysyms(table: &[u32], per: usize, group: u8) -> Option<Vec<u32>> {
         return None;
     }
     let g = group as usize;
-    let idx = [2 * g, 2 * g + 1, 4 + 2 * g, 5 + 2 * g];
+    // Niveaux 1 et 2 seulement (sans modificateur, Maj). Les niveaux AltGr (3 et 4) sont exclus :
+    // xdotool ne sait pas activer ISO_Level3_Shift et les tape en changeant de groupe, ce qui
+    // produit le symbole de l'autre disposition (test réel du 02/11/2026 : « ’ » tapé « ŋ »).
+    // Ces caractères (’ « » € …) passent donc par le collage.
+    let idx = [2 * g, 2 * g + 1];
     let mut out = Vec::new();
     for key in table.chunks(per) {
         // Groupe absent de cette touche (table courte) : rien.
@@ -154,18 +158,24 @@ mod tests {
     ];
 
     fn azerty() -> Typable {
-        Typable::from_keysyms(FR.iter().flatten().copied())
+        // Niveaux 1 et 2 seulement, comme group_keysyms.
+        Typable::from_keysyms(FR.iter().flat_map(|k| k[..2].iter().copied()))
     }
 
     #[test]
     fn azerty_tapable_ou_a_coller() {
         let t = azerty();
-        // Tout est sur une touche (accents de la rangée des chiffres, AltGr pour « « » » et ’).
-        assert_eq!(t.first_missing("Essai Sooavoice : l’été, « ça » à 15 € !"), None);
-        assert_eq!(t.first_missing("C'est (vraiment) ça ? Oui : 100 % ; a+b=c @ # { } [ ] ~ \\ | _"), None);
+        // Niveaux 1 et 2 : accents de la rangée des chiffres, ponctuation courante.
+        assert_eq!(t.first_missing("Essai Sooavoice : l'été, ça à 15 % !"), None);
+        assert_eq!(t.first_missing("C'est (vraiment) ça ? Oui : 100 % ; a+b=c _ * $ £ µ"), None);
+        // Niveaux AltGr (’ « » € @ # { } [ ] ~ \ |) : collage (xdotool les taperait dans l'autre
+        // groupe ; le 02/11/2026, « ’ » est sorti « ŋ »).
+        for c in ['’', '«', '»', '€', '@', '#', '{', '}', '[', ']', '~', '\\', '|'] {
+            assert_eq!(t.first_missing(&c.to_string()), Some(c), "{c}");
+        }
         assert_eq!(t.first_missing("Deux lignes\net\tune tabulation"), None);
         // Le cas du 02/11/2026 : « ô » (touche morte en AZERTY) et « ✓ » (aucune touche) → collage.
-        assert_eq!(t.first_missing("Essai Sooavoice : à côté, l’été, « ça » ✓"), Some('ô'));
+        assert_eq!(t.first_missing("Essai Sooavoice : à côté, l'été, ça ✓"), Some('ô'));
         assert_eq!(t.first_missing("coche ✓"), Some('✓'));
         // Autres caractères accessibles seulement par touche morte, ou absents de « fr ».
         for (s, c) in [("être", 'ê'), ("Noël", 'ë'), ("œuvre", 'œ'), ("Ça", 'Ç'), ("À", 'À'), ("É", 'É'), ("…", '…'), ("😀", '😀'), ("naïf", 'ï'), ("— tiret", '—')] {
@@ -182,10 +192,14 @@ mod tests {
         let table: Vec<u32> = o.iter().chain(e.iter()).copied().collect();
         let g1 = Typable::from_keysyms(group_keysyms(&table, 8, 0).unwrap());
         let g2 = Typable::from_keysyms(group_keysyms(&table, 8, 1).unwrap());
-        assert_eq!(g1.first_missing("œ"), Some('œ'), "œ n'est que dans le groupe 2");
-        assert_eq!(g2.first_missing("œ"), None);
-        assert_eq!(g1.first_missing("ø€"), None);
-        assert_eq!(g2.first_missing("ø"), Some('ø'));
+        // Seuls les niveaux 1 et 2 du groupe actif comptent : œ (AltGr, groupe 2) et ø/€ (AltGr,
+        // groupe 1) sont à coller, dans les deux groupes.
+        assert_eq!(g1.first_missing("oOeE"), None);
+        assert_eq!(g2.first_missing("oOeE"), None);
+        assert_eq!(g1.first_missing("œ"), Some('œ'));
+        assert_eq!(g2.first_missing("œ"), Some('œ'));
+        assert_eq!(g1.first_missing("ø"), Some('ø'));
+        assert_eq!(g1.first_missing("€"), Some('€'));
         // Plus de deux groupes : emplacement inconnu, pas de table (collage).
         assert!(group_keysyms(&table, 8, 2).is_none());
         // Table à 2 symboles par touche (un seul groupe, sans AltGr).
