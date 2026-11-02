@@ -427,6 +427,8 @@ pub struct MenuState {
     pub clean_command: bool,
     /// Commande vocale « Sooaclean full » active.
     pub clean_all_command: bool,
+    /// Commande vocale « Sooa valide » active.
+    pub enter_command: bool,
     /// Mots effacés par « Sooaclean ».
     pub clean_words: u32,
     /// Mode réunion.
@@ -477,6 +479,8 @@ pub enum MenuAction {
     ToggleCleanAllCommand,
     /// Nombre de mots effacés par « Sooaclean ».
     SetCleanWords(u32),
+    /// Active / désactive « Sooa valide ».
+    ToggleEnterCommand,
     Quit,
     /// Démarrer / arrêter une réunion.
     MeetingToggle,
@@ -712,6 +716,11 @@ pub struct CommandSettings {
     pub clean_variants: Vec<String>,  // []
     /// Transcriptions supplémentaires de « Sooaclean full ».
     pub clean_all_variants: Vec<String>, // []
+    /// « Sooa valide » prononcé seul → touche Entrée là où est le curseur (dans un terminal
+    /// seulement si `allow_terminals`), ou sur l'autre machine par son relais.
+    pub enter_enabled: bool,          // true
+    /// Transcriptions supplémentaires de « Sooa valide ».
+    pub enter_variants: Vec<String>,  // []
 }
 
 /// Relais appairé (`[[relays]]` de config.toml) : machine qui tape le texte dicté quand le curseur
@@ -935,6 +944,8 @@ impl Default for CommandSettings {
             clean_fallback_ctrl_backspace: false,
             clean_variants: Vec::new(),
             clean_all_variants: Vec::new(),
+            enter_enabled: true,
+            enter_variants: Vec::new(),
         }
     }
 }

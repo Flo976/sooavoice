@@ -146,6 +146,41 @@ pub fn paste_shortcut(
     Ok(())
 }
 
+/// « Sooa valide » : une touche Entrée réelle (VK_RETURN, sans modificateur) dans la fenêtre au
+/// premier plan de CE PC, avec les garde-fous de la dictée (écran verrouillé / UAC, Ctrl/Alt/Maj/
+/// Win tenu, fenêtres de Sooavoice, barre des tâches et bureau, menu ouvert, fenêtre
+/// administrateur) ; dans un terminal seulement si `allow_terminals` (c'est le moyen voulu de
+/// valider une commande, la dictée n'y envoyant jamais d'Entrée).
+pub fn enter_key(
+    target: Option<&WindowInfo>,
+    details: Option<&foreground::TargetDetails>,
+    settings: &InjectionSettings,
+) -> Result<(), NotTypedReason> {
+    erase_guards(target, details, settings)?;
+    if let (Some(w), Some(d)) = (target, details)
+        && let Some(r) = terminal_refusal(settings, w, d)
+    {
+        return Err(r);
+    }
+    let inputs = enter_inputs();
+    let sent = send(&inputs);
+    if sent as usize != inputs.len() {
+        let err = windows::core::Error::from_thread();
+        if sent == 1 {
+            send(&[key(VK_RETURN, scan_code(VK_RETURN), KEYEVENTF_KEYUP)]);
+        }
+        return Err(NotTypedReason::SendInputRefused(format!("Entrée refusée ({sent}/2) : {}", err.message())));
+    }
+    Ok(())
+}
+
+/// Entrée enfoncée puis relâchée (code de touche, pas Unicode).
+pub(crate) fn enter_inputs() -> Vec<INPUT> {
+    let mut v = Vec::with_capacity(2);
+    push_vk(&mut v, VK_RETURN);
+    v
+}
+
 /// « Sooaclean » : garde-fous avant d'effacer dans une fenêtre de CE PC (mêmes refus que la
 /// dictée) : écran verrouillé / UAC, Ctrl/Alt/Maj/Win tenu, fenêtres de Sooavoice, barre des
 /// tâches et bureau, menu ouvert, fenêtre administrateur ou protégée.

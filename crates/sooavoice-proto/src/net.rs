@@ -222,6 +222,12 @@ impl Client {
         self.call(req, ack, done)
     }
 
+    /// « Sooa valide » : une touche (`KEY_RETURN`) au curseur du relais.
+    pub fn send_key(&mut self, key: &str, ack: Duration, done: Duration) -> Result<(Outcome, String), ProtoError> {
+        let id = self.take_id();
+        self.call(Request::Key { id, key: key.to_string() }, ack, done)
+    }
+
     pub fn send_paste(&mut self, ack: Duration, done: Duration) -> Result<(Outcome, String), ProtoError> {
         let id = self.take_id();
         self.call(Request::Paste { id }, ack, done)

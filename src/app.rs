@@ -15,7 +15,7 @@ use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
 use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
-use crate::voicecmd::{CleanCommand, CleanKind, Command, PasteCommand};
+use crate::voicecmd::{CleanCommand, CleanKind, Command, EnterCommand, PasteCommand};
 use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -65,11 +65,15 @@ pub struct RemoteCopy {
     count: usize,
 }
 
-/// Commande vocale « Sooa colle » : réglages vus par le thread de sortie.
+/// Commandes vocales « touche » : « Sooa colle » (Ctrl+V) et « Sooa valide » (Entrée), réglages
+/// vus par le thread de sortie.
 pub struct PasteCtx {
     pub matcher: PasteCommand,
     /// Partagé avec l'App (case du menu).
     pub enabled: Arc<AtomicBool>,
+    pub enter_matcher: EnterCommand,
+    /// « Sooa valide » active (partagé avec l'App, case du menu).
+    pub enter_enabled: Arc<AtomicBool>,
     /// Envoyer aussi le Ctrl+V quand le curseur Synergy est sur une autre machine.
     pub remote: bool,
     /// Le segment précédent a été coupé de force : le suivant continue une phrase, ce n'est pas
@@ -82,15 +86,33 @@ impl PasteCtx {
         Self {
             matcher: PasteCommand::new(&settings.paste_variants),
             enabled,
+            enter_matcher: EnterCommand::new(&settings.enter_variants),
+            enter_enabled: Arc::new(AtomicBool::new(settings.enter_enabled)),
             remote: settings.paste_remote,
             prev_forced_cut: AtomicBool::new(false),
         }
     }
 
-    /// Vrai si ce segment est la commande, prononcée seule entre deux pauses.
-    fn is_command(&self, t: &Transcript) -> bool {
+    /// « Sooa valide » partagé avec l'App (case du menu).
+    pub fn with_enter(mut self, enabled: Arc<AtomicBool>) -> Self {
+        self.enter_enabled = enabled;
+        self
+    }
+
+    /// `Paste` ou `Enter` si ce segment est l'une de ces commandes, prononcée seule entre deux
+    /// pauses (à appeler une fois par segment : suivi des coupes forcées).
+    fn command(&self, t: &Transcript) -> Option<Command> {
         let after_cut = self.prev_forced_cut.swap(t.forced_cut, Ordering::Relaxed);
-        self.enabled.load(Ordering::Relaxed) && !t.forced_cut && !after_cut && self.matcher.matches(&t.text)
+        if t.forced_cut || after_cut {
+            return None;
+        }
+        if self.enabled.load(Ordering::Relaxed) && self.matcher.matches(&t.text) {
+            return Some(Command::Paste);
+        }
+        if self.enter_enabled.load(Ordering::Relaxed) && self.enter_matcher.matches(&t.text) {
+            return Some(Command::Enter);
+        }
+        None
     }
 }
 
@@ -210,12 +232,16 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // Les deux reconnaisseurs voient chaque segment (suivi des coupes forcées).
     let clean_cmd = ctx.clean.as_ref().and_then(|cc| cc.command(t));
     if let Some(pc) = ctx.paste.as_ref()
-        && pc.is_command(t)
+        && let Some(cmd) = pc.command(t)
     {
+        // Après un collage ou une ligne validée, « Sooaclean » n'efface plus rien d'avant.
         if let Some(cc) = ctx.clean.as_ref() {
             cc.reset();
         }
-        run_paste_command(t, ctx, pc, last);
+        match cmd {
+            Command::Enter => run_enter_command(t, ctx, last),
+            _ => run_paste_command(t, ctx, pc, last),
+        }
         return String::new();
     }
     if let (Some(cc), Some(cmd)) = (ctx.clean.as_ref(), clean_cmd) {
@@ -512,6 +538,78 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
     }
 }
 
+/// Libellé de « Sooa valide » dans l'historique.
+pub const ENTER_COMMAND_LABEL: &str = "[Sooa valide]";
+
+/// « Sooa valide » : touche Entrée réelle là où est le curseur (mêmes garde-fous que la dictée ;
+/// dans un terminal seulement si `allow_terminals`), ou, curseur Synergy sur une autre machine,
+/// par son relais (jamais d'Entrée simulée ici). Sans relais : bulle, rien n'est envoyé. Le
+/// contexte d'espace entre phrases est remis à zéro (ligne validée).
+fn run_enter_command(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>) {
+    let det = synergy::active_screen();
+    let fg = foreground::foreground_window();
+    let details = fg.as_ref().map(foreground::target_details);
+    let result = match &det.screen {
+        ActiveScreen::Remote(name) => match ctx.relays.as_ref().filter(|h| h.has(name)) {
+            None => Err(NotTypedReason::RemoteNoRelay(name.clone())),
+            Some(h) => match h.send_key(name, sooavoice_proto::KEY_RETURN) {
+                SendResult::Done { outcome, .. } if outcome.delivered() => Ok(()),
+                SendResult::Received { .. } => Ok(()),
+                SendResult::Done { outcome, detail, .. } => {
+                    Err(NotTypedReason::RelayFailed(if detail.is_empty() { outcome.label().into() } else { detail }))
+                }
+                SendResult::Failed(e) => Err(NotTypedReason::RelayFailed(e)),
+                SendResult::NoRelay => Err(NotTypedReason::RemoteNoRelay(name.clone())),
+            },
+        },
+        ActiveScreen::Local => match ctx.only_into {
+            // Banc d'essai : seulement dans la fenêtre de test.
+            Some(h) if fg.as_ref().map_or(0, |w| w.hwnd) != h => Err(NotTypedReason::TestWindowLost),
+            _ => inject::enter_key(fg.as_ref(), details.as_ref(), &ctx.injection),
+        },
+    };
+    *last = None;
+    let latency_ms = ms_between(t.detected_at, Instant::now());
+    let app = match &det.screen {
+        ActiveScreen::Local => fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default(),
+        ActiveScreen::Remote(_) => "Synergy".to_string(),
+    };
+    info!(
+        segment = t.segment_id,
+        ecran = %det.screen.label(),
+        detection = det.source.label(),
+        latence_totale_ms = latency_ms,
+        resultat = %match &result { Ok(()) => "Entrée envoyée".to_string(), Err(r) => format!("refusé : {}", r.describe()) },
+        "commande vocale « Sooa valide »"
+    );
+    debug!(segment = t.segment_id, app = %app, "application cible");
+    if let Some(h) = &ctx.history {
+        let entry = HistoryEntry {
+            at: chrono::Local::now(),
+            app,
+            text: format!("{ENTER_COMMAND_LABEL} → {}", det.screen.label()),
+            delivered: result.is_ok(),
+            in_clipboard: false,
+            latency_ms,
+            backend: t.backend,
+            dest: None,
+        };
+        if let Err(e) = h.append(&entry) {
+            warn!("historique : {e:#}");
+        }
+    }
+    if let Err(r) = result {
+        let mut text = format!("« Sooa valide » non exécuté : {}.", r.describe());
+        if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
+            text.push_str(" Appuyez sur Entrée sur cette machine, ou appairez son relais (menu).");
+        }
+        if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
+            text.push_str(" Cliquez dans la fenêtre à valider.");
+        }
+        ctx.events.send(AppEvent::Notify { text, kind: ToastKind::Warning });
+    }
+}
+
 /// Libellés des commandes dans l'historique.
 pub const CLEAN_COMMAND_LABEL: &str = "[Sooaclean]";
 pub const CLEAN_ALL_COMMAND_LABEL: &str = "[Sooaclean full]";
@@ -733,6 +831,7 @@ struct App {
     ticks: u32,
     /// Commande « Sooa colle » active (partagé avec le thread de sortie).
     paste_enabled: Arc<AtomicBool>,
+    enter_enabled: Arc<AtomicBool>,
     /// Relais vers les autres machines (partagé avec le thread de sortie).
     relays: Arc<RelayHub>,
     /// Secret proposé dans le dialogue d'appairage (gardé tant que l'appairage n'a pas abouti).
@@ -853,6 +952,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 6. Thread de sortie, et compteur de frappes de l'utilisateur (espace de jonction).
     userinput::start();
     let paste_enabled = Arc::new(AtomicBool::new(cfg.commands.paste_enabled));
+    let enter_enabled = Arc::new(AtomicBool::new(cfg.commands.enter_enabled));
     let clean_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_enabled));
     let clean_all_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_all_enabled));
     let clean_words = Arc::new(AtomicU32::new(cfg.commands.clean_words));
@@ -870,7 +970,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         log_text: cfg.log.log_text,
         events: sink.clone(),
         only_into: None,
-        paste: Some(Arc::new(PasteCtx::new(&cfg.commands, paste_enabled.clone()))),
+        paste: Some(Arc::new(PasteCtx::new(&cfg.commands, paste_enabled.clone()).with_enter(enter_enabled.clone()))),
         relays: Some(relays.clone()),
         remote_copy: Mutex::new(None),
         clean: Some(Arc::new(CleanCtx::new(
@@ -914,6 +1014,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         autostart: autostart::is_enabled().unwrap_or(false),
         ticks: 0,
         paste_enabled,
+        enter_enabled,
         relays,
         pending_pair: None,
         pair_generation: 0,
@@ -1200,6 +1301,7 @@ impl App {
             paste_command: self.cfg.commands.paste_enabled,
             clean_command: self.cfg.commands.clean_enabled,
             clean_all_command: self.cfg.commands.clean_all_enabled,
+            enter_command: self.cfg.commands.enter_enabled,
             clean_words: self.cfg.commands.clean_words,
             meeting: MeetingMenu {
                 active: self.meeting.live.is_some(),
@@ -1501,6 +1603,14 @@ impl App {
                 self.cfg.commands.clean_all_enabled = on;
                 self.clean_all_enabled.store(on, Ordering::Relaxed);
                 info!(actif = on, "commande vocale « Sooaclean full »");
+                self.save_config();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleEnterCommand => {
+                let on = !self.cfg.commands.enter_enabled;
+                self.cfg.commands.enter_enabled = on;
+                self.enter_enabled.store(on, Ordering::Relaxed);
+                info!(actif = on, "commande vocale « Sooa valide »");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -2561,18 +2671,30 @@ mod tests {
     fn sooa_colle_seulement_apres_une_pause() {
         let on = Arc::new(AtomicBool::new(true));
         let pc = PasteCtx::new(&CommandSettings::default(), on.clone());
-        assert!(pc.is_command(&transcript("Sooa colle.", false)));
-        assert!(!pc.is_command(&transcript("Je dicte une très longue phrase sans pause", true)));
-        assert!(!pc.is_command(&transcript("Sooa colle.", false)), "suite d'un segment coupé de force");
-        assert!(pc.is_command(&transcript("Sooa colle.", false)));
-        assert!(!pc.is_command(&transcript("Sooa colle", true)));
-        assert!(!pc.is_command(&transcript("Ça colle.", false)));
+        assert_eq!(pc.command(&transcript("Sooa colle.", false)), Some(Command::Paste));
+        assert_eq!(pc.command(&transcript("Je dicte une très longue phrase sans pause", true)), None);
+        assert_eq!(pc.command(&transcript("Sooa colle.", false)), None, "suite d'un segment coupé de force");
+        assert_eq!(pc.command(&transcript("Sooa colle.", false)), Some(Command::Paste));
+        assert_eq!(pc.command(&transcript("Sooa colle", true)), None);
+        assert_eq!(pc.command(&transcript("Ça colle.", false)), None);
         on.store(false, Ordering::Relaxed);
-        assert!(!pc.is_command(&transcript("Sooa colle.", false)), "désactivée dans le menu");
+        assert_eq!(pc.command(&transcript("Sooa colle.", false)), None, "désactivée dans le menu");
         // Variantes de la configuration.
         let s = CommandSettings { paste_variants: vec!["Sois colle".into()], ..Default::default() };
         let pc = PasteCtx::new(&s, Arc::new(AtomicBool::new(true)));
-        assert!(pc.is_command(&transcript("Sois, colle !", false)));
+        assert_eq!(pc.command(&transcript("Sois, colle !", false)), Some(Command::Paste));
+        // « Sooa valide » : même mécanique, case du menu séparée.
+        let enter = Arc::new(AtomicBool::new(true));
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true))).with_enter(enter.clone());
+        assert_eq!(pc.command(&transcript("Sooa valide.", false)), Some(Command::Enter));
+        assert_eq!(pc.command(&transcript("Soit valide.", false)), Some(Command::Enter));
+        assert_eq!(pc.command(&transcript("Soit col.", false)), Some(Command::Paste));
+        assert_eq!(pc.command(&transcript("Je valide.", false)), None);
+        assert_eq!(pc.command(&transcript("Une phrase coupée de force", true)), None);
+        assert_eq!(pc.command(&transcript("Sooa valide.", false)), None, "suite d'un segment coupé de force");
+        enter.store(false, Ordering::Relaxed);
+        assert_eq!(pc.command(&transcript("Sooa valide.", false)), None, "désactivée dans le menu");
+        assert_eq!(pc.command(&transcript("Sooa colle.", false)), Some(Command::Paste));
     }
 
     /// « Sooa colle » réel : Ctrl+V envoyé dans une zone de texte créée par le test, qui doit
@@ -2706,6 +2828,110 @@ mod tests {
             assert_eq!(got, contenu, "la zone de texte doit contenir le presse-papiers");
             assert_eq!(seq_after, seq, "la commande ne doit pas écrire dans le presse-papiers");
             assert_eq!(clip_after.as_deref(), Some(contenu));
+        }
+    }
+
+    /// « Sooa valide » réel : une phrase dictée, « Sooa valide. » (Entrée réelle), « Sooa clean. »
+    /// (qui ne doit RIEN effacer d'avant la ligne validée), puis une autre phrase, dans une zone de
+    /// texte multiligne créée par le test (< 1 s à l'écran). Rien n'est envoyé si le curseur
+    /// Synergy est sur une autre machine ou si Windows refuse le premier plan.
+    /// scripts/test-interactive.ps1 -Filter app::tests::sooa_valide_reel -IncludeIgnored
+    #[test]
+    #[ignore]
+    fn sooa_valide_reel() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        if crate::win::in_service_session() {
+            eprintln!("session 0 : pas de bureau d'entrée, test ignoré");
+            return;
+        }
+        if synergy::active_screen().screen.is_remote() {
+            eprintln!("curseur Synergy sur une autre machine : rien n'est envoyé");
+            return;
+        }
+        // SAFETY : fenêtre créée et détruite par ce test, messages pompés sur ce thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST, w!("EDIT"), w!(""),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(0x0004 /* ES_MULTILINE */ | 0x1000 /* ES_WANTRETURN */),
+                0, 0, 400, 200, None, None, None, None,
+            )
+            .unwrap();
+            let _ = SetForegroundWindow(hwnd);
+            let ours = || foreground::foreground_window().map(|f| f.hwnd) == Some(hwnd.0 as isize);
+            if !ours() {
+                use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                let me = GetCurrentThreadId();
+                let _ = AttachThreadInput(me, fg_tid, true);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(me, fg_tid, false);
+            }
+            if !ours() {
+                let _ = DestroyWindow(hwnd);
+                eprintln!("Windows a refusé le premier plan à la fenêtre de test : rien n'est envoyé");
+                return;
+            }
+            let pump = || {
+                let t = Instant::now();
+                let mut msg = MSG::default();
+                while t.elapsed() < Duration::from_millis(300) {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let read = || {
+                let mut buf = vec![0u16; 1024];
+                let n = SendMessageW(hwnd, WM_GETTEXT, Some(WPARAM(buf.len())), Some(LPARAM(buf.as_mut_ptr() as isize))).0;
+                String::from_utf16_lossy(&buf[..n as usize])
+            };
+            let (tx, rx) = unbounded();
+            let s = CommandSettings::default();
+            let ctx = OutputCtx {
+                injection: InjectionSettings::default(),
+                history: None,
+                vocab: SharedVocab::default(),
+                log_text: false,
+                events: EventSink::detached(tx),
+                only_into: Some(hwnd.0 as isize),
+                paste: Some(Arc::new(PasteCtx::new(&s, Arc::new(AtomicBool::new(true))))),
+                relays: None,
+                remote_copy: Mutex::new(None),
+                clean: Some(Arc::new(CleanCtx::for_tests(&s))),
+            };
+            let now = Instant::now();
+            let tr = |text: &str, id: u64| Transcript {
+                segment_id: id,
+                origin: AudioOrigin::Microphone,
+                text: text.into(),
+                raw_text: text.into(),
+                speech_end_at: now,
+                detected_at: now,
+                transcribed_at: now,
+                audio_ms: 900,
+                inference_ms: 50,
+                backend: BackendKind::Gpu,
+                forced_cut: false,
+                meeting: false,
+            };
+            let mut last = None;
+            let mut sent = Vec::new();
+            for (i, t) in ["Première ligne.", "Sooa valide.", "Sooa clean.", "Deuxième ligne."].iter().enumerate() {
+                sent.push(deliver(&tr(t, i as u64 + 1), &ctx, &mut last));
+                pump();
+            }
+            let got = read();
+            let notes: Vec<String> = rx.try_iter().map(|e| format!("{e:?}")).collect();
+            let _ = DestroyWindow(hwnd);
+            eprintln!("zone de texte : {got:?} ; envoyé : {sent:?} ; bulles : {notes:?}");
+            assert_eq!(sent[1], "", "« Sooa valide » ne tape aucun texte");
+            assert_eq!(got, "Première ligne.\r\nDeuxième ligne.", "Entrée réelle, rien d'effacé avant la ligne validée");
+            assert!(notes.iter().all(|n| !n.contains("Sooa valide")), "échec signalé : {notes:?}");
         }
     }
 

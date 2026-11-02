@@ -41,4 +41,7 @@ grep -q "coller : simulé" "$log"
 grep -q 'aurait effacé 10 caractères : " deux mots"' "$log"
 grep -q 'aurait effacé 38 caractères : "Une phrase à effacer en partie. Encore"' "$log"
 grep -q "tout effacer : refusé — rien à effacer" "$log"
-echo "OK : phrases et commandes « Sooaclean » reçues, authentifiées, déchiffrées et journalisées par le relais Linux."
+# « Sooa valide » : Entrée simulée, autre touche refusée.
+grep -q "touche Return : simulé (essai) — Entrée" "$log"
+grep -q "touche Delete : refusé — touche non autorisée : Delete" "$log"
+echo "OK : phrases, commandes « Sooaclean » et « Sooa valide » reçues, authentifiées, déchiffrées et journalisées par le relais Linux."
