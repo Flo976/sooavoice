@@ -16,7 +16,7 @@ use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
 use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
 use crate::voicecmd::{
-    CleanCommand, CleanKind, Command, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext, EnterForm, EnterRefusal,
+    CleanCommand, CleanKind, Command, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext, EnterRefusal,
     PasteCommand, check_enter,
 };
 use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
@@ -95,9 +95,9 @@ pub struct PasteCtx {
 impl PasteCtx {
     pub fn new(settings: &CommandSettings, enabled: Arc<AtomicBool>) -> Self {
         Self {
-            matcher: PasteCommand::new(&settings.paste_variants),
+            matcher: PasteCommand::from_settings(settings),
             enabled,
-            enter_matcher: EnterCommand::new(&settings.enter_variants),
+            enter_matcher: EnterCommand::from_settings(settings),
             enter_enabled: Arc::new(AtomicBool::new(settings.enter_enabled)),
             enter_accept_soit: Arc::new(AtomicBool::new(settings.enter_accept_soit)),
             enter_min_pause_ms: settings.enter_min_pause_ms,
@@ -150,7 +150,7 @@ impl PasteCtx {
             silence_after_ms: None,
         };
         let mut r = check_enter(&c);
-        if r.is_ok() && form == EnterForm::Soit {
+        if r.is_ok() && form.strict() {
             c.silence_after_ms = Some(self.silence_after(t));
             r = check_enter(&c);
         }
@@ -208,7 +208,7 @@ impl CleanCtx {
         epoch: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            matcher: CleanCommand::new(&settings.clean_variants, &settings.clean_all_variants),
+            matcher: CleanCommand::from_settings(settings),
             enabled,
             all_enabled,
             words,
@@ -307,7 +307,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
                 // Jamais tapé non plus (« Soit valide » au milieu du texte serait du bruit).
                 info!(segment = t.segment_id, motif = %r.describe(), "commande Entrée ignorée (pause insuffisante)");
                 ctx.events.send(AppEvent::Notify {
-                    text: "Dites « Sooa valide » après une pause.".into(),
+                    text: "Dites « Alefa » seul, après une pause.".into(),
                     kind: ToastKind::Info,
                 });
                 return String::new();
@@ -548,7 +548,7 @@ fn copy_for_remote(ctx: &OutputCtx, screen: &str, text: &str, window: Duration) 
 }
 
 /// Libellé de la commande dans l'historique.
-pub const PASTE_COMMAND_LABEL: &str = "[Sooa colle]";
+pub const PASTE_COMMAND_LABEL: &str = "[Apetaho]";
 
 /// « Sooa colle » : Ctrl+V vers l'écran actif (Windows ou, via Synergy, une autre machine). Le
 /// presse-papiers n'est ni lu ni modifié. Inscrit dans l'historique ; bulle en cas d'échec.
@@ -587,7 +587,7 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
         detection = det.source.label(),
         latence_totale_ms = latency_ms,
         resultat = %match &result { Ok(()) => "Ctrl+V envoyé".to_string(), Err(r) => format!("refusé : {}", r.describe()) },
-        "commande vocale « Sooa colle »"
+        "commande vocale « Apetaho » (coller)"
     );
     debug!(segment = t.segment_id, app = %app, "application cible");
     if let Some(h) = &ctx.history {
@@ -606,7 +606,7 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
         }
     }
     if let Err(r) = result {
-        let mut text = format!("« Sooa colle » non exécuté : {}.", r.describe());
+        let mut text = format!("« Apetaho » (coller) non exécuté : {}.", r.describe());
         if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
             text.push_str(" Collez avec Ctrl+V sur cette machine, ou appairez son relais (menu).");
         }
@@ -618,7 +618,7 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
 }
 
 /// Libellé de « Sooa valide » dans l'historique.
-pub const ENTER_COMMAND_LABEL: &str = "[Sooa valide]";
+pub const ENTER_COMMAND_LABEL: &str = "[Alefa]";
 
 /// « Sooa valide » : touche Entrée réelle là où est le curseur (mêmes garde-fous que la dictée ;
 /// dans un terminal seulement si `allow_terminals`), ou, curseur Synergy sur une autre machine,
@@ -659,7 +659,7 @@ fn run_enter_command(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInje
         detection = det.source.label(),
         latence_totale_ms = latency_ms,
         resultat = %match &result { Ok(()) => "Entrée envoyée".to_string(), Err(r) => format!("refusé : {}", r.describe()) },
-        "commande vocale « Sooa valide »"
+        "commande vocale « Alefa » (Entrée)"
     );
     debug!(segment = t.segment_id, app = %app, "application cible");
     if let Some(h) = &ctx.history {
@@ -678,7 +678,7 @@ fn run_enter_command(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInje
         }
     }
     if let Err(r) = result {
-        let mut text = format!("« Sooa valide » non exécuté : {}.", r.describe());
+        let mut text = format!("« Alefa » (Entrée) non exécuté : {}.", r.describe());
         if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
             text.push_str(" Appuyez sur Entrée sur cette machine, ou appairez son relais (menu).");
         }
@@ -690,8 +690,8 @@ fn run_enter_command(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInje
 }
 
 /// Libellés des commandes dans l'historique.
-pub const CLEAN_COMMAND_LABEL: &str = "[Sooaclean]";
-pub const CLEAN_ALL_COMMAND_LABEL: &str = "[Sooaclean full]";
+pub const CLEAN_COMMAND_LABEL: &str = "[Fafao]";
+pub const CLEAN_ALL_COMMAND_LABEL: &str = "[Fafao daholo]";
 
 /// Ce que « Sooaclean » a fait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -826,7 +826,7 @@ fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Comman
             Ok(CleanDone::Remote { .. }) => format!("relais : {remote_detail}"),
             Err(r) => format!("refusé : {}", r.describe()),
         },
-        "commande vocale « Sooaclean »"
+        "commande vocale « Fafao » (effacer)"
     );
     debug!(segment = t.segment_id, app = %app, "application cible");
     if let Some(h) = &ctx.history {
@@ -845,7 +845,7 @@ fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Comman
         }
     }
     if let Err(r) = result {
-        let name = if cmd == Command::CleanAll { "Sooaclean full" } else { "Sooaclean" };
+        let name = if cmd == Command::CleanAll { "Fafao daholo" } else { "Fafao" };
         let what = if interrupted { "effacement interrompu" } else { "rien effacé" };
         ctx.events.send(AppEvent::Notify { text: format!("« {name} » : {what}, {}.", r.describe()), kind: ToastKind::Warning });
     }
@@ -1389,6 +1389,7 @@ impl App {
             clean_all_command: self.cfg.commands.clean_all_enabled,
             enter_command: self.cfg.commands.enter_enabled,
             enter_accept_soit: self.cfg.commands.enter_accept_soit,
+            legacy_sooa: self.cfg.commands.legacy_sooa,
             clean_words: self.cfg.commands.clean_words,
             meeting: MeetingMenu {
                 active: self.meeting.live.is_some(),
@@ -1672,7 +1673,7 @@ impl App {
                 if on {
                     synergy::start_tracker();
                 }
-                info!(actif = on, "commande vocale « Sooa colle »");
+                info!(actif = on, "commande vocale « Apetaho » (coller)");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -1681,7 +1682,7 @@ impl App {
                 let on = !self.cfg.commands.clean_enabled;
                 self.cfg.commands.clean_enabled = on;
                 self.clean_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Sooaclean »");
+                info!(actif = on, "commande vocale « Fafao » (effacer)");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -1689,7 +1690,7 @@ impl App {
                 let on = !self.cfg.commands.clean_all_enabled;
                 self.cfg.commands.clean_all_enabled = on;
                 self.clean_all_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Sooaclean full »");
+                info!(actif = on, "commande vocale « Fafao daholo » (tout effacer)");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -1697,7 +1698,7 @@ impl App {
                 let on = !self.cfg.commands.enter_enabled;
                 self.cfg.commands.enter_enabled = on;
                 self.enter_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Sooa valide »");
+                info!(actif = on, "commande vocale « Alefa » (Entrée)");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -1713,7 +1714,7 @@ impl App {
                 let n = n.clamp(1, 10);
                 self.cfg.commands.clean_words = n;
                 self.clean_words.store(n, Ordering::Relaxed);
-                info!(mots = n, "« Sooaclean » : nombre de mots");
+                info!(mots = n, "« Fafao » : nombre de mots");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -1722,7 +1723,23 @@ impl App {
                     toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
                 }
             }
+            MenuAction::LearnCommands => self.learn_commands(),
             MenuAction::Quit => msgloop::quit(),
+        }
+    }
+
+    /// « Apprendre les commandes vocales… » : console `apprendre-commandes`, qui arrête cette
+    /// instance (micro, carte graphique et config.toml libres) puis la relance à la fin.
+    fn learn_commands(&mut self) {
+        if self.meeting.live.is_some() || self.meeting.finishing() {
+            toast::show("Réunion en cours : terminez-la avant d'apprendre les commandes.", ToastKind::Warning);
+            return;
+        }
+        let r = std::env::current_exe()
+            .and_then(|exe| std::process::Command::new(exe).args(["apprendre-commandes", "--depuis-menu"]).spawn());
+        match r {
+            Ok(_) => info!("apprentissage des commandes lancé"),
+            Err(e) => toast::show(&format!("Apprentissage des commandes impossible : {e}"), ToastKind::Error),
         }
     }
 
@@ -2709,6 +2726,102 @@ mod tests {
         }
     }
 
+    /// Réglages avec les anciennes commandes « Sooa » actives.
+    fn legacy() -> CommandSettings {
+        CommandSettings { legacy_sooa: true, ..Default::default() }
+    }
+
+    /// Mots-clés malgaches (réglages par défaut) : Apetaho, Fafao, Fafao daholo, Alefa ; les
+    /// anciennes commandes « Sooa » sont tapées comme du texte tant que `legacy_sooa = false`.
+    #[test]
+    fn mots_cles_malgaches_par_defaut() {
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("Apetaho.", false)), Some(Command::Paste));
+        assert_eq!(pc.command(&transcript("À pétaou.", false)), Some(Command::Paste));
+        assert_eq!(pc.command(&transcript("Alefa.", false)), Some(Command::Enter));
+        assert_eq!(pc.command(&transcript("Alpha.", false)), Some(Command::Enter));
+        assert_eq!(pc.command(&transcript("La version alpha.", false)), None);
+        assert_eq!(pc.command(&transcript("Sooa colle.", false)), None, "ancienne commande désactivée");
+        assert_eq!(pc.command(&transcript("Soit col.", false)), None);
+        assert_eq!(pc.command(&transcript("Sooa valide.", false)), None);
+        assert_eq!(pc.command(&transcript("Soit valide.", false)), None);
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        assert_eq!(cc.command(&transcript("Fafao.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&transcript("Fafao daholo.", false)), Some(Command::CleanAll));
+        assert_eq!(cc.command(&transcript("Fafaou daoulou.", false)), Some(Command::CleanAll));
+        assert_eq!(cc.command(&transcript("Sooa clean.", false)), None);
+        assert_eq!(cc.command(&transcript("Sooa clean full.", false)), None);
+        // Variantes « Sooa » de la configuration : inactives sans legacy_sooa.
+        let s = CommandSettings { paste_variants: vec!["so colle".into()], clean_variants: vec!["so clean".into()], ..Default::default() };
+        let pc = PasteCtx::new(&s, Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("So colle.", false)), None);
+        assert_eq!(CleanCtx::for_tests(&s).command(&transcript("So clean.", false)), None);
+        // … actives avec, et les mots malgaches restent reconnus.
+        let s = CommandSettings { legacy_sooa: true, ..s };
+        let pc = PasteCtx::new(&s, Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("So colle.", false)), Some(Command::Paste));
+        assert_eq!(pc.command(&transcript("Apetaho.", false)), Some(Command::Paste));
+        assert_eq!(CleanCtx::for_tests(&s).command(&transcript("So clean.", false)), Some(Command::Clean { words: 5 }));
+        // Variantes malgaches apprises.
+        let s = CommandSettings {
+            apetaho_variants: vec!["Appétit haut".into()],
+            fafao_variants: vec!["Fafaille".into()],
+            fafao_daholo_variants: vec!["Fafaille dolo".into()],
+            alefa_variants: vec!["Halefa".into()],
+            ..Default::default()
+        };
+        let pc = PasteCtx::new(&s, Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("Appétit, haut !", false)), Some(Command::Paste));
+        assert_eq!(pc.command(&transcript("Halefa.", false)), Some(Command::Enter));
+        let cc = CleanCtx::for_tests(&s);
+        assert_eq!(cc.command(&transcript("Fafaille.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&transcript("Fafaille dolo.", false)), Some(Command::CleanAll));
+    }
+
+    /// « Alefa » (et « Alpha ») : garde-fous complets de la touche Entrée.
+    #[test]
+    fn alefa_garde_fous_des_pauses() {
+        let base = Instant::now() - Duration::from_secs(2_000);
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let seg = |text: &str, start: u64, end: u64, pause: u32| Transcript {
+            speech_start_at: at(start),
+            pause_before_ms: pause,
+            speech_end_at: at(end),
+            ..transcript(text, false)
+        };
+        let mut pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        pc.onset = || None;
+        // « on passe en version » + 0,4 s + « alpha » : phrase inachevée, refusé (jamais tapé).
+        assert_eq!(pc.key_command(&seg("on passe en version", 0, 1_000, 5_000)), None);
+        assert!(matches!(pc.key_command(&seg("Alpha.", 1_400, 2_000, 400)), Some(Err(EnterRefusal::Unfinished { .. }))));
+        // Mot de liaison à moins de 3 s.
+        assert_eq!(pc.key_command(&seg("Il faut que", 10_000, 11_000, 5_000)), None);
+        assert!(matches!(pc.key_command(&seg("Alefa.", 12_500, 13_000, 1_500)), Some(Err(EnterRefusal::LinkingWord { .. }))));
+        // Phrase complète + 1,5 s : Entrée.
+        assert_eq!(pc.key_command(&seg("C'est bon.", 20_000, 21_000, 5_000)), None);
+        assert_eq!(pc.key_command(&seg("Alefa.", 22_500, 23_000, 1_500)), Some(Ok(Command::Enter)));
+        assert_eq!(pc.key_command(&seg("C'est bon.", 25_000, 26_000, 5_000)), None);
+        assert_eq!(pc.key_command(&seg("Alpha.", 27_500, 28_000, 1_500)), Some(Ok(Command::Enter)));
+        // Début d'écoute : 1,2 s de silence exigées (mesure de la détection de voix), même sans
+        // phrase précédente (contrairement à l'ancien « Sooa valide »).
+        let mut pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        pc.onset = || None;
+        assert!(matches!(pc.key_command(&seg("Alefa.", 30_000, 30_600, 300)), Some(Err(EnterRefusal::PauseBefore { ms: 300 }))));
+        let mut pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        pc.onset = || None;
+        assert_eq!(pc.key_command(&seg("Alefa.", 40_000, 40_600, 2_000)), Some(Ok(Command::Enter)));
+        // Reprise de parole 0,3 s après : refusé.
+        pc.onset = || Some(Instant::now() - Duration::from_secs(2_000) + Duration::from_millis(52_900));
+        assert_eq!(pc.key_command(&seg("C'est bon.", 48_000, 49_000, 5_000)), None);
+        let r = pc.key_command(&seg("Alpha", 51_000, 52_600, 2_000));
+        assert!(matches!(r, Some(Err(EnterRefusal::PauseAfter { .. }))), "{r:?}");
+        // enter_accept_soit ne concerne que « Soit valide » : « Alefa » reste accepté.
+        let off = CommandSettings { enter_accept_soit: false, ..Default::default() };
+        let mut pc = PasteCtx::new(&off, Arc::new(AtomicBool::new(true)));
+        pc.onset = || None;
+        assert_eq!(pc.key_command(&seg("Alefa", 60_000, 60_600, 5_000)), Some(Ok(Command::Enter)));
+    }
+
     #[test]
     fn destination_selon_l_ecran_actif() {
         assert_eq!(route(&ActiveScreen::Local, None), Route::Local);
@@ -2788,7 +2901,7 @@ mod tests {
     #[test]
     fn sooa_colle_seulement_apres_une_pause() {
         let on = Arc::new(AtomicBool::new(true));
-        let pc = PasteCtx::new(&CommandSettings::default(), on.clone());
+        let pc = PasteCtx::new(&legacy(), on.clone());
         assert_eq!(pc.command(&transcript("Sooa colle.", false)), Some(Command::Paste));
         assert_eq!(pc.command(&transcript("Je dicte une très longue phrase sans pause", true)), None);
         assert_eq!(pc.command(&transcript("Sooa colle.", false)), None, "suite d'un segment coupé de force");
@@ -2798,12 +2911,12 @@ mod tests {
         on.store(false, Ordering::Relaxed);
         assert_eq!(pc.command(&transcript("Sooa colle.", false)), None, "désactivée dans le menu");
         // Variantes de la configuration.
-        let s = CommandSettings { paste_variants: vec!["Sois colle".into()], ..Default::default() };
+        let s = CommandSettings { paste_variants: vec!["Sois colle".into()], ..legacy() };
         let pc = PasteCtx::new(&s, Arc::new(AtomicBool::new(true)));
         assert_eq!(pc.command(&transcript("Sois, colle !", false)), Some(Command::Paste));
         // « Sooa valide » : même mécanique, case du menu séparée.
         let enter = Arc::new(AtomicBool::new(true));
-        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true))).with_enter(enter.clone());
+        let pc = PasteCtx::new(&legacy(), Arc::new(AtomicBool::new(true))).with_enter(enter.clone());
         assert_eq!(pc.command(&transcript("Sooa valide.", false)), Some(Command::Enter));
         assert_eq!(pc.command(&transcript("Soit valide.", false)), Some(Command::Enter));
         assert_eq!(pc.command(&transcript("Soit col.", false)), Some(Command::Paste));
@@ -2828,7 +2941,7 @@ mod tests {
             speech_end_at: at(end),
             ..transcript(text, false)
         };
-        let mut pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        let mut pc = PasteCtx::new(&legacy(), Arc::new(AtomicBool::new(true)));
         pc.onset = || None;
         // « il faut que ce » + 0,4 s + « soit valide » : refusé, jamais tapé.
         assert_eq!(pc.key_command(&seg("il faut que ce", 0, 1_000, 5_000)), None);
@@ -2848,17 +2961,17 @@ mod tests {
         let r = pc.key_command(&seg("soit valide", 42_500, 43_000, 1_500));
         assert!(matches!(r, Some(Err(EnterRefusal::PauseAfter { .. }))), "{r:?}");
         // « Sooa valide » en début d'écoute (aucune phrase précédente) : Entrée.
-        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        let pc = PasteCtx::new(&legacy(), Arc::new(AtomicBool::new(true)));
         assert_eq!(pc.key_command(&seg("Sooa valide.", 50_000, 51_000, 200)), Some(Ok(Command::Enter)));
         // enter_accept_soit = false : « Soit valide » n'est pas une commande (tapé comme du texte).
-        let off = CommandSettings { enter_accept_soit: false, ..Default::default() };
+        let off = CommandSettings { enter_accept_soit: false, ..legacy() };
         let mut pc = PasteCtx::new(&off, Arc::new(AtomicBool::new(true)));
         pc.onset = || None;
         assert_eq!(pc.key_command(&seg("soit valide", 60_000, 61_000, 5_000)), None);
         assert_eq!(pc.key_command(&seg("Sooa valide", 70_000, 71_000, 5_000)), Some(Ok(Command::Enter)));
     }
 
-    /// « Sooa colle » réel : Ctrl+V envoyé dans une zone de texte créée par le test, qui doit
+    /// « Apetaho » réel : Ctrl+V envoyé dans une zone de texte créée par le test, qui doit
     /// recevoir le contenu du presse-papiers ; le presse-papiers ne doit pas être modifié par la
     /// commande. Celui de l'utilisateur est sauvegardé avant et restauré à la fin, quoi qu'il
     /// arrive ; le test ne fait RIEN si la sauvegarde est incomplète (image, format exotique), si le
@@ -2978,7 +3091,7 @@ mod tests {
                 meeting: false,
             };
             let mut last = None;
-            let sent = deliver(&tr("Sooa, colle.", 1), &ctx, &mut last);
+            let sent = deliver(&tr("Apetaho.", 1), &ctx, &mut last);
             pump();
             let got = read();
             let seq_after = clipboard::sequence_number();
@@ -2994,7 +3107,7 @@ mod tests {
         }
     }
 
-    /// « Sooa valide » réel : une phrase dictée, « Sooa valide. » (Entrée réelle), « Sooa clean. »
+    /// « Alefa » réel : une phrase dictée, « Alefa. » (Entrée réelle), « Fafao. »
     /// (qui ne doit RIEN effacer d'avant la ligne validée), puis une autre phrase, dans une zone de
     /// texte multiligne créée par le test (< 1 s à l'écran). Rien n'est envoyé si le curseur
     /// Synergy est sur une autre machine ou si Windows refuse le premier plan.
@@ -3086,7 +3199,7 @@ mod tests {
             };
             let mut last = None;
             let mut sent = Vec::new();
-            for (i, t) in ["Première ligne.", "Sooa valide.", "Sooa clean.", "Deuxième ligne."].iter().enumerate() {
+            for (i, t) in ["Première ligne.", "Alefa.", "Fafao.", "Deuxième ligne."].iter().enumerate() {
                 sent.push(deliver(&tr(t, i as u64 + 1), &ctx, &mut last));
                 pump();
             }
@@ -3094,16 +3207,16 @@ mod tests {
             let notes: Vec<String> = rx.try_iter().map(|e| format!("{e:?}")).collect();
             let _ = DestroyWindow(hwnd);
             eprintln!("zone de texte : {got:?} ; envoyé : {sent:?} ; bulles : {notes:?}");
-            assert_eq!(sent[1], "", "« Sooa valide » ne tape aucun texte");
+            assert_eq!(sent[1], "", "« Alefa » ne tape aucun texte");
             assert_eq!(got, "Première ligne.\r\nDeuxième ligne.", "Entrée réelle, rien d'effacé avant la ligne validée");
-            assert!(notes.iter().all(|n| !n.contains("Sooa valide")), "échec signalé : {notes:?}");
+            assert!(notes.iter().all(|n| !n.contains("Alefa")), "échec signalé : {notes:?}");
         }
     }
 
     /// « Sooaclean » : seulement prononcé seul, et seulement si activé ; nombre de mots du menu.
     #[test]
     fn sooaclean_reconnaissance_et_activation() {
-        let s = CommandSettings::default();
+        let s = legacy();
         let cc = CleanCtx::for_tests(&s);
         assert_eq!(cc.command(&transcript("Sooa clean.", false)), Some(Command::Clean { words: 5 }));
         assert_eq!(cc.command(&transcript("Sooa clean full.", false)), Some(Command::CleanAll));
@@ -3121,7 +3234,7 @@ mod tests {
         cc.all_enabled.store(false, Ordering::Relaxed);
         assert_eq!(cc.command(&transcript("Sooa clean full.", false)), None);
         // Variantes de la configuration.
-        let s = CommandSettings { clean_variants: vec!["Sois clean".into()], ..Default::default() };
+        let s = CommandSettings { clean_variants: vec!["Sois clean".into()], ..legacy() };
         assert_eq!(CleanCtx::for_tests(&s).command(&transcript("Sois, clean !", false)), Some(Command::Clean { words: 5 }));
     }
 
@@ -3297,11 +3410,11 @@ mod tests {
             let p2 = "Et voici une seconde phrase nettement plus longue, collée par le presse-papiers 😀 !";
             let (_, a) = say(p1, 1);
             let (_, b) = say(p2, 2);
-            let (s3, c) = say("Sooaclean.", 3);
-            let (s4, d) = say("Sooa, clean.", 4);
-            let (s5, e) = say("Sooa clean full.", 5);
+            let (s3, c) = say("Fafao.", 3);
+            let (s4, d) = say("Fafaou.", 4);
+            let (s5, e) = say("Fafao daholo.", 5);
             let notes_before: Vec<String> = rx.try_iter().map(|e| format!("{e:?}")).collect();
-            let (_, f) = say("Sooa clean.", 6);
+            let (_, f) = say("Fafao.", 6);
             let notes_after: Vec<String> = rx.try_iter().map(|e| format!("{e:?}")).collect();
             let still_ours = ours();
             let _ = DestroyWindow(hwnd);
@@ -3311,7 +3424,7 @@ mod tests {
             assert_eq!((s3.as_str(), s4.as_str(), s5.as_str()), ("", "", ""), "les commandes ne tapent rien");
             assert_eq!(c, format!("{user}{p1} Et voici une seconde phrase nettement plus longue,"));
             assert_eq!(d, format!("{user}{p1} Et voici une"));
-            assert_eq!(e, user, "« Sooaclean full » doit laisser exactement le texte de l'utilisateur");
+            assert_eq!(e, user, "« Fafao daholo » doit laisser exactement le texte de l'utilisateur");
             assert_eq!(f, user, "plus rien à effacer : rien ne doit bouger");
             assert!(
                 notes_before.iter().all(|n| !n.contains("Notify")),

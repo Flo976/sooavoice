@@ -27,10 +27,10 @@ const BASE_REPLACEMENTS: &str = include_str!("../assets/remplacements-base.tsv")
 
 pub const VOCAB_FILE: &str = "vocabulaire.txt";
 pub const PROMPT_FILE: &str = "vocabulaire-prompt.txt";
-/// En tête du prompt de Whisper : la forme écrite « Sooa » des commandes vocales, pour qu'il
-/// l'écrive ainsi plutôt que « Soit » (« Soit clean. », « Soit col. » dans l'historique réel).
-/// Court (63 caractères) : le reste du vocabulaire garde sa place.
-pub const COMMAND_PROMPT: &[&str] = &["Sooa colle", "Sooa clean", "Sooa valide", "Sooavoice", "Sooatek"];
+/// En tête du prompt de Whisper : la forme écrite des mots-clés malgaches des commandes vocales
+/// (Whisper est forcé en français : sans eux il écrit « À pétaou », « Fafaou », « Alpha »…).
+/// Court (60 caractères) : le reste du vocabulaire garde sa place.
+pub const COMMAND_PROMPT: &[&str] = &["Apetaho", "Fafao", "Fafao daholo", "Alefa", "Sooavoice", "Sooatek"];
 pub const REPLACEMENTS_FILE: &str = "remplacements.tsv";
 
 /// Longueur maximale d'un terme ajouté (la sélection peut être un paragraphe entier).
@@ -1185,8 +1185,8 @@ mod tests {
         assert!(s.add_word(&"x".repeat(100)).is_err());
 
         let snap = s.snapshot(true, 600);
-        // Formes « Sooa » des commandes vocales d'abord, puis la liste courte personnelle.
-        assert!(snap.prompt.starts_with("Sooa colle, Sooa clean, Sooa valide, Sooavoice, Sooatek, Tsingy, VeloNova, PHP2Shell"), "{}", snap.prompt);
+        // Mots-clés malgaches des commandes vocales d'abord, puis la liste courte personnelle.
+        assert!(snap.prompt.starts_with("Apetaho, Fafao, Fafao daholo, Alefa, Sooavoice, Sooatek, Tsingy, VeloNova, PHP2Shell"), "{}", snap.prompt);
         assert_eq!(snap.prompt.matches("Sooatek").count(), 1, "pas de doublon");
         assert!(snap.prompt.chars().count() <= 600);
         assert!(snap.words.iter().any(|w| w == "Sooatek"));

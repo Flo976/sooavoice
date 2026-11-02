@@ -430,17 +430,19 @@ pub struct MenuState {
     pub hotkey_toggle: String,
     pub backend: BackendState,
     pub last_error: Option<String>,
-    /// Commande vocale « Sooa colle » active.
+    /// Commande vocale « Apetaho » (coller) active.
     pub paste_command: bool,
-    /// Commande vocale « Sooaclean » active.
+    /// Commande vocale « Fafao » (effacer N mots) active.
     pub clean_command: bool,
-    /// Commande vocale « Sooaclean full » active.
+    /// Commande vocale « Fafao daholo » (tout effacer) active.
     pub clean_all_command: bool,
-    /// Commande vocale « Sooa valide » active.
+    /// Commande vocale « Alefa » (Entrée) active.
     pub enter_command: bool,
-    /// « Soit valide » accepté pour « Sooa valide ».
+    /// « Soit valide » accepté (anciennes commandes « Sooa »).
     pub enter_accept_soit: bool,
-    /// Mots effacés par « Sooaclean ».
+    /// Anciennes commandes « Sooa… » actives (`legacy_sooa`).
+    pub legacy_sooa: bool,
+    /// Mots effacés par « Fafao ».
     pub clean_words: u32,
     /// Mode réunion.
     pub meeting: MeetingMenu,
@@ -480,20 +482,22 @@ pub enum MenuAction {
     SelectDevice(Option<DeviceId>),
     RetryGpu,
     OpenDataDir,
-    /// Active / désactive la commande vocale « Sooa colle ».
+    /// Active / désactive la commande vocale « Apetaho » (coller).
     TogglePasteCommand,
     /// Appairer une machine Linux (relais) : affiche un code à saisir sur l'autre machine.
     PairRelay,
-    /// Active / désactive « Sooaclean ».
+    /// Active / désactive « Fafao ».
     ToggleCleanCommand,
-    /// Active / désactive « Sooaclean full ».
+    /// Active / désactive « Fafao daholo ».
     ToggleCleanAllCommand,
-    /// Nombre de mots effacés par « Sooaclean ».
+    /// Nombre de mots effacés par « Fafao ».
     SetCleanWords(u32),
-    /// Active / désactive « Sooa valide ».
+    /// Active / désactive « Alefa » (Entrée).
     ToggleEnterCommand,
-    /// Accepte / refuse « Soit valide » pour « Sooa valide ».
+    /// Accepte / refuse « Soit valide » (anciennes commandes « Sooa »).
     ToggleEnterSoit,
+    /// Apprentissage des commandes vocales (console `apprendre-commandes`).
+    LearnCommands,
     Quit,
     /// Démarrer / arrêter une réunion.
     MeetingToggle,
@@ -710,35 +714,48 @@ pub struct HistorySettings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CommandSettings {
-    /// « Sooa colle » prononcé seul → Ctrl+V (colle le presse-papiers actuel, sans le modifier).
+    /// « Apetaho » (« Sooa colle » si `legacy_sooa`) prononcé seul → Ctrl+V (colle le
+    /// presse-papiers actuel, sans le modifier).
     pub paste_enabled: bool,          // true
     /// Envoyer aussi le Ctrl+V quand le curseur Synergy est sur une autre machine.
     pub paste_remote: bool,           // true
-    /// Transcriptions supplémentaires à reconnaître comme « Sooa colle » (ex. ["Sois colle"]).
+    /// Anciennes commandes « Sooa colle », « Sooaclean », « Sooaclean full », « Sooa valide » et
+    /// « Soit » pour « Sooa » (confondues avec des mots français courants) : désactivées par défaut.
+    pub legacy_sooa: bool,            // false
+    /// Transcriptions supplémentaires de « Apetaho » (ex. ["Apetahou"]), 3 mots au plus.
+    pub apetaho_variants: Vec<String>, // []
+    /// Transcriptions supplémentaires de « Fafao », 3 mots au plus.
+    pub fafao_variants: Vec<String>,  // []
+    /// Transcriptions supplémentaires de « Fafao daholo », 4 mots au plus.
+    pub fafao_daholo_variants: Vec<String>, // []
+    /// Transcriptions supplémentaires de « Alefa » (mêmes garde-fous de pauses), 3 mots au plus.
+    pub alefa_variants: Vec<String>,  // []
+    /// Transcriptions supplémentaires de « Sooa colle » (actives si `legacy_sooa`).
     pub paste_variants: Vec<String>,  // []
-    /// « Sooaclean » prononcé seul → efface les `clean_words` derniers mots tapés par Sooavoice.
+    /// « Fafao » (« Sooaclean ») prononcé seul → efface les `clean_words` derniers mots tapés par
+    /// Sooavoice.
     pub clean_enabled: bool,          // true
-    /// « Sooaclean full » prononcé seul → efface tout ce que Sooavoice a tapé dans le contexte courant.
+    /// « Fafao daholo » (« Sooaclean full ») prononcé seul → efface tout ce que Sooavoice a tapé
+    /// dans le contexte courant.
     pub clean_all_enabled: bool,      // true
-    /// Mots effacés par « Sooaclean » (1 à 10).
+    /// Mots effacés par « Fafao » (1 à 10).
     pub clean_words: u32,             // 5
     /// Contexte perdu (autre fenêtre, frappe ou clic) : Ctrl+Retour arrière × `clean_words` au lieu
     /// de ne rien faire. Efface alors du texte que Sooavoice n'a pas forcément tapé : désactivé.
     pub clean_fallback_ctrl_backspace: bool, // false
-    /// Transcriptions supplémentaires de « Sooaclean » (4 mots au plus).
+    /// Transcriptions supplémentaires de « Sooaclean » (actives si `legacy_sooa`).
     pub clean_variants: Vec<String>,  // []
-    /// Transcriptions supplémentaires de « Sooaclean full ».
+    /// Transcriptions supplémentaires de « Sooaclean full » (actives si `legacy_sooa`).
     pub clean_all_variants: Vec<String>, // []
-    /// « Sooa valide » prononcé seul → touche Entrée là où est le curseur (dans un terminal
-    /// seulement si `allow_terminals`), ou sur l'autre machine par son relais.
+    /// « Alefa » (« Sooa valide » si `legacy_sooa`) prononcé seul → touche Entrée là où est le
+    /// curseur (dans un terminal seulement si `allow_terminals`), ou sur l'autre machine par son relais.
     pub enter_enabled: bool,          // true
-    /// Transcriptions supplémentaires de « Sooa valide ».
+    /// Transcriptions supplémentaires de « Sooa valide » (actives si `legacy_sooa`).
     pub enter_variants: Vec<String>,  // []
-    /// Silence minimal (ms) avant « Sooa valide » : depuis la phrase précédente (toutes formes),
-    /// et aussi depuis le début de l'écoute pour « Soit valide ».
+    /// Silence minimal (ms) avant la commande Entrée : depuis la phrase précédente (toutes formes),
+    /// et aussi depuis le début de l'écoute pour « Alefa » et « Soit valide ».
     pub enter_min_pause_ms: u32,      // 1200
-    /// Accepter « Soit valide » (transcription fréquente de « Sooa valide »), entre deux vraies
-    /// pauses seulement. false : seul « Sooa valide » envoie Entrée.
+    /// Accepter « Soit valide » (si `legacy_sooa`), entre deux vraies pauses seulement.
     pub enter_accept_soit: bool,      // true
 }
 
@@ -956,6 +973,11 @@ impl Default for CommandSettings {
         Self {
             paste_enabled: true,
             paste_remote: true,
+            legacy_sooa: false,
+            apetaho_variants: Vec::new(),
+            fafao_variants: Vec::new(),
+            fafao_daholo_variants: Vec::new(),
+            alefa_variants: Vec::new(),
             paste_variants: Vec::new(),
             clean_enabled: true,
             clean_all_enabled: true,

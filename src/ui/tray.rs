@@ -28,7 +28,9 @@ pub const ID_CLEAN_CMD: &str = "clean_cmd";
 pub const ID_CLEAN_ALL_CMD: &str = "clean_all_cmd";
 pub const ID_ENTER_CMD: &str = "enter_cmd";
 pub const ID_ENTER_SOIT: &str = "enter_soit";
-/// Préfixe du sous-menu « Sooaclean efface » (`clean_words:5`).
+pub const ID_KEYWORDS: &str = "keywords";
+pub const ID_LEARN_CMDS: &str = "learn_commands";
+/// Préfixe du sous-menu « Fafao efface » (`clean_words:5`).
 pub const ID_CLEAN_WORDS_PREFIX: &str = "clean_words:";
 /// Nombres de mots proposés dans le menu (config.toml accepte 1 à 10).
 pub const CLEAN_WORDS_CHOICES: [u32; 4] = [3, 4, 5, 6];
@@ -58,6 +60,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_CLEAN_ALL_CMD => MenuAction::ToggleCleanAllCommand,
         ID_ENTER_CMD => MenuAction::ToggleEnterCommand,
         ID_ENTER_SOIT => MenuAction::ToggleEnterSoit,
+        ID_LEARN_CMDS => MenuAction::LearnCommands,
         ID_MEETING => MenuAction::MeetingToggle,
         ID_MEETING_PAUSE => MenuAction::MeetingPause,
         ID_VOICEPRINTS => MenuAction::Voiceprints,
@@ -149,6 +152,19 @@ fn with_hotkey(base: &str, hk: &str) -> String {
     if hk.trim().is_empty() { base.to_string() } else { format!("{base}\t{}", escape_menu_text(hk.trim())) }
 }
 
+/// Ligne grisée des mots-clés actuels des commandes vocales.
+pub fn keywords_text(menu: &MenuState) -> String {
+    format!(
+        "Mots-clés : Apetaho = coller, Fafao = effacer {} mots, Fafao daholo = tout effacer, Alefa = Entrée",
+        menu.clean_words
+    )
+}
+
+/// Entrée de la commande « Fafao » (nombre de mots du menu).
+pub fn clean_cmd_text(menu: &MenuState) -> String {
+    format!("Commande « Fafao » (effacer {} mots)", menu.clean_words)
+}
+
 fn retry_visible(menu: &MenuState) -> bool {
     matches!(menu.backend, BackendState::CpuFallback { .. } | BackendState::Unavailable { .. })
 }
@@ -178,6 +194,7 @@ struct Built {
     meeting_pause: MenuItem,
     float: CheckMenuItem,
     autostart: CheckMenuItem,
+    keywords: MenuItem,
     paste_cmd: CheckMenuItem,
     clean_cmd: CheckMenuItem,
     clean_all_cmd: CheckMenuItem,
@@ -289,12 +306,14 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.meeting_pause.set_enabled(menu.meeting.active);
     b.float.set_checked(menu.float_visible);
     b.autostart.set_checked(menu.autostart);
+    b.keywords.set_text(keywords_text(menu));
     b.paste_cmd.set_checked(menu.paste_command);
+    b.clean_cmd.set_text(clean_cmd_text(menu));
     b.clean_cmd.set_checked(menu.clean_command);
     b.clean_all_cmd.set_checked(menu.clean_all_command);
     b.enter_cmd.set_checked(menu.enter_command);
     b.enter_soit.set_checked(menu.enter_accept_soit);
-    b.enter_soit.set_enabled(menu.enter_command);
+    b.enter_soit.set_enabled(menu.enter_command && menu.legacy_sooa);
     for (n, item) in &b.clean_words {
         item.set_checked(menu.clean_words == *n);
     }
@@ -344,28 +363,29 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let hotkeys = MenuItem::with_id(ID_HOTKEYS, "Raccourcis…", true, None);
     let float = CheckMenuItem::with_id(ID_FLOAT, "Bouton flottant", true, menu.float_visible, None);
     let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Démarrer avec Windows", true, menu.autostart, None);
+    let keywords = MenuItem::with_id(ID_KEYWORDS, keywords_text(menu), false, None);
     let paste_cmd =
-        CheckMenuItem::with_id(ID_PASTE_CMD, "Commande vocale « Sooa colle »", true, menu.paste_command, None);
+        CheckMenuItem::with_id(ID_PASTE_CMD, "Commande « Apetaho » (coller)", true, menu.paste_command, None);
     let pair = MenuItem::with_id(ID_PAIR, "Appairer une machine Linux (relais)…", true, None);
-    let clean_cmd =
-        CheckMenuItem::with_id(ID_CLEAN_CMD, "Commande vocale « Sooaclean »", true, menu.clean_command, None);
+    let clean_cmd = CheckMenuItem::with_id(ID_CLEAN_CMD, clean_cmd_text(menu), true, menu.clean_command, None);
     let clean_all_cmd = CheckMenuItem::with_id(
         ID_CLEAN_ALL_CMD,
-        "Commande vocale « Sooaclean full »",
+        "Commande « Fafao daholo » (tout effacer)",
         true,
         menu.clean_all_command,
         None,
     );
     let enter_cmd =
-        CheckMenuItem::with_id(ID_ENTER_CMD, "Commande vocale « Sooa valide » (Entrée)", true, menu.enter_command, None);
+        CheckMenuItem::with_id(ID_ENTER_CMD, "Commande « Alefa » (Entrée, après une pause)", true, menu.enter_command, None);
     let enter_soit = CheckMenuItem::with_id(
         ID_ENTER_SOIT,
-        "Accepter « Soit valide » (après une pause)",
-        menu.enter_command,
+        "Anciennes commandes : accepter « Soit valide »",
+        menu.enter_command && menu.legacy_sooa,
         menu.enter_accept_soit,
         None,
     );
-    let clean_sub = Submenu::new("« Sooaclean » efface", true);
+    let learn = MenuItem::with_id(ID_LEARN_CMDS, "Apprendre les commandes vocales…", true, None);
+    let clean_sub = Submenu::new("« Fafao » efface", true);
     let mut clean_words = Vec::new();
     for n in CLEAN_WORDS_CHOICES {
         let item = CheckMenuItem::with_id(
@@ -387,8 +407,13 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &paste_cmd])?;
-    m.append_items(&[&clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd, &enter_soit, &pair])?;
+    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart])?;
+    m.append(&PredefinedMenuItem::separator())?;
+    m.append_items(&[&keywords, &paste_cmd, &clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd])?;
+    if menu.legacy_sooa {
+        m.append(&enter_soit)?;
+    }
+    m.append_items(&[&learn, &pair])?;
     if retry_visible(menu) {
         m.append(&retry)?;
     }
@@ -404,6 +429,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         meeting_pause,
         float,
         autostart,
+        keywords,
         paste_cmd,
         clean_cmd,
         clean_all_cmd,
@@ -441,6 +467,7 @@ mod tests {
             clean_all_command: true,
             enter_command: true,
             enter_accept_soit: true,
+            legacy_sooa: false,
             clean_words: 5,
             meeting: Default::default(),
         }
@@ -464,6 +491,7 @@ mod tests {
             (ID_CLEAN_ALL_CMD, MenuAction::ToggleCleanAllCommand),
             (ID_ENTER_CMD, MenuAction::ToggleEnterCommand),
             (ID_ENTER_SOIT, MenuAction::ToggleEnterSoit),
+            (ID_LEARN_CMDS, MenuAction::LearnCommands),
             ("clean_words:4", MenuAction::SetCleanWords(4)),
             ("clean_words:5", MenuAction::SetCleanWords(5)),
             (ID_QUIT, MenuAction::Quit),

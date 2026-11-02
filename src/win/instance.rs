@@ -69,6 +69,13 @@ pub fn ask_running_to_quit() -> bool {
     }
 }
 
+/// Vrai si une instance de l'application tourne dans cette session (fenêtre de messages présente).
+pub fn is_running() -> bool {
+    let class = super::wide(MSG_WINDOW_CLASS);
+    // SAFETY : classe terminée par zéro ; simple recherche de fenêtre.
+    unsafe { FindWindowExW(Some(HWND_MESSAGE), None, PCWSTR(class.as_ptr()), PCWSTR::null()).is_ok_and(|h| !h.is_invalid()) }
+}
+
 /// Prévient la 1re instance ; elle peut être en train de démarrer : jusqu'à 2 s d'essais.
 /// Renvoie vrai si le message a été posté.
 fn notify_first(class: &str) -> bool {

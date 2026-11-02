@@ -89,17 +89,17 @@ impl Session {
 
 /// Ce qu'une phrase (un passage audio) a produit.
 #[derive(Debug, Default)]
-struct Collected {
-    transcripts: Vec<Transcript>,
+pub(crate) struct Collected {
+    pub(crate) transcripts: Vec<Transcript>,
     /// (segment, latence pause → texte tapé en ms, résultat) — essai de saisie uniquement.
     outputs: Vec<(u64, u32, InjectOutcome)>,
-    discarded: Vec<String>,
-    errors: Vec<String>,
+    pub(crate) discarded: Vec<String>,
+    pub(crate) errors: Vec<String>,
     segments: usize,
 }
 
 /// Chaîne audio → VAD → moteur, identique à celle de l'appli.
-struct Pipeline {
+pub(crate) struct Pipeline {
     audio: Option<AudioHandle>,
     engine: Option<EngineHandle>,
     events: Receiver<AppEvent>,
@@ -108,8 +108,8 @@ struct Pipeline {
     tap: Option<Receiver<Vec<f32>>>,
     sink: EventSink,
     backend: BackendState,
-    settings: EngineSettings,
-    snapshot: Arc<VocabSnapshot>,
+    pub(crate) settings: EngineSettings,
+    pub(crate) snapshot: Arc<VocabSnapshot>,
     vram_free_before_mb: Option<u64>,
     vram_free_after_mb: Option<u64>,
     load_ms: u32,
@@ -139,7 +139,7 @@ fn engine_settings(cfg: &Config, opts: &BenchOpts) -> EngineSettings {
 }
 
 impl Pipeline {
-    fn new(cfg: &Config, opts: &BenchOpts, with_tap: bool) -> Result<Self> {
+    pub(crate) fn new(cfg: &Config, opts: &BenchOpts, with_tap: bool) -> Result<Self> {
         whisper_rs::install_logging_hooks();
         let models_dir = config::models_dir()?;
         let settings = engine_settings(cfg, opts);
@@ -207,11 +207,11 @@ impl Pipeline {
         })
     }
 
-    fn audio(&self) -> &AudioHandle {
+    pub(crate) fn audio(&self) -> &AudioHandle {
         self.audio.as_ref().expect("audio actif")
     }
 
-    fn backend_label(&self) -> String {
+    pub(crate) fn backend_label(&self) -> String {
         match &self.backend {
             BackendState::Gpu { device_name } => format!("GPU ({device_name})"),
             BackendState::CpuFallback { reason } => format!("CPU ({reason})"),
@@ -220,7 +220,7 @@ impl Pipeline {
         }
     }
 
-    fn model_label(&self) -> String {
+    pub(crate) fn model_label(&self) -> String {
         let m = match self.backend {
             BackendState::Gpu { .. } => &self.settings.gpu_model,
             _ => &self.settings.cpu_model,
@@ -228,7 +228,7 @@ impl Pipeline {
         m.file_name().unwrap_or_default().to_string_lossy().into_owned()
     }
 
-    fn beam(&self) -> u32 {
+    pub(crate) fn beam(&self) -> u32 {
         match self.backend {
             BackendState::Gpu { .. } => self.settings.gpu_beam_size.max(1),
             _ => 1,
@@ -236,7 +236,7 @@ impl Pipeline {
     }
 
     /// Vide les événements et la copie audio laissés par un passage précédent.
-    fn drain(&self) {
+    pub(crate) fn drain(&self) {
         while self.events.try_recv().is_ok() {}
         if let Some(t) = &self.tap {
             while t.try_recv().is_ok() {}
@@ -254,7 +254,7 @@ impl Pipeline {
     }
 
     /// Attend la fin d'un passage : `Stopped` reçu, puis tous les segments transcrits (ou jetés).
-    fn collect(&mut self, max_wait: Duration, pump: &mut dyn FnMut()) -> Collected {
+    pub(crate) fn collect(&mut self, max_wait: Duration, pump: &mut dyn FnMut()) -> Collected {
         let mut c = Collected::default();
         let never = crossbeam_channel::never::<Transcript>();
         let tr = self.transcripts.clone().unwrap_or(never);
@@ -317,7 +317,7 @@ impl Pipeline {
         c
     }
 
-    fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self) {
         if let Some(a) = self.audio.take() {
             a.shutdown();
         }
@@ -681,7 +681,7 @@ fn write_report(dir: &Path, r: &Report) -> Result<()> {
 
 // ======================================================================= entrées console
 
-fn ask(prompt: &str) -> Option<String> {
+pub(crate) fn ask(prompt: &str) -> Option<String> {
     print!("{prompt}");
     let _ = std::io::stdout().flush();
     let mut line = String::new();

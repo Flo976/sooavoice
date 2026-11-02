@@ -317,6 +317,12 @@ impl Config {
         c.clean_variants = clean_variants(std::mem::take(&mut c.clean_variants), "clean_variants", 4, 28, &mut w);
         c.clean_all_variants =
             clean_variants(std::mem::take(&mut c.clean_all_variants), "clean_all_variants", 4, 28, &mut w);
+        c.enter_variants = clean_variants(std::mem::take(&mut c.enter_variants), "enter_variants", 3, 24, &mut w);
+        c.apetaho_variants = clean_variants(std::mem::take(&mut c.apetaho_variants), "apetaho_variants", 3, 24, &mut w);
+        c.fafao_variants = clean_variants(std::mem::take(&mut c.fafao_variants), "fafao_variants", 3, 24, &mut w);
+        c.fafao_daholo_variants =
+            clean_variants(std::mem::take(&mut c.fafao_daholo_variants), "fafao_daholo_variants", 4, 28, &mut w);
+        c.alefa_variants = clean_variants(std::mem::take(&mut c.alefa_variants), "alefa_variants", 3, 24, &mut w);
         clamp_u32(&mut c.clean_words, 1, 10, "commands.clean_words", &mut w);
         clamp_u32(&mut c.enter_min_pause_ms, 0, 10_000, "commands.enter_min_pause_ms", &mut w);
 
@@ -549,6 +555,32 @@ mod tests {
         assert_eq!(w.len(), 2, "{w:?}");
         let (c, _) = Config::from_toml_str("[commands]\nclean_words = 40\n").unwrap();
         assert_eq!(c.commands.clean_words, 10);
+    }
+
+    #[test]
+    fn commandes_malgaches_et_anciennes() {
+        // Défaut : anciennes commandes « Sooa » désactivées, aucune variante.
+        let c = Config::default();
+        assert!(!c.commands.legacy_sooa);
+        assert!(c.commands.apetaho_variants.is_empty() && c.commands.alefa_variants.is_empty());
+        // Config de Florent avant la migration : ses variantes « Sooa » sont gardées (inactives).
+        let text = "[commands]\npaste_variants = [\"soit col\", \"so colle\"]\nclean_variants = [\"so clean\"]\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!c.commands.legacy_sooa);
+        assert_eq!(c.commands.paste_variants, vec!["soit col".to_string(), "so colle".to_string()]);
+        let text = "[commands]\nlegacy_sooa = true\napetaho_variants = [\"Apetahou\", \"Apetahou\"]\n\
+                    fafao_variants = [\"Fafaw\"]\nfafao_daholo_variants = [\"Fafa o da olo\", \"une phrase bien trop longue pour une commande\"]\n\
+                    alefa_variants = [\"Halefa\"]\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert!(c.commands.legacy_sooa);
+        assert_eq!(c.commands.apetaho_variants, vec!["Apetahou".to_string()]);
+        assert_eq!(c.commands.fafao_variants, vec!["Fafaw".to_string()]);
+        assert_eq!(c.commands.fafao_daholo_variants, vec!["Fafa o da olo".to_string()]);
+        assert_eq!(c.commands.alefa_variants, vec!["Halefa".to_string()]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let t = c.to_toml_string().unwrap();
+        assert!(t.contains("legacy_sooa = true") && t.contains("alefa_variants"), "{t}");
     }
 
     #[test]

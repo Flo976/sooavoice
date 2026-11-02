@@ -118,9 +118,10 @@ Bon à savoir :
 - **Verrouillage de la session** (Win+L), déconnexion du Bureau à distance : l'écoute est coupée
   aussitôt, et ce qui était en cours de transcription est **jeté** (rien n'est tapé ni inscrit
   dans l'historique). Au retour, l'écoute reste coupée et une bulle le rappelle.
-- Quatre commandes vocales : **« Sooa colle »** (colle le presse-papiers), **« Sooaclean »**
-  (efface les 5 derniers mots dictés), **« Sooaclean full »** (efface tout ce qui vient d'être
-  dicté ici) et **« Sooa valide »** (touche Entrée), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
+- Quatre commandes vocales, des mots **malgaches** dits seuls entre deux pauses :
+  **« Apetaho »** (colle le presse-papiers), **« Fafao »** (efface les 5 derniers mots dictés),
+  **« Fafao daholo »** (efface tout ce qui vient d'être dicté ici) et **« Alefa »** (touche
+  Entrée), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
 
 ### Quand le texte n'est pas tapé
 
@@ -156,35 +157,104 @@ terminal comme ailleurs, avec ces règles :
   (mode `auto`, plus de 400 caractères) sont **collées par Maj+Inser**, le raccourci de collage
   commun à tous les terminaux Windows (Windows Terminal, console cmd/PowerShell, mintty, PuTTY),
   alors que Ctrl+V n'y colle pas partout ; le presse-papiers est restauré après lecture ;
-- « Sooa colle » envoie aussi **Maj+Inser** dans un terminal (Ctrl+V ailleurs) ; attention : ce
+- « Apetaho » envoie aussi **Maj+Inser** dans un terminal (Ctrl+V ailleurs) ; attention : ce
   que vous aviez copié est collé tel quel, retours à la ligne compris (Windows Terminal demande
   confirmation pour un collage de plusieurs lignes) ;
-- « Sooaclean » efface par Retour arrière dans la ligne en cours (voir plus bas).
+- « Fafao » efface par Retour arrière dans la ligne en cours (voir plus bas).
 
 Le terminal intégré d'un éditeur (VS Code) n'est pas reconnu comme terminal : il reçoit le texte
 comme un éditeur (tapé), retours à la ligne compris.
 
-### Commande vocale « Sooa colle »
+### Commandes vocales : les mots-clés malgaches
 
-Dites **« Sooa colle »**, seul, après une pause (et suivi d'une pause) : au lieu de taper ces
-mots, Sooavoice envoie **Ctrl+V**, ce qui colle le contenu **actuel** du presse-papiers là où se
+Les commandes sont des **mots malgaches**, un verbe par action, choisis parce qu'ils n'ont pas
+d'équivalent français plausible (l'ancien préfixe « Sooa » était transcrit « Soit », « So »,
+« sous »… : des mots courants, d'où des confusions).
+
+| Dire | Prononciation | Sens en malgache | Action |
+|---|---|---|---|
+| **Apetaho** | « a-pé-ta-ou » | « colle-le » | Ctrl+V (colle le presse-papiers) |
+| **Fafao** | « fa-fa-ou » | « efface-le » | efface les 5 derniers mots dictés |
+| **Fafao daholo** | « fa-fa-ou da-ou-lou » | « efface tout » | efface tout ce que Sooavoice a tapé ici |
+| **Alefa** | « a-lé-f » (a final presque muet) | « envoie », « vas-y » | touche Entrée (après une pause) |
+
+Le menu les rappelle : « Mots-clés : Apetaho = coller, Fafao = effacer 5 mots, Fafao daholo =
+tout effacer, Alefa = Entrée ».
+
+- **Seul, entre deux pauses** : le segment ne doit contenir **que** le mot-clé (1 à 3 mots
+  transcrits, 4 pour « Fafao daholo »). « Apetaho le texte », « Alors fafao », « Alefa
+  maintenant » sont tapés normalement ; une commande au milieu d'une longue phrase sans pause
+  n'est pas reconnue (segment coupé de force).
+- **Whisper est forcé en français** : il écrit ces mots de façon variable. Casse, accents et
+  ponctuation ne comptent pas, et les transcriptions connues sont acceptées :
+  - Apetaho : « Apetao », « Apétaho », « A petaho », « Appétaux », « Apetaou », « À pétaou »,
+    « Apeta haut », « Apetahou »… ;
+  - Fafao : « Fafa o », « Fafaho », « Fafaou », « Fafaux », « Fafau »… ;
+  - daholo : « daolo », « da olo », « dahoulou », « d'ahol », « daho lo », « daoulou »… ;
+  - Alefa : « Aléfa », « Alépha », « Alef », « Aleph », « Alpha », « À l'effa », « Alif »… ;
+  - et ce qui est **à une lettre** d'une de ces formes (si c'est assez long et commence par la
+    même lettre).
+- **Jamais** une commande (exclus exprès) : « à pétaux », « fa fa », « le fafa », « da olo »
+  seul, « à l'effet », « la version alpha », « alphabet », « Alfa Romeo », « allez »…
+- **« Alefa » (Entrée) a des garde-fous de pauses pour TOUTES ses formes**, parce qu'« Alpha »
+  est un mot technique courant : au moins **1,2 s de silence avant** (mesuré par la détection de
+  voix, début d'écoute compris), une **vraie pause après** (0,6 s), et refus si la phrase
+  précédente est inachevée ou finit par un mot de liaison (voir « Alefa » plus bas). « Alpha »
+  dit seul après une pause **envoie donc Entrée** ; dans une phrase (« la version alpha »), non.
+- **Le prompt de Whisper** commence par « Apetaho, Fafao, Fafao daholo, Alefa, Sooavoice,
+  Sooatek » : il écrit alors ces mots presque toujours correctement (mesure : 46 commandes
+  reconnues sur 48 avec ce prompt, 33 avec l'ancien, 22 sans prompt ; docs/MESURES.md).
+- **Si Whisper les écrit autrement chez vous** : lancez l'apprentissage (ci-dessous), ou ajoutez
+  la transcription vue dans l'historique à `apetaho_variants`, `fafao_variants`,
+  `fafao_daholo_variants` ou `alefa_variants` (§ 8, relancer l'appli).
+
+#### Apprendre les commandes (votre voix)
+
+Il n'existe pas de voix malgache de synthèse pour tester : c'est **votre voix** qui dit comment
+Whisper écrit ces mots. Menu **Apprendre les commandes vocales…**, ou dans un terminal :
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Sooavoice\sooavoice.exe" apprendre-commandes
+```
+
+1. Sooavoice est **arrêté** pendant l'apprentissage (micro, carte graphique et `config.toml`
+   libres ; depuis un terminal, il demande confirmation), puis **relancé** à la fin. Refusé
+   depuis le menu pendant une réunion.
+2. Pour chaque mot-clé (rappel de la prononciation et du sens) : **5 essais**. Entrée, dites le
+   mot **seul** d'une voix naturelle, puis Entrée (comme le banc). `s` = passer ce mot, `q` =
+   terminer.
+3. Chaque essai est transcrit par **exactement la chaîne de la dictée** (détection de voix,
+   modèle, prompt, nettoyage, remplacements) ; la console affiche ce que Whisper a écrit et si
+   c'est reconnu (garde-fous de pauses d'« Alefa » non compris).
+4. Les formes non reconnues sont **proposées** comme variantes (Entrée = oui). Une forme faite
+   uniquement de mots français courants (« Alpha », « à l'effet », « fa fa ») est signalée par un
+   **ATTENTION** et n'est ajoutée que si vous tapez `o`. Une forme qui est déjà une **autre**
+   commande (« Fafao » pendant l'essai de « Fafao daholo ») n'est jamais ajoutée.
+5. Les variantes acceptées sont écrites dans `config.toml` ; rapport :
+   `%LOCALAPPDATA%\Sooavoice\banc\commandes-<date>.md` (transcriptions, statut, ajouts). **Aucun
+   audio n'est conservé.**
+
+#### Anciennes commandes « Sooa… »
+
+« Sooa colle », « Sooaclean », « Sooaclean full », « Sooa valide » (et « Soit » pour « Sooa »)
+sont **désactivées** par défaut (`legacy_sooa = false` dans `[commands]`) : ces phrases sont
+tapées comme du texte. Pour les réactiver (en plus des mots malgaches) : `legacy_sooa = true`,
+puis relancer l'appli ; leurs variantes (`paste_variants`, `clean_variants`,
+`clean_all_variants`, `enter_variants`) redeviennent actives, et « Soit valide » suit
+`enter_accept_soit` (menu **Anciennes commandes : accepter « Soit valide »**, visible seulement
+dans ce cas). Les règles de l'époque : « Soit », « Sois », « Soie », « Soi » valaient « Sooa »
+seulement en premier mot d'un segment de 2 ou 3 mots qui n'est que la commande.
+
+### Commande vocale « Apetaho » (coller)
+
+Dites **« Apetaho »**, seul, après une pause (et suivi d'une pause) : au lieu de taper ce
+mot, Sooavoice envoie **Ctrl+V**, ce qui colle le contenu **actuel** du presse-papiers là où se
 trouve le curseur. Le presse-papiers n'est ni lu ni modifié par Sooavoice : vous collez ce que vous
 avez copié vous-même (Ctrl+C), pas le texte dicté.
 
-- **Reconnaissance** : la casse, la ponctuation et les accents ne comptent pas (« Sooa, colle. »,
-  « Soa colle », « Sou a colle », « Swa colle », « So a colle »… marchent). Le segment doit ne
-  contenir **que** la commande : « Sooa colle le texte », « Ça colle », « Sa colle est sèche »,
-  « Sooatek colle »… sont tapés normalement. Une commande au milieu d'une longue phrase sans pause
-  n'est pas reconnue non plus (segment coupé de force). Si Whisper l'écrit autrement chez vous
-  (regardez l'historique), ajoutez la transcription à `paste_variants` (§ 7).
-- **« Soit » pour « Sooa »** : Whisper écrit souvent « Soit col. », « Soit clean. », « Soit à
-  colle. ». « Soit », « Sois », « Soie », « Soi » valent « Sooa » **seulement** en premier mot
-  d'un segment de 2 ou 3 mots qui n'est que la commande (« Soit col. », « Soit Clean Full. »,
-  « Soit valide. ») ; jamais dans une phrase (« Soit dit en passant », « Soit, d'accord », « Soit
-  tu valides », « soit le client », « Ainsi soit-il », « soit 10 euros », « Soit à valider. »).
-  Pour que Whisper écrive plutôt « Sooa », le prompt de vocabulaire commence par « Sooa colle,
-  Sooa clean, Sooa valide, Sooavoice, Sooatek » (mesure : docs/MESURES.md). « Soit Voice » est
-  corrigé en « Sooavoice » (remplacements de base).
+- **Reconnaissance** : voir « Commandes vocales : les mots-clés malgaches » ci-dessus. Si
+  Whisper l'écrit autrement chez vous (regardez l'historique), lancez l'apprentissage ou ajoutez
+  la transcription à `apetaho_variants` (§ 8).
 - **Curseur sur une autre machine** (Synergy) : l'ordre « coller » est envoyé au **relais** de
   cette machine, qui fait Ctrl+V à son curseur (Ctrl+Maj+V dans un terminal autorisé). Sans
   relais appairé : **rien n'est fait** sur ce PC (bulle). Avant le 02/11/2026, Ctrl+V était
@@ -193,11 +263,11 @@ avez copié vous-même (Ctrl+C), pas le texte dicté.
 - **Garde-fous** : jamais sur l'écran verrouillé ni l'invite UAC, ni avec Ctrl/Alt/Maj/Win tenu.
   Curseur sur ce PC : mêmes refus que la dictée (fenêtre administrateur, barre des tâches ou
   bureau, fenêtres de Sooavoice, menu ouvert, terminal).
-- **Historique** : une ligne « [Sooa colle] → ce PC » (avec l'application) ou
-  « [Sooa colle] → écran ubuntu-2823a28e » (application « Synergy »), marquée « non tapé » si
-  la commande a été refusée. **Bulle** seulement en cas d'échec (« « Sooa colle » non exécuté :
+- **Historique** : une ligne « [Apetaho] → ce PC » (avec l'application) ou
+  « [Apetaho] → écran ubuntu-2823a28e » (application « Synergy »), marquée « non tapé » si
+  la commande a été refusée. **Bulle** seulement en cas d'échec (« « Apetaho » non exécuté :
   fenêtre administrateur. »…).
-- **Désactiver** : menu **Commande vocale « Sooa colle »** (case à cocher), ou `paste_enabled`.
+- **Désactiver** : menu **Commande « Apetaho » (coller)** (case à cocher), ou `paste_enabled`.
 
 **Quel écran reçoit le clavier ?** Sooavoice détecte l'écran Synergy actif ainsi :
 
@@ -226,45 +296,46 @@ lequel le curseur est sorti (gauche → `ubuntu-2823a28e`, le portable Linux ; d
 
 Test : voir § 2 bis (« Test en 30 s »).
 
-### Commande vocale « Sooa valide » (touche Entrée)
+### Commande vocale « Alefa » (touche Entrée)
 
-Dites **« Sooa valide »**, seul, entre deux pauses : Sooavoice appuie sur **Entrée** (une vraie
+Dites **« Alefa »**, seul, entre deux pauses : Sooavoice appuie sur **Entrée** (une vraie
 touche, sans Ctrl/Alt/Maj) là où est le curseur. C'est la façon de valider une commande dans un
 **terminal**, où la dictée n'envoie jamais d'Entrée (si `allow_terminals = true`), ou d'envoyer un
 message.
 
-- **Reconnaissance** : comme « Sooa colle » (« Sooa valide », « Soa valide », « Swa valide »,
-  « Sooa, valide. », « Sooa valider », « Sooa validé », « Soit valide »…). Jamais : « je valide »,
-  « Sooatek valide », « Sooa valide le devis », une phrase qui contient « valide ».
-- **Garde-fous de pauses** (Entrée EXÉCUTE la ligne dans un terminal) :
-  - toujours : refusé si la phrase précédente s'est terminée il y a moins de **1,2 s**
-    (`enter_min_pause_ms`), ou si elle finit par un mot de liaison (que, de, à, le, la, les, un,
-    une, ce, qui, et, ou, mais, pour, sur, dans, avec, en, si) il y a moins de **3 s** ;
-  - « **Soit** valide » (« Sois », « Soie », « Soi » : transcriptions fréquentes de « Sooa »,
-    mais aussi du français courant, « il faut que ce | soit valide ») : en plus, au moins 1,2 s de
-    silence AVANT (mesuré par la détection de voix, depuis la voix précédente ou le début de
-    l'écoute) et au moins **0,6 s APRÈS** (le segment doit être clos par une vraie pause).
-  - Refusé : rien n'est tapé ni envoyé, le journal note « commande Entrée ignorée (pause
-    insuffisante) » et une bulle discrète rappelle « Dites « Sooa valide » après une pause. ».
-  - Pour n'accepter que « Sooa valide » : menu **Accepter « Soit valide » (après une pause)**
-    décoché, ou `enter_accept_soit = false` (« Soit valide » est alors tapé comme du texte).
+- **Reconnaissance** : « Alefa », « Aléfa », « Alépha », « Alef », « Aleph », « Alpha », « À
+  l'effa »… (voir les mots-clés malgaches ci-dessus), et `alefa_variants`. Jamais : « la version
+  alpha », « à l'effet », « alphabet », une phrase qui contient « alpha ».
+- **Garde-fous de pauses** (Entrée EXÉCUTE la ligne dans un terminal), pour **toutes** les formes
+  d'« Alefa » (« Alpha » est un mot technique courant) :
+  - refusé si la phrase précédente s'est terminée il y a moins de **1,2 s**
+    (`enter_min_pause_ms`) — inachevée ou non —, ou si elle finit par un mot de liaison (que, de,
+    à, le, la, les, un, une, ce, qui, et, ou, mais, pour, sur, dans, avec, en, si) il y a moins de
+    **3 s** (« on passe à la | alpha ») ;
+  - au moins 1,2 s de silence **AVANT** (mesuré par la détection de voix, depuis la voix
+    précédente ou le début de l'écoute) et au moins **0,6 s APRÈS** (le segment doit être clos
+    par une vraie pause, pas par une coupe forcée) ;
+  - refusé : rien n'est tapé ni envoyé, le journal note « commande Entrée ignorée (pause
+    insuffisante) » et une bulle discrète rappelle « Dites « Alefa » seul, après une pause. ».
+  - anciennes commandes (`legacy_sooa = true`) : « Sooa valide » n'exige que la pause après la
+    phrase précédente ; « Soit valide » a les garde-fous complets et suit `enter_accept_soit`.
 - **Ce PC** : mêmes garde-fous que la dictée (écran verrouillé, invite UAC, Ctrl/Alt/Maj/Win
   tenu, fenêtres de Sooavoice, barre des tâches ou bureau, menu ouvert, fenêtre administrateur) ;
   dans un terminal seulement si `allow_terminals = true` (sinon bulle, rien n'est envoyé).
 - **Autre machine** (Synergy) : envoyé au relais (`xdotool key --clearmodifiers Return`, mêmes
   garde-fous, terminaux si `allow_terminals` du relais). Sans relais : bulle, rien n'est envoyé.
-- Après Entrée, la ligne est **validée** : « Sooaclean » n'efface plus rien d'avant, et la phrase
+- Après Entrée, la ligne est **validée** : « Fafao » n'efface plus rien d'avant, et la phrase
   suivante ne commence pas par une espace de jonction.
-- **Historique** : « [Sooa valide] → ce PC » (avec l'application) ou « [Sooa valide] → écran
+- **Historique** : « [Alefa] → ce PC » (avec l'application) ou « [Alefa] → écran
   ubuntu-… ».
-- **Désactiver** : menu **Commande vocale « Sooa valide » (Entrée)**, ou `enter_enabled = false`
+- **Désactiver** : menu **Commande « Alefa » (Entrée, après une pause)**, ou `enter_enabled = false`
   dans `[commands]` ; transcriptions supplémentaires : `enter_variants`.
 
-### Commandes vocales « Sooaclean » et « Sooaclean full »
+### Commandes vocales « Fafao » et « Fafao daholo » (effacer)
 
-Dites **« Sooaclean »**, seul, entre deux pauses : Sooavoice efface les **5 derniers mots qu'il a
-lui-même tapés** (réglable : menu **« Sooaclean » efface**, 3 à 6 mots, ou `clean_words`, 1 à
-10). Redites-le : il efface 5 mots de plus, et ainsi de suite. **« Sooaclean full »** efface
+Dites **« Fafao »**, seul, entre deux pauses : Sooavoice efface les **5 derniers mots qu'il a
+lui-même tapés** (réglable : menu **« Fafao » efface**, 3 à 6 mots, ou `clean_words`, 1 à
+10). Redites-le : il efface 5 mots de plus, et ainsi de suite. **« Fafao daholo »** efface
 **tout ce que Sooavoice a tapé** depuis le début du contexte courant (voir ci-dessous). Rien de la
 commande n'est tapé.
 
@@ -276,13 +347,13 @@ contexte recommence à zéro, et ce qui a été tapé avant n'est **plus jamais 
 - vous tapez une touche ou cliquez (n'importe où, sauf sur le bouton flottant) — **raccourcis
   compris** (Ctrl+Z, Ctrl+←, Ctrl+V, Alt+Tab…) : tout ce qui a pu déplacer le curseur ;
 - vous relancez l'écoute (raccourci, icône, bouton) ;
-- une phrase n'a pas pu être tapée en entier, ou « Sooa colle » a collé quelque chose ;
+- une phrase n'a pas pu être tapée en entier, ou « Apetaho » a collé quelque chose ;
 - une phrase contient un retour à la ligne ou une tabulation : seul ce qui suit compte.
 
 Sooavoice **n'efface jamais au-delà** de ce qu'il a tapé : le texte que vous avez écrit vous-même
-reste intact, même avec « Sooaclean full » (ce n'est **pas** un Ctrl+A + Suppr). S'il reste moins
+reste intact, même avec « Fafao daholo » (ce n'est **pas** un Ctrl+A + Suppr). S'il reste moins
 de 5 mots dictés, seuls ceux-là sont effacés. S'il n'y a rien à effacer (contexte perdu), rien
-n'est effacé et une **bulle** le dit (« « Sooaclean » : rien effacé, rien à effacer… »).
+n'est effacé et une **bulle** le dit (« « Fafao » : rien effacé, rien à effacer… »).
 
 **Comment.** Sooavoice envoie des **Retour arrière** (touche réelle VK_BACK), autant que de
 caractères à effacer, en comptant un emoji composé (👍🏽, 👨‍👩‍👧, 🇫🇷) ou une lettre avec accent
@@ -292,14 +363,11 @@ espace qui n'est pas que de la ponctuation (« l'été », « c'est-à-dire », 
 pour un) ; la ponctuation isolée (« ? », « : », « » ») part avec son mot, et l'espace devant le
 premier mot effacé aussi : la phrase dictée ensuite se raccroche normalement.
 
-- **Reconnaissance** : comme « Sooa colle » (casse, accents, ponctuation ignorés ; segment qui ne
-  contient **que** la commande, 4 mots au plus, après une pause). Marchent : « Sooaclean »,
-  « Sooa clean », « Soa clean », « Sou a clean », « Swa clean », « Sooa cline », « Sooa clin »,
-  « Sooa, clean. », « Sooa client » (seulement avec un « Sooa » bien reconnu), et pour full :
-  « Sooa clean full / foule / fool / ful », « Soa clean full »… Ne sont **pas** des commandes :
-  « C'est clean », « Le client est parti », « Sooatek clean », « Sooa full », « Sooa clean le
-  code », « So clean », « Sa clean », « La foule »… En cas de doute, la phrase est tapée telle
-  quelle (visible, effaçable). Variantes à ajouter : `clean_variants`, `clean_all_variants` (§ 7).
+- **Reconnaissance** : voir les mots-clés malgaches ci-dessus (« Fafao », « Fafaou », « Fafa
+  o »… ; « Fafao daholo », « Fafao daolo », « Fafaou dahoulou », « Fafa o da olo »…). Ne sont
+  **pas** des commandes : « fa fa », « le fafa », « da olo » seul, « Fafao le mot ». En cas de
+  doute, la phrase est tapée telle quelle (visible, effaçable). Variantes à ajouter :
+  `fafao_variants`, `fafao_daholo_variants` (§ 8), ou par l'apprentissage.
 - **Garde-fous** : ceux de la dictée — rien sur l'écran verrouillé ou l'invite UAC, ni avec
   Ctrl/Alt/Maj/Win tenu, ni dans une fenêtre administrateur, la barre des tâches, une fenêtre de
   Sooavoice ou avec un menu ouvert. Les Retour arrière partent par paquets ; si la fenêtre active
@@ -309,19 +377,19 @@ premier mot effacé aussi : la phrase dictée ensuite se raccroche normalement.
   appairé (§ 2 bis), la commande lui est envoyée et **c'est le relais qui efface ce qu'il a tapé
   lui-même** (même règle : même fenêtre, aucune frappe ni aucun clic sur cette machine depuis,
   même écoute) ; sinon bulle « rien effacé : … sans relais appairé ». Historique :
-  « [Sooaclean] → écran ubuntu-2823a28e : 5 mots effacés ».
+  « [Fafao] → écran ubuntu-2823a28e : 5 mots effacés ».
 - **Terminaux** (si `allow_terminals = true` : Windows Terminal, PowerShell, Claude Code…) : la
   commande marche comme la dictée (Retour arrière dans la ligne en cours). Jamais de retour à la
   ligne tapé dans un terminal, donc on n'efface jamais une ligne déjà envoyée.
-- **Historique** : « [Sooaclean] 5 mots effacés », « [Sooaclean] 2 mots effacés (tout ce que
-  Sooavoice avait tapé ici) », « [Sooaclean full] 23 mots effacés », ou « [Sooaclean] rien
+- **Historique** : « [Fafao] 5 mots effacés », « [Fafao] 2 mots effacés (tout ce que
+  Sooavoice avait tapé ici) », « [Fafao daholo] 23 mots effacés », ou « [Fafao] rien
   effacé : … » (marqué « non tapé »).
 - **Repli Ctrl+Retour arrière** (`clean_fallback_ctrl_backspace`, **désactivé** par défaut) :
-  quand le contexte est perdu, « Sooaclean » envoie alors Ctrl+Retour arrière × 5 (efface 5 mots
+  quand le contexte est perdu, « Fafao » envoie alors Ctrl+Retour arrière × 5 (efface 5 mots
   dans la plupart des éditeurs), **y compris des mots que vous avez tapés vous-même**, et rien
-  pour « Sooaclean full ». Dans le Bloc-notes classique et certains champs anciens, Ctrl+Retour
+  pour « Fafao daholo ». Dans le Bloc-notes classique et certains champs anciens, Ctrl+Retour
   arrière insère un petit carré (caractère de contrôle) au lieu d'effacer. À n'activer qu'en connaissance de cause.
-- **Désactiver** : menu **Commande vocale « Sooaclean »** et **Commande vocale « Sooaclean full »**
+- **Désactiver** : menu **Commande « Fafao » (effacer 5 mots)** et **Commande « Fafao daholo » (tout effacer)**
   (cases à cocher), ou `clean_enabled` / `clean_all_enabled`.
 
 Limite : Sooavoice ne voit pas le texte de la fenêtre. Si l'application **modifie elle-même** ce
@@ -343,11 +411,14 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
 - **Raccourcis…** : changer les deux raccourcis.
 - **Bouton flottant** : l'afficher ou le masquer.
 - **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
-- **Commande vocale « Sooa colle »** : active / désactive la commande (voir plus haut).
+- **Mots-clés : Apetaho = coller, Fafao = effacer 5 mots, Fafao daholo = tout effacer, Alefa =
+  Entrée** (ligne grisée) : les commandes vocales actuelles.
+- **Commande « Apetaho » (coller)**, **Commande « Fafao » (effacer 5 mots)**, **Commande « Fafao
+  daholo » (tout effacer)**, **Commande « Alefa » (Entrée, après une pause)** : activent /
+  désactivent chaque commande ; **« Fafao » efface** : 3, 4, 5 (défaut) ou 6 mots.
+- **Apprendre les commandes vocales…** : 5 essais par mot-clé avec votre voix, variantes
+  proposées (voir plus haut).
 - **Appairer une machine Linux (relais)…** : code à saisir sur le portable Linux (§ 2 bis).
-- **Commande vocale « Sooaclean »**, **Commande vocale « Sooaclean full »** : activent /
-  désactivent chaque commande ; **« Sooaclean » efface** : 3, 4, 5 (défaut) ou 6 mots.
-- **Commande vocale « Sooa valide » (Entrée)** : active / désactive la touche Entrée vocale.
 - **Réessayer le GPU** : visible en mode CPU de secours ou si la transcription est indisponible.
 - **Ouvrir le dossier des données** : `%APPDATA%\Sooavoice`.
 - **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées.
@@ -400,14 +471,14 @@ garde-fous :
   exemple après un clic sur le bureau ou la fermeture d'une fenêtre) : presse-papiers +
   notification « cliquer dans la fenêtre où écrire » ;
 - phrase de plus de 400 caractères : collée (même collage, presse-papiers restauré) ;
-- « Sooa colle » : Ctrl+V au curseur du portable (Ctrl+Maj+V dans un terminal autorisé ; refusé
+- « Apetaho » : Ctrl+V au curseur du portable (Ctrl+Maj+V dans un terminal autorisé ; refusé
   dans un terminal non autorisé) ;
-- « Sooa valide » : touche Entrée au curseur du portable (refusée dans un terminal non autorisé) ;
+- « Alefa » : touche Entrée au curseur du portable (refusée dans un terminal non autorisé) ;
   le relais doit être à jour (message `key` ; un relais plus ancien répond « requête inconnue ») ;
-- **« Sooaclean » / « Sooaclean full »** : le relais garde le texte exact qu'il a tapé ou collé
+- **« Fafao » / « Fafao daholo »** : le relais garde le texte exact qu'il a tapé ou collé
   dans le contexte courant ; ce contexte recommence à zéro au changement de fenêtre active, à la
   moindre frappe ou au moindre clic sur le portable (temps d'inactivité X11), à un collage
-  « Sooa colle », à une remise en route de l'écoute sur le PC fixe, et après un retour à la ligne.
+  « Apetaho », à une remise en route de l'écoute sur le PC fixe, et après un retour à la ligne.
   L'effacement se fait par `xdotool key --clearmodifiers BackSpace` par paquets de 10, avec arrêt
   si la fenêtre active change ou si vous tapez entre deux paquets. Jamais au-delà de ce que le
   relais a tapé.
@@ -479,8 +550,8 @@ sooavoice-relais etat | grep Terminaux     # « Terminaux autorisés : true »
 (Le service lit la configuration au démarrage : redémarrage nécessaire.) Dans un terminal
 autorisé : la phrase est tapée (ou collée par **Ctrl+Maj+V** si elle contient un caractère hors
 clavier), retours à la ligne remplacés par une espace, **jamais de touche Entrée** dans le texte
-dicté ; seule la commande **« Sooa valide »** envoie Entrée ; « Sooa colle » envoie Ctrl+Maj+V ;
-« Sooaclean » efface par Retour arrière dans la ligne en cours.
+dicté ; seule la commande **« Alefa »** envoie Entrée ; « Apetaho » envoie Ctrl+Maj+V ;
+« Fafao » efface par Retour arrière dans la ligne en cours.
 
 ### Test en 30 s
 
@@ -491,17 +562,17 @@ texte ») ; gedit n'y est plus installé.
    appairage, ligne « Clavier : groupe XKB actif … ; collés : ô ê œ ✓ ». Ouvrir l'Éditeur de texte
    (`gnome-text-editor &`), lancer `sooavoice-relais essai-frappe` et cliquer dans l'éditeur dans
    les 3 s : attendu « Essai Sooavoice : l'été, ça à côté » (première partie tapée, « à côté ✓ »
-   collé, puis « ✓ » effacé par « Sooaclean »), et le presse-papiers d'avant remis.
+   collé, puis « ✓ » effacé par « Fafao »), et le presse-papiers d'avant remis.
 2. Curseur Synergy sur le portable, cliquer dans l'éditeur.
 3. Écoute Sooavoice active (Ctrl+Alt+Espace), dicter deux phrases avec une pause (dont une avec
    « côté » ou « œuvre »).
 4. Attendu : les deux phrases dans l'éditeur, séparées par une espace, accents exacts ; **rien**
    sur Windows. Historique (PC fixe) : « → écran ubuntu-2823a28e : envoyé au relais (tapé) » ou
    « (collé) ».
-5. Dire « Sooaclean » : les 5 derniers mots dictés disparaissent ; « Sooaclean full » : tout ce qui
-   a été dicté depuis le dernier clic. Cliquer dans l'éditeur puis « Sooaclean » : rien n'est
+5. Dire « Fafao » : les 5 derniers mots dictés disparaissent ; « Fafao daholo » : tout ce qui
+   a été dicté depuis le dernier clic. Cliquer dans l'éditeur puis « Fafao » : rien n'est
    effacé, bulle « rien à effacer » sur le PC fixe.
-6. Copier un mot, dire « Sooa colle » : il est collé dans l'éditeur.
+6. Copier un mot, dire « Apetaho » : il est collé dans l'éditeur.
 7. Cliquer dans GNOME Terminal, dicter : sans `allow_terminals`, rien n'est tapé, notification
    « Phrase copiée dans le presse-papiers (fenêtre active = terminal…) » ; avec
    `allow_terminals: true`, la phrase est tapée **sans** être exécutée (pas d'Entrée).
@@ -522,8 +593,8 @@ texte ») ; gedit n'y est plus installé.
 | Lettres manquantes ou accents faux | `sooavoice-relais etat` (ligne « Clavier ») : un caractère tapé alors qu'il n'est pas sur le clavier ? Augmenter `type_delay_ms` (défaut et minimum 8) dans `relais.json`, ou `"mode": "clipboard"` (tout collé). |
 | Notification « aucune fenêtre n'a le focus » | `_NET_ACTIVE_WINDOW` = 0 : cliquer dans la fenêtre où écrire (la phrase est dans le presse-papiers). |
 | Le presse-papiers de Windows change pendant une dictée sur le portable | Normal pour une phrase collée (caractère hors clavier, phrase longue) : Synergy partage le presse-papiers ; l'ancien contenu revient 0,5 s après. |
-| « Sooa valide » sur le portable : « requête inconnue » | Relais antérieur au 02/11/2026 (pas de message `key`) : `git pull`, `bash scripts/install-relais-linux.sh`. |
-| « Sooaclean » sur le portable : « requête inconnue » | Relais d'une version antérieure : le mettre à jour (`git pull`, `bash scripts/install-relais-linux.sh`). |
+| « Alefa » sur le portable : « requête inconnue » | Relais antérieur au 02/11/2026 (pas de message `key`) : `git pull`, `bash scripts/install-relais-linux.sh`. |
+| « Fafao » sur le portable : « requête inconnue » | Relais d'une version antérieure : le mettre à jour (`git pull`, `bash scripts/install-relais-linux.sh`). |
 | Le PC fixe ne trouve pas le relais | Saisir l'adresse du portable (192.168.3.44) dans le dialogue, puis Rechercher. |
 
 **Sécurité** : le relais n'accepte que des messages authentifiés (HMAC-SHA256 avec les clés
@@ -877,17 +948,19 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
 | `[injection]` | `allow_terminals` | false | true = taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL…), jamais de touche Entrée, collage par Maj+Inser ; sinon presse-papiers + bulle |
 | `[history]` | `enabled`, `retention_days` | true, 30 | historique local (texte seul) ; 30 jours **au plus** |
-| `[commands]` | `paste_enabled` | true | commande vocale « Sooa colle » (aussi dans le menu) |
-| `[commands]` | `paste_remote` | true | false = « Sooa colle » jamais envoyé à une autre machine (relais) |
-| `[commands]` | `paste_variants` | `[]` | transcriptions supplémentaires, ex. `["Sois colle"]` (3 mots au plus, relancer l'appli) |
-| `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Sooaclean », « Sooaclean full » (aussi dans le menu) |
-| `[commands]` | `enter_enabled` | true | commande vocale « Sooa valide » = touche Entrée (aussi dans le menu) |
-| `[commands]` | `enter_variants` | `[]` | transcriptions supplémentaires de « Sooa valide » |
-| `[commands]` | `enter_min_pause_ms` | 1200 | silence minimal avant « Sooa valide » (0 à 10 000 ms) ; voir ses garde-fous |
-| `[commands]` | `enter_accept_soit` | true | false = seul « Sooa valide » envoie Entrée, jamais « Soit valide » (aussi dans le menu) |
-| `[commands]` | `clean_words` | 5 | mots effacés par « Sooaclean » (1 à 10 ; menu : 3 à 6) |
+| `[commands]` | `paste_enabled` | true | commande vocale « Apetaho » = Ctrl+V (aussi dans le menu) |
+| `[commands]` | `paste_remote` | true | false = « Apetaho » jamais envoyé à une autre machine (relais) |
+| `[commands]` | `apetaho_variants` | `[]` | transcriptions supplémentaires de « Apetaho » (3 mots au plus, relancer l'appli ; remplies par l'apprentissage) |
+| `[commands]` | `fafao_variants`, `fafao_daholo_variants` | `[]` | transcriptions supplémentaires de « Fafao » (3 mots) et « Fafao daholo » (4 mots) |
+| `[commands]` | `alefa_variants` | `[]` | transcriptions supplémentaires de « Alefa » (3 mots ; mêmes garde-fous de pauses) |
+| `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Fafao », « Fafao daholo » (aussi dans le menu) |
+| `[commands]` | `enter_enabled` | true | commande vocale « Alefa » = touche Entrée (aussi dans le menu) |
+| `[commands]` | `enter_min_pause_ms` | 1200 | silence minimal avant « Alefa » (0 à 10 000 ms) ; voir ses garde-fous |
+| `[commands]` | `clean_words` | 5 | mots effacés par « Fafao » (1 à 10 ; menu : 3 à 6) |
 | `[commands]` | `clean_fallback_ctrl_backspace` | false | contexte perdu : Ctrl+Retour arrière × `clean_words` (efface aussi VOTRE texte) au lieu de ne rien faire |
-| `[commands]` | `clean_variants`, `clean_all_variants` | `[]` | transcriptions supplémentaires (4 mots au plus, relancer l'appli) |
+| `[commands]` | `legacy_sooa` | false | true = réactive les anciennes commandes « Sooa colle », « Sooaclean », « Sooaclean full », « Sooa valide », « Soit … » (en plus des mots malgaches) |
+| `[commands]` | `paste_variants`, `clean_variants`, `clean_all_variants`, `enter_variants` | `[]` | variantes des anciennes commandes, actives seulement si `legacy_sooa = true` |
+| `[commands]` | `enter_accept_soit` | true | anciennes commandes : false = jamais « Soit valide » |
 | `[log]` | `level`, `log_text` | `info`, false | journaux ; le texte dicté n'y est jamais écrit sauf `log_text = true` |
 | `[[relays]]` | `screen`, `host`, `port`, `key` | — | relais appairés (écrit par l'appairage ; `host` mis à jour seul si l'adresse change ; `key` chiffrée par DPAPI) |
 
@@ -984,10 +1057,10 @@ ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
 - **Détection de l'écran Synergy** fondée sur un détail interne de Synergy (fenêtre SynergyDesk) :
   à revérifier après une mise à jour de Synergy (`scripts\test-interactive.ps1 -Filter
   win::synergy -IncludeIgnored -NoCapture` affiche ce qui est détecté).
-- **« Sooaclean » et la correction automatique** : Word, Outlook… peuvent modifier le texte
+- **« Fafao » et la correction automatique** : Word, Outlook… peuvent modifier le texte
   juste tapé (« ... » → « … ») sans que Sooavoice le sache ; l'effacement peut alors déborder de
   quelques caractères. Pas de souci dans le Bloc-notes, les navigateurs, VS Code, les terminaux.
-- **« Sooaclean » sur une autre machine (Synergy)** : pas encore pris en charge (bulle, rien
+- **« Fafao » sur une autre machine (Synergy)** : pas encore pris en charge (bulle, rien
   n'est effacé) ; prévu avec le relais.
 - **Réunion** : une seule vraie visio à ce jour (voir docs/MESURES.md) ; intervenants en direct
   provisoires (une phrase qui contient deux voix prend une seule étiquette) ; deux personnes qui

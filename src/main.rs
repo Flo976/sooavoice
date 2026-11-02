@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
+mod apprendre;
 mod audio;
 mod bench;
 mod config;
@@ -52,6 +53,13 @@ enum Cmd {
     Bench(BenchArgs),
     /// Demande à l'instance en cours de s'arrêter proprement
     Quitter,
+    /// Apprentissage des commandes vocales (Apetaho, Fafao, Fafao daholo, Alefa) : 5 essais par
+    /// mot au micro, transcription comme en dictée, variantes proposées pour config.toml
+    ApprendreCommandes {
+        /// Lancé depuis le menu de l'application (qui est alors arrêtée sans confirmation)
+        #[arg(long, hide = true)]
+        depuis_menu: bool,
+    },
     /// Liste les micros vus par Windows
     Micros,
     /// Essai de bout en bout : WAV → VAD → moteur → frappe dans une zone de texte de test
@@ -341,7 +349,8 @@ fn main() -> std::process::ExitCode {
     }
     let mut own_console = false;
     if !app_mode {
-        let interactive = args.first().map(String::as_str) == Some("bench") && !args.iter().any(|a| a == "--replay");
+        let interactive = (args.first().map(String::as_str) == Some("bench") && !args.iter().any(|a| a == "--replay"))
+            || args.first().map(String::as_str) == Some("apprendre-commandes");
         own_console = setup_console(interactive);
     }
     let code = match real_main() {
@@ -396,6 +405,7 @@ fn real_main() -> Result<i32> {
             }
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
+        Some(Cmd::ApprendreCommandes { depuis_menu }) => apprendre::run(depuis_menu)?,
         Some(Cmd::EssaiSaisie { wav, reference, cpu, collage }) => {
             let opts = bench::BenchOpts { cpu, ..Default::default() };
             if !bench::essai_saisie(&wav, reference.as_deref(), &opts, collage)? {

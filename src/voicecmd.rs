@@ -1,38 +1,52 @@
-//! Commandes vocales : reconnaissance de « Sooa colle », « Sooaclean », « Sooaclean full » et
-//! « Sooa valide » dans un segment transcrit.
+//! Commandes vocales : mots-clés MALGACHES prononcés seuls entre deux pauses (un verbe par action) :
+//! - « Apetaho » (« colle-le », ~ « apétaou ») : Ctrl+V ;
+//! - « Fafao » (« efface-le », ~ « fafaou ») : efface les 5 derniers mots tapés par Sooavoice ;
+//! - « Fafao daholo » (« efface tout », ~ « fafaou daoulou ») : efface tout ce qu'il a tapé ici ;
+//! - « Alefa » (« envoie », ~ « aléf ») : touche Entrée, avec les garde-fous de pauses
+//!   ([`check_enter`]) pour TOUTES ses formes (« Alpha » est un mot technique courant).
+//!
+//! Pourquoi le malgache : l'ancien préfixe « Sooa » était transcrit « Soit », « So », « sous »…
+//! (mots français courants) ; ces mots n'ont pas d'équivalent français plausible.
 //!
 //! Un segment n'est une commande que s'il ne contient QUE la commande (prononcée seule, entre deux
-//! pauses ; ponctuation, casse et accents ignorés). Une phrase normale qui contient « colle »,
-//! « Sooatek »… n'est jamais une commande : on préfère rater une commande (elle est alors tapée
-//! telle quelle, visible et effaçable) que coller par surprise au milieu d'une dictée.
+//! pauses ; ponctuation, casse et accents ignorés). Une phrase normale n'est jamais une commande :
+//! on préfère rater une commande (elle est alors tapée telle quelle, visible et effaçable) que
+//! coller ou valider par surprise au milieu d'une dictée.
 //!
-//! Méthode : normalisation (minuscules, sans accents, ponctuation → espaces), au plus 3 mots, puis
-//! forme compacte (sans espaces) = <appel> + <verbe>, où :
+//! Méthode (mots malgaches) : normalisation (minuscules, sans accents, ponctuation → espaces), 1 à
+//! 3 mots (4 pour « Fafao daholo »), forme compacte (sans espaces) comparée aux transcriptions
+//! connues (« Apetao », « Apétaho », « A petaho », « Appétaux »… ; Whisper est forcé en français),
+//! ou à une lettre près (distance d'édition 1) si elle est assez longue, commence par la même
+//! lettre et n'est pas une forme française exclue (« à pétaux », « fa fa », « à l'effet »…).
+//! S'y ajoutent les variantes de `config.toml` (`apetaho_variants`, `fafao_variants`,
+//! `fafao_daholo_variants`, `alefa_variants`), comparées à l'identique après normalisation ; le
+//! mode apprentissage (`sooavoice.exe apprendre-commandes`) les remplit.
+//!
+//! ANCIENNES COMMANDES (`[commands] legacy_sooa = true`, désactivées par défaut) : « Sooa colle »,
+//! « Sooaclean », « Sooaclean full », « Sooa valide », et « Soit » pour « Sooa ».
+//!
+//! Méthode (anciennes) : forme compacte = <appel> + <verbe>, où :
 //! - <verbe> est une transcription connue de « colle » (colle, colles, col, coll, cole, kolle…) ;
 //! - <appel> est une transcription connue de « Sooa » (sooa, soa, soua, swa, sowa, soha…), ou à
 //!   une lettre près (distance d'édition 1) d'une transcription connue, s'il commence par « s », a
 //!   au moins 3 lettres et n'est pas un mot français courant (« soi », « son », « sous »…).
 //!
-//! S'y ajoutent les variantes de `config.toml` (`[commands] paste_variants`), comparées à
-//! l'identique après normalisation.
+//! Variantes : `paste_variants`, `clean_variants`, `clean_all_variants`, `enter_variants`
+//! (actives seulement avec `legacy_sooa = true`).
 //!
 //! « Sooaclean » / « Sooaclean full » (`CleanCommand`) : même méthode, au plus 4 mots, forme
 //! compacte = <appel> + <clean> [+ <full>], où <clean> est une transcription connue de « clean »
 //! (clean, cline, clin, kleen…) et <full> de « full » (full, ful, foule, fool…). « client » n'est
-//! accepté qu'avec un appel EXACT (sooa, soa, swa…, jamais à une lettre près) : « Sooa client »
-//! oui, « Sooi client » non. Variantes de la configuration : `clean_variants`, `clean_all_variants`.
+//! accepté qu'avec un appel EXACT (sooa, soa, swa…, jamais à une lettre près).
 //!
 //! « Sooa valide » (`EnterCommand`, touche Entrée) : même méthode, au plus 3 mots, <appel> +
-//! <valide> (valide, valider, valid, validee… ; « validé » après normalisation). Entrée exécute la
-//! ligne dans un terminal : la commande passe en plus par des garde-fous de pauses
-//! ([`check_enter`]) ; « Soit valide » n'est accepté qu'entre deux vraies pauses.
+//! <valide> (valide, valider, valid, validee…). « Soit valide » n'est accepté qu'entre deux vraies
+//! pauses.
 //!
-//! « Soit » (et « sois », « soie », « soi ») : Whisper transcrit souvent « Sooa » ainsi (« Soit
-//! clean. », « Soit col. »). Ces mots sont courants : ils ne valent « Sooa » que s'ils forment le
-//! PREMIER mot d'un segment de 2 ou 3 mots dont le reste est exactement la commande (« Soit
-//! clean full. » oui ; « Soit, d'accord », « Soit tu valides », « soit le client », « Ainsi
-//! soit-il », « soit colle soit agrafe » non). Jamais avec « client ».
+//! « Soit » (et « sois », « soie », « soi ») ne valent « Sooa » que s'ils forment le PREMIER mot
+//! d'un segment de 2 ou 3 mots dont le reste est exactement la commande. Jamais avec « client ».
 
+use crate::types::CommandSettings;
 use serde::{Deserialize, Serialize};
 
 /// Commande vocale reconnue, sous une forme transportable : c'est ce que le relais vers une autre
@@ -103,90 +117,221 @@ const CLEAN_MAX_COMPACT_CHARS: usize = 20;
 /// Longueur maximale de la forme compacte (évite tout calcul sur une longue phrase).
 const MAX_COMPACT_CHARS: usize = 16;
 
-/// Reconnaisseur de la commande « Sooa colle » (variantes de la configuration comprises).
+// ------------------------------------------------------------ mots-clés malgaches
+
+/// Mot-clé malgache : transcriptions connues (forme compacte normalisée), formes exclues (du
+/// français plausible à une lettre près) et longueur minimale pour la tolérance d'une lettre.
+struct Keyword {
+    forms: &'static [&'static str],
+    excluded: &'static [&'static str],
+    first: char,
+    fuzzy_min_chars: usize,
+}
+
+impl Keyword {
+    /// La forme compacte `c` est-elle une transcription de ce mot ?
+    fn accepts(&self, c: &str) -> bool {
+        if c.is_empty() {
+            return false;
+        }
+        if self.forms.contains(&c) {
+            return true;
+        }
+        if self.excluded.contains(&c) {
+            return false;
+        }
+        let n = c.chars().count();
+        n >= self.fuzzy_min_chars
+            && n <= 12
+            && c.starts_with(self.first)
+            && self.forms.iter().filter(|f| f.chars().count() >= self.fuzzy_min_chars - 1).any(|f| levenshtein(c, f) <= 1)
+    }
+}
+
+/// « Apetaho » (« colle-le » en malgache, ~ « apétaou ») : Ctrl+V.
+const APETAHO: Keyword = Keyword {
+    forms: &[
+        "apetaho", "apetao", "apetaou", "apetahou", "apetau", "apetaw", "apetahaut", "apetaut", "apetahau",
+        "appetaux", "appetao", "appetaou", "appetaho", "appetau", "apetahoo", "apetahot", "apetaot",
+    ],
+    excluded: &["apetaux", "apeter", "apetit", "apetits", "appetit"],
+    first: 'a',
+    fuzzy_min_chars: 6,
+};
+
+/// « Fafao » (« efface-le », ~ « fafaou ») : efface les N derniers mots tapés par Sooavoice.
+const FAFAO: Keyword = Keyword {
+    forms: &[
+        "fafao", "fafaho", "fafaou", "fafaux", "fafau", "fafahou", "fafaw", "fafaot", "fafaut", "faffao", "fafahaut", "fafou",
+        "fafow",
+    ],
+    excluded: &["fafa", "fafas", "fafah", "fafal", "fafan", "fafat"],
+    first: 'f',
+    fuzzy_min_chars: 5,
+};
+
+/// « daholo » (« tout », ~ « daoulou ») : second mot de « Fafao daholo ».
+const DAHOLO: Keyword = Keyword {
+    forms: &[
+        "daholo", "daolo", "dahoulou", "daoulou", "dahol", "daol", "daholou", "daolou", "dahollo", "daoulo",
+        "dahoulo", "daholl", "daulo", "daoulous", "dahlo",
+    ],
+    excluded: &["dalot", "dalle", "dahlia", "diablo", "dallo", "dolo"],
+    first: 'd',
+    fuzzy_min_chars: 5,
+};
+
+/// « Alefa » (« envoie », ~ « aléf ») : touche Entrée. « Alpha » en fait partie, mais toutes les
+/// formes passent par les garde-fous de pauses ([`check_enter`]).
+const ALEFA: Keyword = Keyword {
+    forms: &[
+        "alefa", "alef", "aleph", "alepha", "alpha", "aleffa", "alefe", "alefah", "alefas", "allefa", "aleffe", "alif",
+        "alifa", "aliff",
+    ],
+    excluded: &["aleffet", "alefet", "alerta", "alerte", "alfa", "allez", "allais"],
+    first: 'a',
+    fuzzy_min_chars: 5,
+};
+
+/// Mots malgaches : au plus 3 mots (« À pétaou », « À l'effa »), 4 pour « Fafao daholo »
+/// (« Fafa o da olo ») et « Alefa » (« A.L.I.F. »).
+const MG_MAX_WORDS: usize = 3;
+const MG_ALL_MAX_WORDS: usize = 4;
+const MG_MAX_COMPACT_CHARS: usize = 14;
+const MG_ALL_MAX_COMPACT_CHARS: usize = 22;
+
+/// Segment normalisé et sa forme compacte, si le nombre de mots et la longueur sont acceptables.
+fn short_segment(text: &str, max_words: usize, max_chars: usize) -> Option<(String, String)> {
+    let norm = normalize(text);
+    let words = norm.split(' ').filter(|w| !w.is_empty()).count();
+    if words == 0 || words > max_words {
+        return None;
+    }
+    let c = compact(&norm);
+    (c.chars().count() <= max_chars).then_some((norm, c))
+}
+
+/// Variantes de la configuration en forme compacte normalisée, sans vide ni doublon.
+fn prep_variants(v: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = v.iter().map(|x| compact(&normalize(x))).filter(|c| !c.is_empty()).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// « Fafao daholo » : un découpage de la forme compacte en <fafao> + <daholo>.
+fn is_fafao_daholo(c: &str) -> bool {
+    c.char_indices().skip(1).any(|(i, _)| FAFAO.accepts(&c[..i]) && DAHOLO.accepts(&c[i..]))
+}
+
+// ------------------------------------------------------------ reconnaisseurs
+
+/// Reconnaisseur de la commande « coller » : « Apetaho » (et, si `legacy_sooa`, « Sooa colle »),
+/// variantes de la configuration comprises.
 #[derive(Debug, Clone, Default)]
 pub struct PasteCommand {
-    /// Variantes supplémentaires, en forme compacte normalisée.
+    /// Anciennes commandes « Sooa » actives.
+    legacy: bool,
+    /// Variantes « Sooa colle » (`paste_variants`), forme compacte normalisée.
     extra: Vec<String>,
+    /// Variantes « Apetaho » (`apetaho_variants`).
+    extra_mg: Vec<String>,
 }
 
 impl PasteCommand {
-    /// `extra_variants` : phrases supplémentaires de `config.toml` (ex. « Sois colle »).
-    pub fn new(extra_variants: &[String]) -> Self {
-        let mut extra: Vec<String> = extra_variants
-            .iter()
-            .map(|v| compact(&normalize(v)))
-            .filter(|c| !c.is_empty())
-            .collect();
-        extra.sort();
-        extra.dedup();
-        Self { extra }
+    /// Depuis la section `[commands]`.
+    pub fn from_settings(s: &CommandSettings) -> Self {
+        Self { legacy: s.legacy_sooa, extra: prep_variants(&s.paste_variants), extra_mg: prep_variants(&s.apetaho_variants) }
     }
 
-    /// Vrai si le segment entier est la commande « Sooa colle ».
+    /// Anciennes commandes actives, avec ces variantes « Sooa colle » (tests).
+    #[cfg(test)]
+    pub fn new(extra_variants: &[String]) -> Self {
+        Self { legacy: true, extra: prep_variants(extra_variants), extra_mg: Vec::new() }
+    }
+
+    /// Vrai si le segment entier est la commande « coller ».
     pub fn matches(&self, text: &str) -> bool {
-        let norm = normalize(text);
-        let words = norm.split(' ').filter(|w| !w.is_empty()).count();
-        if words == 0 || words > MAX_WORDS {
-            return false;
+        if let Some((_, c)) = short_segment(text, MG_MAX_WORDS, MG_MAX_COMPACT_CHARS)
+            && (self.extra_mg.contains(&c) || APETAHO.accepts(&c))
+        {
+            return true;
         }
-        let c = compact(&norm);
-        if c.chars().count() > MAX_COMPACT_CHARS {
-            return false;
-        }
+        self.legacy && self.matches_legacy(text)
+    }
+
+    fn matches_legacy(&self, text: &str) -> bool {
+        let Some((norm, c)) = short_segment(text, MAX_WORDS, MAX_COMPACT_CHARS) else { return false };
         if self.extra.iter().any(|e| *e == c) {
             return true;
         }
         if soit_rest(&norm).is_some_and(|rest| VERB_FORMS.contains(&rest.as_str())) {
             return true;
         }
-        VERB_FORMS
-            .iter()
-            .filter_map(|v| c.strip_suffix(v))
-            .any(call_ok)
+        VERB_FORMS.iter().filter_map(|v| c.strip_suffix(v)).any(call_ok)
     }
 }
 
-/// Forme de « Sooaclean » reconnue.
+/// Forme de la commande « effacer » reconnue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanKind {
-    /// « Sooaclean » : les N derniers mots.
+    /// « Fafao » (« Sooaclean ») : les N derniers mots.
     Words,
-    /// « Sooaclean full » : tout ce que Sooavoice a tapé dans le contexte courant.
+    /// « Fafao daholo » (« Sooaclean full ») : tout ce que Sooavoice a tapé dans le contexte courant.
     All,
 }
 
-/// Reconnaisseur de « Sooaclean » et « Sooaclean full » (variantes de la configuration comprises).
+/// Reconnaisseur de « Fafao » et « Fafao daholo » (et, si `legacy_sooa`, « Sooaclean » et
+/// « Sooaclean full »), variantes de la configuration comprises.
 #[derive(Debug, Clone, Default)]
 pub struct CleanCommand {
+    legacy: bool,
     extra_words: Vec<String>,
     extra_all: Vec<String>,
+    extra_mg_words: Vec<String>,
+    extra_mg_all: Vec<String>,
 }
 
 impl CleanCommand {
-    pub fn new(words_variants: &[String], all_variants: &[String]) -> Self {
-        let prep = |v: &[String]| {
-            let mut out: Vec<String> =
-                v.iter().map(|x| compact(&normalize(x))).filter(|c| !c.is_empty()).collect();
-            out.sort();
-            out.dedup();
-            out
-        };
-        Self { extra_words: prep(words_variants), extra_all: prep(all_variants) }
+    /// Depuis la section `[commands]`.
+    pub fn from_settings(s: &CommandSettings) -> Self {
+        Self {
+            legacy: s.legacy_sooa,
+            extra_words: prep_variants(&s.clean_variants),
+            extra_all: prep_variants(&s.clean_all_variants),
+            extra_mg_words: prep_variants(&s.fafao_variants),
+            extra_mg_all: prep_variants(&s.fafao_daholo_variants),
+        }
     }
 
-    /// `Some` si le segment entier est « Sooaclean » ou « Sooaclean full ». En cas de doute : `None`
-    /// (le texte est alors tapé tel quel, visible et effaçable à la main).
+    /// Anciennes commandes actives, avec ces variantes « Sooaclean » (tests).
+    #[cfg(test)]
+    pub fn new(words_variants: &[String], all_variants: &[String]) -> Self {
+        Self { legacy: true, extra_words: prep_variants(words_variants), extra_all: prep_variants(all_variants), ..Default::default() }
+    }
+
+    /// `Some` si le segment entier est une commande « effacer ». En cas de doute : `None` (le
+    /// texte est alors tapé tel quel, visible et effaçable à la main).
     pub fn matches(&self, text: &str) -> Option<CleanKind> {
-        let norm = normalize(text);
-        let words = norm.split(' ').filter(|w| !w.is_empty()).count();
-        if words == 0 || words > CLEAN_MAX_WORDS {
-            return None;
+        if let Some((_, c)) = short_segment(text, MG_ALL_MAX_WORDS, MG_ALL_MAX_COMPACT_CHARS) {
+            // « Fafao daholo » avant « Fafao » : plus spécifique.
+            if self.extra_mg_all.contains(&c) || is_fafao_daholo(&c) {
+                return Some(CleanKind::All);
+            }
+            if self.extra_mg_words.contains(&c) {
+                return Some(CleanKind::Words);
+            }
         }
-        let c = compact(&norm);
-        if c.chars().count() > CLEAN_MAX_COMPACT_CHARS {
-            return None;
+        if let Some((_, c)) = short_segment(text, MG_MAX_WORDS, MG_MAX_COMPACT_CHARS)
+            && FAFAO.accepts(&c)
+        {
+            return Some(CleanKind::Words);
         }
+        if self.legacy { self.matches_legacy(text) } else { None }
+    }
+
+    fn matches_legacy(&self, text: &str) -> Option<CleanKind> {
+        let (norm, c) = short_segment(text, CLEAN_MAX_WORDS, CLEAN_MAX_COMPACT_CHARS)?;
         // Variantes de la configuration d'abord (« full » avant « mots » : plus spécifique).
         if self.extra_all.iter().any(|e| *e == c) {
             return Some(CleanKind::All);
@@ -216,39 +361,47 @@ impl CleanCommand {
     }
 }
 
-/// Reconnaisseur de « Sooa valide » (touche Entrée), variantes de la configuration comprises.
+/// Reconnaisseur de « Alefa » (touche Entrée ; et, si `legacy_sooa`, « Sooa valide »), variantes
+/// de la configuration comprises.
 #[derive(Debug, Clone, Default)]
 pub struct EnterCommand {
+    legacy: bool,
     extra: Vec<String>,
+    extra_mg: Vec<String>,
 }
 
 impl EnterCommand {
-    pub fn new(extra_variants: &[String]) -> Self {
-        let mut extra: Vec<String> = extra_variants.iter().map(|v| compact(&normalize(v))).filter(|c| !c.is_empty()).collect();
-        extra.sort();
-        extra.dedup();
-        Self { extra }
+    /// Depuis la section `[commands]`.
+    pub fn from_settings(s: &CommandSettings) -> Self {
+        Self { legacy: s.legacy_sooa, extra: prep_variants(&s.enter_variants), extra_mg: prep_variants(&s.alefa_variants) }
     }
 
-    /// Vrai si le segment entier est la commande « Sooa valide » (quelle que soit sa forme).
+    /// Anciennes commandes actives, avec ces variantes « Sooa valide » (tests).
+    #[cfg(test)]
+    pub fn new(extra_variants: &[String]) -> Self {
+        Self { legacy: true, extra: prep_variants(extra_variants), extra_mg: Vec::new() }
+    }
+
+    /// Vrai si le segment entier est la commande Entrée (quelle que soit sa forme).
     #[cfg(test)]
     pub fn matches(&self, text: &str) -> bool {
         self.form(text).is_some()
     }
 
-    /// Forme de « Sooa valide » reconnue : `Call` (« Sooa », « Soa », « Swa »… ou variante de la
-    /// configuration) ou `Soit` (« Soit valide », « Sois valide »…), à soumettre à
-    /// [`check_enter`] avant d'envoyer Entrée.
+    /// Forme reconnue, à soumettre à [`check_enter`] avant d'envoyer Entrée : `Alefa` (toutes
+    /// ses transcriptions, « Alpha » compris, et `alefa_variants`), `Call` (« Sooa valide »…) ou
+    /// `Soit` (« Soit valide »…).
     pub fn form(&self, text: &str) -> Option<EnterForm> {
-        let norm = normalize(text);
-        let words = norm.split(' ').filter(|w| !w.is_empty()).count();
-        if words == 0 || words > MAX_WORDS {
+        // 4 mots : « A.L.I.F. » (Whisper épelle parfois « Aléf »).
+        if let Some((_, c)) = short_segment(text, MG_ALL_MAX_WORDS, MG_MAX_COMPACT_CHARS)
+            && (self.extra_mg.contains(&c) || ALEFA.accepts(&c))
+        {
+            return Some(EnterForm::Alefa);
+        }
+        if !self.legacy {
             return None;
         }
-        let c = compact(&norm);
-        if c.chars().count() > MAX_COMPACT_CHARS + 2 {
-            return None;
-        }
+        let (norm, c) = short_segment(text, MAX_WORDS, MAX_COMPACT_CHARS + 2)?;
         if self.extra.iter().any(|e| *e == c) {
             return Some(EnterForm::Call);
         }
@@ -259,16 +412,64 @@ impl EnterCommand {
     }
 }
 
+// ------------------------------------------------------------ mode apprentissage
+
+/// Mots et expressions français (ou techniques) courants : une forme apprise qui n'est faite que
+/// de ces mots ressemble à une phrase normale (« la version alpha », « à l'effet »…) et ne doit
+/// être ajoutée aux variantes qu'en connaissance de cause.
+const FRENCH_GUARD: &[&str] = &[
+    "a", "au", "aux", "ai", "as", "avait", "avec", "alors", "aller", "allez", "alpha", "alfa", "apres", "appel", "appeler",
+    "appelle", "beta", "bon", "ca", "ce", "c", "ces", "cette", "da", "dans", "de", "des", "deux", "d", "du", "eau",
+    "effet", "effets", "elle", "en", "est", "et", "eh", "euh", "fa", "fafa", "faire", "fait", "faut", "haut", "hein",
+    "il", "j", "je", "l", "la", "le", "les", "lot", "lo", "ma", "mais", "me", "mes", "moi", "mon", "ne", "nous", "o",
+    "oh", "on", "ou", "oui", "par", "pas", "papa", "peu", "peut", "pour", "qu", "que", "qui", "sa", "se", "si", "son",
+    "sont", "sous", "sur", "t", "ta", "te", "tes", "toi", "ton", "tout", "tu", "un", "une", "va", "vous", "y", "version",
+    "tete", "pete", "peter", "petale", "eta", "etat", "faux", "fau", "dalle",
+];
+
+/// Une forme transcrite est-elle risquée comme variante ? `Some(motif)` si elle n'est faite que
+/// de mots français courants (« Alpha », « à l'effet », « fa fa »…), ou si elle est trop longue.
+pub fn french_risk(text: &str) -> Option<String> {
+    let norm = normalize(text);
+    let words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Some("rien de transcrit".into());
+    }
+    if words.len() > MG_ALL_MAX_WORDS {
+        return Some(format!("{} mots (une commande en a 4 au plus)", words.len()));
+    }
+    if words.iter().all(|w| FRENCH_GUARD.contains(w)) {
+        return Some(format!("« {norm} » est du français courant"));
+    }
+    None
+}
+
+/// Forme compacte normalisée d'une phrase (« À pétaou. » → « apetaou ») : comparaison des
+/// variantes apprises.
+pub fn compact_form(text: &str) -> String {
+    compact(&normalize(text))
+}
+
 // ------------------------------------------------------------ garde-fous de la touche Entrée
 
-/// Forme sous laquelle « Sooa valide » a été reconnu.
+/// Forme sous laquelle la commande Entrée a été reconnue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnterForm {
+    /// « Alefa » (aléfa, alef, aleph, alpha…, ou `alefa_variants`) : garde-fous complets, comme
+    /// `Soit` (« Alpha » est un mot technique courant).
+    Alefa,
     /// Appel « Sooa » (sooa, soa, swa…, à une lettre près, ou variante de la configuration).
     Call,
     /// « Soit / Sois / Soie / Soi valide » : du français courant (« il faut que ce | soit
     /// valide »), accepté seulement entre deux vraies pauses.
     Soit,
+}
+
+impl EnterForm {
+    /// Garde-fous complets : pause avant mesurée par la détection de voix et vraie pause après.
+    pub fn strict(self) -> bool {
+        matches!(self, Self::Alefa | Self::Soit)
+    }
 }
 
 /// Silence minimal APRÈS un « Soit valide » (segment clos par une vraie pause).
@@ -282,7 +483,7 @@ const LINKING_WORDS: &[&str] = &[
     "avec", "en", "si",
 ];
 
-/// Ce qu'on sait du segment « … valide » et de ce qui l'entoure (mesures de la détection de voix).
+/// Ce qu'on sait du segment « Alefa » / « … valide » et de ce qui l'entoure (mesures de la détection de voix).
 #[derive(Debug, Clone, Copy)]
 pub struct EnterContext<'a> {
     pub form: EnterForm,
@@ -312,7 +513,7 @@ pub enum EnterRefusal {
     Unfinished { ms: u32 },
     /// Phrase précédente terminée par un mot de liaison, il y a moins de 3 s.
     LinkingWord { word: String, ms: u32 },
-    /// « Soit valide » non suivi d'une vraie pause.
+    /// « Alefa » / « Soit valide » non suivi d'une vraie pause.
     PauseAfter { ms: u32 },
 }
 
@@ -341,13 +542,13 @@ fn trailing_linking_word(text: &str) -> Option<String> {
     LINKING_WORDS.contains(&last).then(|| last.to_string())
 }
 
-/// Garde-fous de « Sooa valide » (Entrée exécute la ligne dans un terminal) :
+/// Garde-fous de la touche Entrée (elle exécute la ligne dans un terminal) :
 /// - toutes formes : refus si la phrase précédente s'est terminée il y a moins de
 ///   `min_pause_ms` (inachevée sans ponctuation finale, ou simplement trop proche), ou si elle
 ///   finit par un mot de liaison il y a moins de 3 s ;
-/// - « Soit valide » : seulement si `accept_soit`, avec au moins `min_pause_ms` de silence avant
-///   (mesuré par la détection de voix, début d'écoute compris) et au moins 0,6 s après (segment
-///   clos par une vraie pause).
+/// - « Alefa » (toutes ses formes, « Alpha » compris) et « Soit valide » (seulement si
+///   `accept_soit`) : en plus, au moins `min_pause_ms` de silence avant (mesuré par la détection
+///   de voix, début d'écoute compris) et au moins 0,6 s après (segment clos par une vraie pause).
 ///
 /// `silence_after_ms = None` : la vérification « après » est laissée à l'appelant (qui attend
 /// alors la fin des 0,6 s puis rappelle avec la mesure).
@@ -369,7 +570,7 @@ pub fn check_enter(c: &EnterContext<'_>) -> Result<(), EnterRefusal> {
             return Err(EnterRefusal::LinkingWord { word, ms });
         }
     }
-    if c.form == EnterForm::Soit {
+    if c.form.strict() {
         if c.vad_pause_before_ms < c.min_pause_ms {
             return Err(EnterRefusal::PauseBefore { ms: c.vad_pause_before_ms });
         }
@@ -1019,6 +1220,209 @@ mod tests {
                 }
             }
             println!("RÉGLAGE {reglage} : {ok}/{} reconnues, {soit} commencent par « soi(t/s) »", attendu.len());
+        }
+    }
+
+    // ------------------------------------------------------------ mots-clés malgaches
+
+    /// Réglages par défaut : mots malgaches seuls (anciennes commandes « Sooa » désactivées).
+    fn mg() -> (PasteCommand, CleanCommand, EnterCommand) {
+        let s = CommandSettings::default();
+        (PasteCommand::from_settings(&s), CleanCommand::from_settings(&s), EnterCommand::from_settings(&s))
+    }
+
+    /// Ce que le segment déclenche : "coller", "fafao", "daholo", "entree" ou "".
+    fn what(t: &str, (p, c, e): &(PasteCommand, CleanCommand, EnterCommand)) -> &'static str {
+        let mut found = Vec::new();
+        if p.matches(t) {
+            found.push("coller");
+        }
+        match c.matches(t) {
+            Some(CleanKind::Words) => found.push("fafao"),
+            Some(CleanKind::All) => found.push("daholo"),
+            None => {}
+        }
+        if e.form(t).is_some() {
+            found.push("entree");
+        }
+        assert!(found.len() <= 1, "{t:?} déclenche plusieurs commandes : {found:?}");
+        found.first().copied().unwrap_or("")
+    }
+
+    #[test]
+    fn apetaho_vrais_positifs() {
+        let m = mg();
+        for t in [
+            "Apetaho", "Apetaho.", "apetaho !", "APETAHO", "Apetao.", "Apétaho.", "A petaho.", "Appétaux.", "Apetaou.",
+            "À pétaou.", "Apeta haut.", "Apetahou.", "Apetau.", "À pétao !", "Apétao…", "A-petaho.", "Apeta, ho.",
+            // À une lettre près (assez long, commence par « a »).
+            "Apetaha.", "Apétaxo.", "Apetaoh.",
+        ] {
+            assert_eq!(what(t, &m), "coller", "devrait être « Apetaho » : {t:?}");
+        }
+    }
+
+    #[test]
+    fn fafao_vrais_positifs() {
+        let m = mg();
+        for t in ["Fafao", "Fafao.", "Fafa o.", "Fafaho.", "Fafaou.", "Fafaux.", "FAFAO !", "Fafau.", "Fa fa ou.", "Fafahou."] {
+            assert_eq!(what(t, &m), "fafao", "devrait être « Fafao » : {t:?}");
+        }
+        for t in [
+            "Fafao daholo", "Fafao daholo.", "Fafao, daholo !", "Fafao daolo.", "Fafao da olo.", "Fafaou dahoulou.",
+            "Fafao d'ahol.", "Fafao daho lo.", "Fafa o da olo.", "Fafaho daolo.", "Fafaux daoulou.", "Fafaodaholo",
+        ] {
+            assert_eq!(what(t, &m), "daholo", "devrait être « Fafao daholo » : {t:?}");
+        }
+    }
+
+    #[test]
+    fn alefa_vrais_positifs() {
+        let m = mg();
+        for t in ["Alefa", "Alefa.", "Aléfa.", "Alépha.", "Alef.", "Aleph.", "Alpha.", "alpha", "À l'effa.", "Aléfa !", "Alefe.", "Alif.", "ALIF", "A.L.I.F.", "Alifa."] {
+            assert_eq!(what(t, &m), "entree", "devrait être « Alefa » : {t:?}");
+            assert_eq!(m.2.form(t), Some(EnterForm::Alefa), "garde-fous complets : {t:?}");
+        }
+    }
+
+    #[test]
+    fn mots_malgaches_faux_positifs_francais() {
+        let m = mg();
+        for t in [
+            // Demandés par Florent.
+            "alpha bêta", "la version alpha", "La version alpha.", "En version alpha.", "à l'effet", "À l'effet de.",
+            "à pétaux", "À pétaux.", "fa fa", "Fa, fa.", "le fafa", "Le fafa.", "da olo", "Da olo.", "daholo",
+            // Phrases normales.
+            "Appelle-le.", "À peu près.", "Après tout.", "Apéro.", "Appétit.", "Bon appétit.", "Il a pété.", "À peter.",
+            "Faux.", "Fa.", "Fado.", "Fafa.", "Fanfare.", "Il fait faux.", "La fable.", "Fais-le.",
+            "Alors.", "Allez.", "Alfa Romeo.", "Alerte.", "À l'aide.", "Elle a fait.", "À la fin.", "Allez, fais-le.",
+            "Alpha, bêta, gamma.", "Le code alpha.", "Alphabet.", "Alphanumérique.",
+            "D'accord.", "Dalle.", "Diablo.", "Tout.", "Merci.", "Bonjour à tous.", "", "  ", "…",
+            // Le mot-clé dans une phrase.
+            "Apetaho le texte.", "Alors apetaho.", "Fafao le mot.", "Fafao tout de suite.", "Alefa maintenant.",
+            "Il faut alefa.", "Fafao daholo merci.",
+            // Anciennes commandes, désactivées par défaut.
+            "Sooa colle.", "Soit col.", "Sooa clean.", "Sooaclean full.", "Sooa valide.", "Soit valide.",
+        ] {
+            assert_eq!(what(t, &m), "", "ne doit PAS être une commande : {t:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_sooa_on_off() {
+        let off = CommandSettings { paste_variants: vec!["so colle".into()], enter_variants: vec!["zwa entree".into()], ..Default::default() };
+        let on = CommandSettings { legacy_sooa: true, ..off.clone() };
+        let (p0, c0, e0) = (PasteCommand::from_settings(&off), CleanCommand::from_settings(&off), EnterCommand::from_settings(&off));
+        let (p1, c1, e1) = (PasteCommand::from_settings(&on), CleanCommand::from_settings(&on), EnterCommand::from_settings(&on));
+        for t in ["Sooa colle.", "Soit col.", "So colle."] {
+            assert!(!p0.matches(t) && p1.matches(t), "{t:?}");
+        }
+        for t in ["Sooa clean.", "Soit clean full."] {
+            assert!(c0.matches(t).is_none() && c1.matches(t).is_some(), "{t:?}");
+        }
+        assert_eq!(e0.form("Sooa valide."), None);
+        assert_eq!(e1.form("Sooa valide."), Some(EnterForm::Call));
+        assert_eq!(e1.form("Soit valide."), Some(EnterForm::Soit));
+        assert_eq!(e0.form("Zwa, entrée."), None);
+        assert_eq!(e1.form("Zwa, entrée."), Some(EnterForm::Call));
+        // Les mots malgaches restent actifs dans les deux cas.
+        for p in [&p0, &p1] {
+            assert!(p.matches("Apetaho."));
+        }
+        assert_eq!(c1.matches("Fafao daholo."), Some(CleanKind::All));
+        assert_eq!(e1.form("Alpha."), Some(EnterForm::Alefa));
+    }
+
+    #[test]
+    fn variantes_malgaches_de_la_configuration() {
+        let s = CommandSettings {
+            apetaho_variants: vec!["Pétaou".into()],
+            fafao_variants: vec!["Faf ah".into()],
+            fafao_daholo_variants: vec!["Fafa hou dolo".into()],
+            alefa_variants: vec!["Halefa".into()],
+            ..Default::default()
+        };
+        let m = (PasteCommand::from_settings(&s), CleanCommand::from_settings(&s), EnterCommand::from_settings(&s));
+        assert_eq!(what("Pétaou !", &m), "coller");
+        assert_eq!(what("Faf, ah.", &m), "fafao");
+        assert_eq!(what("Fafa hou dolo.", &m), "daholo");
+        assert_eq!(what("Halefa.", &m), "entree");
+        assert_eq!(m.2.form("Halefa"), Some(EnterForm::Alefa));
+        assert_eq!(what("Pétaou le texte.", &m), "");
+    }
+
+    #[test]
+    fn alefa_garde_fous_comme_soit() {
+        let e = EnterCommand::from_settings(&CommandSettings::default());
+        let c = |text: &str, previous: Option<(&'static str, u32)>, pause: u32| EnterContext {
+            form: e.form(text).expect("Alefa"),
+            min_pause_ms: 1_200,
+            accept_soit: false,
+            vad_pause_before_ms: pause,
+            previous,
+            forced_cut: false,
+            silence_after_ms: Some(800),
+        };
+        // Phrase inachevée juste avant (« la version | alpha ») : refusé.
+        assert_eq!(check_enter(&c("Alpha.", Some(("on passe en version", 400)), 400)), Err(EnterRefusal::Unfinished { ms: 400 }));
+        // « C'est la | alpha » : mot de liaison à moins de 3 s, refusé.
+        assert!(matches!(check_enter(&c("alpha", Some(("C'est la", 1_500)), 1_500)), Err(EnterRefusal::LinkingWord { .. })));
+        // Pause avant mesurée par la détection de voix, début d'écoute compris.
+        assert_eq!(check_enter(&c("Alefa.", None, 300)), Err(EnterRefusal::PauseBefore { ms: 300 }));
+        assert_eq!(check_enter(&c("Alefa.", None, 1_500)), Ok(()));
+        assert_eq!(check_enter(&c("Alefa.", Some(("C'est bon.", 5_000)), 300)), Err(EnterRefusal::PauseBefore { ms: 300 }));
+        // Vraie pause après.
+        let mut x = c("Alpha", Some(("C'est bon.", 2_000)), 2_000);
+        x.silence_after_ms = Some(200);
+        assert_eq!(check_enter(&x), Err(EnterRefusal::PauseAfter { ms: 200 }));
+        x.silence_after_ms = Some(700);
+        assert_eq!(check_enter(&x), Ok(()));
+        x.forced_cut = true;
+        assert!(check_enter(&x).is_err());
+        // accept_soit = false ne concerne pas « Alefa ».
+        assert_eq!(check_enter(&c("Alefa", Some(("C'est bon.", 2_000)), 2_000)), Ok(()));
+    }
+
+    #[test]
+    fn risque_francais_des_formes_apprises() {
+        assert!(french_risk("Alpha.").is_some());
+        assert!(french_risk("à l'effet").is_some());
+        assert!(french_risk("Fa fa.").is_some());
+        assert!(french_risk("Le fafa").is_some());
+        assert!(french_risk("La version alpha").is_some());
+        assert!(french_risk("").is_some());
+        assert!(french_risk("une phrase de plus de quatre mots").is_some());
+        assert_eq!(french_risk("Apetahou"), None);
+        assert_eq!(french_risk("Fafa ho"), None);
+        assert_eq!(french_risk("Da olo"), None, "« olo » n'est pas du français… mais « da olo » seul n'est pas une commande");
+    }
+
+    /// Mesure : mots-clés malgaches lus par les voix françaises de Windows (graphies phonétiques,
+    /// testdata/commandes-mg/make.ps1), transcrits avec trois prompts (res-sans, res-ancien,
+    /// res-nouveau.txt, une ligne par fichier de liste.tsv). Hors dépôt (docs/MESURES.md).
+    #[test]
+    #[ignore = "nécessite testdata/commandes-mg (hors dépôt)"]
+    fn mesure_mots_malgaches_transcrits() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("commandes-mg");
+        let liste = std::fs::read_to_string(dir.join("liste.tsv")).unwrap();
+        let attendu: Vec<String> = liste.lines().map(|l| l.split('\t').nth(2).unwrap_or("").to_string()).collect();
+        let m = mg();
+        for reglage in ["sans", "ancien", "nouveau"] {
+            let Ok(t) = std::fs::read_to_string(dir.join(format!("res-{reglage}.txt"))) else { continue };
+            let mut ok = 0;
+            for (got, want) in t.lines().zip(&attendu) {
+                let w = match want.as_str() {
+                    "apetaho" => "coller",
+                    "alefa" => "entree",
+                    other => other,
+                };
+                if what(got, &m) == w {
+                    ok += 1;
+                } else {
+                    println!("{reglage} : non reconnu {got:?} (dit : {want})");
+                }
+            }
+            println!("PROMPT {reglage} : {ok}/{} reconnus", attendu.len());
         }
     }
 

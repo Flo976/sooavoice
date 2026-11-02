@@ -149,6 +149,29 @@ Les reconnaissances comptent les nouvelles formes « Soit … » (« Soit clean.
 transcriptions. Le prompt fait écrire « Sooa » / « Soa » plus souvent ; il reste 23 « Soi… »,
 que la règle « Soit » rattrape.
 
+### Commandes vocales : mots-clés malgaches en tête du prompt (2 novembre 2026)
+
+Les commandes deviennent « Apetaho », « Fafao », « Fafao daholo », « Alefa ». Aucune voix
+malgache de synthèse : 48 lectures par les voix françaises de Windows (Hortense, Julie, Paul ×
+débits 0,9 et 1,15 × graphies phonétiques « Apétaou », « Apétaho », « Fafaou », « Fafao »,
+« Fafaou daoulou », « Fafao daholo », « Aléf », « Aléfa »), transcrites par large-v3-turbo (GPU,
+faisceau 5, post-traitement de l'appli), puis passées aux reconnaisseurs (test
+`voicecmd::tests::mesure_mots_malgaches_transcrits`, données hors dépôt
+`testdata\commandes-mg`, fabriquées par `scripts\make-commandes-mg.ps1`) :
+
+| Prompt | Reconnues |
+|---|---|
+| aucun | 22/48 (« A bientôt. », « Allez, fin. », « Fafauda ou l'eau. »…) |
+| ancien (« Sooa colle, Sooa clean, Sooa valide, Sooavoice, Sooatek » + vocabulaire) | 33/48 (« API TAU », « Fafaudaulu. », « FFU. »…) |
+| **« Apetaho, Fafao, Fafao daholo, Alefa, Sooavoice, Sooatek » + vocabulaire** | **46/48** |
+
+Avec le nouveau prompt, Whisper écrit presque toujours la forme du prompt (« Apetao. »,
+« Fafao daholo. », « Alefa. ») ; « Aléf » donne « Alif » ou « A.L.I.F. » (acceptés). Les 2
+échecs sont « Fafa. » (Paul), refusé exprès : « fa fa » se normalise pareil. Limites : voix de
+synthèse lisant des graphies françaises, pas la prononciation malgache de Florent — d'où le
+mode apprentissage (`sooavoice.exe apprendre-commandes`) ; effet du prompt sur les faux positifs
+(phrases françaises transcrites en mots malgaches) non mesuré.
+
 ## Mode réunion (2 novembre 2026)
 
 Même PC (RTX 5070 Ti, Core Ultra 7 265K), build release. Carte graphique **partagée** pendant
