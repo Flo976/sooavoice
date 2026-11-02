@@ -1838,6 +1838,8 @@ struct MeetingState {
     playing: Option<Vec<u8>>,
     /// Intervenants en direct déjà nommés par une voix reconnue (index → nom).
     live_names: std::collections::HashMap<usize, String>,
+    /// Interlocuteurs distants annoncés pour la réunion en cours (None = automatique).
+    remote: Option<usize>,
 }
 
 impl MeetingState {
@@ -1957,13 +1959,17 @@ impl App {
                 self.meeting.live = Some(live);
                 self.meeting.folder = None;
                 self.meeting.live_names.clear();
+                self.meeting.remote = (self.cfg.meeting.remote_speakers > 0).then_some(self.cfg.meeting.remote_speakers as usize);
                 if let Some(e) = self.engine.as_ref() {
                     // Pas de rechargement automatique du GPU pendant la réunion.
                     e.set_listening(true);
                 }
                 self.meeting.window = None;
                 match MeetingWindow::create(&title, self.cfg.meeting.window, self.cfg.meeting.always_on_top, self.sink.clone()) {
-                    Ok(w) => self.meeting.window = Some(w),
+                    Ok(w) => {
+                        w.set_remote(self.meeting.remote);
+                        self.meeting.window = Some(w);
+                    }
                     Err(e) => error!("fenêtre réunion : {e:#}"),
                 }
                 info!(titre_caracteres = title.chars().count(), "réunion démarrée");
@@ -2017,7 +2023,8 @@ impl App {
         };
         let Some(engine) = self.engine.as_ref() else { return };
         let models_dir = config::models_dir().unwrap_or_default();
-        let settings = meeting::final_settings(&self.cfg.meeting, &models_dir, self.vad_path.clone());
+        let mut settings = meeting::final_settings(&self.cfg.meeting, &models_dir, self.vad_path.clone());
+        settings.remote_speakers = self.meeting.remote;
         let prints = meeting::voiceprint::default_dir()
             .and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d))
             .map(|s| s.list().0)
@@ -2109,6 +2116,13 @@ impl App {
                     self.save_config();
                 }
             }
+            MeetingUiAction::Remote(n) => {
+                self.meeting.remote = n;
+                if let Some(w) = &self.meeting.window {
+                    w.set_remote(n);
+                }
+                info!(interlocuteurs = n.map(|n| n as i64).unwrap_or(-1), "interlocuteurs distants annoncés");
+            }
             MeetingUiAction::Placed(x, y, w, h) => {
                 self.cfg.meeting.window = Some((x, y, w, h));
                 self.save_config();
@@ -2144,6 +2158,17 @@ impl App {
                 toast::show(&format!("Transcription non enregistrée : {e:#}"), ToastKind::Error);
             }
         }
+        self.meeting.finished = Some(fin);
+        self.open_naming_screen(None);
+        if let Some(w) = &self.meeting.window {
+            w.set_phase(MeetingPhase::Naming);
+        }
+        toast::show("Transcription finale prête : nommez les intervenants (fenêtre ouverte à côté).", ToastKind::Info);
+    }
+
+    /// Ouvre (ou rouvre, après « Ils étaient N ») l'écran de nommage. `title` : titre déjà saisi.
+    fn open_naming_screen(&self, title: Option<String>) {
+        let Some(fin) = &self.meeting.finished else { return };
         let doc = &fin.out.doc;
         let speakers: Vec<NamingSpeaker> = fin
             .out
@@ -2163,12 +2188,13 @@ impl App {
                     has_embedding: d.embedding.is_some(),
                     excerpt: d.excerpt.clone(),
                     can_listen: d.excerpt_audio.is_some(),
+                    speech_seconds: d.speech_seconds,
                 }
             })
             .collect();
         let others = speakers.len();
         let data = NamingData {
-            title: doc.meeting.title.clone(),
+            title: title.unwrap_or_else(|| doc.meeting.title.clone()),
             summary: format!(
                 "{} · {} intervenant{}",
                 crate::meeting::doc::format_duration(doc.meeting.duration),
@@ -2176,13 +2202,24 @@ impl App {
                 if others > 1 { "s" } else { "" }
             ),
             speakers,
+            remote: fin.out.grouping.remote,
+            can_regroup: !fin.out.grouping.units.is_empty(),
         };
-        self.meeting.finished = Some(fin);
         forms::open_naming(&data, self.sink.clone());
-        if let Some(w) = &self.meeting.window {
-            w.set_phase(MeetingPhase::Naming);
+    }
+
+    /// « Ils étaient N » : nouveau regroupement sur les empreintes déjà calculées, fichiers
+    /// provisoires réécrits, écran de nommage rouvert.
+    fn regroup_meeting(&mut self, n: Option<usize>, title: String) {
+        self.stop_sound();
+        let Some(fin) = self.meeting.finished.as_mut() else { return };
+        fin.out.regroup(n);
+        let root = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+        match crate::meeting::output::write(&fin.out.doc, &root, self.meeting.folder.as_deref()) {
+            Ok(d) => self.meeting.folder = Some(d),
+            Err(e) => error!("écriture de la transcription : {e:#}"),
         }
-        toast::show("Transcription finale prête : nommez les intervenants (fenêtre ouverte à côté).", ToastKind::Info);
+        self.open_naming_screen(Some(title).filter(|t| !t.trim().is_empty()));
     }
 
     fn on_form(&mut self, f: FormResult) {
@@ -2198,6 +2235,7 @@ impl App {
             }
             FormResult::Listen(id) => self.play_excerpt(&id),
             FormResult::Named(res) => self.apply_naming(res),
+            FormResult::Regroup { remote, title } => self.regroup_meeting(remote, title),
             FormResult::DeleteVoiceprint { id, name } => {
                 match meeting::voiceprint::default_dir().and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d)).and_then(|s| s.delete(&id)) {
                     Ok(_) => {
@@ -2256,27 +2294,23 @@ impl App {
             doc.meeting.title = res.title.trim().to_string();
         }
         let store = meeting::voiceprint::default_dir().and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d));
+        let entries: Vec<meeting::naming::Entry> =
+            res.entries.iter().map(|(id, name, consent)| meeting::naming::Entry { id: id.clone(), name: name.clone(), consent: *consent }).collect();
+        // Homonymes fusionnés (un seul intervenant, une seule empreinte par personne).
+        let applied = meeting::naming::apply(doc, &fin.out.details, &entries);
+        if applied.consent_without_name > 0 {
+            toast::show("Voix non mémorisée : un nom est nécessaire.", ToastKind::Warning);
+        }
         let mut remembered = 0;
-        for (id, name, consent) in &res.entries {
-            let name = name.trim();
-            if let Some(sp) = doc.speakers.iter_mut().find(|s| &s.id == id)
-                && !name.is_empty()
-            {
-                sp.name = name.to_string();
-            }
-            if !consent {
-                continue;
-            }
-            if name.is_empty() {
-                toast::show("Voix non mémorisée : un nom est nécessaire.", ToastKind::Warning);
-                continue;
-            }
-            let Some(d) = fin.out.details.iter().find(|d| &d.id == id) else { continue };
-            let (Some(e), Ok(store)) = (&d.embedding, &store) else { continue };
-            match store.remember(name, d.matched_id.as_deref(), e, &fin.out.embedding_model) {
+        for r in &applied.remember {
+            let Ok(store) = &store else { break };
+            match store.remember(&r.name, r.matched_id.as_deref(), &r.embedding, &fin.out.embedding_model) {
                 Ok(_) => remembered += 1,
                 Err(err) => toast::show(&format!("Empreinte non enregistrée : {err:#}"), ToastKind::Error),
             }
+        }
+        if applied.merged > 0 {
+            info!(fusionnes = applied.merged, "intervenants de même nom fusionnés");
         }
         let root = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
         match crate::meeting::output::write(&fin.out.doc, &root, self.meeting.folder.as_deref()) {

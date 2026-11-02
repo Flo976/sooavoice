@@ -25,6 +25,10 @@ const CLASS: PCWSTR = w!("SooavoiceMeeting");
 const TIMER_CLOCK: usize = 1;
 const HEADER_H: i32 = 64;
 const TOOLBAR_H: i32 = 48;
+/// Ligne « Interlocuteurs distants » sous la barre d'actions (pendant la réunion).
+const REMOTE_H: i32 = 40;
+/// Choix proposés (0 = automatique).
+const REMOTE_CHOICES: [u8; 6] = [0, 1, 2, 3, 4, 5];
 /// Deux phrases du même intervenant à moins de 20 s : même paragraphe.
 const SAME_TURN_S: i64 = 20;
 
@@ -69,6 +73,8 @@ pub enum MeetingUiAction {
     Closed,
     /// Position et taille (pixels écran) à retenir.
     Placed(i32, i32, i32, i32),
+    /// Nombre d'interlocuteurs distants annoncé (None = automatique).
+    Remote(Option<usize>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,6 +86,8 @@ enum Btn {
     Pin,
     Open,
     Close,
+    /// Interlocuteurs distants (0 = automatique).
+    Remote(u8),
 }
 
 struct State {
@@ -96,6 +104,15 @@ struct State {
     follow: bool,
     hot: Option<Btn>,
     buttons: Vec<(Btn, RECT)>,
+    /// Interlocuteurs distants annoncés (None = automatique).
+    remote: Option<usize>,
+}
+
+impl State {
+    /// Hauteur (px logiques) de tout ce qui est au-dessus de la transcription.
+    fn top_h(&self) -> i32 {
+        HEADER_H + TOOLBAR_H + if matches!(self.phase, Phase::Recording | Phase::Paused) { REMOTE_H } else { 0 }
+    }
 }
 
 pub struct MeetingWindow {
@@ -136,6 +153,7 @@ impl MeetingWindow {
                 follow: true,
                 hot: None,
                 buttons: Vec::new(),
+                remote: None,
             })));
             let ex = WS_EX_NOACTIVATE | WS_EX_APPWINDOW | if pinned { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
             let hwnd = match CreateWindowExW(
@@ -203,6 +221,11 @@ impl MeetingWindow {
             }
             s.phase = p;
         });
+    }
+
+    /// Nombre d'interlocuteurs distants affiché (None = automatique).
+    pub fn set_remote(&self, n: Option<usize>) {
+        self.with(|s| s.remote = n);
     }
 
     pub fn set_pinned(&self, on: bool) {
@@ -389,8 +412,36 @@ fn paint(hwnd: HWND, s: &mut State, target: Option<windows::Win32::Graphics::Gdi
             s.buttons.push((Btn::Pin, r));
         }
 
+        // --- interlocuteurs distants (pendant la réunion) : utile à la passe finale
+        let mut top = bar.bottom;
+        if matches!(s.phase, Phase::Recording | Phase::Paused) {
+            let row = RECT { left: 0, top: bar.bottom, right: rc.right, bottom: bar.bottom + p(REMOTE_H) };
+            c.fill(row, pal.bg_subtle);
+            c.fill(RECT { left: 0, top: row.bottom - p(1), right: rc.right, bottom: row.bottom }, pal.line);
+            let label = "Interlocuteurs distants";
+            let lw = c.text_width(label, FontKind::Text, size::SMALL);
+            let lr = RECT { left: p(space::S3), top: row.top, right: p(space::S3) + lw, bottom: row.bottom - p(4) };
+            c.text(label, lr, FontKind::Text, size::SMALL, pal.text_2, DT_SINGLELINE | DT_VCENTER);
+            let mut x = lr.right + p(space::S2);
+            let bh = p(26);
+            let by = row.top + (p(REMOTE_H) - p(4) - bh) / 2;
+            for n in REMOTE_CHOICES {
+                let text = if n == 0 { "auto".to_string() } else { n.to_string() };
+                let w = c.text_width(&text, FontKind::Strong, size::SMALL) + p(space::S4);
+                let r = RECT { left: x, top: by, right: x + w, bottom: by + bh };
+                if r.right > rc.right - p(space::S2) {
+                    break;
+                }
+                let on = s.remote.unwrap_or(0) == n as usize;
+                let style = if on { ButtonStyle::Primary } else { ButtonStyle::Quiet };
+                c.button(r, &text, style, s.hot == Some(Btn::Remote(n)));
+                s.buttons.push((Btn::Remote(n), r));
+                x = r.right + p(space::S1);
+            }
+            top = row.bottom;
+        }
+
         // --- zone de transcription
-        let top = bar.bottom;
         let area = RECT { left: 0, top, right: rc.right, bottom: rc.bottom };
         let inner_w = rc.right - p(space::S4) * 2;
         let mut y = top + p(space::S4) - s.scroll;
@@ -482,7 +533,7 @@ fn update_scroll(hwnd: HWND, s: &mut State) {
         let _ = GetClientRect(hwnd, &mut rc);
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let view = (rc.bottom - theme::px(HEADER_H + TOOLBAR_H, dpi)).max(1);
+    let view = (rc.bottom - theme::px(s.top_h(), dpi)).max(1);
     let max = (s.content_h - view).max(0);
     if s.follow {
         s.scroll = max;
@@ -509,7 +560,7 @@ fn scroll_by(hwnd: HWND, s: &mut State, dy: i32) {
         let _ = GetClientRect(hwnd, &mut rc);
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    let view = (rc.bottom - theme::px(HEADER_H + TOOLBAR_H, dpi)).max(1);
+    let view = (rc.bottom - theme::px(s.top_h(), dpi)).max(1);
     let max = (s.content_h - view).max(0);
     s.scroll = s.scroll.min(max);
     s.follow = s.scroll >= max;
@@ -641,6 +692,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     Some(Btn::Title) => Some(MeetingUiAction::EditTitle),
                     Some(Btn::Pin) => Some(MeetingUiAction::TogglePin),
                     Some(Btn::Open) => Some(MeetingUiAction::OpenFolder),
+                    Some(Btn::Remote(n)) => Some(MeetingUiAction::Remote((n > 0).then_some(n as usize))),
                     Some(Btn::Close) => {
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                         None
@@ -746,6 +798,7 @@ pub(crate) mod tests {
             w.push_entry(t(14, 3), LiveSpeaker { index: 0, label: "Moi".into() }, "Bonjour à tous, merci d'être là. On fait le point sur la refonte du site.");
             w.push_entry(t(14, 3), LiveSpeaker { index: 1, label: "Intervenant 1".into() }, "Bonjour. Les maquettes de la page d'accueil sont terminées depuis jeudi.");
             w.push_entry(t(14, 4), LiveSpeaker { index: 2, label: "Marc".into() }, "Pour le développement, on a pris un peu de retard sur le formulaire de contact.");
+            w.set_remote(Some(1));
             w.push_pause_start("14:05");
             w.push_pause_end("14:12");
             w.push_notice("La sortie audio par défaut a changé : Casque (USB). La capture du son de l'ordinateur suit la nouvelle sortie.");

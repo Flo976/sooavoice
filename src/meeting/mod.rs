@@ -7,8 +7,10 @@ pub mod doc;
 pub mod eval;
 pub mod final_pass;
 pub mod live;
+pub mod naming;
 pub mod output;
 pub mod recorder;
+pub mod regroup;
 pub mod session;
 pub mod title;
 pub mod voiceprint;
@@ -26,10 +28,13 @@ pub fn final_settings(ms: &MeetingSettings, models_dir: &std::path::Path, vad_mo
             segmentation_model: m(&ms.segmentation_model),
             embedding_model: m(&ms.embedding_model),
             cluster_threshold: ms.cluster_threshold,
+            num_clusters: None,
             window_shift: ms.segmentation_step,
             threads: ms.diarization_threads as i32,
         },
         voiceprint_threshold: ms.voiceprint_threshold,
         self_name: ms.self_name.clone(),
+        regroup: regroup::RegroupSettings { min_group_s: ms.min_group_seconds as f64, merge_similarity: ms.merge_similarity },
+        remote_speakers: (ms.remote_speakers > 0).then_some(ms.remote_speakers as usize),
     }
 }

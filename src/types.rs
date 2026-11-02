@@ -762,9 +762,18 @@ pub struct MeetingSettings {
     pub segmentation_model: PathBuf,
     /// Modèle d'empreinte de locuteur (dossier des modèles).
     pub embedding_model: PathBuf,
-    /// Seuil de regroupement de la diarisation finale (distance cosinus ; plus petit = plus
-    /// d'intervenants).
+    /// Seuil de regroupement de la diarisation finale (sherpa-onnx : distance cosinus maximale
+    /// entre deux fenêtres d'un même groupe, lien complet ; plus petit = plus d'intervenants).
     pub cluster_threshold: f32,
+    /// Après la diarisation : deux groupes dont les centroïdes ont une similarité cosinus ≥ ce
+    /// seuil sont fusionnés (plus grand = plus d'intervenants).
+    pub merge_similarity: f32,
+    /// Après la diarisation : un groupe de moins de N secondes de parole est rattaché au grand
+    /// groupe le plus proche (0 = jamais).
+    pub min_group_seconds: f32,
+    /// Interlocuteurs distants au démarrage d'une réunion (0 = automatique) ; modifiable dans la
+    /// fenêtre réunion pendant la réunion.
+    pub remote_speakers: u32,
     /// Pas de la segmentation (fraction de la fenêtre de 10 s) : plus grand = plus rapide.
     pub segmentation_step: f32,
     /// Similarité cosinus minimale pour reconnaître une voix mémorisée.
@@ -790,6 +799,9 @@ impl Default for MeetingSettings {
             segmentation_model: "pyannote-segmentation-3-0.onnx".into(),
             embedding_model: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx".into(),
             cluster_threshold: 0.6,
+            merge_similarity: 0.5,
+            min_group_seconds: 20.0,
+            remote_speakers: 0,
             segmentation_step: 0.25,
             voiceprint_threshold: 0.6,
             live_threshold: 0.5,
@@ -814,6 +826,12 @@ impl MeetingSettings {
         clamp(&mut self.voiceprint_threshold, 0.3, 0.99, d.voiceprint_threshold, "voiceprint_threshold");
         clamp(&mut self.segmentation_step, 0.05, 1.0, d.segmentation_step, "segmentation_step");
         clamp(&mut self.live_threshold, 0.1, 0.99, d.live_threshold, "live_threshold");
+        clamp(&mut self.merge_similarity, 0.0, 1.0, d.merge_similarity, "merge_similarity");
+        clamp(&mut self.min_group_seconds, 0.0, 600.0, d.min_group_seconds, "min_group_seconds");
+        if self.remote_speakers > 20 {
+            w.push(format!("[meeting] remote_speakers = {} : ramené à 0 (automatique)", self.remote_speakers));
+            self.remote_speakers = 0;
+        }
         if self.diarization_threads == 0 || self.diarization_threads > 32 {
             self.diarization_threads = d.diarization_threads;
         }
