@@ -236,6 +236,18 @@ message.
 - **Reconnaissance** : comme « Sooa colle » (« Sooa valide », « Soa valide », « Swa valide »,
   « Sooa, valide. », « Sooa valider », « Sooa validé », « Soit valide »…). Jamais : « je valide »,
   « Sooatek valide », « Sooa valide le devis », une phrase qui contient « valide ».
+- **Garde-fous de pauses** (Entrée EXÉCUTE la ligne dans un terminal) :
+  - toujours : refusé si la phrase précédente s'est terminée il y a moins de **1,2 s**
+    (`enter_min_pause_ms`), ou si elle finit par un mot de liaison (que, de, à, le, la, les, un,
+    une, ce, qui, et, ou, mais, pour, sur, dans, avec, en, si) il y a moins de **3 s** ;
+  - « **Soit** valide » (« Sois », « Soie », « Soi » : transcriptions fréquentes de « Sooa »,
+    mais aussi du français courant, « il faut que ce | soit valide ») : en plus, au moins 1,2 s de
+    silence AVANT (mesuré par la détection de voix, depuis la voix précédente ou le début de
+    l'écoute) et au moins **0,6 s APRÈS** (le segment doit être clos par une vraie pause).
+  - Refusé : rien n'est tapé ni envoyé, le journal note « commande Entrée ignorée (pause
+    insuffisante) » et une bulle discrète rappelle « Dites « Sooa valide » après une pause. ».
+  - Pour n'accepter que « Sooa valide » : menu **Accepter « Soit valide » (après une pause)**
+    décoché, ou `enter_accept_soit = false` (« Soit valide » est alors tapé comme du texte).
 - **Ce PC** : mêmes garde-fous que la dictée (écran verrouillé, invite UAC, Ctrl/Alt/Maj/Win
   tenu, fenêtres de Sooavoice, barre des tâches ou bureau, menu ouvert, fenêtre administrateur) ;
   dans un terminal seulement si `allow_terminals = true` (sinon bulle, rien n'est envoyé).
@@ -871,6 +883,8 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Sooaclean », « Sooaclean full » (aussi dans le menu) |
 | `[commands]` | `enter_enabled` | true | commande vocale « Sooa valide » = touche Entrée (aussi dans le menu) |
 | `[commands]` | `enter_variants` | `[]` | transcriptions supplémentaires de « Sooa valide » |
+| `[commands]` | `enter_min_pause_ms` | 1200 | silence minimal avant « Sooa valide » (0 à 10 000 ms) ; voir ses garde-fous |
+| `[commands]` | `enter_accept_soit` | true | false = seul « Sooa valide » envoie Entrée, jamais « Soit valide » (aussi dans le menu) |
 | `[commands]` | `clean_words` | 5 | mots effacés par « Sooaclean » (1 à 10 ; menu : 3 à 6) |
 | `[commands]` | `clean_fallback_ctrl_backspace` | false | contexte perdu : Ctrl+Retour arrière × `clean_words` (efface aussi VOTRE texte) au lieu de ne rien faire |
 | `[commands]` | `clean_variants`, `clean_all_variants` | `[]` | transcriptions supplémentaires (4 mots au plus, relancer l'appli) |

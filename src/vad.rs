@@ -45,6 +45,22 @@ pub fn is_discarded(segment_id: u64) -> bool {
     segment_id < DISCARD_BEFORE.load(Ordering::SeqCst)
 }
 
+/// Début de la dernière parole détectée par un découpeur de dictée (hors réunion) : mesure du
+/// silence APRÈS un segment (« Soit valide » doit être suivi d'une vraie pause).
+static LAST_DICTATION_ONSET: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Début de la dernière parole détectée en dictée (None : aucune depuis le lancement).
+pub fn last_dictation_onset() -> Option<Instant> {
+    *LAST_DICTATION_ONSET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn note_dictation_onset(at: Instant) {
+    let mut g = LAST_DICTATION_ONSET.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none_or(|p| at > p) {
+        *g = Some(at);
+    }
+}
+
 /// Pause courte recherchée pour une coupe forcée (au moins 160 ms sous le seuil bas).
 const FORCED_CUT_MIN_PAUSE_MS: u32 = 160;
 
@@ -195,6 +211,14 @@ pub struct Segmenter {
     /// Nombre de trames de la pause en cours (0 = pas de pause).
     silence_run: usize,
     triggered: bool,
+    /// Début de la parole du segment en cours.
+    speech_start_at: Option<Instant>,
+    /// Silence (ms) avant le segment en cours.
+    pause_before_ms: u32,
+    /// Fin de la dernière parole (segment clos, même jeté car trop court) depuis le début de l'écoute.
+    last_voice_end: Option<Instant>,
+    /// Début de l'écoute (première trame après `new` / `reset`).
+    listen_start: Option<Instant>,
 }
 
 impl Segmenter {
@@ -212,6 +236,10 @@ impl Segmenter {
             last_speech: 0,
             silence_run: 0,
             triggered: false,
+            speech_start_at: None,
+            pause_before_ms: 0,
+            last_voice_end: None,
+            listen_start: None,
         }
     }
 
@@ -281,6 +309,10 @@ impl Segmenter {
         self.last_speech = 0;
         self.silence_run = 0;
         self.triggered = false;
+        self.speech_start_at = None;
+        self.pause_before_ms = 0;
+        self.last_voice_end = None;
+        self.listen_start = None;
         self.prob.reset();
     }
 
@@ -306,8 +338,16 @@ impl Segmenter {
 
     fn step(&mut self, f: Frame) -> Option<SpeechSegment> {
         let fc = self.fc;
+        let frame_start = instant_minus_samples(f.end_at, FRAME_SAMPLES);
+        let listen_start = *self.listen_start.get_or_insert(frame_start);
         if !self.triggered {
             if f.prob >= fc.threshold {
+                let since = self.last_voice_end.unwrap_or(listen_start);
+                self.speech_start_at = Some(frame_start);
+                self.pause_before_ms = ms_since(since, frame_start);
+                if !self.meeting {
+                    note_dictation_onset(frame_start);
+                }
                 self.triggered = true;
                 self.seg = self.pre.drain(..).collect();
                 self.speech_start = self.seg.len();
@@ -353,6 +393,7 @@ impl Segmenter {
         let speech_frames = self.last_speech + 1 - self.speech_start;
         let keep = (self.last_speech + 1 + fc.post_pad).min(self.seg.len());
         let speech_end_at = self.seg[self.last_speech].end_at;
+        self.last_voice_end = Some(speech_end_at);
         let mut frames = std::mem::take(&mut self.seg);
         // Le silence non utilisé sert de marge avant au segment suivant.
         let tail = frames.split_off(keep);
@@ -383,12 +424,17 @@ impl Segmenter {
         let rest = frames.split_off(cut);
         let speech_end_at = frames.last().map(|f| f.end_at).unwrap_or(detected_at);
         let samples = concat(&frames);
+        let segment = self.make_segment(samples, speech_end_at, detected_at, true);
+        self.last_voice_end = Some(speech_end_at);
 
         // La suite redevient le début du segment suivant (toujours en parole).
         self.seg = rest;
         self.speech_start = 0;
         self.recompute_after_cut();
-        self.make_segment(samples, speech_end_at, detected_at, true)
+        // La suite continue la même parole : aucune pause avant elle.
+        self.speech_start_at = Some(speech_end_at);
+        self.pause_before_ms = 0;
+        segment
     }
 
     /// Recalcule `last_speech` / `silence_run` / `triggered` sur les trames restantes après une coupe.
@@ -427,6 +473,8 @@ impl Segmenter {
             id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
             samples,
             origin: self.origin,
+            speech_start_at: self.speech_start_at.unwrap_or(speech_end_at),
+            pause_before_ms: self.pause_before_ms,
             speech_end_at,
             detected_at,
             forced_cut,
@@ -482,6 +530,11 @@ fn concat(frames: &[Frame]) -> Vec<f32> {
 }
 
 /// `now` moins la durée de `n` échantillons à 16 kHz.
+/// Millisecondes de `from` à `to` (0 si `to` précède `from`), bornées à u32.
+fn ms_since(from: Instant, to: Instant) -> u32 {
+    to.saturating_duration_since(from).as_millis().min(u32::MAX as u128) as u32
+}
+
 fn instant_minus_samples(now: Instant, n: usize) -> Instant {
     let d = Duration::from_micros(n as u64 * 1_000_000 / SAMPLE_RATE as u64);
     now.checked_sub(d).unwrap_or(now)
@@ -563,6 +616,29 @@ pub(crate) mod tests {
         assert_eq!(fc.pre_pad, 7); // 200 ms → 7 trames
         assert_eq!(fc.post_pad, 5); // 150 ms → 5 trames
         assert_eq!(fc.max_segment, 563); // 18 s
+    }
+
+    #[test]
+    fn pause_before_and_speech_start() {
+        // 20 silence, 40 parole (20..59), 50 silence (60..109), 30 parole (110..139), 20 silence
+        let (p, _) = Scripted::new(script(&[(20, 0.0), (40, 0.9), (50, 0.0), (30, 0.9), (20, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let t0 = Instant::now();
+        let segs = feed(&mut s, 0, 160, t0);
+        assert_eq!(segs.len(), 2);
+        // Début d'écoute → parole : 20 trames de silence.
+        assert_eq!(segs[0].pause_before_ms, 20 * 32);
+        assert_eq!(segs[0].speech_start_at, t0 + Duration::from_millis(20 * 32));
+        // Fin de la parole (fin de la trame 59) → début de la trame 110 : 50 trames.
+        assert_eq!(segs[1].pause_before_ms, 50 * 32);
+        assert_eq!(segs[1].speech_start_at, t0 + Duration::from_millis(110 * 32));
+        assert!(last_dictation_onset().is_some());
+        // Après reset (nouvelle écoute), la pause repart du début de l'écoute.
+        s.reset();
+        let (p, _) = Scripted::new(script(&[(10, 0.0), (30, 0.9), (20, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        let segs = feed(&mut s, 0, 60, t0);
+        assert_eq!(segs[0].pause_before_ms, 10 * 32);
     }
 
     #[test]

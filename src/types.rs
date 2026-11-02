@@ -49,6 +49,11 @@ pub struct SpeechSegment {
     pub id: u64,
     pub samples: Vec<f32>,
     pub origin: AudioOrigin,
+    /// Début de la parole (trame qui a déclenché le segment, hors marge avant).
+    pub speech_start_at: Instant,
+    /// Silence avant ce segment selon la détection de voix : depuis la fin de la parole
+    /// précédente, ou depuis le début de l'écoute ; 0 après une coupe forcée.
+    pub pause_before_ms: u32,
     /// Instant du dernier échantillon voisé.
     pub speech_end_at: Instant,
     /// Instant où la pause a été confirmée (min_silence atteint) ou la coupe forcée faite.
@@ -117,6 +122,10 @@ pub struct Transcript {
     pub text: String,
     /// Sortie brute de Whisper (banc, débogage).
     pub raw_text: String,
+    /// Début de la parole (voir `SpeechSegment::speech_start_at`).
+    pub speech_start_at: Instant,
+    /// Silence avant le segment selon la détection de voix (voir `SpeechSegment::pause_before_ms`).
+    pub pause_before_ms: u32,
     pub speech_end_at: Instant,
     pub detected_at: Instant,
     pub transcribed_at: Instant,
@@ -429,6 +438,8 @@ pub struct MenuState {
     pub clean_all_command: bool,
     /// Commande vocale « Sooa valide » active.
     pub enter_command: bool,
+    /// « Soit valide » accepté pour « Sooa valide ».
+    pub enter_accept_soit: bool,
     /// Mots effacés par « Sooaclean ».
     pub clean_words: u32,
     /// Mode réunion.
@@ -481,6 +492,8 @@ pub enum MenuAction {
     SetCleanWords(u32),
     /// Active / désactive « Sooa valide ».
     ToggleEnterCommand,
+    /// Accepte / refuse « Soit valide » pour « Sooa valide ».
+    ToggleEnterSoit,
     Quit,
     /// Démarrer / arrêter une réunion.
     MeetingToggle,
@@ -721,6 +734,12 @@ pub struct CommandSettings {
     pub enter_enabled: bool,          // true
     /// Transcriptions supplémentaires de « Sooa valide ».
     pub enter_variants: Vec<String>,  // []
+    /// Silence minimal (ms) avant « Sooa valide » : depuis la phrase précédente (toutes formes),
+    /// et aussi depuis le début de l'écoute pour « Soit valide ».
+    pub enter_min_pause_ms: u32,      // 1200
+    /// Accepter « Soit valide » (transcription fréquente de « Sooa valide »), entre deux vraies
+    /// pauses seulement. false : seul « Sooa valide » envoie Entrée.
+    pub enter_accept_soit: bool,      // true
 }
 
 /// Relais appairé (`[[relays]]` de config.toml) : machine qui tape le texte dicté quand le curseur
@@ -946,6 +965,8 @@ impl Default for CommandSettings {
             clean_all_variants: Vec::new(),
             enter_enabled: true,
             enter_variants: Vec::new(),
+            enter_min_pause_ms: 1_200,
+            enter_accept_soit: true,
         }
     }
 }

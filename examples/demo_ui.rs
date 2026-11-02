@@ -54,6 +54,7 @@ fn main() {
         clean_command: true,
         clean_all_command: true,
         enter_command: true,
+        enter_accept_soit: true,
         clean_words: 5,
         meeting: Default::default(),
     };

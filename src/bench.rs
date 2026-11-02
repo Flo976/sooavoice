@@ -1121,6 +1121,8 @@ mod tests {
             origin: AudioOrigin::Microphone,
             text: text.into(),
             raw_text: text.into(),
+            speech_start_at: now,
+            pause_before_ms: 10_000,
             speech_end_at: now,
             detected_at: now,
             transcribed_at: now + Duration::from_millis(120),

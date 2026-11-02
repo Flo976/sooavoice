@@ -27,6 +27,7 @@ pub const ID_PAIR: &str = "pair_relay";
 pub const ID_CLEAN_CMD: &str = "clean_cmd";
 pub const ID_CLEAN_ALL_CMD: &str = "clean_all_cmd";
 pub const ID_ENTER_CMD: &str = "enter_cmd";
+pub const ID_ENTER_SOIT: &str = "enter_soit";
 /// Préfixe du sous-menu « Sooaclean efface » (`clean_words:5`).
 pub const ID_CLEAN_WORDS_PREFIX: &str = "clean_words:";
 /// Nombres de mots proposés dans le menu (config.toml accepte 1 à 10).
@@ -56,6 +57,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_CLEAN_CMD => MenuAction::ToggleCleanCommand,
         ID_CLEAN_ALL_CMD => MenuAction::ToggleCleanAllCommand,
         ID_ENTER_CMD => MenuAction::ToggleEnterCommand,
+        ID_ENTER_SOIT => MenuAction::ToggleEnterSoit,
         ID_MEETING => MenuAction::MeetingToggle,
         ID_MEETING_PAUSE => MenuAction::MeetingPause,
         ID_VOICEPRINTS => MenuAction::Voiceprints,
@@ -180,6 +182,7 @@ struct Built {
     clean_cmd: CheckMenuItem,
     clean_all_cmd: CheckMenuItem,
     enter_cmd: CheckMenuItem,
+    enter_soit: CheckMenuItem,
     clean_words: Vec<(u32, CheckMenuItem)>,
     device_default: CheckMenuItem,
     devices: Vec<(DeviceId, CheckMenuItem)>,
@@ -290,6 +293,8 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.clean_cmd.set_checked(menu.clean_command);
     b.clean_all_cmd.set_checked(menu.clean_all_command);
     b.enter_cmd.set_checked(menu.enter_command);
+    b.enter_soit.set_checked(menu.enter_accept_soit);
+    b.enter_soit.set_enabled(menu.enter_command);
     for (n, item) in &b.clean_words {
         item.set_checked(menu.clean_words == *n);
     }
@@ -353,6 +358,13 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     );
     let enter_cmd =
         CheckMenuItem::with_id(ID_ENTER_CMD, "Commande vocale « Sooa valide » (Entrée)", true, menu.enter_command, None);
+    let enter_soit = CheckMenuItem::with_id(
+        ID_ENTER_SOIT,
+        "Accepter « Soit valide » (après une pause)",
+        menu.enter_command,
+        menu.enter_accept_soit,
+        None,
+    );
     let clean_sub = Submenu::new("« Sooaclean » efface", true);
     let mut clean_words = Vec::new();
     for n in CLEAN_WORDS_CHOICES {
@@ -376,7 +388,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &paste_cmd])?;
-    m.append_items(&[&clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd, &pair])?;
+    m.append_items(&[&clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd, &enter_soit, &pair])?;
     if retry_visible(menu) {
         m.append(&retry)?;
     }
@@ -396,6 +408,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         clean_cmd,
         clean_all_cmd,
         enter_cmd,
+        enter_soit,
         clean_words,
         device_default,
         devices,
@@ -427,6 +440,7 @@ mod tests {
             clean_command: true,
             clean_all_command: true,
             enter_command: true,
+            enter_accept_soit: true,
             clean_words: 5,
             meeting: Default::default(),
         }
@@ -449,6 +463,7 @@ mod tests {
             (ID_CLEAN_CMD, MenuAction::ToggleCleanCommand),
             (ID_CLEAN_ALL_CMD, MenuAction::ToggleCleanAllCommand),
             (ID_ENTER_CMD, MenuAction::ToggleEnterCommand),
+            (ID_ENTER_SOIT, MenuAction::ToggleEnterSoit),
             ("clean_words:4", MenuAction::SetCleanWords(4)),
             ("clean_words:5", MenuAction::SetCleanWords(5)),
             (ID_QUIT, MenuAction::Quit),

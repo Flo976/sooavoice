@@ -23,7 +23,9 @@
 //! oui, « Sooi client » non. Variantes de la configuration : `clean_variants`, `clean_all_variants`.
 //!
 //! « Sooa valide » (`EnterCommand`, touche Entrée) : même méthode, au plus 3 mots, <appel> +
-//! <valide> (valide, valider, valid, validee… ; « validé » après normalisation).
+//! <valide> (valide, valider, valid, validee… ; « validé » après normalisation). Entrée exécute la
+//! ligne dans un terminal : la commande passe en plus par des garde-fous de pauses
+//! ([`check_enter`]) ; « Soit valide » n'est accepté qu'entre deux vraies pauses.
 //!
 //! « Soit » (et « sois », « soie », « soi ») : Whisper transcrit souvent « Sooa » ainsi (« Soit
 //! clean. », « Soit col. »). Ces mots sont courants : ils ne valent « Sooa » que s'ils forment le
@@ -228,25 +230,159 @@ impl EnterCommand {
         Self { extra }
     }
 
-    /// Vrai si le segment entier est la commande « Sooa valide ».
+    /// Vrai si le segment entier est la commande « Sooa valide » (quelle que soit sa forme).
+    #[cfg(test)]
     pub fn matches(&self, text: &str) -> bool {
+        self.form(text).is_some()
+    }
+
+    /// Forme de « Sooa valide » reconnue : `Call` (« Sooa », « Soa », « Swa »… ou variante de la
+    /// configuration) ou `Soit` (« Soit valide », « Sois valide »…), à soumettre à
+    /// [`check_enter`] avant d'envoyer Entrée.
+    pub fn form(&self, text: &str) -> Option<EnterForm> {
         let norm = normalize(text);
         let words = norm.split(' ').filter(|w| !w.is_empty()).count();
         if words == 0 || words > MAX_WORDS {
-            return false;
+            return None;
         }
         let c = compact(&norm);
         if c.chars().count() > MAX_COMPACT_CHARS + 2 {
-            return false;
+            return None;
         }
         if self.extra.iter().any(|e| *e == c) {
-            return true;
+            return Some(EnterForm::Call);
         }
         if soit_rest(&norm).is_some_and(|rest| VALID_FORMS.contains(&rest.as_str())) {
-            return true;
+            return Some(EnterForm::Soit);
         }
-        VALID_FORMS.iter().filter_map(|v| c.strip_suffix(v)).any(call_ok)
+        VALID_FORMS.iter().filter_map(|v| c.strip_suffix(v)).any(call_ok).then_some(EnterForm::Call)
     }
+}
+
+// ------------------------------------------------------------ garde-fous de la touche Entrée
+
+/// Forme sous laquelle « Sooa valide » a été reconnu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnterForm {
+    /// Appel « Sooa » (sooa, soa, swa…, à une lettre près, ou variante de la configuration).
+    Call,
+    /// « Soit / Sois / Soie / Soi valide » : du français courant (« il faut que ce | soit
+    /// valide »), accepté seulement entre deux vraies pauses.
+    Soit,
+}
+
+/// Silence minimal APRÈS un « Soit valide » (segment clos par une vraie pause).
+pub const ENTER_MIN_PAUSE_AFTER_MS: u32 = 600;
+/// Phrase précédente finie par un mot de liaison : Entrée refusée pendant ce délai.
+pub const ENTER_LINKING_WORD_MS: u32 = 3_000;
+
+/// Mots qui ne terminent pas une phrase (« il faut que ce | soit valide »).
+const LINKING_WORDS: &[&str] = &[
+    "que", "qu", "de", "a", "le", "la", "les", "un", "une", "ce", "qui", "et", "ou", "mais", "pour", "sur", "dans",
+    "avec", "en", "si",
+];
+
+/// Ce qu'on sait du segment « … valide » et de ce qui l'entoure (mesures de la détection de voix).
+#[derive(Debug, Clone, Copy)]
+pub struct EnterContext<'a> {
+    pub form: EnterForm,
+    /// `[commands] enter_min_pause_ms`.
+    pub min_pause_ms: u32,
+    /// `[commands] enter_accept_soit`.
+    pub accept_soit: bool,
+    /// Silence avant le segment mesuré par la détection de voix : depuis la fin de la parole
+    /// précédente, ou depuis le début de l'écoute.
+    pub vad_pause_before_ms: u32,
+    /// Phrase précédente transcrite : texte et silence (ms) entre sa fin et le début de ce segment.
+    pub previous: Option<(&'a str, u32)>,
+    /// Segment clos par une coupe forcée (parole continue), pas par une pause.
+    pub forced_cut: bool,
+    /// Silence observé après le segment (ms) ; `None` = pas encore mesuré.
+    pub silence_after_ms: Option<u32>,
+}
+
+/// Motif de refus de la touche Entrée.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnterRefusal {
+    /// « Soit valide » alors que `enter_accept_soit = false` (le segment reste du texte).
+    SoitDisabled,
+    /// Pause avant le segment trop courte.
+    PauseBefore { ms: u32 },
+    /// Phrase précédente sans ponctuation finale, il y a moins de `enter_min_pause_ms`.
+    Unfinished { ms: u32 },
+    /// Phrase précédente terminée par un mot de liaison, il y a moins de 3 s.
+    LinkingWord { word: String, ms: u32 },
+    /// « Soit valide » non suivi d'une vraie pause.
+    PauseAfter { ms: u32 },
+}
+
+impl EnterRefusal {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::SoitDisabled => "« soit » non accepté (enter_accept_soit = false)".into(),
+            Self::PauseBefore { ms } => format!("pause insuffisante avant ({ms} ms)"),
+            Self::Unfinished { ms } => format!("pause insuffisante, phrase précédente inachevée ({ms} ms)"),
+            Self::LinkingWord { word, ms } => format!("pause insuffisante, phrase précédente finie par « {word} » ({ms} ms)"),
+            Self::PauseAfter { ms } => format!("pause insuffisante après ({ms} ms)"),
+        }
+    }
+}
+
+/// La phrase se termine-t-elle par une ponctuation finale (guillemets et parenthèses ignorés) ?
+fn ends_with_final_punctuation(text: &str) -> bool {
+    text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '»' | '"' | '\'' | ')' | ']' | '”' | '’'))
+        .ends_with(['.', '!', '?', '…'])
+}
+
+/// Dernier mot (normalisé) de la phrase s'il s'agit d'un mot de liaison.
+fn trailing_linking_word(text: &str) -> Option<String> {
+    let norm = normalize(text);
+    let last = norm.rsplit(' ').next().filter(|w| !w.is_empty())?;
+    LINKING_WORDS.contains(&last).then(|| last.to_string())
+}
+
+/// Garde-fous de « Sooa valide » (Entrée exécute la ligne dans un terminal) :
+/// - toutes formes : refus si la phrase précédente s'est terminée il y a moins de
+///   `min_pause_ms` (inachevée sans ponctuation finale, ou simplement trop proche), ou si elle
+///   finit par un mot de liaison il y a moins de 3 s ;
+/// - « Soit valide » : seulement si `accept_soit`, avec au moins `min_pause_ms` de silence avant
+///   (mesuré par la détection de voix, début d'écoute compris) et au moins 0,6 s après (segment
+///   clos par une vraie pause).
+///
+/// `silence_after_ms = None` : la vérification « après » est laissée à l'appelant (qui attend
+/// alors la fin des 0,6 s puis rappelle avec la mesure).
+pub fn check_enter(c: &EnterContext<'_>) -> Result<(), EnterRefusal> {
+    if c.form == EnterForm::Soit && !c.accept_soit {
+        return Err(EnterRefusal::SoitDisabled);
+    }
+    if let Some((text, ms)) = c.previous {
+        if ms < c.min_pause_ms {
+            return Err(if ends_with_final_punctuation(text) {
+                EnterRefusal::PauseBefore { ms }
+            } else {
+                EnterRefusal::Unfinished { ms }
+            });
+        }
+        if ms < ENTER_LINKING_WORD_MS
+            && let Some(word) = trailing_linking_word(text)
+        {
+            return Err(EnterRefusal::LinkingWord { word, ms });
+        }
+    }
+    if c.form == EnterForm::Soit {
+        if c.vad_pause_before_ms < c.min_pause_ms {
+            return Err(EnterRefusal::PauseBefore { ms: c.vad_pause_before_ms });
+        }
+        if c.forced_cut {
+            return Err(EnterRefusal::PauseAfter { ms: 0 });
+        }
+        if let Some(ms) = c.silence_after_ms
+            && ms < ENTER_MIN_PAUSE_AFTER_MS
+        {
+            return Err(EnterRefusal::PauseAfter { ms });
+        }
+    }
+    Ok(())
 }
 
 /// L'« appel » (ce qui précède le verbe, forme compacte) est-il une transcription de « Sooa » ?
@@ -756,6 +892,102 @@ mod tests {
         let v = EnterCommand::new(&["Zwa, entrée !".into()]);
         assert!(v.matches("zwa entree"));
         assert!(!v.matches("zwa"));
+    }
+
+    // ------------------------------------------------------------ garde-fous de la touche Entrée
+
+    /// Contexte : forme lue dans `text`, phrase précédente et pause (ms) avant le segment.
+    fn ctx<'a>(text: &str, previous: Option<(&'a str, u32)>, pause_ms: u32) -> EnterContext<'a> {
+        EnterContext {
+            form: enter().form(text).expect("forme de « Sooa valide »"),
+            min_pause_ms: 1_200,
+            accept_soit: true,
+            vad_pause_before_ms: pause_ms,
+            previous,
+            forced_cut: false,
+            silence_after_ms: Some(800),
+        }
+    }
+
+    #[test]
+    fn formes_de_sooa_valide() {
+        let e = enter();
+        for t in ["Sooa valide.", "Soa valide", "Swa, valide !", "Sou a valide.", "Sooia valide."] {
+            assert_eq!(e.form(t), Some(EnterForm::Call), "{t:?}");
+        }
+        for t in ["Soit valide.", "Sois valide !", "Soie valide", "Soi valide.", "Sois avalide."] {
+            assert_eq!(e.form(t), Some(EnterForm::Soit), "{t:?}");
+        }
+        assert_eq!(EnterCommand::new(&["Zwa entrée".into()]).form("Zwa, entrée."), Some(EnterForm::Call));
+    }
+
+    #[test]
+    fn entree_phrase_coupee_par_une_hesitation() {
+        // « il faut que ce | soit valide » coupé en deux segments par une hésitation de 0,4 s.
+        let r = check_enter(&ctx("soit valide", Some(("il faut que ce", 400)), 400));
+        assert_eq!(r, Err(EnterRefusal::Unfinished { ms: 400 }));
+        // Même avec 1,5 s : la phrase précédente finit par un mot de liaison (< 3 s).
+        let r = check_enter(&ctx("soit valide", Some(("il faut que ce", 1_500)), 1_500));
+        assert_eq!(r, Err(EnterRefusal::LinkingWord { word: "ce".into(), ms: 1_500 }));
+        // Whisper met parfois un point à un fragment : le mot de liaison compte quand même.
+        assert!(check_enter(&ctx("Sooa valide", Some(("Il faut que.", 2_000)), 2_000)).is_err());
+        // Au-delà de 3 s, le mot de liaison ne bloque plus.
+        assert!(check_enter(&ctx("soit valide", Some(("il faut que ce", 3_200)), 3_200)).is_ok());
+    }
+
+    #[test]
+    fn entree_apres_une_phrase_complete() {
+        assert_eq!(check_enter(&ctx("soit valide", Some(("C'est bon.", 1_500)), 1_500)), Ok(()));
+        // « Sooa valide » 0,5 s après une phrase complète : pause trop courte.
+        assert_eq!(
+            check_enter(&ctx("Sooa valide", Some(("C'est bon.", 500)), 500)),
+            Err(EnterRefusal::PauseBefore { ms: 500 })
+        );
+        assert_eq!(check_enter(&ctx("Sooa valide", Some(("C'est bon !", 1_300)), 1_300)), Ok(()));
+        assert_eq!(check_enter(&ctx("Sooa valide", Some(("« C'est bon. »", 1_300)), 1_300)), Ok(()));
+    }
+
+    #[test]
+    fn entree_en_debut_d_ecoute() {
+        // « Sooa valide » dès le début de l'écoute : aucune phrase précédente, accepté.
+        assert_eq!(check_enter(&ctx("Sooa valide", None, 200)), Ok(()));
+        // « Soit valide » exige 1,2 s de silence depuis le début de l'écoute.
+        assert_eq!(check_enter(&ctx("soit valide", None, 200)), Err(EnterRefusal::PauseBefore { ms: 200 }));
+        assert_eq!(check_enter(&ctx("soit valide", None, 2_000)), Ok(()));
+    }
+
+    #[test]
+    fn entree_soit_pause_avant_mesuree_par_la_detection_de_voix() {
+        // Phrase précédente lointaine, mais une voix (toux, segment jeté) 0,3 s avant : refusé.
+        let r = check_enter(&ctx("soit valide", Some(("C'est bon.", 5_000)), 300));
+        assert_eq!(r, Err(EnterRefusal::PauseBefore { ms: 300 }));
+        // « Sooa valide » n'est pas soumis à cette mesure.
+        assert_eq!(check_enter(&ctx("Sooa valide", Some(("C'est bon.", 5_000)), 300)), Ok(()));
+    }
+
+    #[test]
+    fn entree_soit_pause_apres() {
+        let mut c = ctx("soit valide", Some(("C'est bon.", 1_500)), 1_500);
+        c.silence_after_ms = Some(300);
+        assert_eq!(check_enter(&c), Err(EnterRefusal::PauseAfter { ms: 300 }));
+        c.silence_after_ms = None;
+        assert_eq!(check_enter(&c), Ok(()), "mesure « après » laissée à l'appelant");
+        c.forced_cut = true;
+        assert!(check_enter(&c).is_err(), "coupe forcée : pas une vraie pause");
+        // « Sooa valide » : pas d'exigence de pause après.
+        let mut c = ctx("Sooa valide", None, 0);
+        c.silence_after_ms = Some(100);
+        assert_eq!(check_enter(&c), Ok(()));
+    }
+
+    #[test]
+    fn entree_soit_desactive() {
+        let mut c = ctx("soit valide", Some(("C'est bon.", 5_000)), 5_000);
+        c.accept_soit = false;
+        assert_eq!(check_enter(&c), Err(EnterRefusal::SoitDisabled));
+        let mut c = ctx("Sooa valide", Some(("C'est bon.", 5_000)), 5_000);
+        c.accept_soit = false;
+        assert_eq!(check_enter(&c), Ok(()));
     }
 
     /// Mesure : transcriptions de commandes synthétisées (testdata/commandes/res-<réglage>.txt, une

@@ -318,6 +318,7 @@ impl Config {
         c.clean_all_variants =
             clean_variants(std::mem::take(&mut c.clean_all_variants), "clean_all_variants", 4, 28, &mut w);
         clamp_u32(&mut c.clean_words, 1, 10, "commands.clean_words", &mut w);
+        clamp_u32(&mut c.enter_min_pause_ms, 0, 10_000, "commands.enter_min_pause_ms", &mut w);
 
         // Relais : un par écran, nom d'écran et clé obligatoires.
         let mut relays: Vec<RelaySettings> = Vec::new();
@@ -537,6 +538,8 @@ mod tests {
         let c = Config::default();
         assert!(c.commands.clean_enabled && c.commands.clean_all_enabled);
         assert_eq!(c.commands.clean_words, 5);
+        assert_eq!(c.commands.enter_min_pause_ms, 1_200);
+        assert!(c.commands.enter_accept_soit);
         assert!(!c.commands.clean_fallback_ctrl_backspace);
         let text = "[commands]\nclean_words = 0\nclean_variants = [\"Sois clean\", \"une phrase bien trop longue ici\"]\nclean_all_variants = [\"Sois clean tout\"]\n";
         let (c, w) = Config::from_toml_str(text).unwrap();

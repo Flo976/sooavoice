@@ -15,7 +15,10 @@ use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
 use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
-use crate::voicecmd::{CleanCommand, CleanKind, Command, EnterCommand, PasteCommand};
+use crate::voicecmd::{
+    CleanCommand, CleanKind, Command, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext, EnterForm, EnterRefusal,
+    PasteCommand, check_enter,
+};
 use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -74,11 +77,19 @@ pub struct PasteCtx {
     pub enter_matcher: EnterCommand,
     /// « Sooa valide » active (partagé avec l'App, case du menu).
     pub enter_enabled: Arc<AtomicBool>,
+    /// « Soit valide » accepté (partagé avec l'App, case du menu).
+    pub enter_accept_soit: Arc<AtomicBool>,
+    /// `[commands] enter_min_pause_ms`.
+    pub enter_min_pause_ms: u32,
     /// Envoyer aussi le Ctrl+V quand le curseur Synergy est sur une autre machine.
     pub remote: bool,
     /// Le segment précédent a été coupé de force : le suivant continue une phrase, ce n'est pas
     /// une commande prononcée seule.
     prev_forced_cut: AtomicBool,
+    /// Phrase précédente : texte et fin de sa parole (garde-fous de « Sooa valide »).
+    previous: Mutex<Option<(String, Instant)>>,
+    /// Début de la dernière parole détectée (silence après « Soit valide ») ; remplaçable en test.
+    onset: fn() -> Option<Instant>,
 }
 
 impl PasteCtx {
@@ -88,9 +99,19 @@ impl PasteCtx {
             enabled,
             enter_matcher: EnterCommand::new(&settings.enter_variants),
             enter_enabled: Arc::new(AtomicBool::new(settings.enter_enabled)),
+            enter_accept_soit: Arc::new(AtomicBool::new(settings.enter_accept_soit)),
+            enter_min_pause_ms: settings.enter_min_pause_ms,
             remote: settings.paste_remote,
             prev_forced_cut: AtomicBool::new(false),
+            previous: Mutex::new(None),
+            onset: crate::vad::last_dictation_onset,
         }
+    }
+
+    /// « Soit valide » accepté : partagé avec l'App (case du menu).
+    pub fn with_enter_soit(mut self, accept: Arc<AtomicBool>) -> Self {
+        self.enter_accept_soit = accept;
+        self
     }
 
     /// « Sooa valide » partagé avec l'App (case du menu).
@@ -100,19 +121,65 @@ impl PasteCtx {
     }
 
     /// `Paste` ou `Enter` si ce segment est l'une de ces commandes, prononcée seule entre deux
-    /// pauses (à appeler une fois par segment : suivi des coupes forcées).
-    fn command(&self, t: &Transcript) -> Option<Command> {
+    /// pauses (à appeler une fois par segment : suivi des coupes forcées et de la phrase
+    /// précédente). `Err` : « Sooa valide » reconnu mais refusé par ses garde-fous (pauses) ; le
+    /// segment n'est alors ni exécuté ni tapé.
+    fn key_command(&self, t: &Transcript) -> Option<Result<Command, EnterRefusal>> {
+        let previous = {
+            let mut p = self.previous.lock().unwrap_or_else(|e| e.into_inner());
+            p.replace((t.text.clone(), t.speech_end_at))
+        };
         let after_cut = self.prev_forced_cut.swap(t.forced_cut, Ordering::Relaxed);
         if t.forced_cut || after_cut {
             return None;
         }
         if self.enabled.load(Ordering::Relaxed) && self.matcher.matches(&t.text) {
-            return Some(Command::Paste);
+            return Some(Ok(Command::Paste));
         }
-        if self.enter_enabled.load(Ordering::Relaxed) && self.enter_matcher.matches(&t.text) {
-            return Some(Command::Enter);
+        if !self.enter_enabled.load(Ordering::Relaxed) {
+            return None;
         }
-        None
+        let form = self.enter_matcher.form(&t.text)?;
+        let mut c = EnterContext {
+            form,
+            min_pause_ms: self.enter_min_pause_ms,
+            accept_soit: self.enter_accept_soit.load(Ordering::Relaxed),
+            vad_pause_before_ms: t.pause_before_ms,
+            previous: previous.as_ref().map(|(text, end)| (text.as_str(), ms_between(*end, t.speech_start_at))),
+            forced_cut: t.forced_cut,
+            silence_after_ms: None,
+        };
+        let mut r = check_enter(&c);
+        if r.is_ok() && form == EnterForm::Soit {
+            c.silence_after_ms = Some(self.silence_after(t));
+            r = check_enter(&c);
+        }
+        match r {
+            Ok(()) => Some(Ok(Command::Enter)),
+            // « Soit valide » non accepté : ce n'est pas une commande, le texte est tapé.
+            Err(EnterRefusal::SoitDisabled) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Silence (ms) observé après le segment : attend si besoin la fin des 0,6 s exigées, puis
+    /// regarde si une parole a repris entre-temps (détection de voix).
+    fn silence_after(&self, t: &Transcript) -> u32 {
+        let deadline = t.speech_end_at + Duration::from_millis(ENTER_MIN_PAUSE_AFTER_MS as u64);
+        let now = Instant::now();
+        if now < deadline {
+            std::thread::sleep(deadline - now);
+        }
+        match (self.onset)() {
+            Some(o) if o > t.speech_end_at => ms_between(t.speech_end_at, o),
+            _ => ms_between(t.speech_end_at, Instant::now()),
+        }
+    }
+
+    /// Commande exécutable (tests) : refus et non-commandes → None.
+    #[cfg(test)]
+    fn command(&self, t: &Transcript) -> Option<Command> {
+        self.key_command(t).and_then(Result::ok)
     }
 }
 
@@ -232,8 +299,20 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // Les deux reconnaisseurs voient chaque segment (suivi des coupes forcées).
     let clean_cmd = ctx.clean.as_ref().and_then(|cc| cc.command(t));
     if let Some(pc) = ctx.paste.as_ref()
-        && let Some(cmd) = pc.command(t)
+        && let Some(cmd) = pc.key_command(t)
     {
+        let cmd = match cmd {
+            Ok(cmd) => cmd,
+            Err(r) => {
+                // Jamais tapé non plus (« Soit valide » au milieu du texte serait du bruit).
+                info!(segment = t.segment_id, motif = %r.describe(), "commande Entrée ignorée (pause insuffisante)");
+                ctx.events.send(AppEvent::Notify {
+                    text: "Dites « Sooa valide » après une pause.".into(),
+                    kind: ToastKind::Info,
+                });
+                return String::new();
+            }
+        };
         // Après un collage ou une ligne validée, « Sooaclean » n'efface plus rien d'avant.
         if let Some(cc) = ctx.clean.as_ref() {
             cc.reset();
@@ -832,6 +911,7 @@ struct App {
     /// Commande « Sooa colle » active (partagé avec le thread de sortie).
     paste_enabled: Arc<AtomicBool>,
     enter_enabled: Arc<AtomicBool>,
+    enter_accept_soit: Arc<AtomicBool>,
     /// Relais vers les autres machines (partagé avec le thread de sortie).
     relays: Arc<RelayHub>,
     /// Secret proposé dans le dialogue d'appairage (gardé tant que l'appairage n'a pas abouti).
@@ -953,6 +1033,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     userinput::start();
     let paste_enabled = Arc::new(AtomicBool::new(cfg.commands.paste_enabled));
     let enter_enabled = Arc::new(AtomicBool::new(cfg.commands.enter_enabled));
+    let enter_accept_soit = Arc::new(AtomicBool::new(cfg.commands.enter_accept_soit));
     let clean_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_enabled));
     let clean_all_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_all_enabled));
     let clean_words = Arc::new(AtomicU32::new(cfg.commands.clean_words));
@@ -970,7 +1051,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         log_text: cfg.log.log_text,
         events: sink.clone(),
         only_into: None,
-        paste: Some(Arc::new(PasteCtx::new(&cfg.commands, paste_enabled.clone()).with_enter(enter_enabled.clone()))),
+        paste: Some(Arc::new(
+            PasteCtx::new(&cfg.commands, paste_enabled.clone())
+                .with_enter(enter_enabled.clone())
+                .with_enter_soit(enter_accept_soit.clone()),
+        )),
         relays: Some(relays.clone()),
         remote_copy: Mutex::new(None),
         clean: Some(Arc::new(CleanCtx::new(
@@ -1015,6 +1100,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         ticks: 0,
         paste_enabled,
         enter_enabled,
+        enter_accept_soit,
         relays,
         pending_pair: None,
         pair_generation: 0,
@@ -1302,6 +1388,7 @@ impl App {
             clean_command: self.cfg.commands.clean_enabled,
             clean_all_command: self.cfg.commands.clean_all_enabled,
             enter_command: self.cfg.commands.enter_enabled,
+            enter_accept_soit: self.cfg.commands.enter_accept_soit,
             clean_words: self.cfg.commands.clean_words,
             meeting: MeetingMenu {
                 active: self.meeting.live.is_some(),
@@ -1611,6 +1698,14 @@ impl App {
                 self.cfg.commands.enter_enabled = on;
                 self.enter_enabled.store(on, Ordering::Relaxed);
                 info!(actif = on, "commande vocale « Sooa valide »");
+                self.save_config();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleEnterSoit => {
+                let on = !self.cfg.commands.enter_accept_soit;
+                self.cfg.commands.enter_accept_soit = on;
+                self.enter_accept_soit.store(on, Ordering::Relaxed);
+                info!(actif = on, "« Soit valide » accepté pour « Sooa valide »");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -2573,6 +2668,27 @@ mod tests {
         drop(f);
         assert!(visible, "bouton flottant créé mais invisible");
     }
+    thread_local! {
+        /// Début de parole du dernier segment fabriqué par les tests.
+        static SPACED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Début de parole d'un segment de test : 5 s après le précédent, le tout dans le passé (les
+    /// garde-fous de « Sooa valide » voient de vraies pauses avant et après, sans attente).
+    fn spaced_start() -> Instant {
+        let next = SPACED.with(|c| {
+            let t = c.get().map_or_else(|| Instant::now() - Duration::from_secs(1_000), |t| t + Duration::from_secs(5));
+            c.set(Some(t));
+            t
+        });
+        next
+    }
+
+    /// Fin de parole du dernier segment de test (0,9 s après son début).
+    fn spaced_end() -> Instant {
+        SPACED.with(|c| c.get()).expect("spaced_start d'abord") + Duration::from_millis(900)
+    }
+
     fn transcript(text: &str, forced_cut: bool) -> Transcript {
         let now = Instant::now();
         Transcript {
@@ -2580,7 +2696,9 @@ mod tests {
             origin: AudioOrigin::Microphone,
             text: text.into(),
             raw_text: text.into(),
-            speech_end_at: now,
+            speech_start_at: spaced_start(),
+            pause_before_ms: 10_000,
+            speech_end_at: spaced_end(),
             detected_at: now,
             transcribed_at: now,
             audio_ms: 900,
@@ -2697,6 +2815,49 @@ mod tests {
         assert_eq!(pc.command(&transcript("Sooa colle.", false)), Some(Command::Paste));
     }
 
+    /// Garde-fous de « Sooa valide » vus du thread de sortie : horodatages des segments, phrase
+    /// précédente, silence après (détection de voix simulée).
+    #[test]
+    fn sooa_valide_garde_fous_des_pauses() {
+        let base = Instant::now() - Duration::from_secs(1_000);
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        // Segment parlé de `start` à `end` (ms depuis `base`), pause avant mesurée par la VAD.
+        let seg = |text: &str, start: u64, end: u64, pause: u32| Transcript {
+            speech_start_at: at(start),
+            pause_before_ms: pause,
+            speech_end_at: at(end),
+            ..transcript(text, false)
+        };
+        let mut pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        pc.onset = || None;
+        // « il faut que ce » + 0,4 s + « soit valide » : refusé, jamais tapé.
+        assert_eq!(pc.key_command(&seg("il faut que ce", 0, 1_000, 5_000)), None);
+        assert!(matches!(pc.key_command(&seg("soit valide", 1_400, 2_000, 400)), Some(Err(EnterRefusal::Unfinished { .. }))));
+        // « il faut que ce » + 1,5 s + « soit valide » : mot de liaison.
+        assert_eq!(pc.key_command(&seg("il faut que ce", 10_000, 11_000, 5_000)), None);
+        assert!(matches!(pc.key_command(&seg("soit valide", 12_500, 13_000, 1_500)), Some(Err(EnterRefusal::LinkingWord { .. }))));
+        // « C'est bon. » + 1,5 s + « soit valide » : Entrée.
+        assert_eq!(pc.key_command(&seg("C'est bon.", 20_000, 21_000, 5_000)), None);
+        assert_eq!(pc.key_command(&seg("soit valide", 22_500, 23_000, 1_500)), Some(Ok(Command::Enter)));
+        // « Sooa valide » 0,5 s après une phrase complète : refusé.
+        assert_eq!(pc.key_command(&seg("C'est bon.", 30_000, 31_000, 5_000)), None);
+        assert!(matches!(pc.key_command(&seg("Sooa valide.", 31_500, 32_000, 500)), Some(Err(EnterRefusal::PauseBefore { .. }))));
+        // « Soit valide » suivi d'une reprise de parole 0,3 s après : refusé.
+        pc.onset = || Some(Instant::now() - Duration::from_secs(1_000) + Duration::from_millis(43_300));
+        assert_eq!(pc.key_command(&seg("C'est bon.", 40_000, 41_000, 5_000)), None);
+        let r = pc.key_command(&seg("soit valide", 42_500, 43_000, 1_500));
+        assert!(matches!(r, Some(Err(EnterRefusal::PauseAfter { .. }))), "{r:?}");
+        // « Sooa valide » en début d'écoute (aucune phrase précédente) : Entrée.
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.key_command(&seg("Sooa valide.", 50_000, 51_000, 200)), Some(Ok(Command::Enter)));
+        // enter_accept_soit = false : « Soit valide » n'est pas une commande (tapé comme du texte).
+        let off = CommandSettings { enter_accept_soit: false, ..Default::default() };
+        let mut pc = PasteCtx::new(&off, Arc::new(AtomicBool::new(true)));
+        pc.onset = || None;
+        assert_eq!(pc.key_command(&seg("soit valide", 60_000, 61_000, 5_000)), None);
+        assert_eq!(pc.key_command(&seg("Sooa valide", 70_000, 71_000, 5_000)), Some(Ok(Command::Enter)));
+    }
+
     /// « Sooa colle » réel : Ctrl+V envoyé dans une zone de texte créée par le test, qui doit
     /// recevoir le contenu du presse-papiers ; le presse-papiers ne doit pas être modifié par la
     /// commande. Celui de l'utilisateur est sauvegardé avant et restauré à la fin, quoi qu'il
@@ -2805,7 +2966,9 @@ mod tests {
                 origin: AudioOrigin::Microphone,
                 text: text.into(),
                 raw_text: text.into(),
-                speech_end_at: now,
+                speech_start_at: spaced_start(),
+                pause_before_ms: 10_000,
+                speech_end_at: spaced_end(),
                 detected_at: now,
                 transcribed_at: now,
                 audio_ms: 900,
@@ -2910,7 +3073,9 @@ mod tests {
                 origin: AudioOrigin::Microphone,
                 text: text.into(),
                 raw_text: text.into(),
-                speech_end_at: now,
+                speech_start_at: spaced_start(),
+                pause_before_ms: 10_000,
+                speech_end_at: spaced_end(),
                 detected_at: now,
                 transcribed_at: now,
                 audio_ms: 900,
@@ -3101,7 +3266,9 @@ mod tests {
                 origin: AudioOrigin::Microphone,
                 text: text.into(),
                 raw_text: text.into(),
-                speech_end_at: now,
+                speech_start_at: spaced_start(),
+                pause_before_ms: 10_000,
+                speech_end_at: spaced_end(),
                 detected_at: now,
                 transcribed_at: now,
                 audio_ms: 900,
