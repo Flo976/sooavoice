@@ -13,14 +13,15 @@ use crate::history::History;
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
-use crate::voicecmd::PasteCommand;
+use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
+use crate::voicecmd::{CleanCommand, CleanKind, Command, PasteCommand};
 use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
@@ -47,6 +48,8 @@ pub struct OutputCtx {
     pub only_into: Option<isize>,
     /// Commande vocale « Sooa colle » (None = jamais reconnue, ex. banc d'essai).
     pub paste: Option<Arc<PasteCtx>>,
+    /// Commandes « Sooaclean » / « Sooaclean full » (None = jamais reconnues).
+    pub clean: Option<Arc<CleanCtx>>,
 }
 
 /// Commande vocale « Sooa colle » : réglages vus par le thread de sortie.
@@ -78,6 +81,96 @@ impl PasteCtx {
     }
 }
 
+/// Commandes « Sooaclean » / « Sooaclean full » : réglages et tampon de ce que Sooavoice a tapé,
+/// vus par le thread de sortie.
+pub struct CleanCtx {
+    pub matcher: CleanCommand,
+    /// Partagés avec l'App (menu).
+    pub enabled: Arc<AtomicBool>,
+    pub all_enabled: Arc<AtomicBool>,
+    pub words: Arc<AtomicU32>,
+    /// Contexte perdu : Ctrl+Retour arrière × N (désactivé par défaut).
+    pub fallback_ctrl_backspace: bool,
+    /// Numéro d'activation de l'écoute (l'App l'incrémente à chaque mise en route).
+    pub epoch: Arc<AtomicU64>,
+    typed: Mutex<TypedBuffer>,
+    prev_forced_cut: AtomicBool,
+}
+
+impl CleanCtx {
+    pub fn new(
+        settings: &CommandSettings,
+        enabled: Arc<AtomicBool>,
+        all_enabled: Arc<AtomicBool>,
+        words: Arc<AtomicU32>,
+        epoch: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            matcher: CleanCommand::new(&settings.clean_variants, &settings.clean_all_variants),
+            enabled,
+            all_enabled,
+            words,
+            fallback_ctrl_backspace: settings.clean_fallback_ctrl_backspace,
+            epoch,
+            typed: Mutex::new(TypedBuffer::default()),
+            prev_forced_cut: AtomicBool::new(false),
+        }
+    }
+
+    /// Avec les réglages de la configuration, tout activé (tests, essais).
+    #[cfg(test)]
+    pub fn for_tests(settings: &CommandSettings) -> Self {
+        Self::new(
+            settings,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicU32::new(settings.clean_words)),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    /// La commande, si ce segment est « Sooaclean » ou « Sooaclean full » prononcé seul entre deux
+    /// pauses, et si elle est activée. À appeler pour CHAQUE segment (suivi des coupes forcées).
+    fn command(&self, t: &Transcript) -> Option<Command> {
+        let after_cut = self.prev_forced_cut.swap(t.forced_cut, Ordering::Relaxed);
+        if t.forced_cut || after_cut {
+            return None;
+        }
+        match self.matcher.matches(&t.text)? {
+            CleanKind::Words if self.enabled.load(Ordering::Relaxed) => {
+                Some(Command::Clean { words: self.words.load(Ordering::Relaxed).clamp(1, 10) })
+            }
+            CleanKind::All if self.all_enabled.load(Ordering::Relaxed) => Some(Command::CleanAll),
+            _ => None,
+        }
+    }
+
+    /// Contexte de frappe actuel pour cette fenêtre et ce contrôle.
+    fn context(&self, hwnd: isize, focus: isize) -> TypingContext {
+        TypingContext { hwnd, focus, input_seq: userinput::strict_seq(), epoch: self.epoch.load(Ordering::Relaxed) }
+    }
+
+    fn buffer(&self) -> std::sync::MutexGuard<'_, TypedBuffer> {
+        self.typed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Plus rien d'effaçable (le curseur a bougé : collage, frappe interrompue…).
+    fn reset(&self) {
+        self.buffer().clear();
+    }
+
+    /// Après une phrase : le texte envoyé entre dans le tampon s'il a été entièrement tapé ou collé
+    /// et si l'utilisateur n'a rien tapé ni cliqué pendant ; sinon le tampon est vidé.
+    fn after_delivery(&self, sent: &str, delivered: bool, before: TypingContext, prev: Option<&LastInjection>) {
+        let mut b = self.buffer();
+        if !delivered || userinput::strict_seq() != before.input_seq {
+            b.clear();
+            return;
+        }
+        b.record(before, sent, prev.filter(|p| p.hwnd == before.hwnd));
+    }
+}
+
 /// Boucle du thread `sv-output` : se termine quand le moteur ferme son canal.
 pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx) {
     let mut last: Option<LastInjection> = None;
@@ -96,10 +189,19 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         debug!(segment = t.segment_id, "phrase annulée (session verrouillée)");
         return String::new();
     }
+    // Les deux reconnaisseurs voient chaque segment (suivi des coupes forcées).
+    let clean_cmd = ctx.clean.as_ref().and_then(|cc| cc.command(t));
     if let Some(pc) = ctx.paste.as_ref()
         && pc.is_command(t)
     {
+        if let Some(cc) = ctx.clean.as_ref() {
+            cc.reset();
+        }
         run_paste_command(t, ctx, pc, last);
+        return String::new();
+    }
+    if let (Some(cc), Some(cmd)) = (ctx.clean.as_ref(), clean_cmd) {
+        run_clean_command(t, ctx, cc, cmd, last);
         return String::new();
     }
     let fg = foreground::foreground_window();
@@ -111,7 +213,9 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // Jonction (espace, casse) seulement si le curseur n'a pas pu bouger : même fenêtre, même
     // contrôle avec le focus, et aucune frappe ni aucun clic de l'utilisateur depuis.
     let input_seq = userinput::seq();
+    let typing_ctx = ctx.clean.as_ref().map(|cc| cc.context(hwnd, details.focus));
     let prev = last.as_ref().filter(|l| l.focus == details.focus && l.input_seq == input_seq);
+    let prev_owned = prev.cloned();
     let text = vocab::join_with_previous(
         &t.text,
         prev,
@@ -129,6 +233,9 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     let done = Instant::now();
     let latency_ms = ms_between(t.detected_at, done);
     let delivered = outcome.delivered();
+    if let (Some(cc), Some(before)) = (ctx.clean.as_ref(), typing_ctx) {
+        cc.after_delivery(&text, delivered, before, prev_owned.as_ref());
+    }
     *last = delivered.then(|| LastInjection {
         hwnd,
         at: done,
@@ -228,6 +335,138 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
     }
 }
 
+/// Libellés des commandes dans l'historique.
+pub const CLEAN_COMMAND_LABEL: &str = "[Sooaclean]";
+pub const CLEAN_ALL_COMMAND_LABEL: &str = "[Sooaclean full]";
+
+/// Ce que « Sooaclean » a fait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CleanDone {
+    /// Texte de Sooavoice effacé (`all_typed` : tout le tampon y est passé).
+    Erased { words: usize, chars: usize, backspaces: usize, all_typed: bool },
+    /// Repli configuré : Ctrl+Retour arrière × N.
+    Fallback { words: u32 },
+}
+
+/// « Sooaclean » / « Sooaclean full » : efface, par des Retour arrière, ce que Sooavoice a tapé
+/// dans le contexte courant (jamais au-delà). Rien n'est tapé ; historique ; bulle si rien n'a été
+/// effacé. Curseur Synergy sur une autre machine : rien en local (le relais s'en chargera).
+fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Command, last: &mut Option<LastInjection>) {
+    let label = if cmd == Command::CleanAll { CLEAN_ALL_COMMAND_LABEL } else { CLEAN_COMMAND_LABEL };
+    let det = synergy::active_screen();
+    let fg = foreground::foreground_window();
+    let details = fg.as_ref().map(foreground::target_details);
+    let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
+    let mut interrupted = false;
+    let result: Result<CleanDone, NotTypedReason> = (|| {
+        if det.screen.is_remote() {
+            return Err(NotTypedReason::RemoteErase);
+        }
+        if let Some(h) = ctx.only_into
+            && h != hwnd
+        {
+            return Err(NotTypedReason::TestWindowLost);
+        }
+        inject::erase_guards(fg.as_ref(), details.as_ref(), &ctx.injection)?;
+        let focus = details.as_ref().map_or(0, |d| d.focus);
+        let mut buf = cc.buffer();
+        // Sans suivi des frappes, impossible de savoir si le curseur a bougé : rien.
+        let tctx = cc.context(hwnd, focus);
+        let text = if userinput::active() { buf.text_in(&tctx).filter(|s| !s.is_empty()).map(str::to_owned) } else { None };
+        let Some(text) = text else {
+            if let (true, Command::Clean { words }) = (cc.fallback_ctrl_backspace, cmd) {
+                buf.clear();
+                *last = None;
+                return match inject::send_backspaces(words as usize, true, hwnd, &ctx.injection) {
+                    Ok(()) => Ok(CleanDone::Fallback { words }),
+                    Err((n, r)) => {
+                        interrupted = n > 0;
+                        Err(r)
+                    }
+                };
+            }
+            return Err(if userinput::active() { NotTypedReason::NothingToErase } else { NotTypedReason::InputTrackingOff });
+        };
+        let scope = match cmd {
+            Command::Clean { words } => EraseScope::Words(words as usize),
+            _ => EraseScope::All,
+        };
+        let p = erase::plan(&text, scope);
+        match inject::send_backspaces(p.backspaces, false, hwnd, &ctx.injection) {
+            Ok(()) => {
+                // L'utilisateur a tapé ou cliqué pendant l'effacement : position incertaine.
+                if cc.context(hwnd, focus) == tctx {
+                    *last = buf.truncate(p.keep, tctx, Instant::now(), userinput::seq());
+                } else {
+                    buf.clear();
+                    *last = None;
+                }
+                Ok(CleanDone::Erased { words: p.words, chars: p.chars, backspaces: p.backspaces, all_typed: p.keep == 0 })
+            }
+            Err((n, r)) => {
+                interrupted = n > 0;
+                buf.clear();
+                *last = None;
+                Err(r)
+            }
+        }
+    })();
+    let latency_ms = ms_between(t.detected_at, Instant::now());
+    let app = match &det.screen {
+        ActiveScreen::Local => fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default(),
+        ActiveScreen::Remote(_) => "Synergy".to_string(),
+    };
+    let summary = match &result {
+        Ok(CleanDone::Erased { words, all_typed, .. }) => {
+            let mut s = format!("{label} {}", words_erased(*words));
+            if *all_typed && cmd != Command::CleanAll {
+                s.push_str(" (tout ce que Sooavoice avait tapé ici)");
+            }
+            s
+        }
+        Ok(CleanDone::Fallback { words }) => format!("{label} Ctrl+Retour arrière ×{words} (repli : contexte perdu)"),
+        Err(r) if interrupted => format!("{label} effacement interrompu : {}", r.describe()),
+        Err(r) => format!("{label} rien effacé : {}", r.describe()),
+    };
+    info!(
+        segment = t.segment_id,
+        commande = ?cmd,
+        ecran = %det.screen.label(),
+        latence_totale_ms = latency_ms,
+        resultat = %match &result {
+            Ok(CleanDone::Erased { words, chars, backspaces, .. }) => format!("{words} mots, {chars} caractères, {backspaces} Retour arrière"),
+            Ok(CleanDone::Fallback { words }) => format!("repli Ctrl+Retour arrière ×{words}"),
+            Err(r) => format!("refusé : {}", r.describe()),
+        },
+        "commande vocale « Sooaclean »"
+    );
+    debug!(segment = t.segment_id, app = %app, "application cible");
+    if let Some(h) = &ctx.history {
+        let entry = HistoryEntry {
+            at: chrono::Local::now(),
+            app,
+            text: summary,
+            delivered: result.is_ok(),
+            in_clipboard: false,
+            latency_ms,
+            backend: t.backend,
+        };
+        if let Err(e) = h.append(&entry) {
+            warn!("historique : {e:#}");
+        }
+    }
+    if let Err(r) = result {
+        let name = if cmd == Command::CleanAll { "Sooaclean full" } else { "Sooaclean" };
+        let what = if interrupted { "effacement interrompu" } else { "rien effacé" };
+        ctx.events.send(AppEvent::Notify { text: format!("« {name} » : {what}, {}.", r.describe()), kind: ToastKind::Warning });
+    }
+}
+
+/// « 1 mot effacé », « 5 mots effacés ».
+fn words_erased(n: usize) -> String {
+    if n <= 1 { format!("{n} mot effacé") } else { format!("{n} mots effacés") }
+}
+
 /// Résumé court pour le journal (sans texte).
 fn outcome_label(o: &InjectOutcome) -> String {
     match o {
@@ -282,6 +521,12 @@ struct App {
     ticks: u32,
     /// Commande « Sooa colle » active (partagé avec le thread de sortie).
     paste_enabled: Arc<AtomicBool>,
+    /// « Sooaclean », « Sooaclean full », nombre de mots (partagés avec le thread de sortie).
+    clean_enabled: Arc<AtomicBool>,
+    clean_all_enabled: Arc<AtomicBool>,
+    clean_words: Arc<AtomicU32>,
+    /// Incrémenté à chaque mise en route de l'écoute : ce qui a été tapé avant n'est plus effaçable.
+    listen_epoch: Arc<AtomicU64>,
 }
 
 /// Lance l'application (mode normal). Renvoie le code de sortie.
@@ -374,6 +619,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 6. Thread de sortie, et compteur de frappes de l'utilisateur (espace de jonction).
     userinput::start();
     let paste_enabled = Arc::new(AtomicBool::new(cfg.commands.paste_enabled));
+    let clean_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_enabled));
+    let clean_all_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_all_enabled));
+    let clean_words = Arc::new(AtomicU32::new(cfg.commands.clean_words));
+    let listen_epoch = Arc::new(AtomicU64::new(0));
     if cfg.commands.paste_enabled {
         synergy::start_tracker();
     }
@@ -385,6 +634,13 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         events: sink.clone(),
         only_into: None,
         paste: Some(Arc::new(PasteCtx::new(&cfg.commands, paste_enabled.clone()))),
+        clean: Some(Arc::new(CleanCtx::new(
+            &cfg.commands,
+            clean_enabled.clone(),
+            clean_all_enabled.clone(),
+            clean_words.clone(),
+            listen_epoch.clone(),
+        ))),
     };
     let output = std::thread::Builder::new()
         .name("sv-output".into())
@@ -419,6 +675,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         autostart: autostart::is_enabled().unwrap_or(false),
         ticks: 0,
         paste_enabled,
+        clean_enabled,
+        clean_all_enabled,
+        clean_words,
+        listen_epoch,
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -694,6 +954,9 @@ impl App {
             backend: self.backend.clone(),
             last_error: self.error.clone(),
             paste_command: self.cfg.commands.paste_enabled,
+            clean_command: self.cfg.commands.clean_enabled,
+            clean_all_command: self.cfg.commands.clean_all_enabled,
+            clean_words: self.cfg.commands.clean_words,
         }
     }
 
@@ -785,6 +1048,8 @@ impl App {
                 );
                 return;
             }
+            // Ce qui a été tapé avant cette mise en route n'est plus effaçable par « Sooaclean ».
+            self.listen_epoch.fetch_add(1, Ordering::Relaxed);
             audio.start(CaptureSource::Microphone(self.cfg.audio.device.clone()));
             info!("écoute activée");
         } else {
@@ -930,6 +1195,30 @@ impl App {
                     synergy::start_tracker();
                 }
                 info!(actif = on, "commande vocale « Sooa colle »");
+                self.save_config();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleCleanCommand => {
+                let on = !self.cfg.commands.clean_enabled;
+                self.cfg.commands.clean_enabled = on;
+                self.clean_enabled.store(on, Ordering::Relaxed);
+                info!(actif = on, "commande vocale « Sooaclean »");
+                self.save_config();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleCleanAllCommand => {
+                let on = !self.cfg.commands.clean_all_enabled;
+                self.cfg.commands.clean_all_enabled = on;
+                self.clean_all_enabled.store(on, Ordering::Relaxed);
+                info!(actif = on, "commande vocale « Sooaclean full »");
+                self.save_config();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::SetCleanWords(n) => {
+                let n = n.clamp(1, 10);
+                self.cfg.commands.clean_words = n;
+                self.clean_words.store(n, Ordering::Relaxed);
+                info!(mots = n, "« Sooaclean » : nombre de mots");
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
@@ -1345,6 +1634,7 @@ mod tests {
                 events: EventSink::detached(tx),
                 only_into: Some(hwnd.0 as isize),
                 paste: Some(Arc::new(PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true))))),
+                clean: None,
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {
@@ -1374,6 +1664,225 @@ mod tests {
             assert_eq!(got, contenu, "la zone de texte doit contenir le presse-papiers");
             assert_eq!(seq_after, seq, "la commande ne doit pas écrire dans le presse-papiers");
             assert_eq!(clip_after.as_deref(), Some(contenu));
+        }
+    }
+
+    /// « Sooaclean » : seulement prononcé seul, et seulement si activé ; nombre de mots du menu.
+    #[test]
+    fn sooaclean_reconnaissance_et_activation() {
+        let s = CommandSettings::default();
+        let cc = CleanCtx::for_tests(&s);
+        assert_eq!(cc.command(&transcript("Sooa clean.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&transcript("Sooa clean full.", false)), Some(Command::CleanAll));
+        assert_eq!(cc.command(&transcript("Le code est clean.", false)), None);
+        assert_eq!(cc.command(&transcript("Une très longue phrase sans pause", true)), None);
+        assert_eq!(cc.command(&transcript("Sooa clean.", false)), None, "suite d'un segment coupé de force");
+        assert_eq!(cc.command(&transcript("Sooa clean", true)), None);
+        assert_eq!(cc.command(&transcript("Sooa clean.", false)), None);
+        assert_eq!(cc.command(&transcript("Sooa clean.", false)), Some(Command::Clean { words: 5 }));
+        cc.words.store(4, Ordering::Relaxed);
+        assert_eq!(cc.command(&transcript("Swa clean.", false)), Some(Command::Clean { words: 4 }));
+        cc.enabled.store(false, Ordering::Relaxed);
+        assert_eq!(cc.command(&transcript("Sooa clean.", false)), None, "désactivée dans le menu");
+        assert_eq!(cc.command(&transcript("Sooa clean full.", false)), Some(Command::CleanAll));
+        cc.all_enabled.store(false, Ordering::Relaxed);
+        assert_eq!(cc.command(&transcript("Sooa clean full.", false)), None);
+        // Variantes de la configuration.
+        let s = CommandSettings { clean_variants: vec!["Sois clean".into()], ..Default::default() };
+        assert_eq!(CleanCtx::for_tests(&s).command(&transcript("Sois, clean !", false)), Some(Command::Clean { words: 5 }));
+    }
+
+    /// Le tampon ne garde que ce qui a été entièrement tapé, sans saisie de l'utilisateur pendant.
+    #[test]
+    fn sooaclean_tampon_apres_livraison() {
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        let ctx = cc.context(5, 6);
+        cc.after_delivery("Bonjour.", true, ctx, None);
+        assert_eq!(cc.buffer().text_in(&ctx), Some("Bonjour."));
+        cc.after_delivery(" Encore.", false, ctx, None);
+        assert_eq!(cc.buffer().text_in(&ctx), None, "phrase non tapée : position incertaine");
+        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.reset();
+        assert_eq!(cc.buffer().text_in(&ctx), None);
+        // Nouvelle mise en route de l'écoute : plus rien d'effaçable.
+        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.epoch.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(cc.buffer().text_in(&cc.context(5, 6)), None);
+    }
+
+    /// « Sooaclean » réel, dans une zone de texte créée par le test et qui contient déjà du texte
+    /// « de l'utilisateur » : deux phrases dictées (la seconde, longue, COLLÉE par le
+    /// presse-papiers), « Sooaclean » deux fois, puis « Sooaclean full » : il doit rester
+    /// exactement le texte de l'utilisateur ; un dernier « Sooaclean » n'efface rien (bulle).
+    /// Presse-papiers de l'utilisateur sauvegardé avant et restauré à la fin ; rien n'est fait s'il
+    /// n'est pas sauvegardable entièrement, si le curseur Synergy est ailleurs ou si Windows refuse
+    /// le premier plan. Un clic ou une frappe de l'utilisateur pendant le test le fait échouer
+    /// (c'est voulu : le contexte est perdu).
+    /// scripts/test-interactive.ps1 -Filter app::tests::sooaclean_reel -IncludeIgnored
+    #[test]
+    #[ignore]
+    fn sooaclean_reel() {
+        use crate::win::clipboard;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        if crate::win::in_service_session() {
+            eprintln!("session 0 : pas de bureau d'entrée, test ignoré");
+            return;
+        }
+        if synergy::active_screen().screen.is_remote() {
+            eprintln!("curseur Synergy sur une autre machine : rien n'est envoyé");
+            return;
+        }
+        let saved = match clipboard::backup() {
+            Ok(b) if !b.is_partial() => b,
+            Ok(_) => {
+                eprintln!("presse-papiers non sauvegardable entièrement (image ?) : test non lancé, rien n'est touché");
+                return;
+            }
+            Err(e) => {
+                eprintln!("presse-papiers illisible ({e:#}) : test non lancé");
+                return;
+            }
+        };
+        struct Rendre(Option<clipboard::ClipboardBackup>);
+        impl Drop for Rendre {
+            fn drop(&mut self) {
+                if let Some(b) = self.0.take() {
+                    match clipboard::restore(b, None) {
+                        Ok(_) => eprintln!("presse-papiers de l'utilisateur restauré"),
+                        Err(e) => eprintln!("RESTAURATION DU PRESSE-PAPIERS ÉCHOUÉE : {e:#}"),
+                    }
+                }
+            }
+        }
+        let _rendre = Rendre(Some(saved));
+        userinput::start();
+        let t0 = Instant::now();
+        while !userinput::active() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(userinput::active(), "crochets clavier/souris non posés");
+
+        // SAFETY : fenêtre créée et détruite par ce test, messages pompés sur ce thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST, w!("EDIT"), w!(""),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(0x0004 /* ES_MULTILINE */),
+                0, 0, 700, 240, None, None, None, None,
+            )
+            .unwrap();
+            let _ = SetForegroundWindow(hwnd);
+            let ours = || foreground::foreground_window().map(|f| f.hwnd) == Some(hwnd.0 as isize);
+            if !ours() {
+                use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                let me = GetCurrentThreadId();
+                let _ = AttachThreadInput(me, fg_tid, true);
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(me, fg_tid, false);
+            }
+            if !ours() {
+                let _ = DestroyWindow(hwnd);
+                eprintln!("Windows a refusé le premier plan à la fenêtre de test : rien n'est envoyé");
+                return;
+            }
+            let pump = |d: Duration| {
+                let t = Instant::now();
+                let mut msg = MSG::default();
+                while t.elapsed() < d {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let read = || {
+                let mut buf = vec![0u16; 4096];
+                let n = SendMessageW(hwnd, WM_GETTEXT, Some(WPARAM(buf.len())), Some(LPARAM(buf.as_mut_ptr() as isize))).0;
+                String::from_utf16_lossy(&buf[..n as usize])
+            };
+            // Texte « de l'utilisateur », curseur à la fin (EM_SETSEL).
+            let user = "Texte de l'utilisateur à garder.";
+            let _ = SendMessageW(hwnd, WM_SETTEXT, None, Some(LPARAM(w!("Texte de l'utilisateur à garder.").as_ptr() as isize)));
+            let len = user.encode_utf16().count();
+            let _ = SendMessageW(hwnd, 0x00B1 /* EM_SETSEL */, Some(WPARAM(len)), Some(LPARAM(len as isize)));
+            pump(Duration::from_millis(100));
+
+            let (tx, rx) = unbounded();
+            let mut injection = InjectionSettings::default();
+            injection.mode = InjectMode::Auto;
+            injection.paste_threshold_chars = 60;
+            let ctx = OutputCtx {
+                injection,
+                history: None,
+                vocab: SharedVocab::default(),
+                log_text: false,
+                events: EventSink::detached(tx),
+                only_into: Some(hwnd.0 as isize),
+                paste: Some(Arc::new(PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true))))),
+                clean: Some(Arc::new(CleanCtx::for_tests(&CommandSettings::default()))),
+            };
+            let now = Instant::now();
+            let tr = |text: &str, id: u64| Transcript {
+                segment_id: id,
+                origin: AudioOrigin::Microphone,
+                text: text.into(),
+                raw_text: text.into(),
+                speech_end_at: now,
+                detected_at: now,
+                transcribed_at: now,
+                audio_ms: 900,
+                inference_ms: 50,
+                backend: BackendKind::Gpu,
+                forced_cut: false,
+            };
+            // Livraison sur un autre thread pendant que celui-ci pompe les messages (le collage attend
+            // que la zone de texte lise le presse-papiers).
+            let mut last: Option<LastInjection> = None;
+            let mut say = |text: &str, id: u64| -> (String, String) {
+                let sent = std::thread::scope(|sc| {
+                    let h = sc.spawn(|| deliver(&tr(text, id), &ctx, &mut last));
+                    while !h.is_finished() {
+                        pump(Duration::from_millis(20));
+                    }
+                    h.join().unwrap()
+                });
+                pump(Duration::from_millis(300));
+                let got = read();
+                eprintln!("{text:?} → envoyé {sent:?} → fenêtre {got:?}");
+                (sent, got)
+            };
+            let p1 = "Bonjour à tous, voici une première phrase.";
+            let p2 = "Et voici une seconde phrase nettement plus longue, collée par le presse-papiers 😀 !";
+            let (_, a) = say(p1, 1);
+            let (_, b) = say(p2, 2);
+            let (s3, c) = say("Sooaclean.", 3);
+            let (s4, d) = say("Sooa, clean.", 4);
+            let (s5, e) = say("Sooa clean full.", 5);
+            let notes_before: Vec<String> = rx.try_iter().map(|e| format!("{e:?}")).collect();
+            let (_, f) = say("Sooa clean.", 6);
+            let notes_after: Vec<String> = rx.try_iter().map(|e| format!("{e:?}")).collect();
+            let still_ours = ours();
+            let _ = DestroyWindow(hwnd);
+            assert!(still_ours, "premier plan perdu pendant le test");
+            assert_eq!(a, format!("{user}{p1}"));
+            assert_eq!(b, format!("{user}{p1} {p2}"));
+            assert_eq!((s3.as_str(), s4.as_str(), s5.as_str()), ("", "", ""), "les commandes ne tapent rien");
+            assert_eq!(c, format!("{user}{p1} Et voici une seconde phrase nettement plus longue,"));
+            assert_eq!(d, format!("{user}{p1} Et voici une"));
+            assert_eq!(e, user, "« Sooaclean full » doit laisser exactement le texte de l'utilisateur");
+            assert_eq!(f, user, "plus rien à effacer : rien ne doit bouger");
+            assert!(
+                notes_before.iter().all(|n| !n.contains("Notify")),
+                "pas de bulle tant que l'effacement réussit : {notes_before:?}"
+            );
+            assert!(
+                notes_after.iter().any(|n| n.contains("rien à effacer")),
+                "bulle attendue quand il n'y a rien à effacer : {notes_after:?}"
+            );
         }
     }
 }

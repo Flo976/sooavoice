@@ -373,6 +373,26 @@ personnel vit dans ces dossiers.
   de `GetCursorPos` toutes les 100 ms) croisé avec les liens de `synergy.conf`. Lecture seule des
   fichiers de Synergy.
 
+### 2.13 Commandes vocales « Sooaclean » / « Sooaclean full » (ajout après le MVP)
+
+- `src/voicecmd.rs` : `CleanCommand::matches -> Option<CleanKind { Words, All }>` (même méthode
+  que « Sooa colle », 4 mots au plus, verbe ∈ {clean, cline, clin, kleen…}, suffixe full ∈ {full,
+  ful, foule, fool, foul}, « client » seulement avec un appel exact) ; `enum Command { Paste,
+  Clean { words }, CleanAll }` sérialisable (`{"type":"clean","words":5}`) pour le relais.
+- `src/erase.rs` (pur, testé) : `TypedBuffer` = texte exact tapé ou collé dans un
+  `TypingContext { hwnd, focus, input_seq, epoch }` (`input_seq` = `userinput::strict_seq`, qui
+  compte AUSSI les raccourcis Ctrl/Alt/Win ; `epoch` = numéro de mise en route de l'écoute).
+  `plan(text, Words(n) | All)` → octets gardés, nombre de Retour arrière (un par groupe : base +
+  marques combinantes, ZWJ, sélecteurs, couleurs de peau, drapeaux — jamais plus qu'une
+  application n'efface), mots effacés.
+- `app::deliver` : `CleanCtx::command` (vu pour chaque segment, suivi des coupes forcées), puis
+  `run_clean_command` : écran Synergy distant → refus ; `inject::erase_guards` (mêmes refus que la
+  dictée) ; tampon valable dans le contexte actuel, sinon refus (ou repli Ctrl+Retour arrière si
+  configuré) ; `inject::send_backspaces` par paquets (fenêtre et modificateurs vérifiés entre
+  deux) ; tampon tronqué et `LastInjection` recalculée (jonction de la phrase suivante). Après
+  chaque phrase tapée, `CleanCtx::after_delivery` ajoute le texte envoyé au tampon (ou le vide si
+  la phrase n'est pas passée entièrement ou si l'utilisateur a tapé pendant).
+
 ## 3. Arborescence et répartition
 
 ```
@@ -400,7 +420,8 @@ src/win/hotkeys.rs         agent 3
 src/win/autostart.rs       agent 3
 src/win/instance.rs        agent 3
 src/win/synergy.rs         ajout « Sooa colle » — écran Synergy actif
-src/voicecmd.rs            ajout « Sooa colle » — reconnaissance de la commande
+src/voicecmd.rs            ajout « Sooa colle » / « Sooaclean » — reconnaissance des commandes
+src/erase.rs               ajout « Sooaclean » — tampon de ce qui a été tapé, calcul de l'effacement
 src/ui/mod.rs              agent 4
 src/ui/msgloop.rs          agent 4
 src/ui/icons.rs            agent 4

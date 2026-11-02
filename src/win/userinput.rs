@@ -27,6 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Comme `SEQ`, mais compte AUSSI les combinaisons avec Ctrl / Alt / Win (Ctrl+Z, Ctrl+←, Ctrl+V,
+/// Alt+Tab…) : tout ce qui a pu déplacer le curseur ou changer le texte. Sert à « Sooaclean ».
+static STRICT_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Dernière fenêtre au premier plan qui n'est ni à Sooavoice ni au shell (HWND en entier).
 static LAST_REAL_FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -37,6 +40,12 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Nombre de saisies réelles de l'utilisateur depuis le lancement.
 pub fn seq() -> u64 {
     SEQ.load(Ordering::Relaxed)
+}
+
+/// Nombre de saisies réelles de l'utilisateur, raccourcis compris (touches de modification seules
+/// exclues). Tant qu'il ne change pas, l'utilisateur n'a rien tapé ni cliqué.
+pub fn strict_seq() -> u64 {
+    STRICT_SEQ.load(Ordering::Relaxed)
 }
 
 /// Vrai si le compteur fonctionne.
@@ -148,8 +157,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code >= 0 && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN) {
         // SAFETY : lparam pointe sur un KBDLLHOOKSTRUCT pour WH_KEYBOARD_LL.
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if k.flags.0 & LLKHF_INJECTED.0 == 0 && !is_modifier_vk(k.vkCode) && !shortcut_modifier_down() {
-            SEQ.fetch_add(1, Ordering::Relaxed);
+        if k.flags.0 & LLKHF_INJECTED.0 == 0 && !is_modifier_vk(k.vkCode) {
+            STRICT_SEQ.fetch_add(1, Ordering::Relaxed);
+            if !shortcut_modifier_down() {
+                SEQ.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
@@ -162,6 +174,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         let s = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if s.flags & LLMHF_INJECTED == 0 && !own_window_at(s.pt) {
             SEQ.fetch_add(1, Ordering::Relaxed);
+            STRICT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
     }
     unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }

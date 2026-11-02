@@ -7,7 +7,8 @@ NVIDIA (CUDA), avec repli automatique sur un modèle plus petit sur CPU. Rien ne
 > État : **MVP dictée intégré** (icône de notification, bouton flottant, raccourcis globaux,
 > écoute continue avec détection de voix, saisie au curseur, vocabulaire, remplacements,
 > historique, banc de mesure, commande vocale « Sooa colle » qui colle le presse-papiers, y
-> compris sur une autre machine via Synergy). Guide : [docs/UTILISATION.md](docs/UTILISATION.md).
+> compris sur une autre machine via Synergy, « Sooaclean » / « Sooaclean full » qui effacent ce
+> que Sooavoice vient de taper). Guide : [docs/UTILISATION.md](docs/UTILISATION.md).
 > Mesures : [docs/MESURES.md](docs/MESURES.md). Architecture : [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Prérequis (poste de développement)

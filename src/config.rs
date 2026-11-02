@@ -305,26 +305,13 @@ impl Config {
         // MVP : 30 jours au plus (un config.toml modifié ne doit pas garder le texte dicté des années).
         clamp_u32(&mut self.history.retention_days, 1, 30, "history.retention_days", &mut w);
 
-        // Variantes de « Sooa colle » : courtes (une commande seule, pas une phrase), sans doublon.
-        let mut kept: Vec<String> = Vec::new();
-        for v in std::mem::take(&mut self.commands.paste_variants) {
-            let v = v.trim().to_string();
-            let words = v.split_whitespace().count();
-            if v.is_empty() || words > 3 || v.chars().count() > 24 {
-                w.push(format!(
-                    "Configuration : commands.paste_variants « {v} » ignorée (3 mots et 24 caractères au plus)."
-                ));
-                continue;
-            }
-            if !kept.contains(&v) {
-                kept.push(v);
-            }
-        }
-        if kept.len() > 20 {
-            kept.truncate(20);
-            w.push("Configuration : commands.paste_variants limitée à 20 variantes.".to_string());
-        }
-        self.commands.paste_variants = kept;
+        // Variantes des commandes : courtes (une commande seule, pas une phrase), sans doublon.
+        let c = &mut self.commands;
+        c.paste_variants = clean_variants(std::mem::take(&mut c.paste_variants), "paste_variants", 3, 24, &mut w);
+        c.clean_variants = clean_variants(std::mem::take(&mut c.clean_variants), "clean_variants", 4, 28, &mut w);
+        c.clean_all_variants =
+            clean_variants(std::mem::take(&mut c.clean_all_variants), "clean_all_variants", 4, 28, &mut w);
+        clamp_u32(&mut c.clean_words, 1, 10, "commands.clean_words", &mut w);
 
         let lvl = self.log.level.to_ascii_lowercase();
         if !["error", "warn", "info", "debug", "trace"].contains(&lvl.as_str()) {
@@ -335,6 +322,29 @@ impl Config {
         }
         w
     }
+}
+
+/// Variantes d'une commande vocale : au plus `max_words` mots et `max_chars` caractères, 20 au plus.
+fn clean_variants(list: Vec<String>, field: &str, max_words: usize, max_chars: usize, w: &mut Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for v in list {
+        let v = v.trim().to_string();
+        let words = v.split_whitespace().count();
+        if v.is_empty() || words > max_words || v.chars().count() > max_chars {
+            w.push(format!(
+                "Configuration : commands.{field} « {v} » ignorée ({max_words} mots et {max_chars} caractères au plus)."
+            ));
+            continue;
+        }
+        if !kept.contains(&v) {
+            kept.push(v);
+        }
+    }
+    if kept.len() > 20 {
+        kept.truncate(20);
+        w.push(format!("Configuration : commands.{field} limitée à 20 variantes."));
+    }
+    kept
 }
 
 fn fix(field: &str, why: &str, new: impl std::fmt::Display) -> String {
@@ -472,6 +482,22 @@ mod tests {
         assert_eq!(c.commands.paste_variants, vec!["Sois colle".to_string()]);
         assert!(c.commands.paste_enabled);
         assert_eq!(w.len(), 2, "{w:?}");
+    }
+
+    #[test]
+    fn clean_command_settings() {
+        let c = Config::default();
+        assert!(c.commands.clean_enabled && c.commands.clean_all_enabled);
+        assert_eq!(c.commands.clean_words, 5);
+        assert!(!c.commands.clean_fallback_ctrl_backspace);
+        let text = "[commands]\nclean_words = 0\nclean_variants = [\"Sois clean\", \"une phrase bien trop longue ici\"]\nclean_all_variants = [\"Sois clean tout\"]\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.commands.clean_words, 1);
+        assert_eq!(c.commands.clean_variants, vec!["Sois clean".to_string()]);
+        assert_eq!(c.commands.clean_all_variants, vec!["Sois clean tout".to_string()]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        let (c, _) = Config::from_toml_str("[commands]\nclean_words = 40\n").unwrap();
+        assert_eq!(c.commands.clean_words, 10);
     }
 
     #[test]

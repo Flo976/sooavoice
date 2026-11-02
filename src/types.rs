@@ -272,6 +272,15 @@ pub enum NotTypedReason {
     /// Commande « Sooa colle » : curseur Synergy sur une autre machine, collage à distance
     /// désactivé (`commands.paste_remote = false`).
     RemoteDisabled,
+    /// « Sooaclean » : rien d'effaçable (Sooavoice n'a rien tapé dans ce contexte : autre fenêtre,
+    /// frappe ou clic de l'utilisateur depuis, écoute relancée, ou déjà tout effacé).
+    NothingToErase,
+    /// « Sooaclean » : le suivi des frappes de l'utilisateur ne fonctionne pas (crochets refusés) ;
+    /// impossible de savoir si le curseur a bougé.
+    InputTrackingOff,
+    /// « Sooaclean » : curseur Synergy sur une autre machine (effacement à distance non pris en
+    /// charge avant le relais).
+    RemoteErase,
 }
 
 impl NotTypedReason {
@@ -292,6 +301,15 @@ impl NotTypedReason {
             NotTypedReason::TestWindowLost => "fenêtre de test plus au premier plan".into(),
             NotTypedReason::RemoteDisabled => {
                 "curseur sur une autre machine (collage à distance désactivé dans config.toml)".into()
+            }
+            NotTypedReason::NothingToErase => "rien à effacer : Sooavoice n'a rien tapé ici depuis votre dernière \
+                 frappe, votre dernier clic ou le dernier changement de fenêtre"
+                .into(),
+            NotTypedReason::InputTrackingOff => {
+                "suivi de vos frappes indisponible, impossible de savoir où est le curseur".into()
+            }
+            NotTypedReason::RemoteErase => {
+                "curseur sur une autre machine (effacement à distance pas encore pris en charge)".into()
             }
         }
     }
@@ -385,6 +403,12 @@ pub struct MenuState {
     pub last_error: Option<String>,
     /// Commande vocale « Sooa colle » active.
     pub paste_command: bool,
+    /// Commande vocale « Sooaclean » active.
+    pub clean_command: bool,
+    /// Commande vocale « Sooaclean full » active.
+    pub clean_all_command: bool,
+    /// Mots effacés par « Sooaclean ».
+    pub clean_words: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -407,6 +431,12 @@ pub enum MenuAction {
     OpenDataDir,
     /// Active / désactive la commande vocale « Sooa colle ».
     TogglePasteCommand,
+    /// Active / désactive « Sooaclean ».
+    ToggleCleanCommand,
+    /// Active / désactive « Sooaclean full ».
+    ToggleCleanAllCommand,
+    /// Nombre de mots effacés par « Sooaclean ».
+    SetCleanWords(u32),
     Quit,
 }
 
@@ -580,6 +610,19 @@ pub struct CommandSettings {
     pub paste_remote: bool,           // true
     /// Transcriptions supplémentaires à reconnaître comme « Sooa colle » (ex. ["Sois colle"]).
     pub paste_variants: Vec<String>,  // []
+    /// « Sooaclean » prononcé seul → efface les `clean_words` derniers mots tapés par Sooavoice.
+    pub clean_enabled: bool,          // true
+    /// « Sooaclean full » prononcé seul → efface tout ce que Sooavoice a tapé dans le contexte courant.
+    pub clean_all_enabled: bool,      // true
+    /// Mots effacés par « Sooaclean » (1 à 10).
+    pub clean_words: u32,             // 5
+    /// Contexte perdu (autre fenêtre, frappe ou clic) : Ctrl+Retour arrière × `clean_words` au lieu
+    /// de ne rien faire. Efface alors du texte que Sooavoice n'a pas forcément tapé : désactivé.
+    pub clean_fallback_ctrl_backspace: bool, // false
+    /// Transcriptions supplémentaires de « Sooaclean » (4 mots au plus).
+    pub clean_variants: Vec<String>,  // []
+    /// Transcriptions supplémentaires de « Sooaclean full ».
+    pub clean_all_variants: Vec<String>, // []
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -672,7 +715,17 @@ impl Default for HistorySettings {
 
 impl Default for CommandSettings {
     fn default() -> Self {
-        Self { paste_enabled: true, paste_remote: true, paste_variants: Vec::new() }
+        Self {
+            paste_enabled: true,
+            paste_remote: true,
+            paste_variants: Vec::new(),
+            clean_enabled: true,
+            clean_all_enabled: true,
+            clean_words: 5,
+            clean_fallback_ctrl_backspace: false,
+            clean_variants: Vec::new(),
+            clean_all_variants: Vec::new(),
+        }
     }
 }
 

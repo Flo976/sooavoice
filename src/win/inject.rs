@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL,
     VK_RETURN, VK_TAB,
 };
 
@@ -106,6 +106,81 @@ pub fn paste_shortcut(
             send(&[key(VK_CONTROL, sc, KEYEVENTF_KEYUP)]);
         }
         return Err(NotTypedReason::SendInputRefused(format!("Ctrl+V refusé ({sent}/4) : {}", err.message())));
+    }
+    Ok(())
+}
+
+/// « Sooaclean » : garde-fous avant d'effacer dans une fenêtre de CE PC (mêmes refus que la
+/// dictée) : écran verrouillé / UAC, Ctrl/Alt/Maj/Win tenu, fenêtres de Sooavoice, barre des
+/// tâches et bureau, menu ouvert, fenêtre administrateur ou protégée.
+pub fn erase_guards(
+    target: Option<&WindowInfo>,
+    details: Option<&foreground::TargetDetails>,
+    settings: &InjectionSettings,
+) -> Result<(), NotTypedReason> {
+    if !foreground::input_desktop_is_default() {
+        return Err(NotTypedReason::SecureDesktop);
+    }
+    if !foreground::wait_modifiers_released(ms(settings.modifier_wait_ms)) {
+        return Err(NotTypedReason::ModifiersHeld);
+    }
+    let (Some(w), Some(d)) = (target, details) else {
+        return Err(NotTypedReason::NoWindow);
+    };
+    if let Some(r) = foreground::refuse_reason(w, d, std::process::id(), foreground::current_process_elevated()) {
+        return Err(r);
+    }
+    Ok(())
+}
+
+/// Séquence de `n` Retour arrière (codes de touches, pas Unicode) ; `ctrl` : Ctrl+Retour arrière.
+pub(crate) fn backspace_inputs(n: usize, ctrl: bool) -> Vec<INPUT> {
+    if ctrl {
+        return (0..n).flat_map(|_| ctrl_combo(VK_BACK)).collect();
+    }
+    let mut out = Vec::with_capacity(n * 2);
+    for _ in 0..n {
+        push_vk(&mut out, VK_BACK);
+    }
+    out
+}
+
+/// Envoie `n` Retour arrière (ou Ctrl+Retour arrière) à `target_hwnd`, par paquets de
+/// `chunk_chars` ; entre deux paquets, s'arrête si Ctrl/Alt/Maj/Win est enfoncé ou si la fenêtre
+/// active a changé. Chaque paquet part d'un seul bloc (jamais entrelacé avec la frappe de
+/// l'utilisateur). Erreur : (Retour arrière certainement envoyés, raison).
+pub fn send_backspaces(
+    n: usize,
+    ctrl: bool,
+    target_hwnd: isize,
+    settings: &InjectionSettings,
+) -> Result<(), (usize, NotTypedReason)> {
+    let chunk = (settings.chunk_chars as usize).max(1);
+    let mut done = 0usize;
+    while done < n {
+        let fg = foreground::foreground_window().map(|w| w.hwnd);
+        if fg != Some(target_hwnd) {
+            return Err((done, NotTypedReason::SendInputRefused("la fenêtre active a changé pendant l'effacement".into())));
+        }
+        if done > 0 && foreground::modifiers_down() {
+            return Err((done, NotTypedReason::ModifiersHeld));
+        }
+        let k = chunk.min(n - done);
+        let inputs = backspace_inputs(k, ctrl);
+        let sent = send(&inputs);
+        if sent as usize != inputs.len() {
+            let err = windows::core::Error::from_thread();
+            if ctrl && sent > 0 {
+                let sc = scan_code(VK_CONTROL);
+                send(&[key(VK_CONTROL, sc, KEYEVENTF_KEYUP)]);
+            }
+            let why = format!("{sent}/{} Retour arrière acceptés : {}", inputs.len(), err.message());
+            return Err((done, NotTypedReason::SendInputRefused(why)));
+        }
+        done += k;
+        if done < n && settings.chunk_delay_ms > 0 {
+            std::thread::sleep(ms(settings.chunk_delay_ms));
+        }
     }
     Ok(())
 }
@@ -403,6 +478,21 @@ mod tests {
         s.mode = InjectMode::Auto;
         assert!(!use_clipboard("ééééé", &s)); // 5 caractères (pas 10 octets)
         assert!(use_clipboard("éééééé", &s));
+    }
+
+    #[test]
+    fn retours_arriere() {
+        let d = decode(&backspace_inputs(3, false));
+        assert_eq!(d.len(), 6);
+        for (i, x) in d.iter().enumerate() {
+            assert_eq!((x.0, x.2, x.3), (VK_BACK.0, i % 2 == 1, false));
+            assert_ne!(x.1, 0);
+        }
+        let d = decode(&backspace_inputs(2, true));
+        let order: Vec<(u16, bool)> = d.iter().map(|x| (x.0, x.2)).collect();
+        let one = [(VK_CONTROL.0, false), (VK_BACK.0, false), (VK_BACK.0, true), (VK_CONTROL.0, true)];
+        assert_eq!(order, [one, one].concat());
+        assert!(backspace_inputs(0, false).is_empty());
     }
 
     #[test]

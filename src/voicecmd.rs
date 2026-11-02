@@ -1,4 +1,5 @@
-//! Commandes vocales : reconnaissance de « Sooa colle » dans un segment transcrit.
+//! Commandes vocales : reconnaissance de « Sooa colle », « Sooaclean » et « Sooaclean full » dans
+//! un segment transcrit.
 //!
 //! Un segment n'est une commande que s'il ne contient QUE la commande (prononcée seule, entre deux
 //! pauses ; ponctuation, casse et accents ignorés). Une phrase normale qui contient « colle »,
@@ -14,6 +15,27 @@
 //!
 //! S'y ajoutent les variantes de `config.toml` (`[commands] paste_variants`), comparées à
 //! l'identique après normalisation.
+//!
+//! « Sooaclean » / « Sooaclean full » (`CleanCommand`) : même méthode, au plus 4 mots, forme
+//! compacte = <appel> + <clean> [+ <full>], où <clean> est une transcription connue de « clean »
+//! (clean, cline, clin, kleen…) et <full> de « full » (full, ful, foule, fool…). « client » n'est
+//! accepté qu'avec un appel EXACT (sooa, soa, swa…, jamais à une lettre près) : « Sooa client »
+//! oui, « Sooi client » non. Variantes de la configuration : `clean_variants`, `clean_all_variants`.
+
+use serde::{Deserialize, Serialize};
+
+/// Commande vocale reconnue, sous une forme transportable : c'est ce que le relais vers une autre
+/// machine devra transmettre (docs/NOTES-MODULES.md, « Sooaclean et le relais »).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    /// « Sooa colle » : Ctrl+V.
+    Paste,
+    /// « Sooaclean » : efface les `words` derniers mots tapés par Sooavoice.
+    Clean { words: u32 },
+    /// « Sooaclean full » : efface tout ce que Sooavoice a tapé dans le contexte courant.
+    CleanAll,
+}
 
 /// Transcriptions connues de « Sooa » (forme compacte, normalisée).
 const CALL_FORMS: &[&str] = &["sooa", "soa", "soua", "swa", "sowa", "soha", "sooha", "soah", "sooah", "zooa", "zoa"];
@@ -29,8 +51,20 @@ const CALL_STOPWORDS: &[&str] = &[
     "sona", "sora", "sola", "soya", "swap", "swat", "sway", "sows", "zoo", "zoe", "zola", "zora", "soif", "sioa",
 ];
 
+/// Transcriptions connues de « clean » (Whisper en français).
+const CLEAN_FORMS: &[&str] = &[
+    "clean", "cleane", "cleen", "cleans", "clin", "clins", "cline", "clines", "kleen", "klean", "klin", "kline", "clyne",
+];
+/// « client » : accepté seulement avec un appel exact (risque de confusion avec une vraie phrase).
+const CLIENT_FORMS: &[&str] = &["client"];
+/// Transcriptions connues de « full ».
+const FULL_FORMS: &[&str] = &["full", "ful", "fulle", "foule", "fool", "foul"];
+
 /// Au-delà, ce n'est pas une commande seule (« So a colle » = 3 mots).
 const MAX_WORDS: usize = 3;
+/// « Sou a clean full » = 4 mots.
+const CLEAN_MAX_WORDS: usize = 4;
+const CLEAN_MAX_COMPACT_CHARS: usize = 20;
 /// Longueur maximale de la forme compacte (évite tout calcul sur une longue phrase).
 const MAX_COMPACT_CHARS: usize = 16;
 
@@ -72,6 +106,66 @@ impl PasteCommand {
             .iter()
             .filter_map(|v| c.strip_suffix(v))
             .any(call_ok)
+    }
+}
+
+/// Forme de « Sooaclean » reconnue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanKind {
+    /// « Sooaclean » : les N derniers mots.
+    Words,
+    /// « Sooaclean full » : tout ce que Sooavoice a tapé dans le contexte courant.
+    All,
+}
+
+/// Reconnaisseur de « Sooaclean » et « Sooaclean full » (variantes de la configuration comprises).
+#[derive(Debug, Clone, Default)]
+pub struct CleanCommand {
+    extra_words: Vec<String>,
+    extra_all: Vec<String>,
+}
+
+impl CleanCommand {
+    pub fn new(words_variants: &[String], all_variants: &[String]) -> Self {
+        let prep = |v: &[String]| {
+            let mut out: Vec<String> =
+                v.iter().map(|x| compact(&normalize(x))).filter(|c| !c.is_empty()).collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+        Self { extra_words: prep(words_variants), extra_all: prep(all_variants) }
+    }
+
+    /// `Some` si le segment entier est « Sooaclean » ou « Sooaclean full ». En cas de doute : `None`
+    /// (le texte est alors tapé tel quel, visible et effaçable à la main).
+    pub fn matches(&self, text: &str) -> Option<CleanKind> {
+        let norm = normalize(text);
+        let words = norm.split(' ').filter(|w| !w.is_empty()).count();
+        if words == 0 || words > CLEAN_MAX_WORDS {
+            return None;
+        }
+        let c = compact(&norm);
+        if c.chars().count() > CLEAN_MAX_COMPACT_CHARS {
+            return None;
+        }
+        // Variantes de la configuration d'abord (« full » avant « mots » : plus spécifique).
+        if self.extra_all.iter().any(|e| *e == c) {
+            return Some(CleanKind::All);
+        }
+        if self.extra_words.iter().any(|e| *e == c) {
+            return Some(CleanKind::Words);
+        }
+        let full_rest = FULL_FORMS.iter().filter_map(|f| c.strip_suffix(f)).map(|r| (r, CleanKind::All));
+        for (rest, kind) in full_rest.chain(std::iter::once((c.as_str(), CleanKind::Words))) {
+            if CLEAN_FORMS.iter().filter_map(|v| rest.strip_suffix(v)).any(call_ok) {
+                return Some(kind);
+            }
+            if CLIENT_FORMS.iter().filter_map(|v| rest.strip_suffix(v)).any(|call| CALL_FORMS.contains(&call)) {
+                return Some(kind);
+            }
+        }
+        None
     }
 }
 
@@ -297,5 +391,168 @@ mod tests {
     fn longue_phrase_rejetee_sans_calcul() {
         let long = "Sooa ".repeat(200) + "colle";
         assert!(!cmd().matches(&long));
+    }
+
+    // ------------------------------------------------------------ « Sooaclean »
+
+    fn clean() -> CleanCommand {
+        CleanCommand::new(&[], &[])
+    }
+
+    #[test]
+    fn sooaclean_vrais_positifs() {
+        let c = clean();
+        for t in [
+            "Sooaclean",
+            "Sooaclean.",
+            "Sooa clean",
+            "Sooa clean.",
+            "Sooa, clean.",
+            "SOOA CLEAN !",
+            "Soa clean.",
+            "Sou a clean.",
+            "Swa clean.",
+            "So a clean.",
+            "Soua clean.",
+            "Sooa cline.",
+            "Sooa clin.",
+            "Sooa kleen.",
+            "Sooa-clean.",
+            "Sooa clean…",
+            "Sooa client.",
+            "Soa client.",
+            "Sooia clean.",
+            "Sua clean.",
+        ] {
+            assert_eq!(c.matches(t), Some(CleanKind::Words), "devrait être « Sooaclean » : {t:?}");
+        }
+        for t in [
+            "Sooaclean full",
+            "Sooa clean full.",
+            "Sooa, clean full.",
+            "Sooa clean, full.",
+            "Sooa clean foule.",
+            "Sooa clean fool.",
+            "Sooa clean ful.",
+            "Sooa clean foul.",
+            "Soa clean full.",
+            "Swa clean full.",
+            "Sou a clean full.",
+            "Sooa cline full.",
+            "Sooa client full.",
+            "Sooacleanfull",
+            "Sooa clean-full !",
+        ] {
+            assert_eq!(c.matches(t), Some(CleanKind::All), "devrait être « Sooaclean full » : {t:?}");
+        }
+    }
+
+    #[test]
+    fn sooaclean_faux_positifs() {
+        let c = clean();
+        for t in [
+            // « clean » dans une phrase.
+            "Clean.",
+            "clean",
+            "C'est clean.",
+            "Le code est clean.",
+            "Ça, c'est clean.",
+            "So clean.",
+            "Sa clean.",
+            "Ça clean.",
+            "Si clean.",
+            "Soit clean.",
+            "Soi clean.",
+            "Sous clean.",
+            "Sur clean.",
+            "Super clean.",
+            "Sea clean.",
+            "Spa clean.",
+            "Sofa clean.",
+            "Show clean.",
+            "Snow clean.",
+            "Slow clean.",
+            "Swann clean.",
+            "Sooa clean le code.",
+            "Sooa, clean ça.",
+            "Sooa clean, merci.",
+            "Alors Sooa clean.",
+            "Euh, Sooa, clean.",
+            "Sooa clean-up.",
+            "Sooa cleaner.",
+            "Sooa clean full stack.",
+            "Clean full.",
+            "Clean code.",
+            "Sooa, clin d'œil.",
+            // « client ».
+            "Client.",
+            "Un client.",
+            "Le client est parti.",
+            "Sooa, le client.",
+            "Sooa clients.",
+            "Sooia client.",
+            "Sa client.",
+            "Son client.",
+            "Sooa client satisfait.",
+            "Mon client Sooatek.",
+            // Sooatek et noms proches.
+            "Sooatek.",
+            "Sooatek clean.",
+            "Sooatek, client.",
+            "Sooatek clean full.",
+            "Sooavoice clean.",
+            "Sooa.",
+            "Sooa tech.",
+            // « full », « foule ».
+            "Full.",
+            "La foule.",
+            "Sooa full.",
+            "Sooa foule.",
+            "Sooa, full.",
+            "Une foule de clients.",
+            "Full clean.",
+            "Sooa full clean.",
+            // Autres commandes.
+            "Sooa colle.",
+            "Sooa colle full.",
+            // Divers.
+            "",
+            "  ",
+            "…",
+            "Merci.",
+        ] {
+            assert_eq!(c.matches(t), None, "ne doit PAS être « Sooaclean » : {t:?}");
+        }
+        // Et « Sooa colle » ne prend pas « Sooaclean ».
+        let p = cmd();
+        for t in ["Sooa clean.", "Sooa clean full.", "Sooa cline.", "Sooa client."] {
+            assert!(!p.matches(t), "{t:?} n'est pas « Sooa colle »");
+        }
+    }
+
+    #[test]
+    fn sooaclean_variantes_de_la_configuration() {
+        let c = CleanCommand::new(&["Sois clean".into(), " ".into()], &["Sois clean tout".into()]);
+        assert_eq!(c.matches("Sois, clean."), Some(CleanKind::Words));
+        assert_eq!(c.matches("Sois clean tout !"), Some(CleanKind::All));
+        assert_eq!(c.matches("Sois clean le texte."), None);
+        assert_eq!(c.matches(""), None);
+        assert_eq!(clean().matches("Sois clean."), None);
+    }
+
+    #[test]
+    fn sooaclean_longue_phrase_rejetee() {
+        let long = "Sooa ".repeat(200) + "clean";
+        assert_eq!(clean().matches(&long), None);
+    }
+
+    #[test]
+    fn commande_transportable() {
+        let j = serde_json::to_string(&Command::Clean { words: 5 }).unwrap();
+        assert_eq!(j, r#"{"type":"clean","words":5}"#);
+        assert_eq!(serde_json::to_string(&Command::CleanAll).unwrap(), r#"{"type":"clean_all"}"#);
+        assert_eq!(serde_json::to_string(&Command::Paste).unwrap(), r#"{"type":"paste"}"#);
+        let back: Command = serde_json::from_str(r#"{"type":"clean","words":4}"#).unwrap();
+        assert_eq!(back, Command::Clean { words: 4 });
     }
 }
