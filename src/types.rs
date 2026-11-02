@@ -808,7 +808,7 @@ impl Default for MeetingSettings {
             segmentation_model: "pyannote-segmentation-3-0.onnx".into(),
             embedding_model: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx".into(),
             cluster_threshold: 0.6,
-            merge_similarity: 0.5,
+            merge_similarity: 0.65,
             min_group_seconds: 20.0,
             remote_speakers: 0,
             segmentation_step: 0.25,

@@ -9,6 +9,146 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
+## Diarisation réelle (2 novembre 2026, après la première vraie réunion)
+
+**Le cas réel** : 02/11/2026 08:09-09:03, Google Meet, 54 min, **un seul** interlocuteur
+distant (Marc). Passe finale : `morceaux=509 intervenants=50` ; trois gros groupes (513, 453,
+586 s), un de 47 s, un de 21 s, ~45 de 0,6 à 10 s. Plusieurs groupes nommés « Marc » sont restés
+8 identifiants distincts dans le fichier (corrigé à la main ; audio non conservé, donc pas de
+recalibrage sur ce cas précis).
+
+**Cause** : sherpa-onnx 2.0.1 regroupe les empreintes des fenêtres de 10 s par lien **complet**
+sur la distance cosinus (`FastClustering`, `HCLUST_METHOD_COMPLETE` + `cutree_cdist`) ; le seuil
+`threshold` est une **distance** (1 − similarité) maximale entre deux fenêtres d'un même groupe
+(défaut de sherpa et de ses exemples : 0,5 ; rien de propre à CAM++ ; nous étions à 0,6). Sur
+~1 300 fenêtres d'une vraie voix compressée par Meet, il existe toujours une paire plus éloignée
+que le seuil : la voix est émiettée. Le réglage avait été choisi sur des voix de synthèse propres,
+presque identiques d'une phrase à l'autre. Les noms identiques n'étaient pas fusionnés.
+
+### Jeu d'essai dégradé
+
+`scripts\make-reunion-degradee.ps1` : voix de synthèse (Julie, Paul, Hortense) dont **chaque
+tour** change de débit (0,85-1,2), de hauteur (±12 %), de volume (−10 à +3 dB) et de
+« coloration » (formants ±6 %, passe-haut 80-300 Hz, passe-bas 3,4-7,5 kHz, égaliseur ±8 dB,
+écho de pièce un tour sur trois) ; piste système avec bruit rose léger, puis **Opus** voip
+aller-retour (ffmpeg). Variante « forte » (`-Coloration 1.7`) : formants ±10 %, égaliseur
+±14 dB, passe-bas jusqu'à 2,8 kHz, Opus 12-16 kbit/s.
+
+| Réunion | Durée | Distants (temps de parole) | Opus | Coloration |
+|---|---|---|---|---|
+| d1-julie | 20 min | Julie 10,9 min | 16 kbit/s | normale |
+| d1-paul | 30 min | Paul 16,2 min | 24 | normale |
+| d1-hortense | 10 min | Hortense 5,8 min | 16 | normale |
+| d2-julie-paul | 20 min | Julie 5,8, Paul 5,6 min | 16 | normale |
+| d2-julie-hortense | 15 min | Julie 4,5, Hortense 4,7 min (deux voix féminines) | 24 | normale |
+| d3-a | 30 min | Julie 6,0, Paul 5,8, Hortense 5,3 min | 16 | normale |
+| d3-b | 10 min | Paul 2,1, Julie 1,7, Hortense 2,3 min | 24 | normale |
+| d1-julie-forte, d1-paul-forte | 20 / 30 min | comme ci-dessus | 12 / 16 | forte |
+| d2-julie-paul-forte, d3-a-forte | 20 / 30 min | comme ci-dessus | 12 / 16 | forte |
+
+(« Moi » au micro dans toutes : 3 à 10,5 min.) Mesure : `reunion-fichier --diarisation-seule
+--balayage …` (même code que la passe finale, sans transcription), « juste » = part du temps de
+parole des distants attribuée au bon intervenant (appariement un-pour-un).
+
+**Réalisme** : même dégradée, la synthèse reste plus stable qu'une vraie voix. Sherpa seul (seuil
+0,6) émiette d1-julie en 2 groupes (normale) ou 4 (forte), pas en 50. Sans coloration par tour,
+il ne l'émiettait qu'au seuil 0,3. Les réglages choisis doivent donc tenir sur la variante forte.
+
+### Avant : sherpa seul, puis fusion des centroïdes de sherpa
+
+Sherpa seul, nombre de groupes sur la piste système selon son seuil (distance) :
+
+| Seuil sherpa | d1-julie | d1-paul | d1-julie-forte | d2-julie-hortense | d2-julie-paul-forte | d3-a | d3-a-forte |
+|---|---|---|---|---|---|---|---|
+| 0,5 | 3 | 6 | 6 | 10 | 15 | 13 | 18 |
+| 0,6 (ancien défaut) | 2 | 3 | 4 | 8 | 9 | 10 | 13 |
+| 0,7 | 2 | 3 | 3 | 4 | — | 6 | — |
+
+Pire : sur d2-julie-hortense (deux voix féminines), les groupes de sherpa **mélangent** les deux
+personnes (50 % juste au seuil 0,5 sans aucun regroupement). Fusionner les **centroïdes** de ces
+groupes (premier essai de ce correctif) les réunit tous en un seul intervenant dès que le seuil de
+fusion permet de recoller une voix émiettée : 1 intervenant sur d2-julie-hortense, 2 sur d3-b
+(3 voix), à tous les seuils de 0,3 à 0,55. Approche abandonnée.
+
+### Après : regroupement des morceaux (défauts retenus)
+
+Chaque morceau transcrit (≥ 1 s) a son empreinte CAM++ ; regroupement hiérarchique à lien moyen
+pondéré par la durée, arrêté sous `merge_similarity` ; nombre de voix = groupes d'au moins
+`min_group_seconds` ; puis attribution comme pour N fixé (même regroupement jusqu'à N, petits
+groupes rattachés, 5 passes de réaffectation au centroïde le plus proche). Balayage au seuil
+sherpa 0,6 (`calibration-v3.jsonl`, hors dépôt) ; le seuil sherpa (0,5 / 0,6 / 0,7) ne change
+**plus rien** au résultat (sherpa ne sert qu'à couper la parole aux changements de voix) :
+`cluster_threshold` reste à 0,6.
+
+Intervenants trouvés en mode **auto** selon `merge_similarity` (`min_group_seconds` 10, 20 ou
+30 s : même résultat) :
+
+| `merge_similarity` | d1-julie | d1-paul | d1-hortense | d1-julie-F | d1-paul-F | d2-j-h | d2-j-p | d2-j-p-F | d3-a | d3-a-F | d3-b | Critère tenu |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| attendu | 1 | 1 | 1 | 1 | 1 | 2 | 2 | 2 | 3 | 3 | 3 | |
+| 0,50 | 1 | 1 | 1 | 1 | 1 | **1** | 2 | 2 | **2** | **2** | **2** | 7/11 |
+| 0,55 | 1 | 1 | 1 | 1 | 1 | **1** | 2 | 2 | **2** | 4 | **2** | 7/11 |
+| 0,60 | 1 | 1 | 1 | 2 | 1 | **1** | 2 | 3 | **2** | 4 | **2** | 6/11 |
+| 0,62 | 1 | 1 | 1 | 2 | 1 | 2 | 2 | 3 | **2** | 4 | 3 | 8/11 |
+| **0,65 (défaut)** | **1** | **1** | **1** | **2** | **2** | **2** | **2** | 3 | **3** | 4 | **3** | **9/11** |
+| 0,70 | 1 | 1 | 1 | 2 | 2 | 2 | 2 | 5 | 3 | 6 | 3 | 9/11 (mais 5-6 sur les fortes) |
+| 0,75 | 1 | 1 | 2 | 2 | 3 | 3 | 2 | 6 | 4 | 8 | 4 | 5/11 |
+| 0,80 | 1 | 2 | 2 | 4 | 4 | 3 | 3 | 7 | 5 | 10 | 6 | 3/11 |
+
+Critère : à 1 interlocuteur, au plus 2 groupes ; à 2-3, le nombre exact. Les colonnes « -F »
+sont les variantes fortes. À **0,65** : 1 interlocuteur → 1 groupe sur les jeux normaux, 2 sur
+les forts (jamais plus) ; 2-3 interlocuteurs → nombre exact sur les 4 jeux normaux ; un groupe de
+trop sur les 2 jeux forts à plusieurs voix (corrigeable par « Ils étaient N »). Au-dessous, deux
+voix sont fondues (0,62 : d3-a → 2) ; au-dessus, les voix colorées s'émiettent.
+
+Exactitude d'attribution (piste système, défauts) :
+
+| Réunion | Auto (0,65) | N fixé = N réel | N = 1 |
+|---|---|---|---|
+| d1-julie, d1-paul, d1-hortense | 100 % (1 groupe) | 100 % | 100 % |
+| d1-julie-forte / d1-paul-forte | 58,2 / 60,1 % (2 groupes) | 100 % | 100 % |
+| d2-julie-paul | 100 % | 100 % | — |
+| d2-julie-hortense | 99,5 % | 99,5 % | — |
+| d2-julie-paul-forte | 82,2 % (3 groupes) | 100 % | — |
+| d3-a / d3-b | 100 % / 100 % | 100 % / 100 % | — |
+| d3-a-forte | 89,6 % (4 groupes) | 74,6 % | — |
+
+**Passe finale complète** (`reunion-fichier`, transcription comprise, défauts, GPU) :
+
+| Réunion | Groupes sherpa → intervenants | Juste (système) | WER | Durée |
+|---|---|---|---|---|
+| d3-b (10 min, 3 voix) | 6 → **3** | 100 % | 3,02 % | 18,7 s |
+| d2-julie-paul (20 min, 2 voix) | 4 → **2** | 100 % | 1,97 % | 36,0 s |
+| d1-julie-forte (20 min, 1 voix) | 4 → 2 | 58,2 % | 3,28 % | 34,6 s |
+| d1-julie-forte, `--interlocuteurs 1` | 1 → **1** | 100 % | — | — |
+| d1-julie-forte, `--memoriser "s1=Julie,s2=julie "` | 2 → **1** (fusion par nom) | 100 % | — | — |
+
+Le dernier cas écrit **une** empreinte (moyenne pondérée de s1 et s2). Les empreintes par morceau
+coûtent ~3 s pour 20 min ; refaire le regroupement (« Ils étaient N ») : quelques millisecondes.
+
+**Ce qui reste incertain** : la vraie voix de Marc via Meet variait bien plus que la variante
+forte (50 groupes contre 4 au même seuil sherpa). Si une vraie réunion à un interlocuteur donne
+encore 2 groupes ou plus, cliquer **1** dans la fenêtre réunion (ou « Ils étaient 1 ») règle le
+cas, et les scores affichés à l'écran de nommage diront s'il faut baisser `merge_similarity`.
+
+### Commandes vocales : « Sooa » en tête du prompt (2 novembre 2026)
+
+36 commandes synthétisées (Julie, Paul, Hortense × débits 0,9 et 1,15 × « Soua colle », « Soua
+clean », « Soua clean full », « Soua valide », « Soi a colle », « Soi a valide »), transcrites par
+large-v3-turbo (GPU) avec trois prompts, puis passées aux reconnaisseurs (test
+`voicecmd::tests::mesure_commandes_transcrites`, données hors dépôt `testdata\commandes`) :
+
+| Prompt | Reconnues | Transcriptions en « Soit / Sois / Soi… » |
+|---|---|---|
+| aucun | 33/36 | 33/36 |
+| vocabulaire seul (avant) | 31/36 | 33/36 |
+| **« Sooa colle, Sooa clean, Sooa valide, Sooavoice » + vocabulaire (après)** | **36/36** | 23/36 |
+
+Les reconnaissances comptent les nouvelles formes « Soit … » (« Soit clean. », « Soit à colle. »,
+« Sois avalide. ») ; sans elles, l'ancien reconnaisseur ne reconnaissait presque aucune de ces
+transcriptions. Le prompt fait écrire « Sooa » / « Soa » plus souvent ; il reste 23 « Soi… »,
+que la règle « Soit » rattrape.
+
 ## Mode réunion (2 novembre 2026)
 
 Même PC (RTX 5070 Ti, Core Ultra 7 265K), build release. Carte graphique **partagée** pendant
