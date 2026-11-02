@@ -432,3 +432,43 @@ que de `Busy`, file des segments vide, 600 ms de calme.
   planifiée temporaire, fenêtre cachée), recopie la sortie, nettoie.
 - `scripts/essai-appli.ps1` : lance l'appli, relève CPU / mémoire / VRAM au repos, l'arrête par
   `quitter`, affiche le journal de l'essai.
+
+## « Sooaclean » / « Sooaclean full » — `src/erase.rs`, `src/voicecmd.rs`, `src/app.rs`
+
+### Choix de sûreté
+
+- **N'efface que ce que Sooavoice a tapé**, dans le contexte où il l'a tapé : même fenêtre, même
+  contrôle avec le focus, aucune saisie réelle de l'utilisateur depuis (`userinput::strict_seq`,
+  nouveau compteur qui compte AUSSI Ctrl+Z, Ctrl+←, Ctrl+V, Alt+Tab… : le compteur de la jonction
+  `seq` les ignore exprès, ce qui serait dangereux ici), écoute non relancée (`epoch`).
+  Crochets clavier/souris absents (session 0, refus) → rien n'est effacé.
+- **Retour arrière comptés par groupe** (base + extensions) : chaque application efface au plus un
+  groupe par Retour arrière, donc on n'efface jamais au-delà ; au pire il reste un fragment.
+- **Pas de Ctrl+A + Suppr** ; repli Ctrl+Retour arrière seulement si `clean_fallback_ctrl_backspace`
+  (faux par défaut), seulement pour « Sooaclean » (jamais « full »).
+- `\n` / `\t` dans le texte tapé = frontière (VK_RETURN peut avoir envoyé une commande ou un
+  formulaire ; retrait automatique des éditeurs).
+- Phrase tapée en partie, collage non confirmé, « Sooa colle », saisie pendant la frappe ou
+  pendant l'effacement → tampon vidé.
+- Limite connue : la correction automatique (Word « ... » → « … ») change le texte sans que
+  Sooavoice le voie ; non détectable sans lire le texte de la fenêtre (UI Automation, piste
+  possible : vérifier la fin du texte avant d'effacer quand le contrôle l'expose).
+
+### Sooaclean et le relais (à ajouter par l'agent du relais, non fait ici)
+
+La commande reconnue est exposée sous forme transportable : `voicecmd::Command`
+(`{"type":"paste"}`, `{"type":"clean","words":5}`, `{"type":"clean_all"}` en JSON). Aujourd'hui,
+curseur Synergy sur une autre machine → `NotTypedReason::RemoteErase` (rien n'est fait, bulle).
+Pour le relais :
+
+- Messages à ajouter au protocole : `{"type":"erase","words":N}` et
+  `{"type":"erase_all","chars":C}`, où `C` = nombre de caractères que Windows a envoyés à cette
+  machine dans le contexte courant (borne haute, indicative).
+- **Le tampon doit vivre côté Linux** : seul l'agent distant voit les changements de fenêtre et les
+  frappes / clics de l'utilisateur sous X11 (XInput2 / XRecord, `_NET_ACTIVE_WINDOW`). Il applique
+  les mêmes règles (`erase::TypedBuffer` et `erase::plan` sont purs et réutilisables tels quels) et
+  efface `min(C, son tampon)` ; tampon vide ou contexte perdu → rien, et une réponse « rien
+  effacé » pour l'historique et la bulle côté Windows.
+- Envoi des Retour arrière : `xdotool key --clearmodifiers BackSpace` × n (ou XTest), même
+  comptage par groupe.
+- Point de branchement côté Windows : `app::run_clean_command`, branche `det.screen.is_remote()`.

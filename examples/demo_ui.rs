@@ -51,6 +51,9 @@ fn main() {
         backend: BackendState::Loading,
         last_error: None,
         paste_command: true,
+        clean_command: true,
+        clean_all_command: true,
+        clean_words: 5,
     };
     let tray = Rc::new(RefCell::new(Tray::new(&status, &menu, sink.clone()).expect("icône de notification")));
     let float = Rc::new(RefCell::new(FloatButton::create(None, 48, &status, sink.clone()).expect("bouton flottant")));
@@ -103,6 +106,9 @@ fn main() {
                 }
                 AppEvent::Menu(MenuAction::SelectDevice(d)) => menu.selected_device = d,
                 AppEvent::Menu(MenuAction::TogglePasteCommand) => menu.paste_command = !menu.paste_command,
+                AppEvent::Menu(MenuAction::ToggleCleanCommand) => menu.clean_command = !menu.clean_command,
+                AppEvent::Menu(MenuAction::ToggleCleanAllCommand) => menu.clean_all_command = !menu.clean_all_command,
+                AppEvent::Menu(MenuAction::SetCleanWords(n)) => menu.clean_words = n,
                 AppEvent::Menu(MenuAction::ToggleAutostart) => {
                     toast::show("Démo : le démarrage avec Windows n'est pas modifié.", ToastKind::Warning)
                 }

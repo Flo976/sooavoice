@@ -1020,6 +1020,7 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, colla
         paste: None,
         relays: None,
         remote_copy: Mutex::new(None),
+        clean: None,
     };
     let rx = p.transcripts.take().expect("transcriptions");
     let sent_w = sent.clone();

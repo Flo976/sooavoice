@@ -6,7 +6,8 @@ NVIDIA (CUDA), avec repli automatique sur un modèle plus petit sur CPU. Rien ne
 
 > État : **MVP dictée intégré** (icône de notification, bouton flottant, raccourcis globaux,
 > écoute continue avec détection de voix, saisie au curseur, vocabulaire, remplacements,
-> historique, banc de mesure, commande vocale « Sooa colle »). **Relais Synergy** : quand le
+> historique, banc de mesure, commandes vocales « Sooa colle », « Sooaclean » / « Sooaclean full »
+> qui effacent ce que Sooavoice vient de taper). **Relais Synergy** : quand le
 > curseur Synergy est sur une autre machine, rien n'est tapé sur Windows ; la phrase part au relais
 > Linux de cette machine (`crates/sooavoice-relais`, chiffré et authentifié), sinon au
 > presse-papiers. Les terminaux sont protégés (pas de frappe sauf `allow_terminals`). Guide : [docs/UTILISATION.md](docs/UTILISATION.md).

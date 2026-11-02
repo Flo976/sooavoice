@@ -24,6 +24,12 @@ pub const ID_RETRY_GPU: &str = "retry_gpu";
 pub const ID_OPEN_DATA: &str = "open_data";
 pub const ID_PASTE_CMD: &str = "paste_cmd";
 pub const ID_PAIR: &str = "pair_relay";
+pub const ID_CLEAN_CMD: &str = "clean_cmd";
+pub const ID_CLEAN_ALL_CMD: &str = "clean_all_cmd";
+/// Préfixe du sous-menu « Sooaclean efface » (`clean_words:5`).
+pub const ID_CLEAN_WORDS_PREFIX: &str = "clean_words:";
+/// Nombres de mots proposés dans le menu (config.toml accepte 1 à 10).
+pub const CLEAN_WORDS_CHOICES: [u32; 4] = [3, 4, 5, 6];
 pub const ID_QUIT: &str = "quit";
 /// Préfixe des entrées du sous-menu Micro ; `device:` seul = périphérique par défaut.
 pub const ID_DEVICE_PREFIX: &str = "device:";
@@ -42,7 +48,16 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_OPEN_DATA => MenuAction::OpenDataDir,
         ID_PASTE_CMD => MenuAction::TogglePasteCommand,
         ID_PAIR => MenuAction::PairRelay,
+        ID_CLEAN_CMD => MenuAction::ToggleCleanCommand,
+        ID_CLEAN_ALL_CMD => MenuAction::ToggleCleanAllCommand,
         ID_QUIT => MenuAction::Quit,
+        other if other.starts_with(ID_CLEAN_WORDS_PREFIX) => {
+            let n: u32 = other[ID_CLEAN_WORDS_PREFIX.len()..].parse().ok()?;
+            if !(1..=10).contains(&n) {
+                return None;
+            }
+            MenuAction::SetCleanWords(n)
+        }
         other => {
             let dev = other.strip_prefix(ID_DEVICE_PREFIX)?;
             if dev.is_empty() {
@@ -127,6 +142,9 @@ struct Built {
     float: CheckMenuItem,
     autostart: CheckMenuItem,
     paste_cmd: CheckMenuItem,
+    clean_cmd: CheckMenuItem,
+    clean_all_cmd: CheckMenuItem,
+    clean_words: Vec<(u32, CheckMenuItem)>,
     device_default: CheckMenuItem,
     devices: Vec<(DeviceId, CheckMenuItem)>,
     structure: Structure,
@@ -229,6 +247,11 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.float.set_checked(menu.float_visible);
     b.autostart.set_checked(menu.autostart);
     b.paste_cmd.set_checked(menu.paste_command);
+    b.clean_cmd.set_checked(menu.clean_command);
+    b.clean_all_cmd.set_checked(menu.clean_all_command);
+    for (n, item) in &b.clean_words {
+        item.set_checked(menu.clean_words == *n);
+    }
     b.device_default.set_checked(menu.selected_device.is_none());
     for (id, item) in &b.devices {
         item.set_checked(menu.selected_device.as_ref() == Some(id));
@@ -274,6 +297,28 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let paste_cmd =
         CheckMenuItem::with_id(ID_PASTE_CMD, "Commande vocale « Sooa colle »", true, menu.paste_command, None);
     let pair = MenuItem::with_id(ID_PAIR, "Appairer une machine Linux (relais)…", true, None);
+    let clean_cmd =
+        CheckMenuItem::with_id(ID_CLEAN_CMD, "Commande vocale « Sooaclean »", true, menu.clean_command, None);
+    let clean_all_cmd = CheckMenuItem::with_id(
+        ID_CLEAN_ALL_CMD,
+        "Commande vocale « Sooaclean full »",
+        true,
+        menu.clean_all_command,
+        None,
+    );
+    let clean_sub = Submenu::new("« Sooaclean » efface", true);
+    let mut clean_words = Vec::new();
+    for n in CLEAN_WORDS_CHOICES {
+        let item = CheckMenuItem::with_id(
+            format!("{ID_CLEAN_WORDS_PREFIX}{n}"),
+            format!("{n} mots"),
+            true,
+            menu.clean_words == n,
+            None,
+        );
+        clean_sub.append(&item)?;
+        clean_words.push((n, item));
+    }
     let retry = MenuItem::with_id(ID_RETRY_GPU, "Réessayer le GPU", true, None);
     let open_data = MenuItem::with_id(ID_OPEN_DATA, "Ouvrir le dossier des données", true, None);
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
@@ -282,6 +327,8 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&toggle)?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &paste_cmd, &pair])?;
+    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &paste_cmd])?;
+    m.append_items(&[&clean_cmd, &clean_all_cmd, &clean_sub])?;
     if retry_visible(menu) {
         m.append(&retry)?;
     }
@@ -296,6 +343,9 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         float,
         autostart,
         paste_cmd,
+        clean_cmd,
+        clean_all_cmd,
+        clean_words,
         device_default,
         devices,
         structure: Structure::of(menu),
@@ -323,6 +373,9 @@ mod tests {
             backend: BackendState::Gpu { device_name: "NVIDIA GeForce RTX 5070 Ti".into() },
             last_error: None,
             paste_command: true,
+            clean_command: true,
+            clean_all_command: true,
+            clean_words: 5,
         }
     }
 
@@ -340,6 +393,10 @@ mod tests {
             (ID_OPEN_DATA, MenuAction::OpenDataDir),
             (ID_PASTE_CMD, MenuAction::TogglePasteCommand),
             (ID_PAIR, MenuAction::PairRelay),
+            (ID_CLEAN_CMD, MenuAction::ToggleCleanCommand),
+            (ID_CLEAN_ALL_CMD, MenuAction::ToggleCleanAllCommand),
+            ("clean_words:4", MenuAction::SetCleanWords(4)),
+            ("clean_words:5", MenuAction::SetCleanWords(5)),
             (ID_QUIT, MenuAction::Quit),
         ];
         for (id, action) in all {
@@ -347,6 +404,9 @@ mod tests {
         }
         assert_eq!(parse_menu_id(ID_INFO), None);
         assert_eq!(parse_menu_id("inconnu"), None);
+        assert_eq!(parse_menu_id("clean_words:0"), None);
+        assert_eq!(parse_menu_id("clean_words:99"), None);
+        assert_eq!(parse_menu_id("clean_words:x"), None);
         assert_eq!(parse_menu_id(&device_menu_id(None)), Some(MenuAction::SelectDevice(None)));
         let dev = DeviceId("{0.0.1.00000000}.{4f1c-é:x}".into());
         assert_eq!(parse_menu_id(&device_menu_id(Some(&dev))), Some(MenuAction::SelectDevice(Some(dev))));

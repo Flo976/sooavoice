@@ -11,6 +11,7 @@ mod audio;
 mod bench;
 mod config;
 mod engine;
+mod erase;
 mod history;
 mod logging;
 mod relay;

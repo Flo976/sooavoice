@@ -118,8 +118,9 @@ Bon à savoir :
 - **Verrouillage de la session** (Win+L), déconnexion du Bureau à distance : l'écoute est coupée
   aussitôt, et ce qui était en cours de transcription est **jeté** (rien n'est tapé ni inscrit
   dans l'historique). Au retour, l'écoute reste coupée et une bulle le rappelle.
-- Une seule commande vocale : **« Sooa colle »** (colle le presse-papiers, voir ci-dessous).
-  Les autres (« point à la ligne »…) sont tapées telles quelles.
+- Trois commandes vocales : **« Sooa colle »** (colle le presse-papiers), **« Sooaclean »**
+  (efface les 5 derniers mots dictés) et **« Sooaclean full »** (efface tout ce qui vient d'être
+  dicté ici), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
 
 ### Quand le texte n'est pas tapé
 
@@ -196,6 +197,73 @@ lequel le curseur est sorti (gauche → `ubuntu-2823a28e`, le portable Linux ; d
 
 Test : voir § 2 bis (« Test en 30 s »).
 
+### Commandes vocales « Sooaclean » et « Sooaclean full »
+
+Dites **« Sooaclean »**, seul, entre deux pauses : Sooavoice efface les **5 derniers mots qu'il a
+lui-même tapés** (réglable : menu **« Sooaclean » efface**, 3 à 6 mots, ou `clean_words`, 1 à
+10). Redites-le : il efface 5 mots de plus, et ainsi de suite. **« Sooaclean full »** efface
+**tout ce que Sooavoice a tapé** depuis le début du contexte courant (voir ci-dessous). Rien de la
+commande n'est tapé.
+
+**Ce que « tout » veut dire.** Sooavoice garde en mémoire le texte exact qu'il a tapé ou collé
+(phrases longues collées par le presse-papiers comprises) dans le **contexte courant**. Le
+contexte recommence à zéro, et ce qui a été tapé avant n'est **plus jamais effaçable**, dès que :
+
+- vous changez de fenêtre, ou le focus passe à un autre champ de la fenêtre ;
+- vous tapez une touche ou cliquez (n'importe où, sauf sur le bouton flottant) — **raccourcis
+  compris** (Ctrl+Z, Ctrl+←, Ctrl+V, Alt+Tab…) : tout ce qui a pu déplacer le curseur ;
+- vous relancez l'écoute (raccourci, icône, bouton) ;
+- une phrase n'a pas pu être tapée en entier, ou « Sooa colle » a collé quelque chose ;
+- une phrase contient un retour à la ligne ou une tabulation : seul ce qui suit compte.
+
+Sooavoice **n'efface jamais au-delà** de ce qu'il a tapé : le texte que vous avez écrit vous-même
+reste intact, même avec « Sooaclean full » (ce n'est **pas** un Ctrl+A + Suppr). S'il reste moins
+de 5 mots dictés, seuls ceux-là sont effacés. S'il n'y a rien à effacer (contexte perdu), rien
+n'est effacé et une **bulle** le dit (« « Sooaclean » : rien effacé, rien à effacer… »).
+
+**Comment.** Sooavoice envoie des **Retour arrière** (touche réelle VK_BACK), autant que de
+caractères à effacer, en comptant un emoji composé (👍🏽, 👨‍👩‍👧, 🇫🇷) ou une lettre avec accent
+combinant pour **un seul** caractère : dans les applications qui effacent un emoji morceau par
+morceau, il peut rester un fragment, jamais un caractère de trop. Un « mot » est une suite sans
+espace qui n'est pas que de la ponctuation (« l'été », « c'est-à-dire », « 2026 », « 😀 » comptent
+pour un) ; la ponctuation isolée (« ? », « : », « » ») part avec son mot, et l'espace devant le
+premier mot effacé aussi : la phrase dictée ensuite se raccroche normalement.
+
+- **Reconnaissance** : comme « Sooa colle » (casse, accents, ponctuation ignorés ; segment qui ne
+  contient **que** la commande, 4 mots au plus, après une pause). Marchent : « Sooaclean »,
+  « Sooa clean », « Soa clean », « Sou a clean », « Swa clean », « Sooa cline », « Sooa clin »,
+  « Sooa, clean. », « Sooa client » (seulement avec un « Sooa » bien reconnu), et pour full :
+  « Sooa clean full / foule / fool / ful », « Soa clean full »… Ne sont **pas** des commandes :
+  « C'est clean », « Le client est parti », « Sooatek clean », « Sooa full », « Sooa clean le
+  code », « So clean », « Sa clean », « La foule »… En cas de doute, la phrase est tapée telle
+  quelle (visible, effaçable). Variantes à ajouter : `clean_variants`, `clean_all_variants` (§ 7).
+- **Garde-fous** : ceux de la dictée — rien sur l'écran verrouillé ou l'invite UAC, ni avec
+  Ctrl/Alt/Maj/Win tenu, ni dans une fenêtre administrateur, la barre des tâches, une fenêtre de
+  Sooavoice ou avec un menu ouvert. Les Retour arrière partent par paquets ; si la fenêtre active
+  change ou si Ctrl/Alt est enfoncé entre deux paquets, l'effacement s'arrête (bulle « effacement
+  interrompu ») et plus rien n'est effaçable ensuite. **Curseur Synergy sur une autre machine** :
+  rien n'est fait (bulle), ni là-bas ni sur ce PC ; ce sera le rôle du relais vers les machines
+  distantes.
+- **Terminaux** (Windows Terminal, PowerShell, Claude Code…) : la commande marche comme la
+  dictée (Retour arrière dans la ligne en cours). Un retour à la ligne dicté termine le contexte :
+  on n'efface jamais une ligne déjà envoyée.
+- **Historique** : « [Sooaclean] 5 mots effacés », « [Sooaclean] 2 mots effacés (tout ce que
+  Sooavoice avait tapé ici) », « [Sooaclean full] 23 mots effacés », ou « [Sooaclean] rien
+  effacé : … » (marqué « non tapé »).
+- **Repli Ctrl+Retour arrière** (`clean_fallback_ctrl_backspace`, **désactivé** par défaut) :
+  quand le contexte est perdu, « Sooaclean » envoie alors Ctrl+Retour arrière × 5 (efface 5 mots
+  dans la plupart des éditeurs), **y compris des mots que vous avez tapés vous-même**, et rien
+  pour « Sooaclean full ». Dans le Bloc-notes classique et certains champs anciens, Ctrl+Retour
+  arrière insère un petit carré (caractère de contrôle) au lieu d'effacer. À n'activer qu'en connaissance de cause.
+- **Désactiver** : menu **Commande vocale « Sooaclean »** et **Commande vocale « Sooaclean full »**
+  (cases à cocher), ou `clean_enabled` / `clean_all_enabled`.
+
+Limite : Sooavoice ne voit pas le texte de la fenêtre. Si l'application **modifie elle-même** ce
+qui vient d'être tapé (correction automatique de Word ou Outlook : « ... » → « … »,
+« oeuvre » → « œuvre », complétion automatique), le compte peut être faux d'autant de caractères :
+effacer une phrase où Word a remplacé « ... » par « … » efface 2 caractères de trop. Les
+applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne font pas cela.
+
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
 - **Écoute active** : marche / arrêt (le raccourci actif est affiché à droite).
@@ -209,6 +277,8 @@ Test : voir § 2 bis (« Test en 30 s »).
 - **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
 - **Commande vocale « Sooa colle »** : active / désactive la commande (voir plus haut).
 - **Appairer une machine Linux (relais)…** : code à saisir sur le portable Linux (§ 2 bis).
+- **Commande vocale « Sooaclean »**, **Commande vocale « Sooaclean full »** : activent /
+  désactivent chaque commande ; **« Sooaclean » efface** : 3, 4, 5 (défaut) ou 6 mots.
 - **Réessayer le GPU** : visible en mode CPU de secours ou si la transcription est indisponible.
 - **Ouvrir le dossier des données** : `%APPDATA%\Sooavoice`.
 - **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées.
@@ -503,6 +573,10 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[commands]` | `paste_enabled` | true | commande vocale « Sooa colle » (aussi dans le menu) |
 | `[commands]` | `paste_remote` | true | false = « Sooa colle » jamais envoyé à une autre machine (relais) |
 | `[commands]` | `paste_variants` | `[]` | transcriptions supplémentaires, ex. `["Sois colle"]` (3 mots au plus, relancer l'appli) |
+| `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Sooaclean », « Sooaclean full » (aussi dans le menu) |
+| `[commands]` | `clean_words` | 5 | mots effacés par « Sooaclean » (1 à 10 ; menu : 3 à 6) |
+| `[commands]` | `clean_fallback_ctrl_backspace` | false | contexte perdu : Ctrl+Retour arrière × `clean_words` (efface aussi VOTRE texte) au lieu de ne rien faire |
+| `[commands]` | `clean_variants`, `clean_all_variants` | `[]` | transcriptions supplémentaires (4 mots au plus, relancer l'appli) |
 | `[log]` | `level`, `log_text` | `info`, false | journaux ; le texte dicté n'y est jamais écrit sauf `log_text = true` |
 | `[[relays]]` | `screen`, `host`, `port`, `key` | — | relais appairés (écrit par l'appairage ; `host` mis à jour seul si l'adresse change ; `key` chiffrée par DPAPI) |
 
@@ -591,5 +665,10 @@ ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
 - **Détection de l'écran Synergy** fondée sur un détail interne de Synergy (fenêtre SynergyDesk) :
   à revérifier après une mise à jour de Synergy (`scripts\test-interactive.ps1 -Filter
   win::synergy -IncludeIgnored -NoCapture` affiche ce qui est détecté).
+- **« Sooaclean » et la correction automatique** : Word, Outlook… peuvent modifier le texte
+  juste tapé (« ... » → « … ») sans que Sooavoice le sache ; l'effacement peut alors déborder de
+  quelques caractères. Pas de souci dans le Bloc-notes, les navigateurs, VS Code, les terminaux.
+- **« Sooaclean » sur une autre machine (Synergy)** : pas encore pris en charge (bulle, rien
+  n'est effacé) ; prévu avec le relais.
 - **Couper l'écoute ne jette pas** la phrase en cours : elle est tapée (comportement voulu). Pour
   que rien de ce qui vient d'être dit ne soit tapé, verrouiller la session (Win+L) le garantit.
