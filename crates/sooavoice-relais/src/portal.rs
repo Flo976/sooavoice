@@ -1,0 +1,262 @@
+//! Wayland (GNOME, Ubuntu 25.10 et suivantes : plus de session X11) : frappe par le portail
+//! RemoteDesktop de xdg-desktop-portal, et temps d'inactivité par Mutter (IdleMonitor).
+//!
+//! Sous Wayland, un programme ne peut pas envoyer de frappes aux fenêtres des autres (xdotool /
+//! XTEST n'atteint que les fenêtres XWayland). Le portail RemoteDesktop est la voie officielle :
+//! GNOME demande une fois l'autorisation (« Autoriser le contrôle à distance ? »), puis un jeton
+//! (`portail.token`, 0600, dans le dossier de configuration) la rappelle aux sessions suivantes
+//! sans nouvelle question. Pendant qu'une session est ouverte, GNOME affiche un témoin dans la
+//! barre du haut ; l'arrêter depuis ce témoin ferme la session : le relais en rouvre une (sans
+//! question, grâce au jeton) à la phrase suivante.
+//!
+//! Les symboles (keysyms) envoyés sont ceux de la disposition active (lue par XWayland,
+//! `keymap::Typable::keysyms`) : Mutter retrouve la touche et applique lui-même Maj ou AltGr.
+//! Un symbole absent de la disposition serait ignoré par Mutter : la phrase est alors collée.
+
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
+use ashpd::desktop::{PersistMode, Session};
+
+use crate::store;
+
+pub const XK_CONTROL_L: u32 = 0xffe3;
+pub const XK_SHIFT_L: u32 = 0xffe1;
+pub const XK_ALT_L: u32 = 0xffe9;
+pub const XK_BACKSPACE: u32 = 0xff08;
+
+/// Après un refus dans le dialogue de GNOME, pas de nouvelle question pendant ce délai (sinon
+/// chaque phrase dictée rouvrirait le dialogue) : les phrases vont au presse-papiers.
+const REFUSAL_PAUSE: Duration = Duration::from_secs(300);
+
+struct Live {
+    proxy: RemoteDesktop,
+    session: Session<RemoteDesktop>,
+}
+
+#[derive(Default)]
+struct State {
+    live: Option<Live>,
+    refused_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+static STATE: Mutex<State> = Mutex::new(State { live: None, refused_at: None, last_error: None });
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Un appui (`true`) ou un relâchement de touche, par symbole X.
+pub type KeyEvent = (u32, bool);
+
+/// Appuis puis relâchements (ordre inverse) d'une combinaison « ctrl+shift+v », « Return »… ;
+/// None si un élément est inconnu.
+pub fn combo_events(combo: &str) -> Option<Vec<KeyEvent>> {
+    let mut syms = Vec::new();
+    for part in combo.split('+') {
+        let ks = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => XK_CONTROL_L,
+            "shift" => XK_SHIFT_L,
+            "alt" => XK_ALT_L,
+            "return" | "enter" => crate::keymap::XK_RETURN,
+            "backspace" => XK_BACKSPACE,
+            "tab" => crate::keymap::XK_TAB,
+            p if p.chars().count() == 1 && p.is_ascii() && !p.as_bytes()[0].is_ascii_control() => p.as_bytes()[0] as u32,
+            _ => return None,
+        };
+        syms.push(ks);
+    }
+    let mut ev: Vec<KeyEvent> = syms.iter().map(|&k| (k, true)).collect();
+    ev.extend(syms.iter().rev().map(|&k| (k, false)));
+    Some(ev)
+}
+
+/// Appui puis relâchement de chaque symbole.
+pub fn taps(keysyms: &[u32]) -> Vec<KeyEvent> {
+    keysyms.iter().flat_map(|&k| [(k, true), (k, false)]).collect()
+}
+
+fn token_path() -> Result<std::path::PathBuf, String> {
+    Ok(store::config_dir()?.join("portail.token"))
+}
+
+fn load_token() -> Option<String> {
+    let t = std::fs::read_to_string(token_path().ok()?).ok()?;
+    let t = t.trim().to_string();
+    (!t.is_empty()).then_some(t)
+}
+
+/// Jeton écrit atomiquement, fichier créé en 0600 (il vaut autorisation de taper sans question).
+fn save_token(token: &str) -> Result<(), String> {
+    let dir = store::config_dir()?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    let p = token_path()?;
+    let tmp = dir.join("portail.token.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("{} : {e}", tmp.display()))?;
+    f.write_all(token.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{} : {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).map_err(|e| format!("{} : {e}", p.display()))
+}
+
+async fn open_async(token: Option<String>) -> Result<(Live, Option<String>), ashpd::Error> {
+    let proxy = RemoteDesktop::new().await?;
+    let session = proxy.create_session(Default::default()).await?;
+    proxy
+        .select_devices(
+            &session,
+            SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(token.as_deref()),
+        )
+        .await?
+        .response()?;
+    let started = proxy.start(&session, None, Default::default()).await?.response()?;
+    let new_token = started.restore_token().map(str::to_owned);
+    if !started.devices().contains(DeviceType::KEYBOARD) {
+        let _ = session.close().await;
+        return Err(ashpd::Error::NoResponse);
+    }
+    Ok((Live { proxy, session }, new_token))
+}
+
+fn describe(e: &ashpd::Error) -> String {
+    match e {
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => "autorisation refusée dans le dialogue de GNOME".into(),
+        ashpd::Error::NoResponse => "le portail n'a pas accordé le clavier".into(),
+        ashpd::Error::PortalNotFound(_) => "portail RemoteDesktop absent (paquet xdg-desktop-portal-gnome ?)".into(),
+        e => format!("portail RemoteDesktop : {e}"),
+    }
+}
+
+/// Ouvre la session si besoin (dialogue de GNOME la première fois ; le verrou reste pris pendant
+/// le dialogue : une phrase arrivée entre-temps attend la réponse).
+fn ensure(st: &mut State) -> Result<(), String> {
+    if st.live.is_some() {
+        return Ok(());
+    }
+    if st.refused_at.is_some_and(|t| t.elapsed() < REFUSAL_PAUSE) {
+        return Err(st.last_error.clone().unwrap_or_else(|| "autorisation refusée".into()));
+    }
+    match pollster::block_on(open_async(load_token())) {
+        Ok((live, token)) => {
+            if let Some(t) = token {
+                if let Err(e) = save_token(&t) {
+                    crate::log!("jeton du portail non enregistré ({e}) : GNOME redemandera l'autorisation");
+                }
+            }
+            st.live = Some(live);
+            st.refused_at = None;
+            st.last_error = None;
+            crate::log!("portail RemoteDesktop : session ouverte (frappe Wayland)");
+            Ok(())
+        }
+        Err(e) => {
+            let msg = describe(&e);
+            if matches!(e, ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) {
+                st.refused_at = Some(Instant::now());
+            }
+            st.last_error = Some(msg.clone());
+            Err(msg)
+        }
+    }
+}
+
+/// Ouvre la session à l'avance (au démarrage du service) : le dialogue d'autorisation de GNOME,
+/// s'il doit apparaître, apparaît à l'ouverture de session plutôt qu'au milieu d'une dictée.
+pub fn prepare() -> Result<(), String> {
+    ensure(&mut state())
+}
+
+/// Envoie `events` (symbole, appui ?) avec `delay` entre deux caractères. Le premier événement
+/// sert d'essai : s'il échoue (session fermée depuis le témoin de GNOME, portail relancé), une
+/// nouvelle session est ouverte et tout repart du début, rien n'ayant encore été tapé. Un échec
+/// plus loin est rendu tel quel (phrase partiellement tapée).
+pub fn send(events: &[KeyEvent], delay: Duration) -> Result<(), String> {
+    let mut st = state();
+    ensure(&mut st)?;
+    let Some((first, rest)) = events.split_first() else { return Ok(()) };
+    if notify(st.live.as_ref().unwrap(), *first).is_err() {
+        st.live = None;
+        ensure(&mut st)?;
+        notify(st.live.as_ref().unwrap(), *first).map_err(|e| describe(&e))?;
+    }
+    let live = st.live.as_ref().unwrap();
+    for &(ks, down) in rest {
+        // Délai avant chaque nouvel appui (pas entre appui et relâchement d'une même touche).
+        if down && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        if let Err(e) = notify(live, (ks, down)) {
+            let msg = describe(&e);
+            st.live = None;
+            return Err(format!("{msg} (frappe interrompue)"));
+        }
+    }
+    Ok(())
+}
+
+fn notify(live: &Live, (ks, down): KeyEvent) -> Result<(), ashpd::Error> {
+    let state = if down { KeyState::Pressed } else { KeyState::Released };
+    pollster::block_on(live.proxy.notify_keyboard_keysym(&live.session, ks as i32, state, Default::default()))
+}
+
+/// État pour `sooavoice-relais etat` et le journal.
+pub fn summary() -> String {
+    let st = state();
+    if st.live.is_some() {
+        "session RemoteDesktop ouverte".into()
+    } else if let Some(e) = &st.last_error {
+        format!("pas de session RemoteDesktop ({e})")
+    } else if load_token().is_some() {
+        "autorisation GNOME enregistrée (session ouverte à la première phrase)".into()
+    } else {
+        "autorisation GNOME pas encore donnée (dialogue à la première phrase)".into()
+    }
+}
+
+/// Millisecondes depuis la dernière saisie de l'utilisateur d'après Mutter
+/// (org.gnome.Mutter.IdleMonitor, fonctionne sous Wayland). None : indisponible.
+pub fn idle_ms() -> Option<u32> {
+    static CONN: OnceLock<Option<zbus::Connection>> = OnceLock::new();
+    let conn = CONN.get_or_init(|| pollster::block_on(zbus::Connection::session()).ok()).as_ref()?;
+    let fut = async {
+        let msg = conn
+            .call_method(
+                Some("org.gnome.Mutter.IdleMonitor"),
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                Some("org.gnome.Mutter.IdleMonitor"),
+                "GetIdletime",
+                &(),
+            )
+            .await
+            .ok()?;
+        msg.body().deserialize::<u64>().ok()
+    };
+    pollster::block_on(fut).map(|ms| ms.min(u32::MAX as u64) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combinaisons() {
+        assert_eq!(
+            combo_events("ctrl+shift+v"),
+            Some(vec![(XK_CONTROL_L, true), (XK_SHIFT_L, true), (b'v' as u32, true), (b'v' as u32, false), (XK_SHIFT_L, false), (XK_CONTROL_L, false)])
+        );
+        assert_eq!(combo_events("Return"), Some(vec![(0xff0d, true), (0xff0d, false)]));
+        assert_eq!(combo_events("ctrl+alt+Delete"), None);
+        assert_eq!(taps(&[1, 2]), vec![(1, true), (1, false), (2, true), (2, false)]);
+    }
+}

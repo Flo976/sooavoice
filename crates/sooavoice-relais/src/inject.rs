@@ -12,7 +12,15 @@
 //! - bureau à distance (NoMachine, Remmina, VNC…) au premier plan : même règle
 //!   (`allow_remote_desktop`), la frappe partirait sur une autre machine encore ;
 //! - Ctrl/Alt/Maj enfoncés : `--clearmodifiers` les relâche pendant la frappe puis les remet ;
-//! - Wayland : pas de frappe simulée fiable (non couvert) : presse-papiers (wl-copy) seulement.
+//!
+//! Wayland (GNOME, seule session d'Ubuntu 25.10 et suivantes) : frappe par le portail
+//! RemoteDesktop (`portal`, autorisation de GNOME donnée une fois), presse-papiers wl-copy. La
+//! fenêtre active n'est pas lisible (aucune API Wayland pour cela) : garde-fous adaptés :
+//! - terminal non détectable : sauf `allow_terminals`, retours à la ligne et tabulations sont
+//!   remplacés par une espace partout (rien ne s'exécute tout seul) ; collage par Ctrl+V ;
+//! - bureau à distance non détectable : pas de refus ;
+//! - saisies de l'utilisateur : temps d'inactivité de Mutter ; s'il est illisible, on suppose une
+//!   saisie récente (ni jonction ni « Sooaclean », plutôt qu'effacer au mauvais endroit).
 //!
 //! Jonction : le PC fixe envoie aussi la phrase précédée de l'espace de jonction ; elle n'est
 //! utilisée que si la fenêtre active est la même qu'à la phrase précédente, depuis moins de 2 min,
@@ -28,7 +36,7 @@ use sooavoice_proto::erase::{plan, ContextBuffer, ErasePlan, EraseScope};
 use sooavoice_proto::{Outcome, Request};
 
 use crate::store::Config;
-use crate::{keymap, x11};
+use crate::{keymap, portal, x11};
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 
@@ -71,31 +79,73 @@ pub fn is_remote_desktop(w: &x11::ActiveWin) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionKind {
+pub enum SessionKind {
     X11,
     Wayland,
     Unknown,
 }
 
-fn session_kind() -> SessionKind {
-    match std::env::var("XDG_SESSION_TYPE").unwrap_or_default().to_ascii_lowercase().as_str() {
-        "x11" => SessionKind::X11,
+/// Type de session. WAYLAND_DISPLAY l'emporte : sous Wayland, DISPLAY existe aussi (XWayland), et
+/// un XDG_SESSION_TYPE=x11 resté dans l'environnement de systemd --user d'une ancienne session
+/// ferait taper xdotool dans le vide (XTEST n'atteint que les fenêtres XWayland).
+pub fn session_kind() -> SessionKind {
+    kind_from(
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+        &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+    )
+}
+
+fn kind_from(wayland_display: bool, session_type: &str, display: bool) -> SessionKind {
+    if wayland_display {
+        return SessionKind::Wayland;
+    }
+    match session_type.to_ascii_lowercase().as_str() {
         "wayland" => SessionKind::Wayland,
-        _ if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none() => SessionKind::Wayland,
-        _ if std::env::var_os("DISPLAY").is_some() => SessionKind::X11,
+        "x11" => SessionKind::X11,
+        _ if display => SessionKind::X11,
         _ => SessionKind::Unknown,
+    }
+}
+
+/// Pseudo-fenêtre « active » sous Wayland : illisible, toujours la même (les changements de
+/// fenêtre se voient au temps d'inactivité : clic, Alt+Tab).
+const WAYLAND_WIN: u32 = u32::MAX;
+
+fn wayland_win() -> x11::ActiveWin {
+    x11::ActiveWin { id: WAYLAND_WIN, instance: "(wayland)".into(), class: "(wayland)".into(), pid: None, comm: String::new() }
+}
+
+/// Fenêtre active (Wayland : pseudo-fenêtre ; session inconnue : aucune).
+fn focus(kind: SessionKind) -> Option<x11::ActiveWin> {
+    match kind {
+        SessionKind::X11 => x11::active_window().ok(),
+        SessionKind::Wayland => Some(wayland_win()),
+        SessionKind::Unknown => None,
+    }
+}
+
+/// Temps d'inactivité de l'utilisateur. Wayland : Mutter ; illisible : 0 (saisie supposée).
+fn idle(kind: SessionKind) -> Option<u32> {
+    match kind {
+        SessionKind::Wayland => Some(portal::idle_ms().unwrap_or(0)),
+        _ => x11::idle_ms(),
     }
 }
 
 pub fn session_summary() -> String {
     let kind = session_kind();
-    let win = if kind == SessionKind::X11 {
-        match x11::active_window() {
+    let win = match kind {
+        SessionKind::X11 => match x11::active_window() {
             Ok(w) => format!("fenêtre active « {} / {} » (processus {})", w.instance, w.class, if w.comm.is_empty() { "?" } else { &w.comm }),
             Err(e) => format!("fenêtre active illisible : {e}"),
-        }
-    } else {
-        String::new()
+        },
+        SessionKind::Wayland => format!(
+            "frappe par le portail : {} ; inactivité (Mutter) : {} ; fenêtre active non lisible sous Wayland",
+            portal::summary(),
+            portal::idle_ms().map_or_else(|| "illisible".to_string(), |ms| format!("{ms} ms"))
+        ),
+        SessionKind::Unknown => String::new(),
     };
     format!(
         "{:?}, DISPLAY={}, XDG_SESSION_TYPE={} ; {}",
@@ -162,7 +212,6 @@ pub enum Why {
     Locked,
     Terminal,
     RemoteDesktop,
-    Wayland,
     NoWindow,
 }
 
@@ -172,19 +221,15 @@ impl Why {
             Why::Locked => "écran verrouillé",
             Why::Terminal => "fenêtre active = terminal (allow_terminals = false)",
             Why::RemoteDesktop => "fenêtre active = bureau à distance (allow_remote_desktop = false)",
-            Why::Wayland => "session Wayland : frappe simulée non prise en charge",
             Why::NoWindow => "aucune fenêtre n'a le focus (_NET_ACTIVE_WINDOW = 0) : cliquer dans la fenêtre où écrire",
         }
     }
 }
 
 /// Décision pour une phrase (fonction pure).
-pub fn decide(cfg: &Config, locked: bool, wayland: bool, win: Option<&x11::ActiveWin>, chars: usize) -> Decision {
+pub fn decide(cfg: &Config, locked: bool, win: Option<&x11::ActiveWin>, chars: usize) -> Decision {
     if locked {
         return Decision::ClipboardOnly(Why::Locked);
-    }
-    if wayland {
-        return Decision::ClipboardOnly(Why::Wayland);
     }
     let Some(w) = win.filter(|w| w.id != 0) else { return Decision::ClipboardOnly(Why::NoWindow) };
     if is_terminal(w) && !cfg.allow_terminals {
@@ -257,9 +302,11 @@ impl Injector {
             return (Outcome::Simulated, format!("{} caractères", body.chars().count()));
         }
         let kind = session_kind();
-        let win = if kind == SessionKind::X11 { x11::active_window().ok() } else { None };
-        let decision = decide(&self.cfg, screen_locked(), kind == SessionKind::Wayland, win.as_ref(), text.chars().count());
+        let win = focus(kind);
+        let decision = decide(&self.cfg, screen_locked(), win.as_ref(), text.chars().count());
         let terminal = win.as_ref().is_some_and(is_terminal);
+        // Wayland : terminal non détectable ; sans `allow_terminals`, texte rendu inoffensif partout.
+        let unsafe_unknown = kind == SessionKind::Wayland && !self.cfg.allow_terminals;
         if let Decision::ClipboardOnly(why) = decision {
             st.last = None;
             st.typed.clear();
@@ -276,12 +323,12 @@ impl Injector {
             return (o, why.label().to_string());
         }
         let w = win.unwrap_or_default();
-        let idle = x11::idle_ms();
+        let idle = idle(kind);
         // Curseur resté là où le relais a écrit : même fenêtre, aucune frappe ni aucun clic depuis.
         let fresh = st.last.as_ref().is_some_and(|l| l.win == w.id && no_input_since(l.end.elapsed(), idle));
         let join = st.last.as_ref().is_some_and(|l| can_join(l.win, l.end.elapsed(), w.id, idle));
         let body = if join { joined.unwrap_or(text) } else { text };
-        let body = if terminal { terminal_safe(body) } else { body.to_string() };
+        let body = if terminal || unsafe_unknown { terminal_safe(body) } else { body.to_string() };
         // Frappe seulement si chaque caractère est sur une touche du groupe actif ; sinon collage.
         let mut detail = String::new();
         let method = match decision {
@@ -296,7 +343,7 @@ impl Injector {
         };
         let r = match method {
             Decision::Paste => self.paste_text(&body, kind, terminal),
-            _ => type_text(&body, self.cfg.type_delay_ms),
+            _ => type_text(kind, &body, self.cfg.type_delay_ms),
         };
         match r {
             Ok(()) => {
@@ -328,7 +375,7 @@ impl Injector {
         set_clipboard(body, kind)?;
         // xclip rend la main avant d'être propriétaire de la sélection : petit délai.
         std::thread::sleep(Duration::from_millis(60));
-        key(if terminal { "ctrl+shift+v" } else { "ctrl+v" })?;
+        key(kind, if terminal { "ctrl+shift+v" } else { "ctrl+v" })?;
         // Pas de preuve de lecture sous X11 : délai réglable (`paste_restore_delay_ms`).
         std::thread::sleep(Duration::from_millis(self.cfg.paste_restore_delay_ms.clamp(100, 5_000) as u64));
         if let Some(old) = saved.filter(|o| o != body) {
@@ -366,13 +413,13 @@ impl Injector {
             return (Outcome::Simulated, format!("{} ({} Retour arrière)", all_label(&p, p.backspaces), p.backspaces));
         }
         let kind = session_kind();
-        let win = if kind == SessionKind::X11 { x11::active_window().ok() } else { None };
-        if let Decision::ClipboardOnly(why) = decide(&self.cfg, screen_locked(), kind == SessionKind::Wayland, win.as_ref(), 0) {
+        let win = focus(kind);
+        if let Decision::ClipboardOnly(why) = decide(&self.cfg, screen_locked(), win.as_ref(), 0) {
             return (Outcome::Refused, why.label().to_string());
         }
         let w = win.unwrap_or_default();
         let ctx = EraseCtx { win: w.id, epoch };
-        let fresh = st.last.as_ref().is_some_and(|l| l.win == w.id && no_input_since(l.end.elapsed(), x11::idle_ms()));
+        let fresh = st.last.as_ref().is_some_and(|l| l.win == w.id && no_input_since(l.end.elapsed(), idle(kind)));
         let text = st.typed.text_in(&ctx).filter(|t| fresh && !t.is_empty()).map(str::to_owned);
         let Some(text) = text else {
             st.typed.clear();
@@ -387,17 +434,17 @@ impl Injector {
         let mut stop: Option<String> = None;
         while done < p.backspaces {
             // Entre deux paquets : même fenêtre, aucune saisie de l'utilisateur.
-            let now = x11::active_window().map(|a| a.id).unwrap_or(0);
+            let now = focus(kind).map(|a| a.id).unwrap_or(0);
             if now != w.id {
                 stop = Some("la fenêtre active a changé".into());
                 break;
             }
-            if !no_input_since(batch_end.elapsed(), x11::idle_ms()) {
+            if !no_input_since(batch_end.elapsed(), idle(kind)) {
                 stop = Some("frappe ou clic pendant l'effacement".into());
                 break;
             }
             let n = (p.backspaces - done).min(BACKSPACE_BATCH);
-            if let Err(e) = backspaces(n) {
+            if let Err(e) = backspaces(kind, n) {
                 stop = Some(e);
                 break;
             }
@@ -418,9 +465,10 @@ impl Injector {
         (Outcome::Erased, all_label(&p, done))
     }
 
-    /// « Sooa valide » : touche Entrée réelle au curseur (`xdotool key --clearmodifiers Return`),
-    /// mêmes garde-fous que la frappe (écran verrouillé, Wayland, pas de fenêtre, terminal sans
-    /// `allow_terminals`, bureau à distance). Seule `Return` est acceptée. Ligne validée : le
+    /// « Sooa valide » : touche Entrée réelle au curseur (`xdotool key --clearmodifiers Return`,
+    /// Wayland : portail), mêmes garde-fous que la frappe (écran verrouillé, pas de fenêtre, terminal
+    /// sans `allow_terminals`, bureau à distance ; sous Wayland, seul le verrouillage est vérifiable :
+    /// c'est une commande explicite, protégée par les pauses du PC fixe). Seule `Return` est acceptée. Ligne validée : le
     /// tampon d'effacement et la jonction repartent de zéro.
     fn key_cmd(&self, key_name: &str) -> (Outcome, String) {
         if key_name != sooavoice_proto::KEY_RETURN {
@@ -435,15 +483,15 @@ impl Injector {
             return (Outcome::Simulated, "Entrée".into());
         }
         let kind = session_kind();
-        let win = if kind == SessionKind::X11 { x11::active_window().ok() } else { None };
-        match decide(&self.cfg, screen_locked(), kind == SessionKind::Wayland, win.as_ref(), 0) {
+        let win = focus(kind);
+        match decide(&self.cfg, screen_locked(), win.as_ref(), 0) {
             Decision::ClipboardOnly(why) => {
                 if why != Why::Locked {
                     self.notify(&format!("« Sooa valide » non exécuté : {}.", why.label()));
                 }
                 (Outcome::Refused, why.label().to_string())
             }
-            _ => match key(sooavoice_proto::KEY_RETURN) {
+            _ => match key(kind, sooavoice_proto::KEY_RETURN) {
                 Ok(()) => (Outcome::Typed, "Entrée".into()),
                 Err(e) => (Outcome::Refused, e),
             },
@@ -461,8 +509,8 @@ impl Injector {
             return (Outcome::Simulated, "Ctrl+V".into());
         }
         let kind = session_kind();
-        let win = if kind == SessionKind::X11 { x11::active_window().ok() } else { None };
-        match decide(&self.cfg, screen_locked(), kind == SessionKind::Wayland, win.as_ref(), 0) {
+        let win = focus(kind);
+        match decide(&self.cfg, screen_locked(), win.as_ref(), 0) {
             Decision::ClipboardOnly(why) => {
                 if why != Why::Locked {
                     self.notify(&format!("« Sooa colle » non exécuté : {}.", why.label()));
@@ -471,7 +519,7 @@ impl Injector {
             }
             _ => {
                 let combo = if win.as_ref().is_some_and(is_terminal) { "ctrl+shift+v" } else { "ctrl+v" };
-                match key(combo) {
+                match key(kind, combo) {
                     Ok(()) => (Outcome::Pasted, combo.into()),
                     Err(e) => (Outcome::Refused, e),
                 }
@@ -542,10 +590,18 @@ fn missing_char(text: &str) -> Option<String> {
     }
 }
 
-/// Frappe Unicode par xdotool (XTEST). Seulement des caractères présents dans la disposition
-/// (`missing_char`) : xdotool n'a alors rien à remapper.
-fn type_text(text: &str, delay_ms: u32) -> Result<(), String> {
+/// Frappe d'un texte dont chaque caractère est dans la disposition (`missing_char`). X11 : xdotool
+/// (XTEST), qui n'a alors rien à remapper ; Wayland : portail RemoteDesktop, symboles exacts de la
+/// disposition.
+fn type_text(kind: SessionKind, text: &str, delay_ms: u32) -> Result<(), String> {
     let delay_ms = delay_ms.max(MIN_TYPE_DELAY_MS);
+    if kind == SessionKind::Wayland {
+        let (syms, _) = x11::active_group_keysyms()?;
+        let ks = keymap::Typable::from_keysyms(syms)
+            .keysyms(text)
+            .map_err(|c| format!("« {c} » absent de la disposition"))?;
+        return portal::send(&portal::taps(&ks), Duration::from_millis(delay_ms as u64));
+    }
     let n = text.chars().count() as u64;
     let timeout = Duration::from_millis(3000 + n * (delay_ms as u64 + 8));
     run_with_timeout(
@@ -555,12 +611,21 @@ fn type_text(text: &str, delay_ms: u32) -> Result<(), String> {
     )
 }
 
-fn key(combo: &str) -> Result<(), String> {
+fn key(kind: SessionKind, combo: &str) -> Result<(), String> {
+    if kind == SessionKind::Wayland {
+        let ev = portal::combo_events(combo).ok_or_else(|| format!("combinaison inconnue : {combo}"))?;
+        return portal::send(&ev, Duration::ZERO);
+    }
     run_with_timeout(Command::new("xdotool").args(["key", "--clearmodifiers", combo]), None, Duration::from_secs(3))
 }
 
-/// `n` Retour arrière en une commande xdotool (touche réelle BackSpace, modificateurs relâchés).
-fn backspaces(n: usize) -> Result<(), String> {
+/// `n` Retour arrière en une commande xdotool (touche réelle BackSpace, modificateurs relâchés),
+/// ou par le portail sous Wayland.
+fn backspaces(kind: SessionKind, n: usize) -> Result<(), String> {
+    if kind == SessionKind::Wayland {
+        let ev = portal::taps(&vec![portal::XK_BACKSPACE; n]);
+        return portal::send(&ev, Duration::from_millis(MIN_TYPE_DELAY_MS as u64));
+    }
     let mut cmd = Command::new("xdotool");
     cmd.args(["key", "--clearmodifiers", "--delay", &MIN_TYPE_DELAY_MS.to_string()]);
     cmd.args(std::iter::repeat_n("BackSpace", n));
@@ -687,18 +752,31 @@ mod tests {
         let ed = w("gedit", "Gedit", "gedit");
         let term = w("gnome-terminal-server", "Gnome-terminal", "x");
         let nx = w("nxplayer.bin", "Nxplayer.bin", "nxplayer.bin");
-        assert_eq!(decide(&c, false, false, Some(&ed), 20), Decision::Type);
-        assert_eq!(decide(&c, false, false, Some(&ed), 500), Decision::Paste);
-        assert_eq!(decide(&c, true, false, Some(&ed), 20), Decision::ClipboardOnly(Why::Locked));
-        assert_eq!(decide(&c, false, true, Some(&ed), 20), Decision::ClipboardOnly(Why::Wayland));
-        assert_eq!(decide(&c, false, false, None, 20), Decision::ClipboardOnly(Why::NoWindow));
-        assert_eq!(decide(&c, false, false, Some(&term), 20), Decision::ClipboardOnly(Why::Terminal));
-        assert_eq!(decide(&c, false, false, Some(&nx), 20), Decision::ClipboardOnly(Why::RemoteDesktop));
+        assert_eq!(decide(&c, false, Some(&ed), 20), Decision::Type);
+        assert_eq!(decide(&c, false, Some(&ed), 500), Decision::Paste);
+        assert_eq!(decide(&c, true, Some(&ed), 20), Decision::ClipboardOnly(Why::Locked));
+        assert_eq!(decide(&c, false, None, 20), Decision::ClipboardOnly(Why::NoWindow));
+        assert_eq!(decide(&c, false, Some(&term), 20), Decision::ClipboardOnly(Why::Terminal));
+        assert_eq!(decide(&c, false, Some(&nx), 20), Decision::ClipboardOnly(Why::RemoteDesktop));
+        // Wayland : pseudo-fenêtre, frappe (le portail fait le reste) ; verrouillage toujours vérifié.
+        assert_eq!(decide(&c, false, Some(&wayland_win()), 20), Decision::Type);
+        assert_eq!(decide(&c, true, Some(&wayland_win()), 20), Decision::ClipboardOnly(Why::Locked));
         let allow = Config { allow_terminals: true, allow_remote_desktop: true, ..Config::default() };
-        assert_eq!(decide(&allow, false, false, Some(&term), 20), Decision::Type);
-        assert_eq!(decide(&allow, false, false, Some(&nx), 20), Decision::Type);
+        assert_eq!(decide(&allow, false, Some(&term), 20), Decision::Type);
+        assert_eq!(decide(&allow, false, Some(&nx), 20), Decision::Type);
         let clip = Config { mode: "clipboard".into(), ..Config::default() };
-        assert_eq!(decide(&clip, false, false, Some(&ed), 5), Decision::Paste);
+        assert_eq!(decide(&clip, false, Some(&ed), 5), Decision::Paste);
+    }
+
+    /// Ubuntu 26.04 : session Wayland même si un XDG_SESSION_TYPE=x11 périmé traîne dans
+    /// l'environnement de systemd --user (DISPLAY existe aussi : XWayland).
+    #[test]
+    fn type_de_session() {
+        assert_eq!(kind_from(true, "x11", true), SessionKind::Wayland);
+        assert_eq!(kind_from(false, "wayland", true), SessionKind::Wayland);
+        assert_eq!(kind_from(false, "x11", true), SessionKind::X11);
+        assert_eq!(kind_from(false, "", true), SessionKind::X11);
+        assert_eq!(kind_from(false, "", false), SessionKind::Unknown);
     }
 
     #[test]
