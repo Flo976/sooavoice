@@ -12,18 +12,46 @@
 //! GROUPE ACTIF de la disposition, aux niveaux 1 à 4 (sans modificateur, Maj, AltGr, AltGr+Maj).
 //! Sinon (ô, œ, ✓, emoji…) elle est collée par le presse-papiers. Disposition illisible : collage.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
-/// Caractères tapables d'après les symboles d'un groupe.
+/// Symbole X de la touche Entrée (retour à la ligne tapé).
+pub const XK_RETURN: u32 = 0xff0d;
+/// Symbole X de la touche Tabulation.
+pub const XK_TAB: u32 = 0xff09;
+
+/// Caractères tapables d'après les symboles d'un groupe, avec le symbole qui les produit.
 #[derive(Debug, Clone, Default)]
 pub struct Typable {
-    chars: HashSet<char>,
+    chars: HashMap<char, u32>,
 }
 
 impl Typable {
     /// `keysyms` : symboles des niveaux 1 et 2 du groupe actif, toutes touches confondues.
     pub fn from_keysyms(keysyms: impl IntoIterator<Item = u32>) -> Self {
-        Self { chars: keysyms.into_iter().filter_map(keysym_to_char).collect() }
+        let mut chars = HashMap::new();
+        for ks in keysyms {
+            if let Some(c) = keysym_to_char(ks) {
+                chars.entry(c).or_insert(ks);
+            }
+        }
+        Self { chars }
+    }
+
+    /// Symboles à envoyer pour taper `text` (Wayland, portail RemoteDesktop : le compositeur
+    /// retrouve la touche et le niveau d'après le symbole, il faut donc le symbole EXACT de la
+    /// disposition, ex. 0x20ac et non le symbole Unicode de « € »). Retour à la ligne : Entrée ;
+    /// tabulation : Tab ; autres caractères de contrôle : ignorés. Err : premier caractère absent.
+    pub fn keysyms(&self, text: &str) -> Result<Vec<u32>, char> {
+        let mut out = Vec::with_capacity(text.len());
+        for c in text.chars() {
+            match c {
+                '\n' => out.push(XK_RETURN),
+                '\t' => out.push(XK_TAB),
+                c if c.is_control() => {}
+                c => out.push(*self.chars.get(&c).ok_or(c)?),
+            }
+        }
+        Ok(out)
     }
 
     /// Premier caractère de `text` absent de la disposition (None : tout est tapable).
@@ -37,7 +65,7 @@ impl Typable {
             // ne sont pas tapés.
             '\n' | '\t' => true,
             c if c.is_control() => true,
-            c => self.chars.contains(&c),
+            c => self.chars.contains_key(&c),
         }
     }
 }
@@ -160,6 +188,19 @@ mod tests {
     fn azerty() -> Typable {
         // Niveaux 1 et 2 seulement, comme group_keysyms.
         Typable::from_keysyms(FR.iter().flat_map(|k| k[..2].iter().copied()))
+    }
+
+    /// Wayland (portail) : symboles exacts de la disposition, Entrée et Tab pour \n et \t.
+    #[test]
+    fn symboles_a_envoyer() {
+        let t = azerty();
+        assert_eq!(t.keysyms("Aé\n\t"), Ok(vec![b'A' as u32, 0xe9, XK_RETURN, XK_TAB]));
+        // Contrôle autre que \n et \t : ignoré ; caractère absent : signalé.
+        assert_eq!(t.keysyms("a\rb"), Ok(vec![b'a' as u32, b'b' as u32]));
+        assert_eq!(t.keysyms("à côté"), Err('ô'));
+        // Symbole ancien gardé tel quel (Mutter compare le symbole de la table, pas l'Unicode).
+        let euro = Typable::from_keysyms([0x20ac]);
+        assert_eq!(euro.keysyms("€"), Ok(vec![0x20ac]));
     }
 
     #[test]

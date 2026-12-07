@@ -2,7 +2,7 @@
 //!
 //! Tourne dans la session graphique de l'utilisateur (service systemd --user). Le PC fixe Windows,
 //! quand le curseur Synergy est sur cette machine, lui envoie chaque phrase dictée ; le relais la
-//! tape au curseur local (X11 : xdotool / XTEST), ou la laisse dans le presse-papiers quand ce
+//! tape au curseur local (X11 : xdotool / XTEST ; Wayland : portail RemoteDesktop), ou la laisse dans le presse-papiers quand ce
 //! n'est pas sûr (terminal, bureau à distance, écran verrouillé). Aucun modèle, aucun micro.
 //!
 //! Commandes :
@@ -20,6 +20,8 @@ mod inject;
 mod keymap;
 #[cfg(unix)]
 mod netif;
+#[cfg(unix)]
+mod portal;
 #[cfg(unix)]
 mod store;
 #[cfg(unix)]
@@ -54,7 +56,7 @@ mod unix_main {
     use sooavoice_proto::net::{self, ServerEvent};
     use sooavoice_proto::{Handler, Outcome, PeerInfo, Request, Secret, DEFAULT_PORT};
 
-    use crate::{identity, inject, netif, store};
+    use crate::{identity, inject, netif, portal, store};
 
     pub fn now_str() -> String {
         // Heure locale sans dépendance : HH:MM:SS d'après localtime_r.
@@ -290,15 +292,15 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
     /// Service systemd --user lancé avant que la session graphique ait exporté son environnement :
     /// DISPLAY, XAUTHORITY… sont repris dans l'environnement du gestionnaire systemd de
     /// l'utilisateur (rempli par GNOME à l'ouverture de session). Jamais de « :0 » supposé.
+    /// Le type de session (XDG_SESSION_TYPE, WAYLAND_DISPLAY) y est toujours relu et l'emporte :
+    /// un « x11 » hérité d'une ancienne session ferait taper xdotool dans le vide sous Wayland.
     fn import_session_env() {
         const VARS: &[&str] = &["DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_SESSION_ID"];
-        if std::env::var_os("DISPLAY").is_some() {
-            return;
-        }
+        const SESSION: &[&str] = &["XDG_SESSION_TYPE", "WAYLAND_DISPLAY"];
         let Ok(out) = std::process::Command::new("systemctl").args(["--user", "show-environment"]).output() else { return };
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             if let Some((k, v)) = line.split_once('=') {
-                if VARS.contains(&k) && std::env::var_os(k).is_none() {
+                if VARS.contains(&k) && (std::env::var_os(k).is_none() || SESSION.contains(&k)) {
                     // Encore un seul thread à ce stade : modification de l'environnement sans risque.
                     std::env::set_var(k, v.trim_matches(['\'', '"']));
                 }
@@ -366,6 +368,17 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
             log!("aucun appairage : lancer « sooavoice-relais appairer <CODE> » (le service le verra sans redémarrer)");
         }
         log!("session : {}", inject::session_summary());
+        if !dry_run && inject::session_kind() == inject::SessionKind::Wayland {
+            // Dialogue d'autorisation de GNOME (première fois) dès l'ouverture de session.
+            std::thread::Builder::new()
+                .name("portail".into())
+                .spawn(|| {
+                    if let Err(e) = portal::prepare() {
+                        log!("frappe Wayland indisponible pour l'instant : {e} (phrases au presse-papiers)");
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
         let relay: Arc<dyn Handler> = Arc::new(Relay { injector: inject::Injector::new(cfg.clone(), dry_run, log_text), port });
 
         // Découverte : UDP sur toutes les interfaces (nécessaire pour recevoir une diffusion), mais

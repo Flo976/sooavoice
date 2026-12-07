@@ -2,7 +2,7 @@
 name = "sooavoice-relais"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.89"
 description = "Relais Linux de Sooavoice : tape au curseur local le texte dicté sur le PC fixe Windows (Synergy)"
 license = "UNLICENSED"
 publish = false
@@ -15,3 +15,7 @@ serde_json = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 x11rb = { version = "0.13", default-features = false, features = ["screensaver", "xkb"] }
+# Wayland (GNOME) : portail RemoteDesktop (frappe) et Mutter IdleMonitor, sur D-Bus, sans tokio.
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+zbus = { version = "6", default-features = false } # runtime async-io activé par ashpd
+pollster = "0.4"

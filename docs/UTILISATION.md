@@ -483,7 +483,29 @@ garde-fous :
   si la fenêtre active change ou si vous tapez entre deux paquets. Jamais au-delà de ce que le
   relais a tapé.
 
-Wayland n'est **pas couvert** par ce MVP (presse-papiers seulement) ; le portable est en X11.
+**Wayland** (Ubuntu 25.10 et suivantes, dont 26.04 : GNOME n'a plus de session X11). Sous
+Wayland, `xdotool` n'atteint plus les fenêtres (XTEST ne touche que les fenêtres XWayland) : la
+phrase arrivait au presse-papiers mais n'était plus tapée. Le relais tape désormais par le
+**portail RemoteDesktop** de GNOME (xdg-desktop-portal) :
+
+- **autorisation une fois** : au premier démarrage du service (ou à la première phrase), GNOME
+  demande « Autoriser le contrôle à distance ? » : accepter. Un jeton
+  (`~/.config/sooavoice-relais/portail.token`, 0600) la rappelle ensuite sans question, y compris
+  après redémarrage. Effacer ce fichier pour redemander ; un refus met les phrases au
+  presse-papiers pendant 5 min, puis la question revient ;
+- **témoin** dans la barre du haut de GNOME tant que la session est ouverte. L'arrêter depuis le
+  témoin ferme la session ; le relais en rouvre une (sans question) à la phrase suivante ;
+- même règle de clavier qu'en X11 (disposition lue par XWayland) : tapé si chaque caractère est
+  sur une touche, sinon collé (`wl-copy` + Ctrl+V par le portail) ;
+- **fenêtre active illisible** sous Wayland : terminal et bureau à distance ne sont **pas
+  détectables**. Sauf `"allow_terminals": true`, retours à la ligne et tabulations deviennent une
+  espace **partout** (rien ne s'exécute tout seul dans un terminal) ; collage par Ctrl+V seulement
+  (dans un terminal, utiliser Ctrl+Maj+V soi-même). « Alefa » (Entrée) est envoyé quelle que soit
+  la fenêtre (commande explicite) ;
+- espace entre les phrases et « Fafao » : d'après le temps d'inactivité de **Mutter**
+  (`org.gnome.Mutter.IdleMonitor`) ; un clic ou Alt+Tab remet le contexte à zéro. Illisible :
+  ni espace ni effacement (prudence) ;
+- `sooavoice-relais etat` affiche « Wayland, … frappe par le portail : … ».
 
 ### Installation sur le portable
 
@@ -497,8 +519,8 @@ bash scripts/install-relais-linux.sh
 bash scripts/install-relais-linux.sh --binaire /chemin/sooavoice-relais
 ```
 
-Le script : installe ce qui manque parmi `xdotool`, `xclip`, `libnotify-bin` (déjà présents sur
-le portable), compile si besoin (`cargo build --release -p sooavoice-relais`, cargo 1.89 suffit),
+Le script : installe ce qui manque parmi `xdotool`, `xclip`, `libnotify-bin` (X11) ou
+`wl-clipboard`, `xdg-desktop-portal-gnome`, `libnotify-bin` (Wayland), compile si besoin (`cargo build --release -p sooavoice-relais`, cargo 1.89 suffit),
 copie le binaire dans `~/.local/bin`, crée et démarre le service
 `~/.config/systemd/user/sooavoice-relais.service` (lié à `graphical-session.target`, environnement
 `DISPLAY`/`XAUTHORITY` de la session importé : `DISPLAY=:1` sur le portable, jamais supposé).

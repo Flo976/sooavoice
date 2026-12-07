@@ -8,7 +8,8 @@
 #   --ufw             ajoute la règle ufw si ufw est actif (sinon elle est seulement affichée)
 #   --sans-apt        n'installe aucun paquet
 #
-# Fait : paquets nécessaires (X11 : xdotool, xclip ; Wayland : wl-clipboard ; libnotify-bin),
+# Fait : paquets nécessaires (X11 : xdotool, xclip ; Wayland : wl-clipboard, xdg-desktop-portal-gnome ;
+# libnotify-bin),
 # binaire dans ~/.local/bin, service systemd --user démarré avec la session graphique.
 # Ne fait PAS l'appairage : « sooavoice-relais appairer <CODE> » ensuite (code affiché par le PC fixe).
 set -euo pipefail
@@ -35,9 +36,11 @@ echo "== Session graphique : $session (DISPLAY=${DISPLAY:-absent})"
 # 1. Paquets
 need=()
 command -v notify-send >/dev/null || need+=(libnotify-bin)
-if [ "$session" = "wayland" ]; then
+if [ "$session" = "wayland" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
     command -v wl-copy >/dev/null || need+=(wl-clipboard)
-    echo "   Wayland : la frappe simulée n'est pas prise en charge par ce MVP (presse-papiers seulement)."
+    [ -e /usr/libexec/xdg-desktop-portal-gnome ] || dpkg -s xdg-desktop-portal-gnome >/dev/null 2>&1 || need+=(xdg-desktop-portal-gnome)
+    echo "   Wayland : frappe par le portail RemoteDesktop de GNOME. Au démarrage du service, GNOME"
+    echo "   demande « Autoriser le contrôle à distance ? » : accepter (une seule fois)."
 else
     command -v xdotool >/dev/null || need+=(xdotool)
     command -v xclip >/dev/null || need+=(xclip)
@@ -50,7 +53,7 @@ if [ ${#need[@]} -gt 0 ]; then
         echo "!! Paquets manquants (non installés, --sans-apt) : ${need[*]}"
     fi
 else
-    echo "== Paquets : déjà présents (xdotool, xclip, notify-send)"
+    echo "== Paquets : déjà présents"
 fi
 
 # 2. Binaire
@@ -86,7 +89,7 @@ WantedBy=graphical-session.target
 UNIT
 # Environnement de la session courante (DISPLAY=:1 sur le portable, jamais supposé) ; GNOME le
 # refait à chaque ouverture de session.
-systemctl --user import-environment DISPLAY XAUTHORITY XDG_SESSION_TYPE DBUS_SESSION_BUS_ADDRESS 2>/dev/null || true
+systemctl --user import-environment DISPLAY XAUTHORITY XDG_SESSION_TYPE WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS 2>/dev/null || true
 systemctl --user daemon-reload
 systemctl --user enable sooavoice-relais.service
 systemctl --user restart sooavoice-relais.service
