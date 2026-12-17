@@ -875,13 +875,13 @@ pub struct RelaySettings {
     pub paired_at: String,
 }
 
-/// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
-/// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
 /// Consignes par défaut du mode pilote (leçons du banc d'essai Qwen4 : nouvel onglet dans un
 /// éditeur, Win+R shell: pour les dossiers spéciaux, barre d'adresse du navigateur, vérification
 /// avant « done »). Courtes : chaque mot coûte des jetons à chaque tour.
 pub const DEFAULT_CONSIGNES: &str = "Consignes : pour écrire dans un éditeur déjà ouvert (Bloc-notes…), ouvre d'abord un nouvel onglet avec Ctrl+N ; pour ouvrir un dossier spécial (Téléchargements, Documents, Bureau…), utilise Win+R puis shell:Downloads / shell:Personal / shell:Desktop ; dans un navigateur, Ctrl+L puis tape l'adresse ou la recherche et Entrée ; ne réponds done qu'après avoir vérifié à l'écran que c'est fait.";
 
+/// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
+/// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PilotSettings {

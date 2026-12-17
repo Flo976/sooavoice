@@ -416,17 +416,22 @@ mod tests {
         if !py.exists() {
             return;
         }
-        let s = PilotSettings {
-            command: vec![py.display().to_string(), "-I".into(), "-X".into(), "utf8".into(), "-c".into(),
-                "import sys; print(len(sys.argv) - 1); print(sys.argv[-1])".into()],
-            ..Default::default()
-        };
-        let ordre = r#"écris « l'été "chaud" » puis C:\a b\"#;
-        let (p, a) = command_line(&s, ordre, Path::new(r"C:\x y\runs"));
-        let out = Command::new(p).args(&a).output().unwrap();
-        let text = String::from_utf8(out.stdout).unwrap();
-        let mut l = text.lines();
-        assert_eq!(l.next(), Some(a.len().saturating_sub(5).to_string().as_str()), "{text}");
-        assert_eq!(l.next().map(str::to_string), Some(a.last().unwrap().clone()), "{text}");
+        let command = vec![py.display().to_string(), "-I".into(), "-X".into(), "utf8".into(), "-c".into(),
+            "import sys; print(len(sys.argv) - 1); print(sys.argv[-1])".into()];
+        // Avec consignes, puis sans : l'argument finit alors par « \ » ou « " », les cas
+        // délicats de l'échappement de CreateProcess.
+        let ordres = [r#"écris « l'été "chaud" » puis C:\a b\"#, r#"va dans C:\a b\"#, r#"tape "x""#, r#"fin \\"#];
+        for consignes in [crate::types::DEFAULT_CONSIGNES, ""] {
+            for ordre in ordres {
+                let s = PilotSettings { command: command.clone(), consignes: consignes.into(), ..Default::default() };
+                let (p, a) = command_line(&s, ordre, Path::new(r"C:\x y\runs"));
+                assert!(a.last().unwrap().ends_with(if consignes.is_empty() { ordre } else { "fait." }));
+                let out = Command::new(p).args(&a).output().unwrap();
+                let text = String::from_utf8(out.stdout).unwrap();
+                let mut l = text.lines();
+                assert_eq!(l.next(), Some(a.len().saturating_sub(5).to_string().as_str()), "{text}");
+                assert_eq!(l.next().map(str::to_string), Some(a.last().unwrap().clone()), "{text}");
+            }
+        }
     }
 }
