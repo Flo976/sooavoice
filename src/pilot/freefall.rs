@@ -189,8 +189,22 @@ pub fn command_line(s: &PilotSettings, text: &str, runs_dir: &Path) -> (PathBuf,
         args.push("--no-confirm".into());
     }
     // `--text=` : une phrase qui commencerait par « - » ne serait pas prise pour une option.
-    args.push(format!("--text={}", text.trim()));
+    args.push(format!("--text={}", task_text(text, &s.consignes)));
     (program, args)
+}
+
+/// Texte de la tâche : l'ordre dit, puis les consignes (`freefall run` ignore les notes par
+/// application, docs du banc d'essai). Un seul argument : espaces, guillemets et accents sont
+/// protégés par la mise entre guillemets de `Command`.
+pub fn task_text(order: &str, consignes: &str) -> String {
+    let order = order.trim();
+    let consignes = consignes.trim();
+    if consignes.is_empty() {
+        return order.to_string();
+    }
+    // L'ordre dicté n'a pas toujours de ponctuation finale : un point le sépare des consignes.
+    let sep = if order.ends_with(['.', '!', '?', '…']) { " " } else { ". " };
+    format!("{order}{sep}{consignes}")
 }
 
 /// Sortie d'un processus de tâche, vue par le thread du pilote.
@@ -358,17 +372,17 @@ mod tests {
 
     #[test]
     fn ligne_de_commande() {
-        let s = PilotSettings::default();
+        let s = PilotSettings { consignes: String::new(), ..Default::default() };
         let (p, a) = command_line(&s, " -ouvre Gmail ", Path::new(r"C:\x\runs"));
         assert_eq!(p, PathBuf::from(r"C:\Program Files\Freefall\brain\python\python.exe"));
         assert_eq!(
             a,
             [
                 "-I", "-B", "-X", "utf8", "-m", "freefall.cli", "run", "--live", "--yes-live", "--stt-language", "fr",
-                "--max-turns", "10", "--runs-dir", r"C:\x\runs", "--text=-ouvre Gmail"
+                "--max-turns", "8", "--runs-dir", r"C:\x\runs", "--text=-ouvre Gmail"
             ]
         );
-        let s = PilotSettings { confirmations: false, max_turns: 4, command: vec!["faux.exe".into(), "-v".into()], ..Default::default() };
+        let s = PilotSettings { confirmations: false, max_turns: 4, consignes: String::new(), command: vec!["faux.exe".into(), "-v".into()], ..Default::default() };
         let (p, a) = command_line(&s, "fais", Path::new("r"));
         assert_eq!(p, PathBuf::from("faux.exe"));
         assert_eq!(a[0], "-v");
@@ -376,5 +390,43 @@ mod tests {
         assert!(a.contains(&"--no-confirm".to_string()));
         assert_eq!(a.last().unwrap(), "--text=fais");
         assert_eq!(a[a.iter().position(|x| x == "--max-turns").unwrap() + 1], "4");
+    }
+
+    #[test]
+    fn consignes_ajoutees_a_l_ordre() {
+        // Consignes par défaut : ajoutées après l'ordre, dans le même et unique argument --text=.
+        let s = PilotSettings::default();
+        let ordre = r#"écris « bonjour "Paul" » dans le Bloc-notes, C:\dossier\"#;
+        let (_, a) = command_line(&s, ordre, Path::new("r"));
+        assert_eq!(a.iter().filter(|x| x.starts_with("--text")).count(), 1);
+        let t = a.last().unwrap();
+        assert_eq!(t, &format!("--text={ordre}. {}", crate::types::DEFAULT_CONSIGNES));
+        assert!(t.contains("Ctrl+N") && t.contains("shell:Downloads"), "{t}");
+        assert_eq!(a[a.iter().position(|x| x == "--max-turns").unwrap() + 1], "8");
+        // Ponctuation finale gardée, consignes vides = ordre seul.
+        assert_eq!(task_text(" Ouvre Gmail ! ", " Consignes : x. "), "Ouvre Gmail ! Consignes : x.");
+        assert_eq!(task_text("ouvre Gmail", "  "), "ouvre Gmail");
+    }
+
+    /// Aller-retour réel par la ligne de commande Windows (si le Python de Freefall est installé) :
+    /// guillemets, barres obliques inverses et accents arrivent intacts, en un seul argument.
+    #[test]
+    fn consignes_aller_retour_ligne_de_commande() {
+        let py = PilotSettings::default().python;
+        if !py.exists() {
+            return;
+        }
+        let s = PilotSettings {
+            command: vec![py.display().to_string(), "-I".into(), "-X".into(), "utf8".into(), "-c".into(),
+                "import sys; print(len(sys.argv) - 1); print(sys.argv[-1])".into()],
+            ..Default::default()
+        };
+        let ordre = r#"écris « l'été "chaud" » puis C:\a b\"#;
+        let (p, a) = command_line(&s, ordre, Path::new(r"C:\x y\runs"));
+        let out = Command::new(p).args(&a).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut l = text.lines();
+        assert_eq!(l.next(), Some(a.len().saturating_sub(5).to_string().as_str()), "{text}");
+        assert_eq!(l.next().map(str::to_string), Some(a.last().unwrap().clone()), "{text}");
     }
 }

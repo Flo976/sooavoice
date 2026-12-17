@@ -114,6 +114,13 @@ pub fn local_data_dir() -> Result<PathBuf> {
     ensure_dir(local_base()?.join(APP_DIR_NAME))
 }
 
+/// Configuration de Freefall (`Path.home()/.config/freefall/config.toml`, comme Freefall) :
+/// le modèle qu'il demande à Magnitude. None si le dossier personnel est inconnu.
+pub fn freefall_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty())?;
+    Some(PathBuf::from(home).join(".config").join("freefall").join("config.toml"))
+}
+
 /// Textes personnels du banc (avec les vrais noms) : %LOCALAPPDATA%\Sooavoice\banc-perso.txt.
 /// Un ancien fichier dans %APPDATA%\Sooavoice est déplacé ici au premier appel.
 pub fn perso_bench_path() -> Result<PathBuf> {

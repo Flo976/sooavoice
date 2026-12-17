@@ -41,6 +41,8 @@ use quick::QuickCommand;
 const TICK: Duration = Duration::from_millis(100);
 /// Relance de la tâche planifiée du modèle : au plus une fois par période.
 const RESTART_EVERY: Duration = Duration::from_secs(120);
+/// Préchauffage du modèle au plus une fois par intervalle (entrées répétées dans le mode pilote).
+const WARM_UP_EVERY: Duration = Duration::from_secs(300);
 /// Sortie fermée mais processus encore vivant (ou l'inverse) : fin forcée après ce délai.
 const EXIT_WAIT: Duration = Duration::from_secs(3);
 /// Fin de tâche : attente de la fin de la sortie d'erreur (motif d'un refus).
@@ -112,6 +114,8 @@ pub struct PilotEnv {
     pub work_dir: PathBuf,
     /// État écrit par le superviseur du modèle (status.json), s'il existe.
     pub status_file: Option<PathBuf>,
+    /// Configuration de Freefall (~/.config/freefall/config.toml) : modèle attendu.
+    pub freefall_config: Option<PathBuf>,
     /// Texte des phrases dans le journal (`[log] log_text`).
     pub log_text: bool,
 }
@@ -154,6 +158,7 @@ impl PilotHandle {
             task: None,
             phase: PilotPhase::Ready,
             last_restart: None,
+            last_warm_up: None,
             active: false,
             prev_forced_cut: false,
         };
@@ -238,6 +243,8 @@ struct Worker {
     task: Option<Task>,
     phase: PilotPhase,
     last_restart: Option<Instant>,
+    /// Dernier préchauffage du modèle lancé.
+    last_warm_up: Option<Instant>,
     /// Mode pilote actif (sinon : ni tâche ni ordre simple).
     active: bool,
     /// Le segment précédent a été coupé de force (le suivant est la fin d'un ordre tronqué).
@@ -397,24 +404,59 @@ impl Worker {
         self.sink.send(AppEvent::Pilot(PilotEvent::Handled { segment_id: u.segment_id, outcome, task_started }));
     }
 
-    /// Entrée dans le mode pilote : l'icône dit tout de suite si le modèle répond.
+    /// Modèle attendu dans Magnitude : celui que Freefall demandera (voir `magnitude::model_id`).
+    fn model(&self) -> Option<String> {
+        let modele_txt = self.env.work_dir.join("modele.txt");
+        magnitude::model_id(&self.s.model, self.env.freefall_config.as_deref(), Some(&modele_txt))
+    }
+
+    /// Entrée dans le mode pilote : l'icône dit tout de suite si le modèle répond, puis le
+    /// modèle est préchauffé.
     fn check(&mut self) {
-        if !self.s.check_model || self.task.is_some() {
+        if self.task.is_some() {
             return;
         }
-        match magnitude::check(&self.s.magnitude, self.env.status_file.as_deref()) {
-            Ok(()) => self.set_phase(PilotPhase::Ready),
-            Err(why) => {
-                debug!("pilote : modèle pas prêt : {why}");
-                self.set_phase(PilotPhase::NotReady);
+        let model = self.model();
+        if self.s.check_model {
+            match magnitude::check(&self.s.magnitude, self.env.status_file.as_deref(), model.as_deref()) {
+                Ok(()) => self.set_phase(PilotPhase::Ready),
+                Err(why) => {
+                    debug!("pilote : modèle pas prêt : {why}");
+                    self.set_phase(PilotPhase::NotReady);
+                    return;
+                }
             }
+        }
+        self.warm_up(model);
+    }
+
+    /// Préchauffe le modèle dans un thread à part (non bloquant), au plus une fois toutes les
+    /// 5 min : le premier ordre ne paie pas le démarrage à froid.
+    fn warm_up(&mut self, model: Option<String>) {
+        if !self.s.warm_up || self.last_warm_up.is_some_and(|t| t.elapsed() < WARM_UP_EVERY) {
+            return;
+        }
+        let Some(model) = model else {
+            debug!("pilote : préchauffage impossible, modèle inconnu (ni réglage, ni Freefall, ni modele.txt)");
+            return;
+        };
+        self.last_warm_up = Some(Instant::now());
+        let addr = self.s.magnitude.clone();
+        let r = std::thread::Builder::new().name("sv-pilote-prechauffage".into()).spawn(move || {
+            match magnitude::warm_up(&addr, &model) {
+                Ok(d) => info!(ms = d.as_millis() as u64, "pilote : modèle préchauffé"),
+                Err(e) => warn!("pilote : préchauffage du modèle échoué : {e}"),
+            }
+        });
+        if let Err(e) = r {
+            warn!("pilote : thread de préchauffage impossible : {e}");
         }
     }
 
     /// Lance une tâche Freefall (modèle vérifié d'abord).
     fn launch(&mut self, text: &str) -> Result<(), String> {
         if self.s.check_model
-            && let Err(why) = magnitude::check(&self.s.magnitude, self.env.status_file.as_deref())
+            && let Err(why) = magnitude::check(&self.s.magnitude, self.env.status_file.as_deref(), self.model().as_deref())
         {
             warn!("pilote : modèle pas prêt : {why}");
             self.set_phase(PilotPhase::NotReady);
@@ -687,6 +729,7 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
     if faux {
         s.command = fake_command();
         s.check_model = false;
+        s.warm_up = false;
     }
     let work_dir = crate::config::local_data_dir()?.join("pilote");
     let (tx, rx) = unbounded();
@@ -696,6 +739,7 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
         desktop,
         record: None,
         status_file: Some(work_dir.join("status.json")),
+        freefall_config: crate::config::freefall_config_path(),
         work_dir,
         log_text: false,
     };
@@ -809,7 +853,7 @@ mod tests {
         fn new(tag: &str, adjust: impl FnOnce(&mut PilotSettings)) -> Self {
             let dir = std::env::temp_dir().join(format!("sooavoice-pilote-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            let mut s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, ..Default::default() };
+            let mut s = PilotSettings { command: fake_command(), check_model: false, warm_up: false, stop_grace_s: 1, ..Default::default() };
             adjust(&mut s);
             let (tx, rx) = unbounded();
             let desk = Rec::default();
@@ -820,6 +864,7 @@ mod tests {
                 record: Some(Box::new(move |e| h2.lock().unwrap().push(e))),
                 work_dir: dir.clone(),
                 status_file: None,
+                freefall_config: None,
                 log_text: false,
             };
             let pilot = PilotHandle::spawn(s, env, EventSink::detached(tx)).unwrap();
@@ -1082,5 +1127,32 @@ mod tests {
         assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Modèle pas prêt")), "{evs:?}");
         assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Handled { task_started: false, .. }))));
         assert!(!h.history.lock().unwrap()[0].delivered);
+    }
+
+    /// Entrée dans le mode pilote : modèle de Freefall vérifié puis préchauffé une seule fois
+    /// (au plus une fois toutes les 5 min), dans un thread à part.
+    #[test]
+    fn prechauffage_a_l_entree() {
+        const H: &str = r#"{"state":{"_tag":"Ready"}}"#;
+        const M: &str = r#"{"object":"list","data":[{"id":"hf:qwen4"}]}"#;
+        let (addr, req) = magnitude::tests::serve_rec(vec![(200, H, false), (200, M, false), (200, "{}", false), (200, H, false), (200, M, false)]);
+        let h = Harness::new("prechauffage", |s| {
+            s.check_model = true;
+            s.warm_up = true;
+            s.magnitude = addr;
+            s.model = "hf:qwen4".into();
+        });
+        h.pilot.check_model();
+        let wait = || req.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(wait().starts_with("GET /health"));
+        assert!(wait().starts_with("GET /inference/v1/models"));
+        let post = wait();
+        assert!(post.starts_with("POST /inference/v1/chat/completions"), "{post}");
+        assert!(post.contains(r#""model":"hf:qwen4""#) && post.contains(r#""max_tokens":1"#), "{post}");
+        // Seconde entrée : vérifiée, pas préchauffée de nouveau.
+        h.pilot.check_model();
+        assert!(wait().starts_with("GET /health"));
+        assert!(wait().starts_with("GET /inference/v1/models"));
+        assert!(req.recv_timeout(Duration::from_millis(600)).is_err());
     }
 }

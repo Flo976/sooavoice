@@ -1070,16 +1070,38 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | `hotkey` | `Ctrl+Alt+Shift+O` | raccourci du mode pilote |
 | `quick_commands` | true | ordres simples exécutés directement (false = tout part à Freefall) |
 | `confirmations` | true | confirmations de Freefall demandées à la voix |
-| `max_turns` | 10 | étapes de planification au plus par tâche (1 à 30) |
+| `max_turns` | 8 | étapes de planification au plus par tâche (1 à 30 ; 8 suffit au banc d'essai) |
+| `consignes` | voir ci-dessous | texte ajouté après chaque ordre envoyé à Freefall ; `""` = aucun |
 | `python` | `C:\Program Files\Freefall\brain\python\python.exe` | Python embarqué de Freefall |
 | `command` | `[]` | commande de remplacement de Freefall (essais) |
 | `magnitude` | `127.0.0.1:10100` | adresse de Magnitude |
-| `check_model` | true | vérifier le modèle avant chaque tâche |
+| `check_model` | true | vérifier le modèle avant chaque tâche (et à l'entrée dans le mode pilote) |
+| `model` | `""` | modèle attendu dans Magnitude ; vide = celui de Freefall (voir ci-dessous) |
+| `warm_up` | true | préchauffer le modèle à l'entrée dans le mode pilote |
 | `magnitude_task` | `\Sooavoice\Magnitude` | tâche planifiée relancée si le modèle ne répond pas |
 | `stop_grace_s` | 5 | délai avant la fin forcée d'une tâche arrêtée |
 | `confirm_timeout_s` | 55 | délai de réponse à une confirmation (Freefall : 60 s) |
 | `task_timeout_s` | 300 | durée maximale d'une tâche |
 | `ajanony_variants`, `eny_variants`, `tsia_variants` | `[]` | transcriptions supplémentaires des mots de contrôle |
+
+**Consignes.** `freefall run` ignore les notes par application (`freefall notes`) : Sooavoice
+ajoute donc lui-même des astuces après l'ordre dit (« ouvre Téléchargements. Consignes : … »),
+dans le même texte passé à Freefall. Par défaut, celles validées au banc d'essai Qwen4 : nouvel
+onglet (Ctrl+N) avant d'écrire dans un éditeur déjà ouvert, Win+R puis `shell:Downloads` /
+`shell:Personal` / `shell:Desktop` pour les dossiers spéciaux, Ctrl+L dans un navigateur, et
+vérifier à l'écran avant de répondre « done ». Restez bref : chaque mot est relu par le modèle à
+chaque étape.
+
+**Modèle attendu.** La vérification et le préchauffage visent le modèle que Freefall demandera :
+`[pilot] model` s'il est rempli, sinon le `provider` de `%USERPROFILE%\.config\freefall\config.toml`
+(sans le préfixe `openai-compatible:`), sinon la première ligne utile de
+`%LOCALAPPDATA%\Sooavoice\pilote\modele.txt`. S'il n'est pas dans la liste servie par Magnitude,
+le pilote est « modèle non prêt ».
+
+**Préchauffage.** À l'entrée dans le mode pilote, une fois le modèle vérifié, une requête d'un
+jeton (sans réflexion) part en arrière-plan, au plus une fois toutes les 5 minutes : le premier
+ordre ne paie pas le démarrage à froid (près de 2 minutes mesurées, contre 2 secondes ensuite).
+Le journal indique « modèle préchauffé » et sa durée.
 
 Les phrases du pilote vont dans l'historique avec la destination « → pilote » (ordre simple,
 mot de contrôle) ou « → Freefall » (tâche). Les traces des tâches de Freefall sont dans

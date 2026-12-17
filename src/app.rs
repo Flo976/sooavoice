@@ -1124,6 +1124,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         desktop: Box::new(RealDesktop),
         record,
         status_file: Some(pilot_dir.join("status.json")),
+        freefall_config: config::freefall_config_path(),
         work_dir: pilot_dir,
         log_text: cfg.log.log_text,
     };
@@ -3165,7 +3166,7 @@ mod tests {
         let done = Arc::new(Mutex::new(Vec::new()));
         let (ptx, prx) = unbounded();
         let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, ..Default::default() };
-        let env = PilotEnv { desktop: Box::new(NoDesk(done.clone())), record: None, work_dir: dir.join("pilote"), status_file: None, log_text: false };
+        let env = PilotEnv { desktop: Box::new(NoDesk(done.clone())), record: None, work_dir: dir.join("pilote"), status_file: None, freefall_config: None, log_text: false };
         let pilot = PilotHandle::spawn(s, env, EventSink::detached(ptx)).unwrap();
         pilot.set_active(true);
         let ctx = mk(Some(pilot.clone()), tx.clone());

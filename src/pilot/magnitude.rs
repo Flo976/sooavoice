@@ -6,6 +6,11 @@
 //! Le superviseur de démarrage (tâche planifiée `\Sooavoice\Magnitude`) peut aussi écrire
 //! `%LOCALAPPDATA%\Sooavoice\pilote\status.json` (`{"magnitude": "ready" | "loading" | …}`) : un
 //! état récent autre que « ready » vaut « pas prêt ».
+//!
+//! Le modèle attendu est celui de Freefall (`provider` de `~/.config/freefall/config.toml`, sans
+//! le préfixe `openai-compatible:`), sinon celui du superviseur (`modele.txt`). Le préchauffage
+//! (`warm_up`) envoie une complétion d'un jeton pour que le premier ordre ne paie pas le
+//! démarrage à froid (114 s mesurées au banc d'essai, puis 1,3 à 2,3 s).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -16,14 +21,17 @@ use std::time::{Duration, SystemTime};
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(400);
 /// Délai de lecture d'une réponse.
 const READ_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Délai de lecture du préchauffage : il attend le démarrage à froid du modèle (thread à part).
+const WARM_UP_TIMEOUT: Duration = Duration::from_secs(240);
 /// Au-delà, `status.json` est périmé (superviseur arrêté) et ignoré.
 const STATUS_MAX_AGE: Duration = Duration::from_secs(120);
 
 /// Pourquoi le modèle n'est pas prêt (message pour la bulle).
 pub type NotReady = String;
 
-/// Vérifie Magnitude à `addr` (« 127.0.0.1:10100 ») et l'état écrit par le superviseur.
-pub fn check(addr: &str, status_file: Option<&Path>) -> Result<(), NotReady> {
+/// Vérifie Magnitude à `addr` (« 127.0.0.1:10100 ») et l'état écrit par le superviseur ; avec
+/// `model`, ce modèle doit figurer dans la liste servie (celui que Freefall demandera).
+pub fn check(addr: &str, status_file: Option<&Path>, model: Option<&str>) -> Result<(), NotReady> {
     if let Some(p) = status_file
         && let Some(state) = supervisor_state(p)
         && state != "ready"
@@ -42,11 +50,75 @@ pub fn check(addr: &str, status_file: Option<&Path>) -> Result<(), NotReady> {
     }
     let (code, body) = get(&sa, "/inference/v1/models").map_err(|e| format!("liste des modèles illisible ({e})"))?;
     let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-    let n = v.get("data").and_then(|d| d.as_array()).map_or(0, Vec::len);
-    if code != 200 || n == 0 {
+    let ids: Vec<&str> = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .map(|a| a.iter().filter_map(|m| m.get("id").and_then(|i| i.as_str())).collect())
+        .unwrap_or_default();
+    if code != 200 || ids.is_empty() {
         return Err("aucun modèle chargé dans Magnitude".into());
     }
+    if let Some(m) = model
+        && !ids.contains(&m)
+    {
+        return Err(format!("le modèle de Freefall ({}) n'est pas chargé dans Magnitude", short_name(m)));
+    }
     Ok(())
+}
+
+/// Nom court d'un identifiant de modèle (dernier segment, pour la bulle).
+fn short_name(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
+/// Modèle attendu : le réglage `[pilot] model` s'il n'est pas vide, sinon le `provider` de la
+/// configuration de Freefall (`openai-compatible:<id>`), sinon la première ligne utile de
+/// `modele.txt` (superviseur). None : inconnu (la liste servie doit seulement être non vide).
+pub fn model_id(setting: &str, freefall_config: Option<&Path>, modele_txt: Option<&Path>) -> Option<String> {
+    let setting = setting.trim();
+    if !setting.is_empty() {
+        return Some(setting.to_string());
+    }
+    if let Some(m) = freefall_config.and_then(freefall_model) {
+        return Some(m);
+    }
+    let text = std::fs::read_to_string(modele_txt?).ok()?;
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+}
+
+/// `provider = "openai-compatible:<id>"` de la configuration de Freefall → `<id>`. Un autre
+/// fournisseur (pas Magnitude) ou un fichier illisible : None.
+fn freefall_model(p: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(p).ok()?;
+    let v: toml::Table = text.trim_start_matches('\u{feff}').parse().ok()?;
+    let id = v.get("provider")?.as_str()?.trim().strip_prefix("openai-compatible:")?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Préchauffe `model` : complétion d'un jeton, sans réflexion. Bloquant (jusqu'à 4 min au
+/// démarrage à froid) : à lancer dans un thread. Rend la durée de la requête.
+pub fn warm_up(addr: &str, model: &str) -> Result<Duration, String> {
+    let sa = resolve(addr)?;
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "OK"}],
+        "max_tokens": 1,
+        "reasoning_effort": "none",
+        "stream": false,
+    })
+    .to_string();
+    let t = std::time::Instant::now();
+    let (code, resp) = request(&sa, "POST", "/inference/v1/chat/completions", Some(&body), WARM_UP_TIMEOUT)
+        .map_err(|e| format!("Magnitude ne répond pas sur {addr} ({e})"))?;
+    if code != 200 {
+        let resp: String = resp.chars().take(200).collect();
+        return Err(format!("Magnitude répond {code} au préchauffage : {resp}"));
+    }
+    Ok(t.elapsed())
 }
 
 fn resolve(addr: &str) -> Result<SocketAddr, NotReady> {
@@ -58,11 +130,21 @@ fn resolve(addr: &str) -> Result<SocketAddr, NotReady> {
 
 /// GET HTTP/1.1 minimal (`Connection: close`) : (code, corps).
 fn get(addr: &SocketAddr, path: &str) -> std::io::Result<(u16, String)> {
+    request(addr, "GET", path, None, READ_TIMEOUT)
+}
+
+/// Requête HTTP/1.1 minimale (`Connection: close`, corps JSON éventuel) : (code, corps).
+fn request(addr: &SocketAddr, method: &str, path: &str, body: Option<&str>, read_timeout: Duration) -> std::io::Result<(u16, String)> {
     let mut s = TcpStream::connect_timeout(addr, CONNECT_TIMEOUT)?;
-    s.set_read_timeout(Some(READ_TIMEOUT))?;
+    s.set_read_timeout(Some(read_timeout))?;
     s.set_write_timeout(Some(READ_TIMEOUT))?;
     // Une seule écriture (un `write!` découpé en plusieurs envois peut être lu à moitié).
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/json\r\nConnection: close\r\n");
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len()));
+    } else {
+        req.push_str("\r\n");
+    }
     s.write_all(req.as_bytes())?;
     let mut raw = Vec::new();
     s.take(1 << 20).read_to_end(&mut raw)?;
@@ -126,26 +208,44 @@ pub fn restart_supervisor(task: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
 
     /// Faux Magnitude : répond aux requêtes avec les corps donnés, dans l'ordre.
     fn serve(replies: Vec<(u16, &'static str, bool)>) -> String {
+        serve_rec(replies).0
+    }
+
+    /// Faux Magnitude qui rend aussi les requêtes reçues (en-têtes et corps).
+    pub(crate) fn serve_rec(replies: Vec<(u16, &'static str, bool)>) -> (String, std::sync::mpsc::Receiver<String>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for (code, body, chunked) in replies {
                 let Ok((mut c, _)) = l.accept() else { return };
-                // Requête lue en entier (fermer avec des données non lues enverrait un RST).
+                // Requête lue en entier, corps compris (fermer avec des données non lues
+                // enverrait un RST).
                 let mut req = Vec::new();
                 let mut buf = [0u8; 1024];
-                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let complete = |req: &[u8]| {
+                    let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") else { return false };
+                    let head = String::from_utf8_lossy(&req[..i]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    req.len() >= i + 4 + len
+                };
+                while !complete(&req) {
                     match c.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => req.extend_from_slice(&buf[..n]),
                     }
                 }
+                let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
                 let resp = if chunked {
                     format!(
                         "HTTP/1.1 {code} OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
@@ -157,7 +257,7 @@ mod tests {
                 let _ = c.write_all(resp.as_bytes());
             }
         });
-        addr
+        (addr, rx)
     }
 
     const HEALTH_READY: &str = r#"{"service":"magnitude-acn","state":{"hardware":{"backend":"cuda"},"_tag":"Ready"}}"#;
@@ -166,21 +266,21 @@ mod tests {
     #[test]
     fn modele_pret() {
         let a = serve(vec![(200, HEALTH_READY, false), (200, MODELS, true)]);
-        assert_eq!(check(&a, None), Ok(()));
+        assert_eq!(check(&a, None, None), Ok(()));
     }
 
     #[test]
     fn modele_pas_pret() {
         let a = serve(vec![(200, r#"{"state":{"_tag":"Starting"}}"#, false)]);
-        assert!(check(&a, None).unwrap_err().contains("Starting"));
+        assert!(check(&a, None, None).unwrap_err().contains("Starting"));
         let a = serve(vec![(200, HEALTH_READY, false), (200, r#"{"object":"list","data":[]}"#, false)]);
-        assert!(check(&a, None).unwrap_err().contains("aucun modèle"));
+        assert!(check(&a, None, None).unwrap_err().contains("aucun modèle"));
         // Port fermé : réponse immédiate, pas d'attente.
         let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
         let t = std::time::Instant::now();
-        assert!(check(&free, None).unwrap_err().contains("ne répond pas"));
+        assert!(check(&free, None, None).unwrap_err().contains("ne répond pas"));
         assert!(t.elapsed() < Duration::from_secs(2));
-        assert!(check("pas une adresse", None).is_err());
+        assert!(check("pas une adresse", None, None).is_err());
     }
 
     #[test]
@@ -189,10 +289,60 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("status.json");
         std::fs::write(&p, "\u{feff}{\"magnitude\": \"loading\", \"ts\": \"x\"}").unwrap();
-        assert!(check("127.0.0.1:1", Some(&p)).unwrap_err().contains("loading"));
+        assert!(check("127.0.0.1:1", Some(&p), None).unwrap_err().contains("loading"));
         std::fs::write(&p, r#"{"magnitude":"ready"}"#).unwrap();
         let a = serve(vec![(200, HEALTH_READY, false), (200, MODELS, false)]);
-        assert_eq!(check(&a, Some(&p)), Ok(()));
+        assert_eq!(check(&a, Some(&p), None), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const QWEN: &str = "hf:magnitudedev/Qwen4-35B-A3B-GGUF/NVFP4/Qwen4-35B-A3B-NVFP4-00001-of-00002.gguf";
+
+    #[test]
+    fn modele_attendu_charge_ou_non() {
+        let a = serve(vec![(200, HEALTH_READY, false), (200, MODELS, false)]);
+        assert_eq!(check(&a, None, Some("hf:qwen4")), Ok(()));
+        let a = serve(vec![(200, HEALTH_READY, false), (200, MODELS, false)]);
+        let e = check(&a, None, Some("hf:Hcompany/Holo4-35B-A3B-GGUF/q4_k_m.gguf")).unwrap_err();
+        assert!(e.contains("q4_k_m.gguf") && e.contains("pas chargé"), "{e}");
+    }
+
+    #[test]
+    fn identifiant_du_modele() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-pilote-modele-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.toml");
+        let txt = dir.join("modele.txt");
+        let absent = dir.join("absent.toml");
+        std::fs::write(&txt, "\u{feff}# commentaire\n\n  hf:Hcompany/Holo4-35B-A3B-GGUF/q4_k_m.gguf  \nautre\n").unwrap();
+        std::fs::write(&cfg, format!("# Freefall\nprovider = \"openai-compatible:{QWEN}\"\ndecider = \"local\"\n\n[base_urls]\n\"openai-compatible\" = \"http://127.0.0.1:10100/inference/v1\"\n")).unwrap();
+        // Réglage explicite > configuration de Freefall > modele.txt.
+        assert_eq!(model_id(" hf:x ", Some(&cfg), Some(&txt)).as_deref(), Some("hf:x"));
+        assert_eq!(model_id("", Some(&cfg), Some(&txt)).as_deref(), Some(QWEN));
+        assert_eq!(model_id("", Some(&absent), Some(&txt)).as_deref(), Some("hf:Hcompany/Holo4-35B-A3B-GGUF/q4_k_m.gguf"));
+        // Autre fournisseur que Magnitude, ou TOML invalide : modele.txt.
+        std::fs::write(&cfg, "provider = \"anthropic:claude\"\n").unwrap();
+        assert_eq!(model_id("", Some(&cfg), Some(&txt)).as_deref(), Some("hf:Hcompany/Holo4-35B-A3B-GGUF/q4_k_m.gguf"));
+        std::fs::write(&cfg, "provider = [\n").unwrap();
+        assert_eq!(model_id("", Some(&cfg), Some(&txt)).as_deref(), Some("hf:Hcompany/Holo4-35B-A3B-GGUF/q4_k_m.gguf"));
+        assert_eq!(model_id("", None, Some(&absent)), None);
+        assert_eq!(model_id("", None, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prechauffage() {
+        let (a, rx) = serve_rec(vec![(200, r#"{"choices":[{"message":{"content":"O"}}]}"#, true)]);
+        assert!(warm_up(&a, QWEN).is_ok());
+        let req = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(req.starts_with("POST /inference/v1/chat/completions HTTP/1.1\r\n"), "{req}");
+        let body: serde_json::Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["model"], QWEN);
+        assert_eq!(body["max_tokens"], 1);
+        assert_eq!(body["reasoning_effort"], "none");
+        let a = serve(vec![(404, r#"{"error":"model not found"}"#, false)]);
+        assert!(warm_up(&a, "hf:x").unwrap_err().contains("404"));
+        let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        assert!(warm_up(&free, "hf:x").unwrap_err().contains("ne répond pas"));
     }
 }

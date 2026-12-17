@@ -877,6 +877,11 @@ pub struct RelaySettings {
 
 /// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
 /// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
+/// Consignes par défaut du mode pilote (leçons du banc d'essai Qwen4 : nouvel onglet dans un
+/// éditeur, Win+R shell: pour les dossiers spéciaux, barre d'adresse du navigateur, vérification
+/// avant « done »). Courtes : chaque mot coûte des jetons à chaque tour.
+pub const DEFAULT_CONSIGNES: &str = "Consignes : pour écrire dans un éditeur déjà ouvert (Bloc-notes…), ouvre d'abord un nouvel onglet avec Ctrl+N ; pour ouvrir un dossier spécial (Téléchargements, Documents, Bureau…), utilise Win+R puis shell:Downloads / shell:Personal / shell:Desktop ; dans un navigateur, Ctrl+L puis tape l'adresse ou la recherche et Entrée ; ne réponds done qu'après avoir vérifié à l'écran que c'est fait.";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PilotSettings {
@@ -887,7 +892,10 @@ pub struct PilotSettings {
     /// Confirmations de sécurité de Freefall (envoyer, supprimer, payer…) demandées à la voix.
     pub confirmations: bool,           // true
     /// Tours de planification au plus par tâche (`--max-turns`).
-    pub max_turns: u32,                // 10
+    pub max_turns: u32,                // 8
+    /// Consignes ajoutées après l'ordre dit (texte passé à Freefall) : astuces validées au banc
+    /// d'essai, car `freefall run` ignore les notes par application. Vide = aucune.
+    pub consignes: String,             // DEFAULT_CONSIGNES
     /// Python embarqué de Freefall.
     pub python: PathBuf,               // C:\Program Files\Freefall\brain\python\python.exe
     /// Commande remplaçant `python -I -B -X utf8 -m freefall.cli` (programme puis arguments ; les
@@ -897,6 +905,12 @@ pub struct PilotSettings {
     pub magnitude: String,             // "127.0.0.1:10100"
     /// Vérifier que Magnitude et le modèle répondent avant de lancer une tâche.
     pub check_model: bool,             // true
+    /// Identifiant du modèle attendu dans Magnitude (vérification et préchauffage). Vide =
+    /// celui de Freefall (`provider` de ~/.config/freefall/config.toml), sinon modele.txt.
+    pub model: String,                 // ""
+    /// Préchauffer le modèle à l'entrée dans le mode pilote (une requête minuscule, au plus
+    /// une fois toutes les 5 min) : le premier ordre ne paie pas le démarrage à froid.
+    pub warm_up: bool,                 // true
     /// Tâche planifiée relancée si le modèle ne répond pas (vide = aucune).
     pub magnitude_task: String,        // "\\Sooavoice\\Magnitude"
     /// Arrêt d'une tâche : Échap deux fois, puis fin forcée du processus après ce délai (s).
@@ -919,11 +933,14 @@ impl Default for PilotSettings {
             hotkey: "Ctrl+Alt+Shift+O".into(),
             quick_commands: true,
             confirmations: true,
-            max_turns: 10,
+            max_turns: 8,
+            consignes: DEFAULT_CONSIGNES.into(),
             python: r"C:\Program Files\Freefall\brain\python\python.exe".into(),
             command: Vec::new(),
             magnitude: "127.0.0.1:10100".into(),
             check_model: true,
+            model: String::new(),
+            warm_up: true,
             magnitude_task: r"\Sooavoice\Magnitude".into(),
             stop_grace_s: 5,
             confirm_timeout_s: 55,
