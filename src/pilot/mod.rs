@@ -18,6 +18,7 @@
 //! Une seule tâche à la fois. Arrêt : Échap deux fois (le « kill switch » de Freefall, qui relâche
 //! les touches tenues), puis fin forcée du processus après `stop_grace_s`.
 
+pub mod confirm;
 pub mod freefall;
 pub mod magnitude;
 pub mod quick;
@@ -34,6 +35,7 @@ use tracing::{debug, info, warn};
 
 use crate::types::{AppEvent, BackendKind, EventSink, HistoryEntry, PilotEvent, PilotPhase, PilotSettings, ToastKind};
 use crate::voicecmd::{PilotControl, PilotWords};
+use confirm::{Foreground, Policy};
 use freefall::{FfLine, FfResult, RunMsg, Running};
 use quick::QuickCommand;
 
@@ -86,8 +88,8 @@ pub trait Desktop: Send {
     fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String>;
     /// Échap deux fois : arrêt propre d'une tâche Freefall.
     fn escape_twice(&mut self);
-    /// Programme (nom de l'exe) de la fenêtre visible au premier plan, s'il est connu.
-    fn foreground_exe(&mut self) -> Option<String> {
+    /// Fenêtre visible au premier plan (programme et titre), si elle est connue.
+    fn foreground(&mut self) -> Option<Foreground> {
         None
     }
 }
@@ -102,31 +104,9 @@ impl Desktop for RealDesktop {
     fn escape_twice(&mut self) {
         quick::escape_twice();
     }
-    fn foreground_exe(&mut self) -> Option<String> {
-        quick::visible_foreground_exe()
+    fn foreground(&mut self) -> Option<Foreground> {
+        quick::visible_foreground()
     }
-}
-
-/// Confirmation accordée d'office : Freefall ne voit pas l'élément qui a le focus (cas courant
-/// sous Windows) et le geste est Entrée ou une frappe sur une ligne, dans une fenêtre visible
-/// d'un programme de `[pilot] auto_confirm_apps`. Renvoie ce programme.
-pub fn auto_confirm(what: &str, apps: &[String], foreground: Option<&str>) -> Option<String> {
-    let fg = foreground?.trim();
-    if fg.is_empty() {
-        return None;
-    }
-    let (gesture, reason) = what.split_once("  (")?;
-    if reason.trim_end_matches(')').trim() != "the focused element is unknown" {
-        return None;
-    }
-    let gesture = gesture.trim();
-    let key = matches!(gesture, "press return" | "press enter");
-    let typed = gesture.starts_with("type \"") && !gesture.contains("\\n");
-    if !key && !typed {
-        return None;
-    }
-    let base = |n: &str| n.trim().trim_end_matches(".exe").trim_end_matches(".EXE").to_ascii_lowercase();
-    apps.iter().find(|a| base(a) == base(fg)).map(|_| fg.to_string())
 }
 
 /// Phrase transcrite en mode pilote.
@@ -421,7 +401,15 @@ impl Worker {
             }
             Decision::Quick(q) => {
                 let d = q.describe();
-                let r = self.env.desktop.quick(&q);
+                // « ferme X » : seulement si X est au premier plan (vérifié encore à l'exécution).
+                let r = match &q {
+                    QuickCommand::CloseWindow { name: Some(n) }
+                        if !self.env.desktop.foreground().is_some_and(|f| quick::close_matches(n, &f.exe, &f.title)) =>
+                    {
+                        Err(quick::not_in_front(n))
+                    }
+                    _ => self.env.desktop.quick(&q),
+                };
                 self.record(&u, r.is_ok(), "→ pilote");
                 match r {
                     Ok(()) => {
@@ -430,7 +418,12 @@ impl Worker {
                     }
                     Err(e) => {
                         warn!(segment = u.segment_id, ordre = %d, "pilote : ordre simple refusé : {e}");
-                        self.notify(format!("Ordre non exécuté ({d}) : {e}"), ToastKind::Warning);
+                        let msg = if matches!(q, QuickCommand::CloseWindow { .. }) {
+                            e.clone()
+                        } else {
+                            format!("Ordre non exécuté ({d}) : {e}")
+                        };
+                        self.notify(msg, ToastKind::Warning);
                         format!("ordre simple refusé : {d} ({e})")
                     }
                 }
@@ -572,15 +565,26 @@ impl Worker {
                             t.run.answer(false);
                             return;
                         }
-                        if let Some(app) =
-                            auto_confirm(&what, &self.s.auto_confirm_apps, self.env.desktop.foreground_exe().as_deref())
-                        {
-                            let ok = t.run.answer(true);
-                            info!(tache = id, programme = %app, transmis = ok, "pilote : confirmation accordée d'office");
-                            self.notify(format!("Confirmé d'office ({app}) : {what}."), ToastKind::Info);
-                            return;
+                        let prompt = freefall::parse_confirm(&what);
+                        let fg = self.env.desktop.foreground();
+                        match confirm::decide(&prompt, &self.s, fg.as_ref()) {
+                            Policy::Accorde(why) => {
+                                let ok = t.run.answer(true);
+                                info!(
+                                    tache = id,
+                                    geste = %prompt.command,
+                                    motif = %prompt.reason,
+                                    pourquoi = %why,
+                                    transmis = ok,
+                                    "pilote : confirmation accordée d'office"
+                                );
+                                self.notify(format!("Confirmé d'office : {what}."), ToastKind::Info);
+                                return;
+                            }
+                            Policy::Demande(why) => {
+                                info!(tache = id, geste = %prompt.command, motif = %prompt.reason, pourquoi = %why, "pilote : confirmation demandée à la voix");
+                            }
                         }
-                        info!(tache = id, "pilote : confirmation demandée");
                         t.confirm = Some((what.clone(), Instant::now() + timeout));
                         self.set_phase(PilotPhase::Confirm);
                         self.notify(
@@ -770,6 +774,9 @@ impl Desktop for DryDesktop {
     fn escape_twice(&mut self) {
         println!("[action] Échap Échap (non envoyé : --sans-action)");
     }
+    fn foreground(&mut self) -> Option<Foreground> {
+        quick::visible_foreground()
+    }
 }
 
 /// `sooavoice pilote-essai "<phrase>"` : même chemin que le mode pilote, sans micro. Les lignes
@@ -898,42 +905,31 @@ mod tests {
         fn escape_twice(&mut self) {
             self.0.lock().unwrap().push("esc esc".into());
         }
-        fn foreground_exe(&mut self) -> Option<String> {
-            self.1.lock().unwrap().clone()
+        fn foreground(&mut self) -> Option<Foreground> {
+            self.1.lock().unwrap().clone().map(|f| {
+                let (exe, title) = f.split_once('|').unwrap_or((f.as_str(), ""));
+                Foreground { exe: exe.into(), title: title.into() }
+            })
         }
     }
 
-    #[test]
-    fn confirmation_d_office() {
-        let apps: Vec<String> = crate::types::DEFAULT_AUTO_CONFIRM_APPS.iter().map(|a| a.to_string()).collect();
-        let enter = "press return  (the focused element is unknown)";
-        assert_eq!(auto_confirm(enter, &apps, Some("SearchHost.exe")).as_deref(), Some("SearchHost.exe"));
-        assert_eq!(auto_confirm("press enter  (the focused element is unknown)", &apps, Some("calculatorapp.EXE")).as_deref(), Some("calculatorapp.EXE"));
-        assert!(auto_confirm("type \"12*7\"  (the focused element is unknown)", &apps, Some("CalculatorApp.exe")).is_some());
-        // Nom sans « .exe » dans la configuration.
-        assert!(auto_confirm(enter, &["Notepad".to_string()], Some("Notepad.exe")).is_some());
-        // Autre programme, programme inconnu, liste vide.
-        assert!(auto_confirm(enter, &apps, Some("Notepad.exe")).is_none());
-        assert!(auto_confirm(enter, &apps, None).is_none());
-        assert!(auto_confirm(enter, &[], Some("SearchHost.exe")).is_none());
-        // Autres gestes ou autres motifs : toujours à la voix.
-        assert!(auto_confirm("press ctrl+return  (the focused element is unknown)", &apps, Some("SearchHost.exe")).is_none());
-        assert!(auto_confirm("press win+r  (opens Run or locks the PC: cmd+r)", &apps, Some("SearchHost.exe")).is_none());
-        assert!(auto_confirm("click 812 640 « Envoyer »  (sends a message)", &apps, Some("CalculatorApp.exe")).is_none());
-        assert!(auto_confirm("type \"a\"  (multiline text presses Return)", &apps, Some("CalculatorApp.exe")).is_none());
-        assert!(auto_confirm("press return", &apps, Some("SearchHost.exe")).is_none());
-    }
-
-    /// Entrée sur un élément inconnu dans un programme de la liste : réponse « y » sans question ;
-    /// ailleurs, la question est posée à la voix.
+    /// Entrée sur un élément inconnu (motif bénin) : réponse « y » sans question, sauf dans une
+    /// messagerie (programme ou titre de fenêtre) : la question est posée à la voix.
     #[test]
     fn confirmation_d_office_avec_freefall() {
         let mut h = Harness::new("office", |_| {});
-        *h.desk.1.lock().unwrap() = Some("SearchHost.exe".into());
+        *h.desk.1.lock().unwrap() = Some("Notepad.exe|Sans titre - Bloc-notes".into());
         h.say("Valide avec entree");
         let evs = h.until(ended);
         assert!(!evs.iter().any(|e| is_phase(e, PilotPhase::Confirm)), "{evs:?}");
-        assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Confirmé d'office (SearchHost.exe)")), "{evs:?}");
+        assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Confirmé d'office : ")), "{evs:?}");
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, .. }))), "{evs:?}");
+
+        *h.desk.1.lock().unwrap() = Some("chrome.exe|Boîte de réception - Gmail".into());
+        h.say("Valide avec entree");
+        h.until(|e| is_phase(e, PilotPhase::Confirm));
+        h.say("Eny");
+        let evs = h.until(ended);
         assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, .. }))), "{evs:?}");
 
         *h.desk.1.lock().unwrap() = Some("Slack.exe".into());
@@ -1048,6 +1044,27 @@ mod tests {
         h.say("Ajanony");
         let evs = h.until(handled);
         assert!(Harness::notes(&evs).contains(&"Aucune tâche en cours.".to_string()));
+    }
+
+    /// « ferme X » : Alt+F4 si X est au premier plan, sinon bulle et rien d'envoyé ; « ferme la
+    /// fenêtre » sans condition. Deux mots : pas bloqué par la règle des 3 mots.
+    #[test]
+    fn ferme_x_au_premier_plan() {
+        let mut h = Harness::new("ferme", |_| {});
+        *h.desk.1.lock().unwrap() = Some("Notepad.exe|Sans titre - Bloc-notes".into());
+        h.say("Ferme Chrome.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Fenêtre Chrome pas au premier plan".to_string()), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty());
+        *h.desk.1.lock().unwrap() = Some("chrome.exe|Nouvel onglet - Google Chrome".into());
+        h.say("Ferme Chrome.");
+        h.until(handled);
+        h.say("Ferme cette fenêtre.");
+        h.until(handled);
+        assert_eq!(
+            *h.desk.0.lock().unwrap(),
+            vec!["Alt+F4 (ferme Chrome)".to_string(), "Alt+F4 (ferme la fenêtre au premier plan)".to_string()]
+        );
     }
 
     /// Tâche complète avec le faux Freefall : arguments, progression, caractères hors cp1252.

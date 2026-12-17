@@ -1014,6 +1014,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         warn!("configuration : {w}");
     }
     if cfg.migrated {
+        match Config::backup(&cfg_path) {
+            Ok(Some(b)) => info!("configuration : copie de sauvegarde {}", b.display()),
+            Ok(None) => {}
+            Err(e) => warn!("copie de sauvegarde de la configuration : {e:#}"),
+        }
         match cfg.save(&cfg_path) {
             Ok(()) => info!("configuration mise à jour (version {})", config::CONFIG_VERSION),
             Err(e) => warn!("écriture de la configuration mise à jour : {e:#}"),

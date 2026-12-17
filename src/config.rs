@@ -221,9 +221,12 @@ impl Config {
         let mut cfg: Config = toml::from_str(text).context("TOML invalide")?;
         let mut warnings = cfg.migrate();
         cfg.migrated = !warnings.is_empty();
-        // Fichier d'avant le mode pilote : la section `[pilot]` (défauts) est écrite au démarrage
-        // pour être visible et modifiable (variantes des mots de contrôle, consignes…).
-        if !text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("pilot")) {
+        // Fichier d'avant le mode pilote, ou d'une version qui n'avait pas tous ses réglages : la
+        // section `[pilot]` complétée (défauts pour les clés absentes, valeurs du fichier gardées)
+        // est écrite au démarrage pour être visible et modifiable (confirmations, consignes…).
+        let missing = missing_pilot_keys(text);
+        if !missing.is_empty() {
+            tracing::info!(cles = %missing.join(", "), "configuration : section [pilot] complétée");
             cfg.migrated = true;
         }
         warnings.extend(cfg.sanitize());
@@ -238,6 +241,24 @@ impl Config {
              # Fichier modifié par l'application (position du bouton, raccourcis…) : fermez Sooavoice\n\
              # avant de l'éditer à la main.\n\n{body}"
         ))
+    }
+
+    /// Copie de sauvegarde avant une réécriture au démarrage (migration, `[pilot]` complétée) :
+    /// `config.toml.avant-<date>.bak`, à côté du fichier. Rien à copier si le fichier n'existe pas.
+    pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut dest = path.with_file_name(format!("{name}.avant-{stamp}.bak"));
+        let mut n = 1;
+        while dest.exists() {
+            dest = path.with_file_name(format!("{name}.avant-{stamp}-{n}.bak"));
+            n += 1;
+        }
+        std::fs::copy(path, &dest).with_context(|| format!("copie vers {}", dest.display()))?;
+        Ok(Some(dest))
     }
 
     /// Écriture atomique : `<fichier>.tmp` écrit et synchronisé, puis renommé par-dessus l'ancien.
@@ -355,14 +376,9 @@ impl Config {
             p.magnitude = d.pilot.magnitude.clone();
             w.push(fix("pilot.magnitude", "vide", &p.magnitude));
         }
-        let mut apps: Vec<String> = Vec::new();
-        for a in std::mem::take(&mut p.auto_confirm_apps) {
-            let a = a.trim().to_string();
-            if !a.is_empty() && !apps.iter().any(|x| x.eq_ignore_ascii_case(&a)) && apps.len() < 32 {
-                apps.push(a);
-            }
+        for list in [&mut p.auto_confirm_apps, &mut p.toujours_demander_apps, &mut p.motifs_benins, &mut p.titres_messagerie] {
+            *list = clean_names(std::mem::take(list));
         }
-        p.auto_confirm_apps = apps;
         p.ajanony_variants = clean_variants(std::mem::take(&mut p.ajanony_variants), "pilot.ajanony_variants", 4, 28, &mut w);
         p.eny_variants = clean_variants(std::mem::take(&mut p.eny_variants), "pilot.eny_variants", 3, 24, &mut w);
         p.tsia_variants = clean_variants(std::mem::take(&mut p.tsia_variants), "pilot.tsia_variants", 3, 24, &mut w);
@@ -393,6 +409,27 @@ impl Config {
         }
         w
     }
+}
+
+/// Liste de noms (programmes, motifs, mots de titre) : sans vide ni doublon (casse ignorée), 64 au plus.
+fn clean_names(list: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for a in list {
+        let a = a.trim().to_string();
+        if !a.is_empty() && !kept.iter().any(|x| x.eq_ignore_ascii_case(&a)) && kept.len() < 64 {
+            kept.push(a);
+        }
+    }
+    kept
+}
+
+/// Clés de `[pilot]` (réglages par défaut) absentes du fichier : la section est alors réécrite
+/// au démarrage, valeurs existantes conservées, pour que les nouveaux réglages soient visibles.
+fn missing_pilot_keys(text: &str) -> Vec<String> {
+    let Ok(file) = text.parse::<toml::Table>() else { return Vec::new() };
+    let Ok(toml::Value::Table(defaults)) = toml::Value::try_from(PilotSettings::default()) else { return Vec::new() };
+    let have = file.get("pilot").and_then(|v| v.as_table());
+    defaults.keys().filter(|k| !have.is_some_and(|t| t.contains_key(k.as_str()))).cloned().collect()
 }
 
 /// Variantes d'une commande vocale : au plus `max_words` mots et `max_chars` caractères, 20 au plus.
@@ -535,7 +572,7 @@ mod tests {
         let c = Config { migrated: false, ..c };
         assert_eq!(c.pilot, PilotSettings::default());
         assert_eq!(c.pilot.hotkey, "Ctrl+Alt+Shift+O");
-        assert!(c.pilot.confirmations && c.pilot.quick_commands && c.pilot.check_model);
+        assert!(c.pilot.confirmations == ConfirmMode::Voix && c.pilot.quick_commands && c.pilot.check_model);
         assert_eq!(c.relays.len(), 1);
         let text = c.to_toml_string().unwrap();
         let (pilot, relays) = (text.find("[pilot]").unwrap(), text.find("[[relays]]").unwrap());
@@ -555,6 +592,50 @@ mod tests {
         assert_eq!(c.pilot.command.len(), 3);
         assert!(w.iter().any(|m| m.contains("pilot.eny_variants")), "{w:?}");
         assert_eq!(w.len(), 6, "{w:?}");
+    }
+
+    /// `[pilot]` d'une version précédente (sans les réglages de confirmation, ancien booléen) :
+    /// complétée au démarrage, valeurs de l'utilisateur gardées, copie de sauvegarde.
+    #[test]
+    fn section_pilote_completee_valeurs_gardees() {
+        let old = "version = 2\n\n[pilot]\nhotkey = \"Ctrl+Alt+P\"\nconfirmations = true\nmax_turns = 12\nconsignes = \"Sois bref.\"\nauto_confirm_apps = [\"CalculatorApp.exe\"]\neny_variants = [\"Hé ni\"]\n";
+        let (c, w) = Config::from_toml_str(old).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(c.migrated, "clés [pilot] absentes : le fichier doit être réécrit");
+        assert_eq!(c.pilot.hotkey, "Ctrl+Alt+P");
+        assert_eq!(c.pilot.confirmations, ConfirmMode::Voix);
+        assert_eq!(c.pilot.max_turns, 12);
+        assert_eq!(c.pilot.consignes, "Sois bref.");
+        assert_eq!(c.pilot.auto_confirm_apps, vec!["CalculatorApp.exe".to_string()]);
+        assert_eq!(c.pilot.eny_variants, vec!["Hé ni".to_string()]);
+        assert_eq!(c.pilot.motifs_benins, PilotSettings::default().motifs_benins);
+        assert!(c.pilot.toujours_demander_apps.iter().any(|a| a == "WhatsApp.Root.exe"));
+        // Réécrit : nouvelles clés présentes, valeurs gardées, plus rien à compléter ensuite.
+        let text = c.to_toml_string().unwrap();
+        for k in ["motifs_benins", "toujours_demander_apps", "titres_messagerie", "confirmations = \"voix\"", "max_turns = 12", "Ctrl+Alt+P", "Sois bref."] {
+            assert!(text.contains(k), "{k} absent :\n{text}");
+        }
+        let (back, w) = Config::from_toml_str(&text).unwrap();
+        assert!(!back.migrated && w.is_empty(), "{w:?}");
+        assert_eq!(back.pilot, c.pilot);
+        // Ancien `false` : « jamais » ; texte accepté sans casse ; valeur inconnue : « voix ».
+        let (c, _) = Config::from_toml_str("[pilot]\nconfirmations = false\n").unwrap();
+        assert_eq!(c.pilot.confirmations, ConfirmMode::Jamais);
+        let (c, _) = Config::from_toml_str("[pilot]\nconfirmations = \"Toujours\"\n").unwrap();
+        assert_eq!(c.pilot.confirmations, ConfirmMode::Toujours);
+        let (c, _) = Config::from_toml_str("[pilot]\nconfirmations = \"parfois\"\n").unwrap();
+        assert_eq!(c.pilot.confirmations, ConfirmMode::Voix);
+        // Copie de sauvegarde à côté du fichier, contenu identique.
+        let dir = std::env::temp_dir().join(format!("sooavoice-cfg-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(Config::backup(&path).unwrap(), None);
+        std::fs::write(&path, old).unwrap();
+        let b = Config::backup(&path).unwrap().unwrap();
+        assert!(b.file_name().unwrap().to_string_lossy().starts_with("config.toml.avant-"));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), old);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -581,8 +662,13 @@ mod tests {
         assert_eq!(c.version, CONFIG_VERSION);
         assert_eq!(w.len(), 3, "{w:?}");
         // Fichier déjà en version 2 : « keep » choisi par l'utilisateur est respecté.
-        let text = "version = 2\n\n[injection]\ncontinuation_case = \"keep\"\n\n[pilot]\n";
-        let (c, w) = Config::from_toml_str(text).unwrap();
+        let pilot = toml::to_string(&toml::Table::from_iter([(
+            "pilot".to_string(),
+            toml::Value::try_from(PilotSettings::default()).unwrap(),
+        )]))
+        .unwrap();
+        let text = format!("version = 2\n\n[injection]\ncontinuation_case = \"keep\"\n\n{pilot}");
+        let (c, w) = Config::from_toml_str(&text).unwrap();
         assert_eq!(c.injection.continuation_case, "keep");
         assert!(!c.migrated && w.is_empty(), "{w:?}");
     }

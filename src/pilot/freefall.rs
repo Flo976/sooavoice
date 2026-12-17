@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
 
-use crate::types::PilotSettings;
+use crate::types::{ConfirmMode, PilotSettings};
 
 /// `CREATE_NO_WINDOW` : pas de console pour le Python de Freefall (Sooavoice est une appli fenêtrée).
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -131,6 +131,29 @@ fn parse_result(s: &str) -> Option<FfResult> {
     Some(r)
 }
 
+/// Demande de confirmation analysée : `press win+r  (opens Run or locks the PC: cmd+r)` →
+/// geste `press win+r`, motif `opens Run or locks the PC: cmd+r` (`gate.terminal_confirm` :
+/// `[confirm] <geste>  (<motif>). Run it? [y/N]`, deux espaces avant la parenthèse).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmPrompt {
+    pub command: String,
+    /// Vide si la demande n'a pas la forme attendue (traitée comme un motif inconnu).
+    pub reason: String,
+}
+
+/// Sépare le geste du motif dans le texte de `FfLine::Confirm`. Le DERNIER « ␣␣( » ouvre le
+/// motif : un texte tapé peut en contenir un ; un motif peut contenir des parenthèses
+/// (« a key or mouse button is held (fast path withdrawn) »).
+pub fn parse_confirm(what: &str) -> ConfirmPrompt {
+    let w = what.trim();
+    if let Some((command, rest)) = w.rsplit_once("  (")
+        && let Some(reason) = rest.strip_suffix(')')
+    {
+        return ConfirmPrompt { command: command.trim().to_string(), reason: reason.trim().to_string() };
+    }
+    ConfirmPrompt { command: w.to_string(), reason: String::new() }
+}
+
 /// Découpe un flux d'octets en lignes UTF-8. La question de confirmation, sans fin de ligne, est
 /// rendue dès qu'elle se termine par `[y/N]` (Freefall attend alors la réponse).
 #[derive(Debug, Default)]
@@ -185,7 +208,7 @@ pub fn command_line(s: &PilotSettings, text: &str, runs_dir: &Path) -> (PathBuf,
     args.push(s.max_turns.to_string());
     args.push("--runs-dir".into());
     args.push(runs_dir.display().to_string());
-    if !s.confirmations {
+    if s.confirmations == ConfirmMode::Jamais {
         args.push("--no-confirm".into());
     }
     // `--text=` : une phrase qui commencerait par « - » ne serait pas prise pour une option.
@@ -327,6 +350,30 @@ mod tests {
         assert_eq!(parse_line(l), FfLine::Confirm("click 812 640 « Envoyer » → Paul  (sends a message)".into()));
     }
 
+    /// Lignes réelles (essais du 17/12) et cas limites : accents, guillemets, parenthèses.
+    #[test]
+    fn demande_de_confirmation_analysee() {
+        let c = |l: &str| match parse_line(l) {
+            FfLine::Confirm(what) => parse_confirm(&what),
+            other => panic!("pas une confirmation : {other:?}"),
+        };
+        let p = c("    [confirm] press win+r  (opens Run or locks the PC: cmd+r). Run it? [y/N] ");
+        assert_eq!((p.command.as_str(), p.reason.as_str()), ("press win+r", "opens Run or locks the PC: cmd+r"));
+        let p = c("[confirm] press return  (the focused element is unknown). Run it? [y/N]");
+        assert_eq!((p.command.as_str(), p.reason.as_str()), ("press return", "the focused element is unknown"));
+        let p = c("[ 31.871] [confirm] type \"bonjour Florent\"  (the focused element is unknown). Run it? [y/N]");
+        assert_eq!((p.command.as_str(), p.reason.as_str()), ("type \"bonjour Florent\"", "the focused element is unknown"));
+        let p = c("[confirm] type \"écris à Élodie  (vite) ça\"  (the focused element is unknown). Run it? [y/N]");
+        assert_eq!(p.command, "type \"écris à Élodie  (vite) ça\"");
+        assert_eq!(p.reason, "the focused element is unknown");
+        let p = c("[confirm] click 812 640 « Envoyer » → Paul  (sends: cmd+return). Run it? [y/N]");
+        assert_eq!((p.command.as_str(), p.reason.as_str()), ("click 812 640 « Envoyer » → Paul", "sends: cmd+return"));
+        let p = c("[confirm] press x  (a key or mouse button is held (fast path withdrawn)). Run it? [y/N]");
+        assert_eq!(p.reason, "a key or mouse button is held (fast path withdrawn)");
+        // Forme inattendue : motif vide (inconnu, donc demandé à la voix).
+        assert_eq!(parse_confirm("press return").reason, "");
+    }
+
     #[test]
     fn ligne_de_resultat() {
         let r = |l: &str| match parse_line(l) {
@@ -382,7 +429,7 @@ mod tests {
                 "--max-turns", "8", "--runs-dir", r"C:\x\runs", "--text=-ouvre Gmail"
             ]
         );
-        let s = PilotSettings { confirmations: false, max_turns: 4, consignes: String::new(), command: vec!["faux.exe".into(), "-v".into()], ..Default::default() };
+        let s = PilotSettings { confirmations: ConfirmMode::Jamais, max_turns: 4, consignes: String::new(), command: vec!["faux.exe".into(), "-v".into()], ..Default::default() };
         let (p, a) = command_line(&s, "fais", Path::new("r"));
         assert_eq!(p, PathBuf::from("faux.exe"));
         assert_eq!(a[0], "-v");

@@ -880,6 +880,79 @@ pub struct RelaySettings {
 pub const DEFAULT_AUTO_CONFIRM_APPS: &[&str] =
     &["StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe", "CalculatorApp.exe"];
 
+/// Motifs de confirmation de Freefall bénins (`[pilot] motifs_benins`) : sous Windows, Freefall
+/// ne voit pas l'élément qui a le focus (« the focused element is unknown », presque chaque
+/// Entrée ou frappe) et Win+R ouvre la boîte Exécuter (« opens Run or locks the PC: cmd+r » ;
+/// Win+L, qui verrouille le PC, est toujours demandé).
+pub const DEFAULT_MOTIFS_BENINS: &[&str] = &["the focused element is unknown", "opens Run or locks the PC"];
+
+/// Programmes où Entrée envoie un message (`[pilot] toujours_demander_apps`) : toute
+/// confirmation y est demandée à la voix, même pour un motif bénin.
+pub const DEFAULT_TOUJOURS_DEMANDER_APPS: &[&str] = &[
+    "WhatsApp.Root.exe", "WhatsApp.exe", "Signal.exe", "Telegram.exe", "ms-teams.exe", "Teams.exe", "Slack.exe",
+    "Discord.exe", "olk.exe", "OUTLOOK.EXE", "thunderbird.exe", "Messenger.exe",
+];
+
+/// Mots du titre d'une fenêtre de messagerie ou de courrier (`[pilot] titres_messagerie`) :
+/// application web dans un navigateur (« Boîte de réception - Gmail », « WhatsApp »…). Une
+/// fenêtre dont le titre contient l'un d'eux (mots entiers, sans casse ni accents) est traitée
+/// comme `toujours_demander_apps`.
+pub const DEFAULT_TITRES_MESSAGERIE: &[&str] =
+    &["Gmail", "Outlook", "WhatsApp", "Messenger", "Slack", "Teams", "Discord", "Telegram", "Signal", "Thunderbird"];
+
+/// Politique des confirmations de Freefall (`[pilot] confirmations`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfirmMode {
+    /// Motifs bénins accordés d'office (hors messageries), les autres demandés à la voix.
+    #[default]
+    Voix,
+    /// `--no-confirm` : Freefall ne demande plus rien (sauf quitter / fermer une application).
+    Jamais,
+    /// Tout est demandé à la voix, même les motifs bénins.
+    Toujours,
+}
+
+impl ConfirmMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConfirmMode::Voix => "voix",
+            ConfirmMode::Jamais => "jamais",
+            ConfirmMode::Toujours => "toujours",
+        }
+    }
+}
+
+impl Serialize for ConfirmMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+/// Accepte aussi l'ancien booléen (`confirmations = true` → « voix », `false` → « jamais ») ;
+/// sans casse.
+impl<'de> Deserialize<'de> for ConfirmMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(ConfirmMode::Voix),
+            Raw::Bool(false) => Ok(ConfirmMode::Jamais),
+            Raw::Text(t) => match t.trim().to_lowercase().as_str() {
+                "voix" | "oui" | "true" => Ok(ConfirmMode::Voix),
+                "jamais" | "non" | "false" | "aucune" => Ok(ConfirmMode::Jamais),
+                "toujours" | "tout" => Ok(ConfirmMode::Toujours),
+                // Valeur inconnue : « voix », le réglage sûr (jamais tout le fichier rejeté pour
+                // une faute de frappe ; réécrit « voix » au prochain enregistrement).
+                _ => Ok(ConfirmMode::Voix),
+            },
+        }
+    }
+}
+
 /// Consignes par défaut du mode pilote (leçons du banc d'essai Qwen4 : nouvel onglet dans un
 /// éditeur, Win+R shell: pour les dossiers spéciaux, barre d'adresse du navigateur, vérification
 /// avant « done »). Courtes : chaque mot coûte des jetons à chaque tour.
@@ -894,12 +967,21 @@ pub struct PilotSettings {
     pub hotkey: String,                // "Ctrl+Alt+Shift+O"
     /// Ordres simples (défile, copie, ouvre X…) exécutés directement, sans modèle.
     pub quick_commands: bool,          // true
-    /// Confirmations de sécurité de Freefall (envoyer, supprimer, payer…) demandées à la voix.
-    pub confirmations: bool,           // true
-    /// Confirmations accordées d'office quand Freefall ne voit pas l'élément qui a le focus
-    /// (« the focused element is unknown », presque toujours sous Windows) pour Entrée ou une
-    /// frappe, si la fenêtre visible au premier plan est d'un de ces programmes (nom de l'exe).
-    /// Les autres demandes (envoi, suppression, Win+R…) restent posées à la voix. Vide = jamais.
+    /// Confirmations de sécurité de Freefall : « voix » (motifs bénins accordés d'office hors
+    /// messageries, les autres demandés à la voix), « jamais » (`--no-confirm`), « toujours »
+    /// (tout à la voix). L'ancien `true` vaut « voix », `false` « jamais ».
+    pub confirmations: ConfirmMode,    // "voix"
+    /// Motifs de Freefall accordés d'office (texte entre parenthèses de la demande, sans casse ;
+    /// « motif » couvre aussi « motif: détail »). Tout autre motif est demandé à la voix.
+    pub motifs_benins: Vec<String>,    // DEFAULT_MOTIFS_BENINS
+    /// Programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix :
+    /// messageries et courrier, où Entrée envoie.
+    pub toujours_demander_apps: Vec<String>, // DEFAULT_TOUJOURS_DEMANDER_APPS
+    /// Mots du titre de la fenêtre au premier plan qui la désignent comme messagerie ou courrier
+    /// (application web dans un navigateur) : confirmation demandée à la voix.
+    pub titres_messagerie: Vec<String>, // DEFAULT_TITRES_MESSAGERIE
+    /// Programmes sûrs (menu Démarrer, recherche, Calculatrice) : un motif bénin y est accordé
+    /// d'office sans regarder le titre de la fenêtre. Hérité de la première version.
     pub auto_confirm_apps: Vec<String>, // menu Démarrer, recherche, Calculatrice
     /// Tours de planification au plus par tâche (`--max-turns`).
     pub max_turns: u32,                // 8
@@ -942,7 +1024,10 @@ impl Default for PilotSettings {
         Self {
             hotkey: "Ctrl+Alt+Shift+O".into(),
             quick_commands: true,
-            confirmations: true,
+            confirmations: ConfirmMode::Voix,
+            motifs_benins: DEFAULT_MOTIFS_BENINS.iter().map(|a| a.to_string()).collect(),
+            toujours_demander_apps: DEFAULT_TOUJOURS_DEMANDER_APPS.iter().map(|a| a.to_string()).collect(),
+            titres_messagerie: DEFAULT_TITRES_MESSAGERIE.iter().map(|a| a.to_string()).collect(),
             auto_confirm_apps: DEFAULT_AUTO_CONFIRM_APPS.iter().map(|a| a.to_string()).collect(),
             max_turns: 8,
             consignes: DEFAULT_CONSIGNES.into(),

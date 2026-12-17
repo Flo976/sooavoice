@@ -8,6 +8,11 @@
 //! sites connus (adresse dans le navigateur par défaut) ; sinon, si X est court et sans mot de
 //! liaison (« et », « puis », « pour »…), recherche du menu Démarrer (Win, X, Entrée). Une phrase
 //! plus riche (« ouvre Gmail et écris un brouillon ») part à Freefall.
+//!
+//! « ferme la fenêtre » / « ferme cette fenêtre » : Alt+F4 sur la fenêtre au premier plan (les
+//! applications proposent d'enregistrer). « ferme X » : Alt+F4 seulement si le programme ou le
+//! titre de la fenêtre au premier plan contient X (sinon bulle « Fenêtre X pas au premier plan ») ;
+//! jamais de processus tué, jamais d'Alt+F4 sur le bureau (il ouvrirait « Arrêter Windows »).
 
 use crate::voicecmd::normalize;
 
@@ -27,6 +32,7 @@ pub enum Key {
     Right,
     Up,
     Down,
+    F4,
     F5,
     /// « + » du pavé numérique (zoom : accepté partout, quelle que soit la disposition).
     NumPlus,
@@ -48,6 +54,8 @@ pub enum QuickCommand {
     Url { name: String, url: String },
     /// Inconnu de la table : recherche du menu Démarrer.
     StartSearch { name: String },
+    /// Alt+F4 sur la fenêtre au premier plan ; `name` (tel que dit) : seulement si elle est à X.
+    CloseWindow { name: Option<String> },
 }
 
 impl QuickCommand {
@@ -60,6 +68,8 @@ impl QuickCommand {
             QuickCommand::Open { name, target } => format!("ouvre {name} ({target})"),
             QuickCommand::Url { name, url } => format!("ouvre {name} ({url})"),
             QuickCommand::StartSearch { name } => format!("recherche « {name} » dans le menu Démarrer"),
+            QuickCommand::CloseWindow { name: None } => "Alt+F4 (ferme la fenêtre au premier plan)".to_string(),
+            QuickCommand::CloseWindow { name: Some(n) } => format!("Alt+F4 (ferme {n})"),
         }
     }
 }
@@ -185,7 +195,80 @@ pub fn match_quick(text: &str) -> Option<QuickCommand> {
             return Some(QuickCommand::Keys { label, keys: keys.to_vec() });
         }
     }
-    match_open(n, text)
+    match_open(n, text).or_else(|| match_close(n, text))
+}
+
+/// Verbes de fermeture (premier mot de la phrase).
+const CLOSE_VERBS: &[&str] = &["ferme", "fermez", "fermer"];
+/// Mots retirés après le verbe (« ferme le bloc-notes », « ferme cette application »).
+const CLOSE_FILLERS: &[&str] = &["moi", "le", "la", "l", "mon", "ma", "cette", "ce", "cet", "application", "appli", "logiciel", "programme"];
+/// Désigne la fenêtre au premier plan elle-même (« ferme la fenêtre active »).
+const THIS_WINDOW: &[&str] = &["active", "courante", "actuelle", "ouverte"];
+/// Plusieurs fenêtres, un onglet (Ctrl+W, table des raccourcis) : la phrase part à Freefall.
+const CLOSE_REFUSED: &[&str] = &["les", "mes", "tout", "tous", "toutes", "onglet", "onglets", "fenetres"];
+
+/// « ferme la fenêtre » (fenêtre au premier plan) ou « ferme X » (X court, sans mot de liaison).
+fn match_close(norm: &str, original: &str) -> Option<QuickCommand> {
+    let mut words: Vec<&str> = norm.split(' ').collect();
+    if !CLOSE_VERBS.contains(&words[0]) {
+        return None;
+    }
+    words.remove(0);
+    if words.iter().any(|w| CLOSE_REFUSED.contains(w)) {
+        return None;
+    }
+    while words.first().is_some_and(|w| CLOSE_FILLERS.contains(w)) {
+        words.remove(0);
+    }
+    if words.first() == Some(&"fenetre") {
+        words.remove(0);
+        if words.is_empty() || (words.len() == 1 && THIS_WINDOW.contains(&words[0])) {
+            return Some(QuickCommand::CloseWindow { name: None });
+        }
+        // « ferme la fenêtre de Chrome », « … du bloc-notes ».
+        if words.first().is_some_and(|w| matches!(*w, "de" | "du" | "d")) {
+            words.remove(0);
+        }
+        while words.first().is_some_and(|w| CLOSE_FILLERS.contains(w)) {
+            words.remove(0);
+        }
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let name = words.join(" ");
+    if words.len() > 3 || name.chars().count() > 30 || words.iter().any(|w| LINK_WORDS.contains(w)) {
+        return None;
+    }
+    Some(QuickCommand::CloseWindow { name: Some(spoken_name(original, words.len(), &name)) })
+}
+
+/// Vrai si la fenêtre (programme `exe`, titre `title`) est celle de X : nom du programme
+/// contenant X (« Chrome » → chrome.exe, « Word » → WINWORD.EXE), titre contenant X en mots
+/// entiers (« bloc-notes » → « Sans titre - Bloc-notes »), ou programme de la table des
+/// applications pour ce nom (« explorateur » → explorer.exe). Sans casse ni accents.
+pub fn close_matches(name: &str, exe: &str, title: &str) -> bool {
+    let n = normalize(name);
+    let compact: String = n.chars().filter(|c| *c != ' ').collect();
+    if compact.chars().count() < 2 {
+        return false;
+    }
+    let exe_n = normalize(exe.trim().strip_suffix(".exe").or_else(|| exe.trim().strip_suffix(".EXE")).unwrap_or(exe.trim()));
+    let exe_compact: String = exe_n.chars().filter(|c| *c != ' ').collect();
+    if !exe_compact.is_empty() && exe_compact.contains(&compact) {
+        return true;
+    }
+    if format!(" {} ", normalize(title)).contains(&format!(" {n} ")) {
+        return true;
+    }
+    app_table().iter().any(|(names, target)| {
+        names.contains(&n.as_str()) && !exe_n.is_empty() && normalize(target.trim_end_matches(".exe")) == exe_n
+    })
+}
+
+/// Bulle quand X n'est pas au premier plan.
+pub fn not_in_front(name: &str) -> String {
+    format!("Fenêtre {name} pas au premier plan")
 }
 
 /// « ouvre X » : X connu (application, dossier, site) ou court et sans mot de liaison.
@@ -266,6 +349,7 @@ pub fn execute(cmd: &QuickCommand) -> Result<(), String> {
         }),
         QuickCommand::Url { url, .. } => win::shell_open(url),
         QuickCommand::StartSearch { name } => win::start_search(name),
+        QuickCommand::CloseWindow { name } => win::close_foreground(name.as_deref()),
     }
 }
 
@@ -275,7 +359,7 @@ mod win {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
         KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
-        VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
+        VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
         VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
     };
 
@@ -294,6 +378,7 @@ mod win {
             Key::Right => (VK_RIGHT, true),
             Key::Up => (VK_UP, true),
             Key::Down => (VK_DOWN, true),
+            Key::F4 => (VK_F4, false),
             Key::F5 => (VK_F5, false),
             Key::NumPlus => (VK_ADD, false),
             Key::NumMinus => (VK_SUBTRACT, false),
@@ -402,18 +487,57 @@ mod win {
         r.is_ok() && cloaked == 0
     }
 
-    /// Programme (nom de l'exe) de la fenêtre au premier plan si elle est visible ; le menu
+    /// Fenêtre au premier plan si elle est visible : programme (nom de l'exe) et titre ; le menu
     /// Démarrer sans nom de processus lisible compte pour StartMenuExperienceHost.exe.
-    pub fn visible_foreground_exe() -> Option<String> {
+    pub fn visible_foreground() -> Option<super::super::confirm::Foreground> {
         let w = crate::win::foreground::foreground_window()?;
         if !shown(w.hwnd) {
             return None;
         }
-        if w.process_name.is_empty() {
-            return (crate::win::foreground::class_name(w.hwnd) == "Windows.UI.Core.CoreWindow")
-                .then(|| START_HOSTS[0].to_string());
+        let exe = if w.process_name.is_empty() {
+            if crate::win::foreground::class_name(w.hwnd) != "Windows.UI.Core.CoreWindow" {
+                return None;
+            }
+            START_HOSTS[0].to_string()
+        } else {
+            w.process_name
+        };
+        Some(super::super::confirm::Foreground { exe, title: window_text(w.hwnd) })
+    }
+
+    fn window_text(hwnd: isize) -> String {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY : tampon local de la taille demandée.
+        unsafe {
+            let n = GetWindowTextLengthW(h);
+            if n <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; n as usize + 1];
+            let got = GetWindowTextW(h, &mut buf);
+            String::from_utf16_lossy(&buf[..got.max(0) as usize])
         }
-        Some(w.process_name)
+    }
+
+    /// Alt+F4 sur la fenêtre visible au premier plan (`name` : seulement si c'est celle de X).
+    /// Refusé sur le bureau et la barre des tâches : Alt+F4 y ouvre « Arrêter Windows ».
+    pub fn close_foreground(name: Option<&str>) -> Result<(), String> {
+        let w = crate::win::foreground::foreground_window().ok_or("aucune fenêtre au premier plan")?;
+        let class = crate::win::foreground::class_name(w.hwnd);
+        if crate::win::foreground::is_shell_class(&class) {
+            return Err("le bureau ou la barre des tâches est au premier plan : rien à fermer".into());
+        }
+        if !shown(w.hwnd) {
+            return Err("aucune fenêtre visible au premier plan".into());
+        }
+        if let Some(n) = name
+            && !super::close_matches(n, &w.process_name, &window_text(w.hwnd))
+        {
+            return Err(super::not_in_front(n));
+        }
+        chord(&[Key::Alt, Key::F4])
     }
 
     /// Menu Démarrer : Win, attente de son ouverture (premier plan vérifié), le nom (frappe
@@ -472,9 +596,9 @@ pub fn escape_twice() {
     win::escape_twice();
 }
 
-/// Programme de la fenêtre visible au premier plan (confirmations d'office du pilote).
-pub fn visible_foreground_exe() -> Option<String> {
-    win::visible_foreground_exe()
+/// Fenêtre visible au premier plan, programme et titre (confirmations, « ferme X »).
+pub fn visible_foreground() -> Option<super::confirm::Foreground> {
+    win::visible_foreground()
 }
 
 #[cfg(test)]
@@ -559,6 +683,49 @@ mod tests {
     }
 
     #[test]
+    fn ferme_la_fenetre_ou_x() {
+        let close = |t: &str| match match_quick(t) {
+            Some(QuickCommand::CloseWindow { name }) => name,
+            other => panic!("{t} : {other:?}"),
+        };
+        for t in ["Ferme la fenêtre.", "Ferme cette fenêtre", "fermer la fenêtre active", "Ferme la fenêtre !"] {
+            assert_eq!(close(t), None, "{t}");
+        }
+        assert_eq!(close("Ferme Chrome."), Some("Chrome".into()));
+        assert_eq!(close("Ferme le Bloc-notes"), Some("Bloc-notes".into()));
+        assert_eq!(close("Ferme la fenêtre de Chrome"), Some("Chrome".into()));
+        assert_eq!(close("Ferme la fenêtre du bloc-notes."), Some("bloc-notes".into()));
+        assert_eq!(close("Fermez l'explorateur"), Some("explorateur".into()));
+        assert_eq!(close("Ferme Visual Studio Code"), Some("Visual Studio Code".into()));
+        // « Ferme l'onglet » reste Ctrl+W.
+        assert_eq!(keys("Ferme l'onglet."), Some("Ctrl+W"));
+        // Moins de 3 mots : ordre simple quand même (la règle des 3 mots ne s'applique qu'aux tâches).
+        let words = crate::voicecmd::PilotWords::from_settings(&crate::types::PilotSettings::default());
+        assert!(matches!(super::super::classify("Ferme Chrome.", &words, true), super::super::Decision::Quick(QuickCommand::CloseWindow { .. })));
+        assert!(matches!(super::super::classify("Ferme la fenêtre", &words, true), super::super::Decision::Quick(QuickCommand::CloseWindow { name: None })));
+    }
+
+    #[test]
+    fn ferme_x_seulement_au_premier_plan() {
+        assert!(close_matches("Chrome", "chrome.exe", "Nouvel onglet - Google Chrome"));
+        assert!(close_matches("chrome", "CHROME.EXE", ""));
+        assert!(close_matches("Word", "WINWORD.EXE", "Document1 - Word"));
+        assert!(close_matches("Bloc-notes", "Notepad.exe", "Sans titre - Bloc-notes"));
+        assert!(close_matches("bloc notes", "Notepad.exe", ""));
+        assert!(close_matches("explorateur", "explorer.exe", "Téléchargements"));
+        assert!(close_matches("Téléchargements", "explorer.exe", "Téléchargements"));
+        assert!(close_matches("teams", "ms-teams.exe", ""));
+        assert!(close_matches("WhatsApp", "WhatsApp.Root.exe", "WhatsApp"));
+        // Pas au premier plan.
+        assert!(!close_matches("Chrome", "Notepad.exe", "Sans titre - Bloc-notes"));
+        assert!(!close_matches("Excel", "chrome.exe", "Excellence - Google Chrome"));
+        assert!(!close_matches("bloc notes", "chrome.exe", "Blocage - Google Chrome"));
+        assert!(!close_matches("x", "x.exe", "x"));
+        assert!(!close_matches("Chrome", "", ""));
+        assert_eq!(not_in_front("Chrome"), "Fenêtre Chrome pas au premier plan");
+    }
+
+    #[test]
     fn phrases_longues_vers_freefall() {
         for t in [
             "Ouvre Gmail et écris un brouillon à Paul.",
@@ -572,6 +739,10 @@ mod tests {
             "Retour à la page d'accueil",
             "Je voudrais que tu actualises la page",
             "Ferme l'onglet YouTube",
+            "Ferme tous les onglets",
+            "Ferme les fenêtres",
+            "Ferme Chrome et ouvre Edge",
+            "Ferme la fenêtre de gauche puis la suivante",
             "Ouvre",
             "Ouvre le",
             "Clique sur envoyer",

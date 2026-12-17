@@ -1044,15 +1044,40 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
 
 **Confirmations** : avant un geste sensible (envoyer, supprimer, payer, Entrée dans un champ
 inconnu…), Freefall demande la permission : cadre ambre, bulle « Confirmer : … ? Dites « Eny »
-(oui) ou « Tsia » (non) ». Sans réponse en 55 s, c'est **non**. Les désactiver
-(`[pilot] confirmations = false`) est déconseillé.
+(oui) ou « Tsia » (non) ». Sans réponse en 55 s, c'est **non**.
 
-Sous Windows, Freefall voit rarement l'élément qui a le focus et demande donc une confirmation
-pour presque chaque Entrée ou frappe (« the focused element is unknown »). Dans le menu Démarrer,
-sa recherche et la Calculatrice (`[pilot] auto_confirm_apps`), Sooavoice répond « oui » d'office
-à ces deux cas, et seulement à eux (bulle « Confirmé d'office ») : rien n'y est envoyé ni
-supprimé. Ailleurs (Bloc-notes, navigateur, boîte Exécuter…) et pour tout autre motif (envoi,
-suppression, Win+R…), la question reste posée à la voix.
+Sous Windows, Freefall n'a pas l'arbre d'accessibilité : il ne voit pas l'élément qui a le focus
+et demande une confirmation pour presque chaque Entrée ou frappe (« the focused element is
+unknown »), et pour Win+R (« opens Run or locks the PC »). Répondre à chaque fois à la voix
+rendrait le pilote très lent. Sooavoice applique donc une **politique** (`[pilot] confirmations =
+"voix"`, le défaut) :
+
+- **accordé d'office** (« y » tout de suite, journal + bulle « Confirmé d'office : … ») : un motif
+  de `motifs_benins` (par défaut ces deux-là), si la fenêtre au premier plan n'est **pas** une
+  messagerie ;
+- **demandé à la voix** :
+  - tout autre motif : envoi, suppression, paiement, mot de passe, quitter ou fermer une
+    application, champ « où Entrée peut envoyer », motif inconnu ;
+  - Win+L (verrouille le PC), même si « opens Run or locks the PC » est bénin ;
+  - fenêtre au premier plan d'un programme de `toujours_demander_apps` (WhatsApp, Signal,
+    Telegram, Teams, Slack, Discord, Outlook classique et nouveau, Thunderbird, Messenger :
+    Entrée y envoie) ;
+  - fenêtre dont le titre contient un mot de `titres_messagerie` (Gmail, Outlook, WhatsApp,
+    Messenger, Slack, Teams, Discord… : messagerie web dans un navigateur, ex. « Boîte de
+    réception - Gmail ») ;
+  - terminal au premier plan (Entrée y exécute une commande) ;
+  - fenêtre au premier plan inconnue.
+
+Le journal (`sooavoice.log`) indique pour chaque demande le geste, le motif et la raison de la
+décision (« pilote : confirmation accordée d'office » / « … demandée à la voix »).
+
+| `confirmations` | Effet |
+|---|---|
+| `"voix"` (défaut) | politique ci-dessus |
+| `"toujours"` | tout est demandé à la voix, même les motifs bénins |
+| `"jamais"` | `--no-confirm` : Freefall ne demande plus rien, sauf quitter ou fermer une application (demandé à la voix). Déconseillé |
+
+L'ancien `confirmations = true` vaut `"voix"`, `false` vaut `"jamais"`.
 
 Vous pouvez aussi arrêter une tâche avec **Échap deux fois** au clavier, ou en sortant du mode
 pilote. Si Whisper transcrit vos mots autrement, ajoutez les transcriptions dans `config.toml`
@@ -1064,8 +1089,19 @@ reconnus sur 18, Eny de 3 à 10 sur 12, Tsia de 1 à 9 sur 12 (variantes compris
 
 **Ordres trop courts.** Une phrase de moins de 3 mots qui n'est ni un mot de contrôle ni un ordre
 simple n'est jamais envoyée à Freefall (bulle « Ordre non compris ») : un mot de contrôle mal
-transcrit (« Annie ? », « Ciao. ») lancerait sinon une tâche absurde. Dites l'ordre en entier
-(« Ferme la fenêtre de Chrome » plutôt que « Ferme Chrome »).
+transcrit (« Annie ? », « Ciao. ») lancerait sinon une tâche absurde. Dites l'ordre en entier.
+Les ordres simples courts (« Ferme Chrome », « Défile », « Copie ») ne sont pas concernés.
+
+### Fermer une fenêtre
+
+| Dites | Effet |
+|---|---|
+| « Ferme la fenêtre », « Ferme cette fenêtre », « Ferme la fenêtre active » | Alt+F4 sur la fenêtre au premier plan |
+| « Ferme Chrome », « Ferme le bloc-notes », « Ferme la fenêtre de Word » | Alt+F4 **seulement si** le programme ou le titre de la fenêtre au premier plan contient ce nom (sans casse ni accents ; « explorateur » = explorer.exe, « bloc-notes » = notepad.exe…) ; sinon bulle « Fenêtre Chrome pas au premier plan » et rien n'est envoyé |
+
+Alt+F4 laisse l'application proposer d'enregistrer : aucun processus n'est jamais tué. Refusé sur
+le bureau ou la barre des tâches (Alt+F4 y ouvrirait « Arrêter Windows »). « Ferme l'onglet »
+reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus longue partent à Freefall.
 
 ### Essai sans micro
 
@@ -1085,8 +1121,11 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 |---|---|---|
 | `hotkey` | `Ctrl+Alt+Shift+O` | raccourci du mode pilote |
 | `quick_commands` | true | ordres simples exécutés directement (false = tout part à Freefall) |
-| `confirmations` | true | confirmations de Freefall demandées à la voix |
-| `auto_confirm_apps` | menu Démarrer, recherche, Calculatrice | programmes (nom de l'exe) où Entrée et la frappe sur un élément inconnu sont confirmées d'office ; `[]` = jamais |
+| `confirmations` | `"voix"` | `"voix"` : motifs bénins accordés d'office hors messageries, le reste à la voix ; `"toujours"` : tout à la voix ; `"jamais"` : `--no-confirm` (ancien `true` = `"voix"`, `false` = `"jamais"`) |
+| `motifs_benins` | `["the focused element is unknown", "opens Run or locks the PC"]` | motifs de Freefall accordés d'office (texte entre parenthèses de la demande, sans casse ; « motif » couvre « motif: détail ») ; `[]` = tout à la voix |
+| `toujours_demander_apps` | WhatsApp, Signal, Telegram, Teams, Slack, Discord, Outlook, Thunderbird, Messenger | programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix |
+| `titres_messagerie` | Gmail, Outlook, WhatsApp, Messenger, Slack, Teams, Discord, Telegram, Signal, Thunderbird | mots (entiers) du titre de la fenêtre au premier plan qui la font traiter comme une messagerie |
+| `auto_confirm_apps` | menu Démarrer, recherche, Calculatrice | programmes sûrs : un motif bénin y est accordé sans regarder le titre |
 | `max_turns` | 8 | étapes de planification au plus par tâche (1 à 30 ; 8 suffit au banc d'essai) |
 | `consignes` | voir ci-dessous | texte ajouté après chaque ordre envoyé à Freefall ; `""` = aucun |
 | `python` | `C:\Program Files\Freefall\brain\python\python.exe` | Python embarqué de Freefall |
