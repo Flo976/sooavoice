@@ -22,6 +22,9 @@ use crate::voicecmd::normalize;
 pub struct Foreground {
     pub exe: String,
     pub title: String,
+    /// Boîte « Exécuter » (Win+R) au premier plan : texte de sa zone de saisie (vide si illisible).
+    /// Entrée y lance n'importe quelle commande : seul `shell:<dossier>` est accordé d'office.
+    pub run_box: Option<String>,
 }
 
 /// Décision pour une demande de confirmation.
@@ -66,12 +69,44 @@ pub fn messaging_title<'a>(title: &str, words: &'a [String]) -> Option<&'a str> 
         .map(String::as_str)
 }
 
-/// Win+L verrouille le PC : jamais accordé d'office, même si « opens Run or locks the PC » est
-/// dans les motifs bénins (personne ne pourrait déverrouiller).
-fn locks_pc(p: &ConfirmPrompt) -> bool {
+/// Motif « opens Run or locks the PC: <touches> » : accordé d'office seulement pour Win+R seul
+/// (`cmd+r`). Win+L verrouille le PC (personne ne pourrait déverrouiller) ; Freefall écrit les
+/// touches triées, tenues comprises (`cmd+l+shift`, `cmd+l+r`) : toute autre combinaison, ou un
+/// geste qui nomme L, est demandée.
+fn system_combo_refused(p: &ConfirmPrompt) -> Option<&'static str> {
+    let r = p.reason.trim().to_lowercase();
+    let combo = r.split_once(':').map(|(_, c)| c.trim()).unwrap_or("");
     let c = p.command.to_lowercase();
-    let r = p.reason.to_lowercase();
-    c.contains("win+l") || c.contains("cmd+l") || r.trim_end().ends_with("+l")
+    let names_l = c.contains("win+l") || c.contains("cmd+l") || combo.split('+').any(|k| k.trim() == "l");
+    if names_l {
+        return Some("Win+L verrouille le PC");
+    }
+    if !r.starts_with("opens run or locks the pc") {
+        return None;
+    }
+    let mut keys: Vec<&str> = combo.split('+').map(str::trim).filter(|k| !k.is_empty()).collect();
+    keys.sort_unstable();
+    (keys != ["cmd", "r"]).then_some("combinaison système autre que Win+R")
+}
+
+/// Texte de la boîte Exécuter accordé d'office : `shell:<dossier>` (lettres, chiffres, espaces,
+/// tirets), comme le demandent les consignes. Tout autre texte (programme, commande, chemin)
+/// est demandé à la voix.
+pub fn run_text_safe(text: &str) -> bool {
+    let t = text.trim();
+    t.len() > 6
+        && t[..6].eq_ignore_ascii_case("shell:")
+        && t[6..].chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-')
+}
+
+/// Seconde lecture de la fenêtre au premier plan avant un « y » d'office : si elle a changé
+/// (une application qui s'ouvre, un clic sur une autre), la question passe à la voix.
+pub fn recheck(first: &Foreground, now: Option<&Foreground>) -> Option<Policy> {
+    match now {
+        Some(f) if f == first => None,
+        Some(f) => Some(Policy::Demande(format!("fenêtre au premier plan en train de changer ({} → {})", first.exe, f.exe))),
+        None => Some(Policy::Demande("fenêtre au premier plan en train de changer".into())),
+    }
 }
 
 /// Décide pour une demande de confirmation de Freefall.
@@ -83,17 +118,23 @@ pub fn decide(p: &ConfirmPrompt, s: &PilotSettings, fg: Option<&Foreground>) -> 
         let r = if p.reason.is_empty() { "inconnu" } else { p.reason.as_str() };
         return Policy::Demande(format!("motif à risque ou inconnu ({r})"));
     }
-    if locks_pc(p) {
-        return Policy::Demande("Win+L verrouille le PC".into());
+    if let Some(why) = system_combo_refused(p) {
+        return Policy::Demande(why.into());
     }
     let Some(fg) = fg.filter(|f| !f.exe.trim().is_empty()) else {
         return Policy::Demande("fenêtre au premier plan inconnue".into());
     };
     if exe_in(&fg.exe, &s.toujours_demander_apps) {
-        return Policy::Demande(format!("{} : messagerie, toujours demandé", fg.exe));
+        return Policy::Demande(format!("{} : toujours demandé (messagerie, terminal intégré, bureau à distance)", fg.exe));
     }
     if crate::win::foreground::is_terminal(&fg.exe, "") {
         return Policy::Demande(format!("{} : terminal, Entrée y exécute une commande", fg.exe));
+    }
+    if let Some(text) = &fg.run_box
+        && !p.command.trim_start().to_lowercase().starts_with("type ")
+        && !run_text_safe(text)
+    {
+        return Policy::Demande(format!("boîte Exécuter : « {text} » serait lancé"));
     }
     if exe_in(&fg.exe, &s.auto_confirm_apps) {
         return Policy::Accorde(format!("{}, programme sûr", fg.exe));
@@ -110,7 +151,7 @@ mod tests {
     use crate::pilot::freefall::parse_confirm;
 
     fn fg(exe: &str, title: &str) -> Foreground {
-        Foreground { exe: exe.into(), title: title.into() }
+        Foreground { exe: exe.into(), title: title.into(), run_box: None }
     }
 
     fn accorde(what: &str, s: &PilotSettings, f: Option<&Foreground>) -> bool {
@@ -200,6 +241,62 @@ mod tests {
         let s = PilotSettings { auto_confirm_apps: vec!["CalculatorApp".into()], toujours_demander_apps: vec!["Notepad".into()], ..Default::default() };
         assert!(accorde(ENTREE, &s, Some(&fg("CalculatorApp.exe", "Gmail"))));
         assert!(!accorde(ENTREE, &s, Some(&bloc)));
+    }
+
+    /// Contournements trouvés à la relecture.
+    #[test]
+    fn contournements_refuses() {
+        let s = PilotSettings::default();
+        let bloc = fg("Notepad.exe", "Sans titre - Bloc-notes");
+        // Win+L avec une touche de plus (touches triées par Freefall, tenues comprises).
+        for what in [
+            "press win+shift+l  (opens Run or locks the PC: cmd+l+shift)",
+            "press win+r  (opens Run or locks the PC: cmd+l+r)",
+            "press l  (opens Run or locks the PC: cmd+l)",
+            "press win+shift+r  (opens Run or locks the PC: cmd+r+shift)",
+            "press win+r  (opens Run or locks the PC)",
+        ] {
+            assert!(!accorde(what, &s, Some(&bloc)), "{what}");
+        }
+        assert!(accorde("press win+r  (opens Run or locks the PC: r+cmd)", &s, Some(&bloc)));
+        // Boîte Exécuter : Entrée lance la commande ; seul shell:<dossier> passe.
+        let run = |t: &str| Foreground { exe: "explorer.exe".into(), title: "Exécuter".into(), run_box: Some(t.into()) };
+        assert!(accorde(ENTREE, &s, Some(&run("shell:Downloads"))));
+        assert!(accorde(ENTREE, &s, Some(&run(" shell:My Music "))));
+        for t in ["cmd /c del /q C:\\x", "powershell", "shell:Downloads & calc", "", "C:\\x\\setup.exe", "shell:"] {
+            assert!(!accorde(ENTREE, &s, Some(&run(t))), "{t}");
+        }
+        // Taper dans la boîte n'exécute rien.
+        assert!(accorde("type \"cmd\"  (the focused element is unknown)", &s, Some(&run(""))));
+        // Messageries, courrier, SMS, éditeurs à terminal intégré, bureau à distance.
+        for exe in ["PhoneExperienceHost.exe", "HxOutlook.exe", "Code.exe", "Cursor.exe", "mstsc.exe", "Skype.exe"] {
+            assert!(!accorde(ENTREE, &s, Some(&fg(exe, "x"))), "{exe}");
+        }
+        // Applications web de messagerie, paiement, connexion (titres).
+        for title in [
+            "Messagerie | LinkedIn - Google Chrome",
+            "Instagram - Google Chrome",
+            "Facebook - Google Chrome",
+            "Google Messages pour le Web",
+            "Proton Mail - Boîte de réception",
+            "Yahoo Mail",
+            "Paiement sécurisé - Google Chrome",
+            "Checkout - Amazon.fr",
+            "PayPal : payer",
+            "Connexion - Comptes Google",
+            "Sign in to GitHub · GitHub",
+            "Votre panier - Amazon.fr",
+        ] {
+            assert!(!accorde(ENTREE, &s, Some(&fg("chrome.exe", title))), "{title}");
+        }
+    }
+
+    #[test]
+    fn fenetre_qui_change_avant_le_oui() {
+        let a = fg("Notepad.exe", "Sans titre - Bloc-notes");
+        assert_eq!(recheck(&a, Some(&a.clone())), None);
+        assert!(matches!(recheck(&a, Some(&fg("WhatsApp.Root.exe", "WhatsApp"))), Some(Policy::Demande(_))));
+        assert!(matches!(recheck(&a, None), Some(Policy::Demande(_))));
     }
 
     #[test]

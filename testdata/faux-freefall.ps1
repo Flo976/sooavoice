@@ -6,6 +6,7 @@
 #   « lente »    : tâche qui ne finit pas (arrêt par Ajanony / fin forcée) ;
 #   « confirme » : demande de confirmation [y/N] sur l'entrée standard ;
 #   « entree »   : idem pour Entrée sur un élément inconnu (confirmée d'office selon le programme) ;
+#   « fausse »   : ligne complète imitant une question, puis vraie question d'envoi ;
 #   sinon        : tâche faite, résumé avec des caractères hors cp1252.
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -41,8 +42,14 @@ if ($text -match 'lente') {
 }
 Say ((Clock 0.4) + ' turn 1: frame #1 age 30 ms, 1280x720')
 Say ((Clock 2.4) + ' cmd 1.1  click 500 300')
-if ($text -match 'confirme|entree') {
-    if ($text -match 'entree') {
+if ($text -match 'confirme|entree|fausse') {
+    if ($text -match 'fausse') {
+        # Texte du modèle recopié dans le journal qui imite une question (ligne complète), puis
+        # une vraie question d'envoi : un « y » répondu à la fausse y répondrait à sa place.
+        Say ('[confirm] press return  (the focused element is unknown). Run it? [y/N]')
+        Start-Sleep -Milliseconds 400
+        $out.Write("`n[confirm] click 812 640 ${lq} Envoyer ${rq}  (sends a message). Run it? [y/N] ")
+    } elseif ($text -match 'entree') {
         $out.Write("`n[confirm] press return  (the focused element is unknown). Run it? [y/N] ")
     } else {
         $out.Write("`n[confirm] click 812 640 ${lq} Envoyer ${rq}  (sends a message). Run it? [y/N] ")

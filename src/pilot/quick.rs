@@ -266,6 +266,14 @@ pub fn close_matches(name: &str, exe: &str, title: &str) -> bool {
     })
 }
 
+/// « ferme la fenêtre » sans nom sur un terminal : refusé (le focus a déjà sauté sur le terminal
+/// d'une autre session pendant les essais ; Alt+F4 y tue ce qui tourne). Il faut le nommer
+/// (« ferme le terminal »). Pur : testé sans fenêtre.
+pub fn close_refused(name: Option<&str>, exe: &str, class: &str) -> Option<String> {
+    (name.is_none() && crate::win::foreground::is_terminal(exe, class))
+        .then(|| "Terminal au premier plan : dites « ferme le terminal » pour le fermer".to_string())
+}
+
 /// Bulle quand X n'est pas au premier plan.
 pub fn not_in_front(name: &str) -> String {
     format!("Fenêtre {name} pas au premier plan")
@@ -502,7 +510,43 @@ mod win {
         } else {
             w.process_name
         };
-        Some(super::super::confirm::Foreground { exe, title: window_text(w.hwnd) })
+        let run_box = run_box_text(w.hwnd, &exe);
+        Some(super::super::confirm::Foreground { exe, title: window_text(w.hwnd), run_box })
+    }
+
+    /// Boîte « Exécuter » (Win+R) : dialogue (#32770) d'explorer.exe avec une liste déroulante
+    /// modifiable. Renvoie le texte de sa zone de saisie (vide s'il est illisible), sinon `None`.
+    fn run_box_text(hwnd: isize, exe: &str) -> Option<String> {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETTEXT};
+        use windows::core::w;
+        if !exe.eq_ignore_ascii_case("explorer.exe") || crate::win::foreground::class_name(hwnd) != "#32770" {
+            return None;
+        }
+        let h = HWND(hwnd as *mut core::ffi::c_void);
+        // SAFETY : fenêtres d'un autre processus seulement interrogées ; tampon local de taille
+        // connue, délai borné (fenêtre bloquée).
+        unsafe {
+            let combo = FindWindowExW(Some(h), None, w!("ComboBox"), None).ok()?;
+            let Ok(edit) = FindWindowExW(Some(combo), None, w!("Edit"), None) else {
+                return Some(String::new());
+            };
+            let mut buf = [0u16; 1024];
+            let mut got = 0usize;
+            let r = SendMessageTimeoutW(
+                edit,
+                WM_GETTEXT,
+                WPARAM(buf.len()),
+                LPARAM(buf.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                200,
+                Some(&mut got),
+            );
+            if r.0 == 0 {
+                return Some(String::new());
+            }
+            Some(String::from_utf16_lossy(&buf[..got.min(buf.len())]))
+        }
     }
 
     fn window_text(hwnd: isize) -> String {
@@ -531,6 +575,9 @@ mod win {
         }
         if !shown(w.hwnd) {
             return Err("aucune fenêtre visible au premier plan".into());
+        }
+        if let Some(why) = super::close_refused(name, &w.process_name, &class) {
+            return Err(why);
         }
         if let Some(n) = name
             && !super::close_matches(n, &w.process_name, &window_text(w.hwnd))
@@ -723,6 +770,12 @@ mod tests {
         assert!(!close_matches("x", "x.exe", "x"));
         assert!(!close_matches("Chrome", "", ""));
         assert_eq!(not_in_front("Chrome"), "Fenêtre Chrome pas au premier plan");
+        // « ferme la fenêtre » sans nom : jamais sur un terminal.
+        assert!(close_refused(None, "WindowsTerminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS").is_some());
+        assert!(close_refused(None, "", "ConsoleWindowClass").is_some());
+        assert!(close_refused(Some("terminal"), "WindowsTerminal.exe", "").is_none());
+        assert!(close_refused(None, "Notepad.exe", "Notepad").is_none());
+        assert!(close_matches("terminal", "WindowsTerminal.exe", ""));
     }
 
     #[test]

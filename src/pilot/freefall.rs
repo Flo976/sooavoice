@@ -162,19 +162,30 @@ pub struct LineSplitter {
 }
 
 impl LineSplitter {
+    /// Lignes seules (essais) ; le thread de lecture utilise `push_tagged`.
+    #[cfg(test)]
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.push_tagged(bytes).into_iter().map(|(l, _)| l).collect()
+    }
+
+    /// Comme `push`, avec pour chaque ligne « vraie question en attente » : `true` seulement pour
+    /// la question rendue SANS fin de ligne (`input()` de Freefall, qui attend la réponse). Une
+    /// ligne complète qui ressemble à une question (texte du modèle recopié dans le journal, ex.
+    /// un `say` contenant « [confirm] … [y/N] ») n'en est pas une : y répondre laisserait un « y »
+    /// dans le tube, lu par la question SUIVANTE (le tube n'est pas vidé avant `input()`).
+    pub fn push_tagged(&mut self, bytes: &[u8]) -> Vec<(String, bool)> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         while let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=i).collect();
-            out.push(decode(&line[..line.len() - 1]));
+            out.push((decode(&line[..line.len() - 1]), false));
         }
         // Question en attente de réponse (pas de fin de ligne) : complète, valide en UTF-8.
         if let Ok(tail) = std::str::from_utf8(&self.buf)
             && tail.contains("[confirm]")
             && tail.trim_end().ends_with("[y/N]")
         {
-            out.push(decode(&std::mem::take(&mut self.buf)));
+            out.push((decode(&std::mem::take(&mut self.buf)), true));
         }
         out
     }
@@ -234,6 +245,8 @@ pub fn task_text(order: &str, consignes: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunMsg {
     Line(String),
+    /// Question de confirmation en attente de réponse (rendue sans fin de ligne).
+    Prompt(String),
     /// Sortie standard fermée (processus terminé ou sur le point de l'être).
     Eof,
 }
@@ -271,8 +284,8 @@ impl Running {
                 match stdout.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        for l in split.push(&buf[..n]) {
-                            let _ = tx.send((id, RunMsg::Line(l)));
+                        for (l, pending) in split.push_tagged(&buf[..n]) {
+                            let _ = tx.send((id, if pending { RunMsg::Prompt(l) } else { RunMsg::Line(l) }));
                         }
                     }
                 }
@@ -412,6 +425,12 @@ mod tests {
         // La question arrive sans fin de ligne, en deux morceaux.
         assert_eq!(s.push(b"\n\n[confirm] press return  (x). Run"), vec!["suite".to_string(), String::new()]);
         assert_eq!(s.push(b" it? [y/N] "), vec!["[confirm] press return  (x). Run it? [y/N] ".to_string()]);
+        // Vraie question (sans fin de ligne) ou ligne complète qui en a l'air (texte recopié).
+        assert_eq!(s.push_tagged(b"[confirm] a  (b). Run it? [y/N] "), vec![("[confirm] a  (b). Run it? [y/N] ".to_string(), true)]);
+        assert_eq!(
+            s.push_tagged(b"[confirm] a  (b). Run it? [y/N]\n"),
+            vec![("[confirm] a  (b). Run it? [y/N]".to_string(), false)]
+        );
         assert_eq!(s.finish(), None);
         assert!(s.push(b"fin sans retour").is_empty());
         assert_eq!(s.finish().as_deref(), Some("fin sans retour"));

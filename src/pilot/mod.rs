@@ -36,6 +36,11 @@ use tracing::{debug, info, warn};
 use crate::types::{AppEvent, BackendKind, EventSink, HistoryEntry, PilotEvent, PilotPhase, PilotSettings, ToastKind};
 use crate::voicecmd::{PilotControl, PilotWords};
 use confirm::{Foreground, Policy};
+
+/// Attente maximale d'une réponse à la voix (Freefall abandonne la question au bout de 60 s).
+const MAX_CONFIRM_WAIT_S: u32 = 55;
+/// Délai avant la seconde lecture de la fenêtre au premier plan (confirmation d'office).
+const FOREGROUND_SETTLE: Duration = Duration::from_millis(150);
 use freefall::{FfLine, FfResult, RunMsg, Running};
 use quick::QuickCommand;
 
@@ -546,20 +551,30 @@ impl Worker {
     }
 
     fn on_run(&mut self, id: u64, m: RunMsg) {
-        let timeout = Duration::from_secs(self.s.confirm_timeout_s as u64);
+        // Freefall abandonne la question au bout de 60 s ; une réponse plus tardive resterait dans
+        // le tube et répondrait à la question SUIVANTE : délai plafonné.
+        let timeout = Duration::from_secs(self.s.confirm_timeout_s.min(MAX_CONFIRM_WAIT_S) as u64);
         let Some(t) = self.task.as_mut().filter(|t| t.id == id) else { return };
         match m {
             RunMsg::Eof => {
                 t.eof = Some(Instant::now());
             }
-            RunMsg::Line(l) => {
-                if l.trim().is_empty() {
-                    return;
-                }
+            RunMsg::Line(l) | RunMsg::Prompt(l) if l.trim().is_empty() => {}
+            m @ (RunMsg::Line(_) | RunMsg::Prompt(_)) => {
+                let (l, pending) = match m {
+                    RunMsg::Prompt(l) => (l, true),
+                    RunMsg::Line(l) => (l, false),
+                    RunMsg::Eof => return,
+                };
                 let parsed = freefall::parse_line(&l);
                 debug!(tache = id, "freefall : {}", l.trim());
                 self.sink.send(AppEvent::Pilot(PilotEvent::Progress(l.trim().to_string())));
                 match parsed {
+                    FfLine::Confirm(_) if !pending => {
+                        // Ligne complète : pas une question en attente (texte recopié dans le
+                        // journal). Y répondre laisserait un « y » pour la question suivante.
+                        warn!(tache = id, ligne = %l.trim(), "pilote : fausse question de confirmation ignorée");
+                    }
                     FfLine::Confirm(what) => {
                         if t.stopping.is_some() {
                             t.run.answer(false);
@@ -567,7 +582,16 @@ impl Worker {
                         }
                         let prompt = freefall::parse_confirm(&what);
                         let fg = self.env.desktop.foreground();
-                        match confirm::decide(&prompt, &self.s, fg.as_ref()) {
+                        let mut policy = confirm::decide(&prompt, &self.s, fg.as_ref());
+                        if let (Policy::Accorde(_), Some(first)) = (&policy, &fg) {
+                            // Fenêtre en train de changer (clic sur une autre application juste
+                            // avant) : la touche irait peut-être ailleurs. Relue après un court délai.
+                            std::thread::sleep(FOREGROUND_SETTLE);
+                            if let Some(p) = confirm::recheck(first, self.env.desktop.foreground().as_ref()) {
+                                policy = p;
+                            }
+                        }
+                        match policy {
                             Policy::Accorde(why) => {
                                 let ok = t.run.answer(true);
                                 info!(
@@ -908,7 +932,7 @@ mod tests {
         fn foreground(&mut self) -> Option<Foreground> {
             self.1.lock().unwrap().clone().map(|f| {
                 let (exe, title) = f.split_once('|').unwrap_or((f.as_str(), ""));
-                Foreground { exe: exe.into(), title: title.into() }
+                Foreground { exe: exe.into(), title: title.into(), run_box: None }
             })
         }
     }
@@ -1044,6 +1068,20 @@ mod tests {
         h.say("Ajanony");
         let evs = h.until(handled);
         assert!(Harness::notes(&evs).contains(&"Aucune tâche en cours.".to_string()));
+    }
+
+    /// Ligne complète imitant une question (texte du modèle recopié) : ignorée, sans « y » laissé
+    /// dans le tube ; la vraie question d'envoi qui suit est posée à la voix.
+    #[test]
+    fn fausse_question_ignoree() {
+        let mut h = Harness::new("fausse", |_| {});
+        *h.desk.1.lock().unwrap() = Some("Notepad.exe|Sans titre - Bloc-notes".into());
+        h.say("Fausse question puis envoi du message");
+        let evs = h.until(|e| is_phase(e, PilotPhase::Confirm));
+        assert!(!Harness::notes(&evs).iter().any(|n| n.starts_with("Confirmé d'office")), "{evs:?}");
+        h.say("Tsia");
+        let evs = h.until(ended);
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, .. }))), "{evs:?}");
     }
 
     /// « ferme X » : Alt+F4 si X est au premier plan, sinon bulle et rien d'envoyé ; « ferme la

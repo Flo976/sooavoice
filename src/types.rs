@@ -886,19 +886,28 @@ pub const DEFAULT_AUTO_CONFIRM_APPS: &[&str] =
 /// Win+L, qui verrouille le PC, est toujours demandé).
 pub const DEFAULT_MOTIFS_BENINS: &[&str] = &["the focused element is unknown", "opens Run or locks the PC"];
 
-/// Programmes où Entrée envoie un message (`[pilot] toujours_demander_apps`) : toute
-/// confirmation y est demandée à la voix, même pour un motif bénin.
+/// Programmes où Entrée peut envoyer ou exécuter (`[pilot] toujours_demander_apps`) : toute
+/// confirmation y est demandée à la voix, même pour un motif bénin. Messageries, courrier et SMS
+/// (Lien avec Windows : PhoneExperienceHost), éditeurs à terminal intégré (VS Code, Cursor,
+/// Windsurf), bureau à distance (les touches partent vers une autre machine).
 pub const DEFAULT_TOUJOURS_DEMANDER_APPS: &[&str] = &[
     "WhatsApp.Root.exe", "WhatsApp.exe", "Signal.exe", "Telegram.exe", "ms-teams.exe", "Teams.exe", "Slack.exe",
-    "Discord.exe", "olk.exe", "OUTLOOK.EXE", "thunderbird.exe", "Messenger.exe",
+    "Discord.exe", "olk.exe", "OUTLOOK.EXE", "thunderbird.exe", "Messenger.exe", "HxOutlook.exe",
+    "PhoneExperienceHost.exe", "Skype.exe", "Viber.exe", "Zoom.exe", "Element.exe", "WeChat.exe", "LINE.exe",
+    "Code.exe", "Cursor.exe", "Windsurf.exe", "mstsc.exe", "msrdc.exe", "vmconnect.exe",
 ];
 
-/// Mots du titre d'une fenêtre de messagerie ou de courrier (`[pilot] titres_messagerie`) :
-/// application web dans un navigateur (« Boîte de réception - Gmail », « WhatsApp »…). Une
-/// fenêtre dont le titre contient l'un d'eux (mots entiers, sans casse ni accents) est traitée
-/// comme `toujours_demander_apps`.
-pub const DEFAULT_TITRES_MESSAGERIE: &[&str] =
-    &["Gmail", "Outlook", "WhatsApp", "Messenger", "Slack", "Teams", "Discord", "Telegram", "Signal", "Thunderbird"];
+/// Mots du titre d'une fenêtre où Entrée peut envoyer, payer ou se connecter
+/// (`[pilot] titres_messagerie`) : messagerie, courrier, réseau social, paiement, connexion,
+/// surtout en application web dans un navigateur (« Boîte de réception - Gmail »,
+/// « Paiement sécurisé »…). Une fenêtre dont le titre contient l'un d'eux (mots entiers, sans
+/// casse ni accents) est traitée comme `toujours_demander_apps`.
+pub const DEFAULT_TITRES_MESSAGERIE: &[&str] = &[
+    "Gmail", "Outlook", "WhatsApp", "Messenger", "Slack", "Teams", "Discord", "Telegram", "Signal", "Thunderbird",
+    "Mail", "Courrier", "Messagerie", "Messages", "Boîte de réception", "Inbox", "Chat", "LinkedIn", "Instagram",
+    "Facebook", "Skype", "Viber", "Paiement", "Payment", "Checkout", "PayPal", "Panier", "Banque", "Bank",
+    "Connexion", "Se connecter", "Login", "Log in", "Sign in", "Mot de passe", "Password",
+];
 
 /// Politique des confirmations de Freefall (`[pilot] confirmations`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

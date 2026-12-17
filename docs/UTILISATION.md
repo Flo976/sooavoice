@@ -1058,15 +1058,31 @@ rendrait le pilote très lent. Sooavoice applique donc une **politique** (`[pilo
 - **demandé à la voix** :
   - tout autre motif : envoi, suppression, paiement, mot de passe, quitter ou fermer une
     application, champ « où Entrée peut envoyer », motif inconnu ;
-  - Win+L (verrouille le PC), même si « opens Run or locks the PC » est bénin ;
-  - fenêtre au premier plan d'un programme de `toujours_demander_apps` (WhatsApp, Signal,
-    Telegram, Teams, Slack, Discord, Outlook classique et nouveau, Thunderbird, Messenger :
-    Entrée y envoie) ;
-  - fenêtre dont le titre contient un mot de `titres_messagerie` (Gmail, Outlook, WhatsApp,
-    Messenger, Slack, Teams, Discord… : messagerie web dans un navigateur, ex. « Boîte de
-    réception - Gmail ») ;
+  - « opens Run or locks the PC » pour autre chose que Win+R seul : Win+L (verrouille le PC),
+    ou une combinaison avec une touche de plus (Win+Maj+L…) ;
+  - fenêtre au premier plan d'un programme de `toujours_demander_apps` : messageries et courrier
+    (WhatsApp, Signal, Telegram, Teams, Slack, Discord, Outlook classique et nouveau, Courrier,
+    Thunderbird, Messenger, Skype, Viber, Zoom…), SMS (Lien avec Windows), éditeurs à terminal
+    intégré (VS Code, Cursor, Windsurf), Bureau à distance (les touches partent vers une autre
+    machine) ;
+  - fenêtre dont le titre contient un mot de `titres_messagerie` : messagerie, courrier, réseau
+    social, paiement, connexion (Gmail, Mail, Messages, Chat, LinkedIn, Facebook, Paiement,
+    Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… ; ex. « Boîte de
+    réception - Gmail » dans Chrome) ;
   - terminal au premier plan (Entrée y exécute une commande) ;
-  - fenêtre au premier plan inconnue.
+  - Entrée dans la boîte **Exécuter** (Win+R) si son texte n'est pas `shell:<dossier>` : elle
+    lancerait n'importe quelle commande ;
+  - fenêtre au premier plan inconnue, ou qui change entre deux lectures à 150 ms d'écart (une
+    application qui s'ouvre : la touche irait peut-être ailleurs).
+
+Une ligne **complète** du journal de Freefall qui imite une question (texte du modèle recopié)
+est ignorée : seule la vraie question, en attente de réponse sans fin de ligne, reçoit une
+réponse (un « y » de trop resterait dans le tube et répondrait à la question suivante). Pour la
+même raison, l'attente d'une réponse à la voix est plafonnée à 55 s (Freefall abandonne à 60 s).
+
+Les listes sont des listes **d'exclusion** : un site de messagerie ou de paiement absent de
+`titres_messagerie` reçoit le « y » d'office pour Entrée si le modèle de risque de Freefall l'a
+jugée sans danger. Ajoutez-y les sites que vous utilisez, ou `confirmations = "toujours"`.
 
 Le journal (`sooavoice.log`) indique pour chaque demande le geste, le motif et la raison de la
 décision (« pilote : confirmation accordée d'office » / « … demandée à la voix »).
@@ -1100,7 +1116,9 @@ Les ordres simples courts (« Ferme Chrome », « Défile », « Copie ») ne so
 | « Ferme Chrome », « Ferme le bloc-notes », « Ferme la fenêtre de Word » | Alt+F4 **seulement si** le programme ou le titre de la fenêtre au premier plan contient ce nom (sans casse ni accents ; « explorateur » = explorer.exe, « bloc-notes » = notepad.exe…) ; sinon bulle « Fenêtre Chrome pas au premier plan » et rien n'est envoyé |
 
 Alt+F4 laisse l'application proposer d'enregistrer : aucun processus n'est jamais tué. Refusé sur
-le bureau ou la barre des tâches (Alt+F4 y ouvrirait « Arrêter Windows »). « Ferme l'onglet »
+le bureau ou la barre des tâches (Alt+F4 y ouvrirait « Arrêter Windows »). Sur un **terminal**,
+« Ferme la fenêtre » sans nom est refusé (Alt+F4 y arrête ce qui tourne, et le focus peut y sauter
+sans qu'on le voie) : dites « Ferme le terminal ». « Ferme l'onglet »
 reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus longue partent à Freefall.
 
 ### Essai sans micro
@@ -1123,8 +1141,8 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | `quick_commands` | true | ordres simples exécutés directement (false = tout part à Freefall) |
 | `confirmations` | `"voix"` | `"voix"` : motifs bénins accordés d'office hors messageries, le reste à la voix ; `"toujours"` : tout à la voix ; `"jamais"` : `--no-confirm` (ancien `true` = `"voix"`, `false` = `"jamais"`) |
 | `motifs_benins` | `["the focused element is unknown", "opens Run or locks the PC"]` | motifs de Freefall accordés d'office (texte entre parenthèses de la demande, sans casse ; « motif » couvre « motif: détail ») ; `[]` = tout à la voix |
-| `toujours_demander_apps` | WhatsApp, Signal, Telegram, Teams, Slack, Discord, Outlook, Thunderbird, Messenger | programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix |
-| `titres_messagerie` | Gmail, Outlook, WhatsApp, Messenger, Slack, Teams, Discord, Telegram, Signal, Thunderbird | mots (entiers) du titre de la fenêtre au premier plan qui la font traiter comme une messagerie |
+| `toujours_demander_apps` | messageries, courrier, SMS, VS Code / Cursor / Windsurf, Bureau à distance | programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix |
+| `titres_messagerie` | Gmail, Outlook, WhatsApp, Mail, Messages, Chat, LinkedIn, Facebook, Paiement, Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… | mots (entiers) du titre de la fenêtre au premier plan qui la font traiter comme une messagerie (Entrée peut envoyer, payer, se connecter) |
 | `auto_confirm_apps` | menu Démarrer, recherche, Calculatrice | programmes sûrs : un motif bénin y est accordé sans regarder le titre |
 | `max_turns` | 8 | étapes de planification au plus par tâche (1 à 30 ; 8 suffit au banc d'essai) |
 | `consignes` | voir ci-dessous | texte ajouté après chaque ordre envoyé à Freefall ; `""` = aucun |
