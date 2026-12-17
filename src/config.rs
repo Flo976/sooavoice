@@ -221,6 +221,11 @@ impl Config {
         let mut cfg: Config = toml::from_str(text).context("TOML invalide")?;
         let mut warnings = cfg.migrate();
         cfg.migrated = !warnings.is_empty();
+        // Fichier d'avant le mode pilote : la section `[pilot]` (défauts) est écrite au démarrage
+        // pour être visible et modifiable (variantes des mots de contrôle, consignes…).
+        if !text.parse::<toml::Table>().is_ok_and(|t| t.contains_key("pilot")) {
+            cfg.migrated = true;
+        }
         warnings.extend(cfg.sanitize());
         Ok((cfg, warnings))
     }
@@ -518,6 +523,8 @@ mod tests {
         let old = "version = 2\n\n[hotkeys]\ntoggle = \"Ctrl+Alt+Shift+Space\"\n\n[[relays]]\nscreen = \"ubuntu\"\nhost = \"10.0.0.2\"\nport = 47310\nkey = \"dpapi:00\"\n";
         let (c, warnings) = Config::from_toml_str(old).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(c.migrated, "section [pilot] absente : le fichier doit être réécrit");
+        let c = Config { migrated: false, ..c };
         assert_eq!(c.pilot, PilotSettings::default());
         assert_eq!(c.pilot.hotkey, "Ctrl+Alt+Shift+O");
         assert!(c.pilot.confirmations && c.pilot.quick_commands && c.pilot.check_model);
@@ -566,7 +573,7 @@ mod tests {
         assert_eq!(c.version, CONFIG_VERSION);
         assert_eq!(w.len(), 3, "{w:?}");
         // Fichier déjà en version 2 : « keep » choisi par l'utilisateur est respecté.
-        let text = "version = 2\n\n[injection]\ncontinuation_case = \"keep\"\n";
+        let text = "version = 2\n\n[injection]\ncontinuation_case = \"keep\"\n\n[pilot]\n";
         let (c, w) = Config::from_toml_str(text).unwrap();
         assert_eq!(c.injection.continuation_case, "keep");
         assert!(!c.migrated && w.is_empty(), "{w:?}");
@@ -648,7 +655,9 @@ mod tests {
     fn empty_file_is_default() {
         let (c, w) = Config::from_toml_str("").unwrap();
         assert!(w.is_empty());
-        assert_eq!(c, Config::default());
+        // Sans `[pilot]` : réécrit au démarrage (avec les défauts).
+        assert!(c.migrated);
+        assert_eq!(Config { migrated: false, ..c }, Config::default());
     }
 
     #[test]
