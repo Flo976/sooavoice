@@ -977,11 +977,17 @@ Whisper pour la voix, les ordres complexes par **Freefall** avec le modèle loca
   d'avant.
 - **Ctrl+Alt+Espace** (ou clic sur le bouton flottant / l'icône) depuis le pilote : coupe le micro.
 - Menu de l'icône : **Micro coupé**, **Dictée**, **Mode pilote** (un seul coché).
-- Une phrase commencée en mode pilote reste un ordre même si vous changez d'état pendant qu'elle
-  se transcrit (et inversement : une phrase de dictée commencée avant reste tapée).
+- Une phrase commencée en mode pilote n'est jamais tapée, même si vous changez d'état pendant
+  qu'elle se transcrit ; mais si vous avez **quitté** le mode pilote entre-temps, elle n'exécute
+  rien (bulle « Mode pilote quitté : ordre ignoré », historique « → pilote (mode quitté) »).
+  Inversement, une phrase de dictée commencée avant reste tapée.
+- Une parole trop longue, **coupée** automatiquement (environ 18 s), n'exécute rien : l'ordre
+  serait tronqué (bulle « Ordre trop long (coupé) »). Redites-le plus brièvement.
 - Sortir du mode pilote **arrête la tâche en cours**. Le verrouillage de la session, une erreur
   du micro, un moteur indisponible ou le démarrage d'une réunion coupent aussi le pilote et
   arrêtent sa tâche ; après une réunion, Sooavoice ne revient pas en mode pilote tout seul.
+  Tant que la tâche n'est pas finie, son point ambre reste affiché et « Ajanony », « Eny »,
+  « Tsia » dits seuls lui sont transmis (jamais tapés), même en dictée.
 
 ### Ordres simples (immédiats, sans modèle)
 
@@ -1006,6 +1012,8 @@ Paramètres, Chrome, Edge, Firefox, Word, Excel, PowerPoint, Outlook, Teams, VS 
 Gestionnaire des tâches, Paint, Corbeille ; sites : Gmail, YouTube, Google, Agenda, Drive, Maps,
 Wikipédia, LinkedIn, Facebook, WhatsApp. Un autre nom court (3 mots au plus, sans « et »,
 « pour », « dans »…) est cherché dans le menu Démarrer (Win, le nom, Entrée) : « Ouvre Spotify ».
+Le nom n'est tapé, et Entrée appuyée, que si le menu Démarrer est réellement ouvert au premier
+plan (attente de 2 s au plus) ; sinon rien n'est tapé (bulle « menu Démarrer non ouvert »).
 Une phrase plus riche (« Ouvre Gmail et écris un brouillon à Paul ») part à Freefall.
 
 ### Ordres complexes : Freefall

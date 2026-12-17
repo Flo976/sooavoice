@@ -212,15 +212,34 @@ fn match_open(norm: &str, original: &str) -> Option<QuickCommand> {
         return None;
     }
     // Recherche du menu Démarrer avec les mots tels qu'ils ont été dits (accents, majuscules).
-    Some(QuickCommand::StartSearch { name: spoken_name(original, words.len()) })
+    Some(QuickCommand::StartSearch { name: spoken_name(original, words.len(), &name) })
 }
 
-/// Les `n` derniers mots de la phrase d'origine, sans ponctuation finale (« Ouvre Spotify. » →
-/// « Spotify »).
-fn spoken_name(original: &str, n: usize) -> String {
-    let words: Vec<&str> = original.split_whitespace().collect();
-    let tail = &words[words.len().saturating_sub(n)..];
-    tail.join(" ").trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+/// Les `n` derniers mots de la phrase d'origine, découpés comme `normalize` (suites de lettres et
+/// chiffres), avec ce qui les sépare et sans ponctuation autour (« Ouvre Spotify. » → « Spotify »,
+/// « Ouvre Visual-Studio. » → « Visual-Studio », « Ouvre l'Adobe » → « Adobe »). Découpage
+/// différent de celui de `normalize` (caractère rare) : le nom normalisé, `norm_name`.
+fn spoken_name(original: &str, n: usize, norm_name: &str) -> String {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in original.char_indices() {
+        match (c.is_alphanumeric(), start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                runs.push((s, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        runs.push((s, original.len()));
+    }
+    let total = normalize(original).split(' ').filter(|w| !w.is_empty()).count();
+    if n == 0 || runs.len() != total || n > runs.len() {
+        return norm_name.to_string();
+    }
+    original[runs[runs.len() - n].0..runs[runs.len() - 1].1].to_string()
 }
 
 // ------------------------------------------------------------------ exécution (Win32)
@@ -352,10 +371,57 @@ mod win {
         Ok(())
     }
 
-    /// Menu Démarrer : Win, le nom (frappe Unicode), un temps pour la recherche, Entrée.
+    /// Processus du menu Démarrer et de sa recherche (Windows 11, Windows 10).
+    const START_HOSTS: &[&str] = &["StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe"];
+    /// Attente de l'ouverture du menu Démarrer après Win.
+    const START_OPEN_WAIT: Duration = Duration::from_secs(2);
+
+    /// Vrai si la fenêtre au premier plan est le menu Démarrer (ou sa recherche) OUVERT. Fermé, il
+    /// peut rester au premier plan mais masqué (« cloaked » par le shell) : refusé.
+    fn start_menu_in_front() -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        let Some(w) = crate::win::foreground::foreground_window() else { return false };
+        let host = START_HOSTS.iter().any(|e| w.process_name.eq_ignore_ascii_case(e))
+            || (w.process_name.is_empty() && crate::win::foreground::class_name(w.hwnd) == "Windows.UI.Core.CoreWindow");
+        if !host {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        // SAFETY : sortie de 4 octets dans une variable locale.
+        let r = unsafe {
+            DwmGetWindowAttribute(
+                HWND(w.hwnd as *mut core::ffi::c_void),
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        r.is_ok() && cloaked == 0
+    }
+
+    /// Menu Démarrer : Win, attente de son ouverture (premier plan vérifié), le nom (frappe
+    /// Unicode), un temps pour la recherche, nouvelle vérification, Entrée. Jamais de frappe ni
+    /// d'Entrée dans une autre fenêtre (un ordre tapé comme du texte, un formulaire envoyé).
     pub fn start_search(name: &str) -> Result<(), String> {
-        chord(&[Key::Win])?;
-        std::thread::sleep(Duration::from_millis(500));
+        if !start_menu_in_front() {
+            chord(&[Key::Win])?;
+            let deadline = std::time::Instant::now() + START_OPEN_WAIT;
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                if start_menu_in_front() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("menu Démarrer non ouvert".into());
+                }
+            }
+            // Le champ de recherche prend le focus un instant après l'apparition du menu.
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if !start_menu_in_front() {
+            return Err("menu Démarrer fermé avant la frappe".into());
+        }
         let mut v = Vec::new();
         for u in name.encode_utf16() {
             for up in [false, true] {
@@ -377,6 +443,9 @@ mod win {
             return Err("frappe refusée dans le menu Démarrer".into());
         }
         std::thread::sleep(Duration::from_millis(700));
+        if !start_menu_in_front() {
+            return Err("menu Démarrer fermé avant Entrée (rien n'a été lancé)".into());
+        }
         chord(&[Key::Enter])
     }
 }
@@ -458,6 +527,13 @@ mod tests {
         assert_eq!(
             match_quick("Lance l'application Adobe Acrobat."),
             Some(QuickCommand::StartSearch { name: "Adobe Acrobat".into() })
+        );
+        // Trait d'union et apostrophe : le verbe et l'article ne partent pas dans la recherche.
+        assert_eq!(match_quick("Ouvre Visual-Studio."), Some(QuickCommand::StartSearch { name: "Visual-Studio".into() }));
+        assert_eq!(match_quick("Lance l'Audacity !"), Some(QuickCommand::StartSearch { name: "Audacity".into() }));
+        assert_eq!(
+            match_quick("Ouvre l'appli Notion-Calendar"),
+            Some(QuickCommand::StartSearch { name: "Notion-Calendar".into() })
         );
     }
 

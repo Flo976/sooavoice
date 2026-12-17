@@ -306,9 +306,26 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
                 text: t.text.clone(),
                 detected_at: t.detected_at,
                 backend: t.backend,
+                forced_cut: t.forced_cut,
             }),
             None => debug!(segment = t.segment_id, "ordre du pilote ignoré (pilote indisponible)"),
         }
+        return String::new();
+    }
+    // Tâche du pilote en cours hors du mode pilote (sortie pendant la tâche) : « Ajanony »,
+    // « Eny », « Tsia » dits seuls vont au pilote, jamais tapés.
+    if let Some(p) = ctx.pilot.as_ref().filter(|p| p.task_active())
+        && !t.forced_cut
+        && p.is_control_word(&t.text)
+    {
+        info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
+        p.utterance(Utterance {
+            segment_id: t.segment_id,
+            text: t.text.clone(),
+            detected_at: t.detected_at,
+            backend: t.backend,
+            forced_cut: false,
+        });
         return String::new();
     }
     // Tâche du pilote en cours (Freefall agit sur l'écran) : rien n'est tapé, Freefall prendrait
@@ -1448,7 +1465,9 @@ impl App {
         } else {
             ListenState::Off
         };
-        let pilot = (self.mode == Mode::Pilote).then_some(self.pilot_phase);
+        // Une tâche du pilote se voit (point ambre) même hors du mode pilote.
+        let task = matches!(self.pilot_phase, PilotPhase::Task | PilotPhase::Confirm);
+        let pilot = (self.mode == Mode::Pilote || task).then_some(self.pilot_phase);
         UiStatus { listen, backend: self.backend.clone(), error: self.error.clone(), pilot }
     }
 
@@ -1593,6 +1612,10 @@ impl App {
         let was = self.mode;
         self.mode = m;
         crate::vad::set_pilot_capture(m == Mode::Pilote);
+        if let Some(p) = self.pilot.as_ref() {
+            // Avant toute phrase encore en cours de transcription : celle-ci n'agira pas.
+            p.set_active(m == Mode::Pilote);
+        }
         if was == Mode::Pilote {
             self.pilot_stop("sortie du mode pilote");
         }
@@ -1621,6 +1644,9 @@ impl App {
     fn force_off(&mut self, why: &'static str) {
         self.mode = Mode::Coupe;
         crate::vad::set_pilot_capture(false);
+        if let Some(p) = self.pilot.as_ref() {
+            p.set_active(false);
+        }
         self.pilot_stop(why);
     }
 
@@ -3141,6 +3167,7 @@ mod tests {
         let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, ..Default::default() };
         let env = PilotEnv { desktop: Box::new(NoDesk(done.clone())), record: None, work_dir: dir.join("pilote"), status_file: None, log_text: false };
         let pilot = PilotHandle::spawn(s, env, EventSink::detached(ptx)).unwrap();
+        pilot.set_active(true);
         let ctx = mk(Some(pilot.clone()), tx.clone());
         assert_eq!(deliver(&t, &ctx, &mut last), "");
         let wait = |f: &dyn Fn(&AppEvent) -> bool| {
@@ -3166,6 +3193,11 @@ mod tests {
         assert_eq!(h[0].dest.as_deref(), Some("→ non tapée (tâche du pilote en cours)"));
         assert!(!h[0].delivered);
         assert!(rx.try_iter().any(|e| matches!(e, AppEvent::Notify { .. })));
+        // « Ajanony » dit en dictée pendant la tâche : transmis au pilote (arrêt), pas tapé.
+        assert_eq!(deliver(&seg("Ajanony !", 4, false), &ctx, &mut last), "");
+        wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::TaskEnded { .. })));
+        assert!(!pilot.task_active());
+        assert_eq!(history.recent(10).unwrap().len(), 1, "le mot de contrôle n'est pas « non tapé »");
         pilot.shutdown();
         assert!(!pilot.task_active());
         std::fs::remove_dir_all(dir).ok();

@@ -207,6 +207,8 @@ pub struct Running {
     pub stdin: Option<ChildStdin>,
     /// Dernières lignes d'erreur (motif d'un refus, code 2).
     pub stderr: Arc<Mutex<Vec<String>>>,
+    /// Fermé quand la sortie d'erreur a été lue jusqu'au bout (fin du thread de lecture).
+    stderr_done: crossbeam_channel::Receiver<()>,
 }
 
 impl Running {
@@ -245,7 +247,9 @@ impl Running {
         })?;
         let errs = Arc::new(Mutex::new(Vec::new()));
         let e2 = errs.clone();
+        let (done_tx, stderr_done) = crossbeam_channel::bounded::<()>(0);
         std::thread::Builder::new().name("sv-pilote-erreurs".into()).spawn(move || {
+            let _done = done_tx;
             let mut all = Vec::new();
             let _ = stderr.read_to_end(&mut all);
             let text = String::from_utf8_lossy(&all);
@@ -257,13 +261,19 @@ impl Running {
                 }
             }
         })?;
-        Ok(Self { child, stdin, stderr: errs })
+        Ok(Self { child, stdin, stderr: errs, stderr_done })
     }
 
     /// Répond à la confirmation en attente (« y » ou « n »). Faux si l'entrée est fermée.
     pub fn answer(&mut self, yes: bool) -> bool {
         let Some(w) = self.stdin.as_mut() else { return false };
         w.write_all(if yes { b"y\n" } else { b"n\n" }).and_then(|_| w.flush()).is_ok()
+    }
+
+    /// Attend (au plus `max`) que la sortie d'erreur soit lue jusqu'au bout : le motif d'un refus
+    /// y arrive parfois après la fin de la sortie standard.
+    pub fn wait_stderr(&self, max: std::time::Duration) {
+        let _ = self.stderr_done.recv_timeout(max);
     }
 
     /// Dernière ligne d'erreur non vide (motif d'un refus).

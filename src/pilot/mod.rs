@@ -10,6 +10,11 @@
 //! 3. ordre simple (`quick`) : exécuté tout de suite, sans modèle ;
 //! 4. sinon : tâche Freefall (`freefall`), après vérification du modèle local (`magnitude`).
 //!
+//! Hors du mode pilote (`Msg::SetActive`, envoyé dans l'ordre des phrases), une phrase arrivée en
+//! retard (la dernière, transcrite après la sortie) ne lance rien : seuls les mots de contrôle
+//! restent acceptés. Une phrase coupée de force (trop longue) ne lance rien non plus : l'ordre
+//! serait tronqué.
+//!
 //! Une seule tâche à la fois. Arrêt : Échap deux fois (le « kill switch » de Freefall, qui relâche
 //! les touches tenues), puis fin forcée du processus après `stop_grace_s`.
 
@@ -38,6 +43,8 @@ const TICK: Duration = Duration::from_millis(100);
 const RESTART_EVERY: Duration = Duration::from_secs(120);
 /// Sortie fermée mais processus encore vivant (ou l'inverse) : fin forcée après ce délai.
 const EXIT_WAIT: Duration = Duration::from_secs(3);
+/// Fin de tâche : attente de la fin de la sortie d'erreur (motif d'un refus).
+const STDERR_WAIT: Duration = Duration::from_millis(500);
 
 /// Ce que devient une phrase dite en mode pilote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +97,8 @@ pub struct Utterance {
     /// Fin de la parole détectée (latence de l'historique).
     pub detected_at: Instant,
     pub backend: BackendKind,
+    /// Segment coupé de force (parole trop longue) : un morceau d'ordre, jamais exécuté.
+    pub forced_cut: bool,
 }
 
 /// Inscription dans l'historique (fournie par l'App : le pilote ne dépend pas de `history`).
@@ -110,6 +119,8 @@ pub struct PilotEnv {
 enum Msg {
     Utterance(Utterance),
     Stop(&'static str),
+    /// Entrée (vrai) ou sortie (faux) du mode pilote, dans l'ordre des phrases.
+    SetActive(bool),
     /// Vérifier le modèle (entrée dans le mode pilote) : met à jour la phase.
     Check,
     Shutdown,
@@ -120,6 +131,7 @@ enum Msg {
 pub struct PilotHandle {
     tx: Sender<Msg>,
     task_active: Arc<AtomicBool>,
+    words: Arc<PilotWords>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -128,8 +140,9 @@ impl PilotHandle {
         let (tx, rx) = unbounded();
         let task_active = Arc::new(AtomicBool::new(false));
         let (run_tx, run_rx) = unbounded();
+        let words = PilotWords::from_settings(&settings);
         let mut w = Worker {
-            words: PilotWords::from_settings(&settings),
+            words: words.clone(),
             s: settings,
             env,
             sink,
@@ -141,17 +154,31 @@ impl PilotHandle {
             task: None,
             phase: PilotPhase::Ready,
             last_restart: None,
+            active: false,
+            prev_forced_cut: false,
         };
         let thread = std::thread::Builder::new()
             .name("sv-pilote".into())
             .spawn(move || w.run())
             .context("création du thread sv-pilote")?;
-        Ok(Self { tx, task_active, thread: Arc::new(Mutex::new(Some(thread))) })
+        Ok(Self { tx, task_active, words: Arc::new(words), thread: Arc::new(Mutex::new(Some(thread))) })
     }
 
     /// Phrase dite en mode pilote (non bloquant).
     pub fn utterance(&self, u: Utterance) {
         let _ = self.tx.send(Msg::Utterance(u));
+    }
+
+    /// Entrée dans le mode pilote (vrai) ou sortie (faux). Hors du mode pilote, aucune tâche ni
+    /// aucun ordre simple n'est lancé (phrase arrivée après la sortie) ; les mots de contrôle
+    /// restent acceptés. Message ordonné avec les phrases déjà envoyées.
+    pub fn set_active(&self, on: bool) {
+        let _ = self.tx.send(Msg::SetActive(on));
+    }
+
+    /// Vrai si la phrase entière est un mot de contrôle (« Ajanony », « Eny », « Tsia »).
+    pub fn is_control_word(&self, text: &str) -> bool {
+        self.words.matches(text).is_some()
     }
 
     /// Arrête la tâche en cours, s'il y en a une (sortie du mode pilote, verrouillage…).
@@ -211,6 +238,10 @@ struct Worker {
     task: Option<Task>,
     phase: PilotPhase,
     last_restart: Option<Instant>,
+    /// Mode pilote actif (sinon : ni tâche ni ordre simple).
+    active: bool,
+    /// Le segment précédent a été coupé de force (le suivant est la fin d'un ordre tronqué).
+    prev_forced_cut: bool,
 }
 
 impl Worker {
@@ -226,6 +257,13 @@ impl Worker {
                 recv(self.rx) -> m => match m {
                     Ok(Msg::Utterance(u)) => self.on_utterance(u),
                     Ok(Msg::Stop(why)) => self.stop(why),
+                    Ok(Msg::SetActive(on)) => {
+                        debug!(actif = on, "pilote : mode pilote");
+                        self.active = on;
+                        if !on {
+                            self.prev_forced_cut = false;
+                        }
+                    }
                     Ok(Msg::Check) => self.check(),
                     Ok(Msg::Shutdown) | Err(_) => {
                         self.shutdown();
@@ -271,6 +309,9 @@ impl Worker {
         if self.env.log_text {
             info!(segment = u.segment_id, "pilote, phrase : {}", u.text);
         }
+        // Morceau d'une parole coupée de force : le segment coupé, ou celui qui le suit.
+        let after_cut = std::mem::replace(&mut self.prev_forced_cut, u.forced_cut);
+        let fragment = u.forced_cut || after_cut;
         let mut task_started = false;
         let outcome: String = match decision {
             Decision::Empty => return,
@@ -283,6 +324,13 @@ impl Worker {
                     self.notify("Aucune tâche en cours.", ToastKind::Info);
                     "Ajanony : aucune tâche".into()
                 }
+            }
+            Decision::Control(c) if fragment => {
+                // Oui / non dans un morceau de phrase : jamais pris pour une réponse.
+                self.record(&u, false, "→ pilote (phrase coupée)");
+                let w = if c == PilotControl::Yes { "Eny" } else { "Tsia" };
+                info!(segment = u.segment_id, "pilote : « {w} » ignoré (phrase coupée)");
+                format!("{w} ignoré : phrase coupée")
             }
             Decision::Control(c) => {
                 let yes = c == PilotControl::Yes;
@@ -300,6 +348,22 @@ impl Worker {
                 self.record(&u, false, "→ pilote (tâche en cours)");
                 self.notify("Tâche en cours : dites « Ajanony » pour l'arrêter.", ToastKind::Info);
                 "ignorée : tâche en cours".into()
+            }
+            _ if !self.active => {
+                // Phrase transcrite après la sortie du mode pilote : rien ne doit agir.
+                info!(segment = u.segment_id, "pilote : ordre ignoré (mode pilote quitté)");
+                self.record(&u, false, "→ pilote (mode quitté)");
+                self.notify("Mode pilote quitté : ordre ignoré.", ToastKind::Info);
+                "ignorée : mode pilote quitté".into()
+            }
+            _ if fragment => {
+                // Ordre tronqué (parole trop longue, coupée) : ni tâche ni ordre simple.
+                info!(segment = u.segment_id, coupe = u.forced_cut, "pilote : ordre ignoré (phrase coupée)");
+                self.record(&u, false, "→ pilote (phrase coupée)");
+                if !after_cut {
+                    self.notify("Ordre trop long (coupé) : ignoré. Redites-le plus brièvement.", ToastKind::Warning);
+                }
+                "ignorée : phrase coupée".into()
             }
             Decision::Quick(q) => {
                 let d = q.describe();
@@ -514,6 +578,8 @@ impl Worker {
     fn finish(&mut self, code: Option<i32>) {
         let Some(t) = self.task.take() else { return };
         self.task_active.store(false, Ordering::SeqCst);
+        // Le motif d'un refus (sortie d'erreur) arrive parfois après la fin de la sortie standard.
+        t.run.wait_stderr(STDERR_WAIT);
         let (ok, kind, msg) = outcome_message(&t.result, code, t.stopping.map(|s| s.1), t.killed, t.run.last_error(), &t.last_line, &t.text);
         info!(
             code = ?code,
@@ -634,8 +700,9 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
         log_text: false,
     };
     let pilot = PilotHandle::spawn(s, env, sink)?;
+    pilot.set_active(true);
     let say = |id: u64, text: &str| {
-        pilot.utterance(Utterance { segment_id: id, text: text.to_string(), detected_at: Instant::now(), backend: BackendKind::Gpu })
+        pilot.utterance(Utterance { segment_id: id, text: text.to_string(), detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false })
     };
     println!("[phrase] {phrase}");
     say(1, phrase);
@@ -646,7 +713,7 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
             for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
                 id += 1;
                 println!("[phrase] {line}");
-                p.utterance(Utterance { segment_id: id, text: line, detected_at: Instant::now(), backend: BackendKind::Gpu });
+                p.utterance(Utterance { segment_id: id, text: line, detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false });
             }
         });
     }
@@ -756,12 +823,17 @@ mod tests {
                 log_text: false,
             };
             let pilot = PilotHandle::spawn(s, env, EventSink::detached(tx)).unwrap();
+            pilot.set_active(true);
             Self { pilot, rx, desk, history, dir, id: 0 }
         }
 
         fn say(&mut self, text: &str) {
+            self.say_cut(text, false);
+        }
+
+        fn say_cut(&mut self, text: &str, forced_cut: bool) {
             self.id += 1;
-            self.pilot.utterance(Utterance { segment_id: self.id, text: text.into(), detected_at: Instant::now(), backend: BackendKind::Gpu });
+            self.pilot.utterance(Utterance { segment_id: self.id, text: text.into(), detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut });
         }
 
         /// Événements jusqu'à celui qui satisfait `f` (20 s au plus).
@@ -940,6 +1012,59 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn started(evs: &[AppEvent]) -> bool {
+        evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::Handled { task_started: true, .. })))
+    }
+
+    /// Phrase arrivée après la sortie du mode pilote : ni ordre simple ni tâche ; « Ajanony »
+    /// reste compris. De retour dans le mode pilote, tout refonctionne.
+    #[test]
+    fn hors_du_mode_pilote() {
+        let mut h = Harness::new("hors", |_| {});
+        h.pilot.set_active(false);
+        h.say("Défile.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("Mode pilote quitté")), "{evs:?}");
+        h.say("Ouvre Gmail et écris un brouillon à Paul");
+        let evs = h.until(handled);
+        assert!(!started(&evs), "{evs:?}");
+        assert!(!h.pilot.task_active());
+        h.say("Ajanony");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Aucune tâche en cours.".to_string()), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty(), "rien d'exécuté hors du mode pilote");
+        let hist = h.history.lock().unwrap().clone();
+        assert_eq!(hist[0].dest.as_deref(), Some("→ pilote (mode quitté)"));
+        assert!(!hist[0].delivered);
+        h.pilot.set_active(true);
+        h.say("Onglet suivant.");
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["Ctrl+Tab".to_string()]);
+    }
+
+    /// Parole coupée de force : ni le morceau coupé ni le suivant ne lancent quoi que ce soit
+    /// (une seule bulle) ; la phrase d'après refonctionne.
+    #[test]
+    fn phrase_coupee_ignoree() {
+        let mut h = Harness::new("coupee", |_| {});
+        h.say_cut("Ouvre Gmail et écris un long brouillon à Paul pour lui dire que", true);
+        let evs = h.until(handled);
+        assert!(!started(&evs), "{evs:?}");
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("trop long")), "{evs:?}");
+        h.say("Défile.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).is_empty(), "{evs:?}");
+        h.say_cut("Onglet suivant.", true);
+        h.until(handled);
+        h.say("Eny");
+        let evs = h.until(handled);
+        assert!(!Harness::notes(&evs).contains(&"Rien à confirmer.".to_string()), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty(), "rien d'exécuté depuis un morceau de phrase");
+        h.say("Défile.");
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["molette vers le bas (5 crans)".to_string()]);
     }
 
     /// Modèle pas prêt : rien n'est lancé, état « modèle non prêt ».
