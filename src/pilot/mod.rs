@@ -54,8 +54,14 @@ pub enum Decision {
     Control(PilotControl),
     Quick(QuickCommand),
     Task(String),
+    /// Moins de `MIN_TASK_WORDS` mots, ni mot de contrôle ni ordre simple : jamais envoyé à
+    /// Freefall (un mot de contrôle mal transcrit, « Annie ? », « Ciao. », lancerait une tâche).
+    TooShort(String),
     Empty,
 }
+
+/// Mots au moins d'un ordre envoyé à Freefall (« Ouvre X », « Défile »… sont des ordres simples).
+pub const MIN_TASK_WORDS: usize = 3;
 
 /// Classement d'une phrase (pur, sans état).
 pub fn classify(text: &str, words: &PilotWords, quick_enabled: bool) -> Decision {
@@ -68,6 +74,9 @@ pub fn classify(text: &str, words: &PilotWords, quick_enabled: bool) -> Decision
     }
     if quick_enabled && let Some(q) = quick::match_quick(t) {
         return Decision::Quick(q);
+    }
+    if crate::voicecmd::normalize(t).split(' ').filter(|w| !w.is_empty()).count() < MIN_TASK_WORDS {
+        return Decision::TooShort(t.to_string());
     }
     Decision::Task(t.to_string())
 }
@@ -400,6 +409,15 @@ impl Worker {
                     self.notify("Ordre trop long (coupé) : ignoré. Redites-le plus brièvement.", ToastKind::Warning);
                 }
                 "ignorée : phrase coupée".into()
+            }
+            Decision::TooShort(t) => {
+                info!(segment = u.segment_id, "pilote : ordre ignoré (trop court)");
+                self.record(&u, false, "→ pilote (trop court)");
+                self.notify(
+                    format!("Ordre non compris : « {t} ». Dites un ordre complet, ou « Ajanony », « Eny », « Tsia » seuls."),
+                    ToastKind::Info,
+                );
+                "ignorée : trop courte pour une tâche".into()
             }
             Decision::Quick(q) => {
                 let d = q.describe();
@@ -839,7 +857,12 @@ mod tests {
         assert_eq!(classify("Eny", &w, true), Decision::Control(PilotControl::Yes));
         assert_eq!(classify("Tsia !", &w, true), Decision::Control(PilotControl::No));
         assert_eq!(classify("Défile.", &w, true), Decision::Quick(QuickCommand::Scroll { notches: -5 }));
-        assert_eq!(classify("Défile.", &w, false), Decision::Task("Défile.".into()));
+        assert_eq!(classify("Défile.", &w, false), Decision::TooShort("Défile.".into()));
+        assert_eq!(classify("Défile vers le bas.", &w, false), Decision::Task("Défile vers le bas.".into()));
+        // Mot de contrôle mal transcrit : ni tâche, ni réponse.
+        for t in ["Annie ?", "Ciao.", "Kenny.", "Die Saya ?", "et 2.", "絵2"] {
+            assert!(matches!(classify(t, &w, true), Decision::TooShort(_) | Decision::Control(_)), "{t}");
+        }
         assert_eq!(
             classify(" Ouvre Gmail et écris un brouillon à Paul. ", &w, true),
             Decision::Task("Ouvre Gmail et écris un brouillon à Paul.".into())

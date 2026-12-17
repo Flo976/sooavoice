@@ -784,8 +784,13 @@ impl Core {
 
     /// Transcrit un segment avec le backend actif ; erreur GPU → bascule CPU et nouvel essai ;
     /// GPU trop lent → bascule CPU pour les segments suivants.
-    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool) -> Result<CoreOutput> {
-        let prompt = if self.settings.use_prompt { vocab.prompt.clone() } else { String::new() };
+    /// `pilot` : segment du mode pilote, prompt précédé des mots de contrôle (Ajanony, Eny, Tsia).
+    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, pilot: bool) -> Result<CoreOutput> {
+        let prompt = match (self.settings.use_prompt, pilot) {
+            (false, _) => String::new(),
+            (true, false) => vocab.prompt.clone(),
+            (true, true) => crate::vocab::pilot_prompt(&vocab.prompt),
+        };
         let Some(mut kind) = self.active() else {
             bail!("{}", self.state.label());
         };
@@ -924,7 +929,7 @@ impl OfflineEngine {
     /// `beam` : faisceau sur GPU pour cette passe (None = réglage de la dictée).
     pub fn transcribe_piece(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot, beam: Option<i32>) -> Result<Option<String>> {
         self.core.job_beam = Some(beam.unwrap_or(self.core.settings.gpu_beam_size as i32));
-        let r = self.core.transcribe(samples_16k, vocab, false).map(|o| o.text);
+        let r = self.core.transcribe(samples_16k, vocab, false, false).map(|o| o.text);
         self.core.job_beam = None;
         r
     }
@@ -937,7 +942,7 @@ impl OfflineEngine {
     /// Texte final dans `text` ; segment jeté (silence, hallucination) → `text` vide.
     pub fn transcribe(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot) -> Result<Transcript> {
         let start = Instant::now();
-        let out = self.core.transcribe(samples_16k, vocab, false)?;
+        let out = self.core.transcribe(samples_16k, vocab, false, false)?;
         Ok(Transcript {
             segment_id: 0,
             origin: AudioOrigin::Microphone,
@@ -1114,7 +1119,7 @@ fn engine_thread(
             return;
         }
         emit(EngineEvent::Busy { segment_id: seg.id });
-        match core.transcribe(&seg.samples, vocab, seg.forced_cut) {
+        match core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot) {
             Ok(o) => {
                 flush(core);
                 match o.text {
@@ -1179,7 +1184,7 @@ fn engine_thread(
                 process(&mut *core, vocab, seg);
             }
             core.job_beam = Some(beam.unwrap_or(core.settings.gpu_beam_size as i32));
-            let r = core.transcribe(samples, vocab, false).map(|o| o.text);
+            let r = core.transcribe(samples, vocab, false, false).map(|o| o.text);
             core.job_beam = None;
             flush(&mut *core);
             r

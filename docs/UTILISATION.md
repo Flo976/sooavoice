@@ -1058,6 +1058,15 @@ Vous pouvez aussi arrêter une tâche avec **Échap deux fois** au clavier, ou e
 pilote. Si Whisper transcrit vos mots autrement, ajoutez les transcriptions dans `config.toml`
 (`[pilot] ajanony_variants`, `eny_variants`, `tsia_variants`).
 
+En mode pilote, le prompt de Whisper commence par « Ajanony, Eny, Tsia » (la dictée garde son
+prompt habituel) : au banc TTS (3 voix françaises de Windows, 2 débits), Ajanony passe de 7 à 16
+reconnus sur 18, Eny de 3 à 10 sur 12, Tsia de 1 à 9 sur 12 (variantes comprises).
+
+**Ordres trop courts.** Une phrase de moins de 3 mots qui n'est ni un mot de contrôle ni un ordre
+simple n'est jamais envoyée à Freefall (bulle « Ordre non compris ») : un mot de contrôle mal
+transcrit (« Annie ? », « Ciao. ») lancerait sinon une tâche absurde. Dites l'ordre en entier
+(« Ferme la fenêtre de Chrome » plutôt que « Ferme Chrome »).
+
 ### Essai sans micro
 
 ```

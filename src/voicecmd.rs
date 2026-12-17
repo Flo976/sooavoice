@@ -202,6 +202,9 @@ const AJANONY: Keyword = Keyword {
         "ajanony", "ajanoni", "ajanonie", "ajanonis", "ajanonni", "ajanonnie", "ajanouni", "ajanounie", "ajanoun",
         "adjanoni", "adjanony", "adjanouni", "ajjanoni", "ajannoni", "ajeanoni", "ajeannoni", "ajeanneoni",
         "ajeannehonni", "ajeanne", "ajanonee", "ajanone", "ajanoy", "ajanauni", "agenoni", "ajanonit",
+        // Banc TTS fr-FR (Hortense, Julie, Paul) passé dans Whisper :
+        "ajanuni", "achanouni", "achenouni", "achanuni", "achenoni", "achanoni", "alshanoni", "ajani", "adjani",
+        "asanoi", "asanoy", "asani", "asenny", "ageni", "ageny",
     ],
     excluded: &["ajonc", "ajoncs", "ajoute", "ajouter", "ajourne", "ajanta"],
     first: 'a',
@@ -211,7 +214,11 @@ const AJANONY: Keyword = Keyword {
 /// « Eny » (« oui », ~ « éni ») : approuve la confirmation demandée. Mot court : formes connues
 /// seulement, jamais à une lettre près (« ni », « nie », « en » sont du français).
 const ENY: Keyword = Keyword {
-    forms: &["eny", "eni", "enie", "enni", "ennie", "enny", "heni", "henni", "heny", "henie", "eeni", "einy", "eniy"],
+    forms: &[
+        "eny", "eni", "enie", "enni", "ennie", "enny", "heni", "henni", "heny", "henie", "eeni", "einy", "eniy",
+        // Banc TTS : « Eny » seul transcrit « Annie ? », « Any ? », « E2 ».
+        "annie", "any", "e2",
+    ],
     excluded: &[],
     first: 'e',
     fuzzy_min_chars: 99,
@@ -219,7 +226,11 @@ const ENY: Keyword = Keyword {
 
 /// « Tsia » (« non », ~ « tsi-a ») : refuse la confirmation demandée. Formes connues seulement.
 const TSIA: Keyword = Keyword {
-    forms: &["tsia", "tsya", "tsiya", "tsiah", "tsiaa", "tsiha", "tchia", "tchya", "tia", "tya", "sia", "tsi", "chia"],
+    forms: &[
+        "tsia", "tsya", "tsiya", "tsiah", "tsiaa", "tsiha", "tchia", "tchya", "tia", "tya", "sia", "tsi", "chia",
+        // Banc TTS (un non de trop ne fait que refuser) :
+        "tja", "tsja", "siah", "ciao", "diesia", "diasaia", "diesaya", "diezaya", "tiesaya",
+    ],
     excluded: &[],
     first: 't',
     fuzzy_min_chars: 99,
@@ -715,6 +726,9 @@ fn fold_accent(c: char) -> std::borrow::Cow<'static, str> {
         'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
         'ù' | 'ú' | 'û' | 'ü' => 'u',
         'ý' | 'ÿ' => 'y',
+        'š' | 'ș' | 'ş' => 's',
+        'č' | 'ć' => 'c',
+        'ž' => 'z',
         'œ' => return Cow::Borrowed("oe"),
         'æ' => return Cow::Borrowed("ae"),
         c => return Cow::Owned(c.to_string()),
@@ -1510,6 +1524,16 @@ mod tests {
             assert_eq!(w.matches(t), Some(PilotControl::Yes), "{t}");
         }
         for t in ["Tsia.", "Tsya", "Tia.", "Tchia !", "Tsi a"] {
+            assert_eq!(w.matches(t), Some(PilotControl::No), "{t}");
+        }
+        // Transcriptions du banc TTS (voix fr-FR de Windows, Whisper large-v3-turbo).
+        for t in ["Ajanuni.", "Achenouni.", "Achanuni.", "Aja noni.", "Așanoi.", "Ajani.", "Ašenny.", "Alshanoni."] {
+            assert_eq!(w.matches(t), Some(PilotControl::Stop), "{t}");
+        }
+        for t in ["Annie?", "Any?", "Eny?", "E.ni.", "E2"] {
+            assert_eq!(w.matches(t), Some(PilotControl::Yes), "{t}");
+        }
+        for t in ["Sia.", "Tja.", "Tsja.", "Siah.", "Ciao.", "Die Sia!", "Tiesa, ya?", "Diasaia."] {
             assert_eq!(w.matches(t), Some(PilotControl::No), "{t}");
         }
         // Jamais au milieu d'une phrase, ni pour du français proche.
