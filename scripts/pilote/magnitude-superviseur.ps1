@@ -5,7 +5,7 @@
 #   1. vérifie que le service Magnitude répond (GET /health -> state._tag == Ready),
 #      sinon démarre `magnitude serve` (chemin stable, jamais ~/.magnitude/cli/<version>) ;
 #   2. vérifie que le modèle choisi (modele.txt) est chargé ; ne lance `models load`
-#      que si sa résidence est Idle, Unloaded ou absente (jamais s'il est Ready,
+#      que si sa résidence est Idle, Unloaded, Stopped ou absente (jamais s'il est Ready,
 #      Resident, Loading ou Starting) ;
 #   3. attend qu'il soit Ready, le réchauffe (1 jeton, reasoning_effort none) ;
 #   4. écrit %LOCALAPPDATA%\Sooavoice\pilote\status.json ; revérifie toutes les 30 s.
@@ -183,9 +183,10 @@ while ($true) {
         continue
     }
 
-    # Pas prêt : on ne charge que si la résidence est Idle, Unloaded ou absente.
+    # Pas prêt : on ne charge que si la résidence est Idle, Unloaded, Stopped (état final,
+    # vu après une éviction par Magnitude) ou absente.
     $r = $e.Residence
-    if (-not $r -or $r -eq 'Idle' -or $r -eq 'Unloaded') {
+    if (-not $r -or $r -eq 'Idle' -or $r -eq 'Unloaded' -or $r -eq 'Stopped') {
         Write-Journal "chargement du modèle (résidence=$(if ($r) { $r } else { 'absente' })) : $modele"
         Write-Statut 'loading' $modele $r 'chargement demandé'
         try {
