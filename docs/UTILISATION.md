@@ -1047,6 +1047,13 @@ inconnu…), Freefall demande la permission : cadre ambre, bulle « Confirmer : 
 (oui) ou « Tsia » (non) ». Sans réponse en 55 s, c'est **non**. Les désactiver
 (`[pilot] confirmations = false`) est déconseillé.
 
+Sous Windows, Freefall voit rarement l'élément qui a le focus et demande donc une confirmation
+pour presque chaque Entrée ou frappe (« the focused element is unknown »). Dans le menu Démarrer,
+sa recherche et la Calculatrice (`[pilot] auto_confirm_apps`), Sooavoice répond « oui » d'office
+à ces deux cas, et seulement à eux (bulle « Confirmé d'office ») : rien n'y est envoyé ni
+supprimé. Ailleurs (Bloc-notes, navigateur, boîte Exécuter…) et pour tout autre motif (envoi,
+suppression, Win+R…), la question reste posée à la voix.
+
 Vous pouvez aussi arrêter une tâche avec **Échap deux fois** au clavier, ou en sortant du mode
 pilote. Si Whisper transcrit vos mots autrement, ajoutez les transcriptions dans `config.toml`
 (`[pilot] ajanony_variants`, `eny_variants`, `tsia_variants`).
@@ -1070,6 +1077,7 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | `hotkey` | `Ctrl+Alt+Shift+O` | raccourci du mode pilote |
 | `quick_commands` | true | ordres simples exécutés directement (false = tout part à Freefall) |
 | `confirmations` | true | confirmations de Freefall demandées à la voix |
+| `auto_confirm_apps` | menu Démarrer, recherche, Calculatrice | programmes (nom de l'exe) où Entrée et la frappe sur un élément inconnu sont confirmées d'office ; `[]` = jamais |
 | `max_turns` | 8 | étapes de planification au plus par tâche (1 à 30 ; 8 suffit au banc d'essai) |
 | `consignes` | voir ci-dessous | texte ajouté après chaque ordre envoyé à Freefall ; `""` = aucun |
 | `python` | `C:\Program Files\Freefall\brain\python\python.exe` | Python embarqué de Freefall |

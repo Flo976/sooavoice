@@ -379,25 +379,41 @@ mod win {
     /// Vrai si la fenêtre au premier plan est le menu Démarrer (ou sa recherche) OUVERT. Fermé, il
     /// peut rester au premier plan mais masqué (« cloaked » par le shell) : refusé.
     fn start_menu_in_front() -> bool {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
         let Some(w) = crate::win::foreground::foreground_window() else { return false };
         let host = START_HOSTS.iter().any(|e| w.process_name.eq_ignore_ascii_case(e))
             || (w.process_name.is_empty() && crate::win::foreground::class_name(w.hwnd) == "Windows.UI.Core.CoreWindow");
-        if !host {
-            return false;
-        }
+        host && shown(w.hwnd)
+    }
+
+    /// Vrai si le shell n'a pas masqué la fenêtre (« cloaked »).
+    fn shown(hwnd: isize) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
         let mut cloaked = 0u32;
         // SAFETY : sortie de 4 octets dans une variable locale.
         let r = unsafe {
             DwmGetWindowAttribute(
-                HWND(w.hwnd as *mut core::ffi::c_void),
+                HWND(hwnd as *mut core::ffi::c_void),
                 DWMWA_CLOAKED,
                 (&mut cloaked as *mut u32).cast(),
                 size_of::<u32>() as u32,
             )
         };
         r.is_ok() && cloaked == 0
+    }
+
+    /// Programme (nom de l'exe) de la fenêtre au premier plan si elle est visible ; le menu
+    /// Démarrer sans nom de processus lisible compte pour StartMenuExperienceHost.exe.
+    pub fn visible_foreground_exe() -> Option<String> {
+        let w = crate::win::foreground::foreground_window()?;
+        if !shown(w.hwnd) {
+            return None;
+        }
+        if w.process_name.is_empty() {
+            return (crate::win::foreground::class_name(w.hwnd) == "Windows.UI.Core.CoreWindow")
+                .then(|| START_HOSTS[0].to_string());
+        }
+        Some(w.process_name)
     }
 
     /// Menu Démarrer : Win, attente de son ouverture (premier plan vérifié), le nom (frappe
@@ -454,6 +470,11 @@ mod win {
 pub fn escape_twice() {
     let _guard = crate::win::inject::INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     win::escape_twice();
+}
+
+/// Programme de la fenêtre visible au premier plan (confirmations d'office du pilote).
+pub fn visible_foreground_exe() -> Option<String> {
+    win::visible_foreground_exe()
 }
 
 #[cfg(test)]

@@ -875,6 +875,11 @@ pub struct RelaySettings {
     pub paired_at: String,
 }
 
+/// Programmes où Entrée et la frappe sont confirmées d'office (`[pilot] auto_confirm_apps`) :
+/// Entrée y lance le résultat de recherche ou calcule, rien n'est envoyé ni supprimé.
+pub const DEFAULT_AUTO_CONFIRM_APPS: &[&str] =
+    &["StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe", "CalculatorApp.exe"];
+
 /// Consignes par défaut du mode pilote (leçons du banc d'essai Qwen4 : nouvel onglet dans un
 /// éditeur, Win+R shell: pour les dossiers spéciaux, barre d'adresse du navigateur, vérification
 /// avant « done »). Courtes : chaque mot coûte des jetons à chaque tour.
@@ -891,6 +896,11 @@ pub struct PilotSettings {
     pub quick_commands: bool,          // true
     /// Confirmations de sécurité de Freefall (envoyer, supprimer, payer…) demandées à la voix.
     pub confirmations: bool,           // true
+    /// Confirmations accordées d'office quand Freefall ne voit pas l'élément qui a le focus
+    /// (« the focused element is unknown », presque toujours sous Windows) pour Entrée ou une
+    /// frappe, si la fenêtre visible au premier plan est d'un de ces programmes (nom de l'exe).
+    /// Les autres demandes (envoi, suppression, Win+R…) restent posées à la voix. Vide = jamais.
+    pub auto_confirm_apps: Vec<String>, // menu Démarrer, recherche, Calculatrice
     /// Tours de planification au plus par tâche (`--max-turns`).
     pub max_turns: u32,                // 8
     /// Consignes ajoutées après l'ordre dit (texte passé à Freefall) : astuces validées au banc
@@ -933,6 +943,7 @@ impl Default for PilotSettings {
             hotkey: "Ctrl+Alt+Shift+O".into(),
             quick_commands: true,
             confirmations: true,
+            auto_confirm_apps: DEFAULT_AUTO_CONFIRM_APPS.iter().map(|a| a.to_string()).collect(),
             max_turns: 8,
             consignes: DEFAULT_CONSIGNES.into(),
             python: r"C:\Program Files\Freefall\brain\python\python.exe".into(),

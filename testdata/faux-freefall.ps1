@@ -5,6 +5,7 @@
 #   « echec »    : erreur du modèle (code 1) ;
 #   « lente »    : tâche qui ne finit pas (arrêt par Ajanony / fin forcée) ;
 #   « confirme » : demande de confirmation [y/N] sur l'entrée standard ;
+#   « entree »   : idem pour Entrée sur un élément inconnu (confirmée d'office selon le programme) ;
 #   sinon        : tâche faite, résumé avec des caractères hors cp1252.
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
@@ -40,8 +41,12 @@ if ($text -match 'lente') {
 }
 Say ((Clock 0.4) + ' turn 1: frame #1 age 30 ms, 1280x720')
 Say ((Clock 2.4) + ' cmd 1.1  click 500 300')
-if ($text -match 'confirme') {
-    $out.Write("`n[confirm] click 812 640 ${lq} Envoyer ${rq}  (sends a message). Run it? [y/N] ")
+if ($text -match 'confirme|entree') {
+    if ($text -match 'entree') {
+        $out.Write("`n[confirm] press return  (the focused element is unknown). Run it? [y/N] ")
+    } else {
+        $out.Write("`n[confirm] click 812 640 ${lq} Envoyer ${rq}  (sends a message). Run it? [y/N] ")
+    }
     $out.Flush()
     $answer = [Console]::In.ReadLine()
     if ($answer -and $answer.Trim().ToLower() -in @('y', 'yes')) {

@@ -355,6 +355,14 @@ impl Config {
             p.magnitude = d.pilot.magnitude.clone();
             w.push(fix("pilot.magnitude", "vide", &p.magnitude));
         }
+        let mut apps: Vec<String> = Vec::new();
+        for a in std::mem::take(&mut p.auto_confirm_apps) {
+            let a = a.trim().to_string();
+            if !a.is_empty() && !apps.iter().any(|x| x.eq_ignore_ascii_case(&a)) && apps.len() < 32 {
+                apps.push(a);
+            }
+        }
+        p.auto_confirm_apps = apps;
         p.ajanony_variants = clean_variants(std::mem::take(&mut p.ajanony_variants), "pilot.ajanony_variants", 4, 28, &mut w);
         p.eny_variants = clean_variants(std::mem::take(&mut p.eny_variants), "pilot.eny_variants", 3, 24, &mut w);
         p.tsia_variants = clean_variants(std::mem::take(&mut p.tsia_variants), "pilot.tsia_variants", 3, 24, &mut w);
