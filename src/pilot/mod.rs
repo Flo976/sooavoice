@@ -81,6 +81,18 @@ pub enum Decision {
     Empty,
 }
 
+/// « Ouvre X et … » : attente de la fenêtre de X ouverte par Sooavoice avant Freefall.
+const OPEN_FIRST_WAIT: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(5) };
+const OPEN_FIRST_POLL: Duration = Duration::from_millis(150);
+const OPEN_FIRST_SETTLE: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_millis(800) };
+
+/// Phrase passée à Freefall quand Sooavoice a déjà ouvert `name` (« ouvre X et … »).
+pub fn open_first_text(text: &str, name: &str) -> String {
+    let t = text.trim();
+    let sep = if t.ends_with(['.', '!', '?', '…']) { " " } else { ". " };
+    format!("{t}{sep}Déjà fait : {name} vient d'être ouvert et est au premier plan, ne l'ouvre pas une deuxième fois.")
+}
+
 /// Mots au moins d'un ordre envoyé à Freefall (« Ouvre X », « Défile »… sont des ordres simples).
 pub const MIN_TASK_WORDS: usize = 3;
 
@@ -648,6 +660,43 @@ impl Worker {
         }
     }
 
+    /// « Ouvre X et … » avec X connu (`quick::open_prefix`) : X ouvert ici d'abord, sans menu
+    /// Démarrer (sinon Entrée dans la recherche Windows est demandée à la voix à chaque fois), puis
+    /// la phrase entière part à Freefall avec une note pour qu'il ne rouvre pas X. Attend que la
+    /// fenêtre au premier plan change (au plus `OPEN_FIRST_WAIT`, le pilote ne fait rien d'autre
+    /// pendant ce temps : aucune tâche n'est en cours). Ouverture refusée : phrase telle quelle.
+    fn open_first(&mut self, text: &str) -> String {
+        if !self.s.quick_commands {
+            return text.to_string();
+        }
+        let Some(q) = quick::open_prefix(text) else {
+            return text.to_string();
+        };
+        let name = match &q {
+            QuickCommand::Open { name, .. } | QuickCommand::Url { name, .. } => name.clone(),
+            _ => return text.to_string(),
+        };
+        let before = self.env.desktop.foreground();
+        if let Err(e) = self.env.desktop.quick(&q) {
+            warn!(ordre = %q.describe(), "pilote : ouverture avant la tâche refusée, Freefall ouvrira : {e}");
+            return text.to_string();
+        }
+        let deadline = Instant::now() + OPEN_FIRST_WAIT;
+        let mut appeared = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(OPEN_FIRST_POLL);
+            let now = self.env.desktop.foreground();
+            if now.is_some() && now != before {
+                appeared = true;
+                // Fenêtre tout juste au premier plan : son contenu se dessine encore.
+                std::thread::sleep(OPEN_FIRST_SETTLE);
+                break;
+            }
+        }
+        info!(ordre = %q.describe(), fenetre = appeared, "pilote : ouvert avant la tâche Freefall");
+        open_first_text(text, &name)
+    }
+
     /// Lance une tâche Freefall (modèle vérifié d'abord).
     fn launch(&mut self, text: &str) -> Result<(), String> {
         if self.s.check_model
@@ -667,6 +716,9 @@ impl Worker {
             }
             return Err(format!("modèle pas prêt : {why}"));
         }
+        // Après la vérification du modèle : rien n'est ouvert pour une tâche qui ne partira pas.
+        let opened = self.open_first(text);
+        let text = opened.as_str();
         let runs = self.env.work_dir.join("runs");
         let _ = std::fs::create_dir_all(&runs);
         let (program, args) = freefall::command_line(&self.s, text, &runs);
@@ -1559,6 +1611,32 @@ mod tests {
         assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Modèle pas prêt")), "{evs:?}");
         assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Handled { task_started: false, .. }))));
         assert!(!h.history.lock().unwrap()[0].delivered);
+        // Gmail n'est pas ouvert d'avance pour une tâche qui ne part pas.
+        assert!(h.desk.0.lock().unwrap().is_empty(), "{:?}", h.desk.0.lock().unwrap());
+    }
+
+    /// « Ouvre la calculatrice et calcule… » : la calculatrice est ouverte par Sooavoice (pas de
+    /// menu Démarrer, donc pas d'Entrée à confirmer à la voix), puis la phrase part à Freefall
+    /// avec la note « déjà ouvert ». X inconnu : rien d'ouvert d'avance.
+    #[test]
+    fn ouvre_x_avant_freefall() {
+        let mut h = Harness::new("ouvreavant", |_| {});
+        h.say("Ouvre la calculatrice et calcule 12 fois 7.");
+        let evs = h.until(ended);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["ouvre calculatrice (calc.exe)".to_string()]);
+        let task = evs.iter().find_map(|e| match e {
+            AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("task: ") => Some(l.clone()),
+            _ => None,
+        });
+        assert!(task.as_deref().is_some_and(|l| l.contains("calcule 12 fois 7. Déjà fait : calculatrice vient d'être ouvert")), "{evs:?}");
+        h.desk.0.lock().unwrap().clear();
+        h.say("Ouvre Spotify et mets de la musique.");
+        h.until(ended);
+        assert!(h.desk.0.lock().unwrap().is_empty());
+        assert_eq!(
+            open_first_text("Ouvre Gmail et écris à Paul", "gmail"),
+            "Ouvre Gmail et écris à Paul. Déjà fait : gmail vient d'être ouvert et est au premier plan, ne l'ouvre pas une deuxième fois."
+        );
     }
 
     /// Entrée dans le mode pilote : modèle de Freefall vérifié puis préchauffé une seule fois

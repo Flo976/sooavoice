@@ -284,6 +284,41 @@ pub fn not_in_front(name: &str) -> String {
     format!("Fenêtre {name} pas au premier plan")
 }
 
+/// Mots qui enchaînent une suite après « ouvre X » (« ouvre la calculatrice et calcule… »).
+const CHAIN_WORDS: &[&str] = &["et", "puis", "ensuite"];
+
+/// « Ouvre X et / puis … » avec X connu (table des applications ou des sites) et une suite :
+/// l'ouverture de X, que Sooavoice fait lui-même (ShellExecute) avant de passer la phrase à
+/// Freefall. Sinon Freefall ouvre X par Win, le nom, Entrée, et Entrée dans la recherche Windows
+/// est toujours demandée à la voix (« Eny » à chaque « ouvre X et … »). X inconnu : None, la
+/// phrase part telle quelle (recherche du menu Démarrer par Freefall, confirmée à la voix).
+pub fn open_prefix(text: &str) -> Option<QuickCommand> {
+    let norm = normalize(text);
+    let mut words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || !OPEN_VERBS.contains(&words[0]) {
+        return None;
+    }
+    words.remove(0);
+    while words.first().is_some_and(|w| OPEN_FILLERS.contains(w)) {
+        words.remove(0);
+    }
+    // Nom le plus long d'abord (« google drive » avant « google »), suivi d'un mot d'enchaînement
+    // et d'au moins un mot de suite.
+    for n in (1..=words.len().min(4)).rev() {
+        if words.len() < n + 2 || !CHAIN_WORDS.contains(&words[n]) {
+            continue;
+        }
+        let name = words[..n].join(" ");
+        if let Some((_, target)) = app_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
+            return Some(QuickCommand::Open { name, target: (*target).to_string() });
+        }
+        if let Some((_, url)) = site_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
+            return Some(QuickCommand::Url { name, url: (*url).to_string() });
+        }
+    }
+    None
+}
+
 /// « ouvre X » : X connu (application, dossier, site) ou court et sans mot de liaison.
 fn match_open(norm: &str, original: &str) -> Option<QuickCommand> {
     let mut words: Vec<&str> = norm.split(' ').collect();
@@ -879,6 +914,39 @@ mod tests {
             "…",
         ] {
             assert_eq!(match_quick(t), None, "« {t} » ne doit pas être un ordre simple");
+        }
+    }
+
+    /// « Ouvre X et … » : X connu ouvert par Sooavoice avant Freefall ; X inconnu, sans suite,
+    /// ou sans mot d'enchaînement : rien (la phrase part telle quelle).
+    #[test]
+    fn ouvre_x_puis_suite() {
+        let target = |t: &str| match open_prefix(t) {
+            Some(QuickCommand::Open { target, .. }) => Some(target),
+            Some(QuickCommand::Url { url, .. }) => Some(url),
+            _ => None,
+        };
+        assert_eq!(target("Ouvre la calculatrice et calcule 12 fois 7."), Some("calc.exe".into()));
+        assert_eq!(target("Ouvre la calculatrice puis calcule 1 plus 1 puis 2 plus 2."), Some("calc.exe".into()));
+        assert_eq!(target("Ouvre le bloc-notes, puis écris bonjour Florent."), Some("notepad.exe".into()));
+        assert_eq!(target("Lance Google Drive et ouvre le dossier Factures"), Some("https://drive.google.com/".into()));
+        assert_eq!(target("Ouvre Google et cherche la météo"), Some("https://www.google.com/".into()));
+        assert_eq!(target("Ouvre le dossier Téléchargements et trie par date"), Some("shell:Downloads".into()));
+        assert_eq!(
+            open_prefix("Ouvre la calculatrice et calcule 12 fois 7."),
+            Some(QuickCommand::Open { name: "calculatrice".into(), target: "calc.exe".into() })
+        );
+        for t in [
+            "Ouvre la calculatrice.",
+            "Ouvre la calculatrice et",
+            "Ouvre Spotify et mets de la musique",
+            "Ouvre la calculatrice scientifique et calcule 2 fois 3",
+            "Dans le navigateur, ouvre Gmail et écris à Paul",
+            "Calcule 12 fois 7 et ouvre la calculatrice",
+            "Ouvre le fichier rapport et imprime-le",
+            "",
+        ] {
+            assert_eq!(open_prefix(t), None, "« {t} »");
         }
     }
 }

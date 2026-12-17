@@ -1016,6 +1016,13 @@ Le nom n'est tapé, et Entrée appuyée, que si le menu Démarrer est réellemen
 plan (attente de 2 s au plus) ; sinon rien n'est tapé (bulle « menu Démarrer non ouvert »).
 Une phrase plus riche (« Ouvre Gmail et écris un brouillon à Paul ») part à Freefall.
 
+**« Ouvre X et / puis … »** avec X de la liste ci-dessus (« Ouvre la calculatrice et calcule 12
+fois 7 ») : Sooavoice ouvre X lui-même d'abord (sans passer par le menu Démarrer, donc sans
+« Eny » à dire pour Entrée dans la recherche Windows), attend sa fenêtre (5 s au plus), puis
+passe la phrase entière à Freefall avec la note « X vient d'être ouvert, ne l'ouvre pas une
+deuxième fois ». X absent de la liste (« Ouvre Spotify et… ») : Freefall l'ouvre lui-même par le
+menu Démarrer, et Entrée y est demandée à la voix. `quick_commands = false` désactive aussi ceci.
+
 ### Ordres complexes : Freefall
 
 Tout le reste est une **tâche** pour Freefall (`freefall run --live`), qui regarde l'écran et
@@ -1168,7 +1175,7 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | Clé | Défaut | Rôle |
 |---|---|---|
 | `hotkey` | `Ctrl+Alt+Shift+O` | raccourci du mode pilote |
-| `quick_commands` | true | ordres simples exécutés directement (false = tout part à Freefall) |
+| `quick_commands` | true | ordres simples exécutés directement, et X de « ouvre X et … » ouvert avant Freefall (false = tout part à Freefall) |
 | `confirmations` | `"voix"` | `"voix"` : motifs bénins accordés d'office hors messageries, le reste à la voix ; `"toujours"` : tout à la voix ; `"jamais"` : `--no-confirm` (ancien `true` = `"voix"`, `false` = `"jamais"`) |
 | `motifs_benins` | `["the focused element is unknown", "opens Run or locks the PC"]` | motifs de Freefall accordés d'office (texte entre parenthèses de la demande, sans casse ; « motif » couvre « motif: détail ») ; `[]` = tout à la voix |
 | `toujours_demander_apps` | messageries, courrier, SMS, VS Code / Cursor / Windsurf, Bureau à distance | programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix |
