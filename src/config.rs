@@ -41,6 +41,8 @@ pub struct Config {
     pub log: LogSettings,
     /// Mode réunion.
     pub meeting: MeetingSettings,
+    /// Mode pilote (ordres vocaux exécutés sur l'écran).
+    pub pilot: PilotSettings,
     /// Relais appairés (machines Linux atteintes par Synergy). Dernier champ : tableaux `[[relays]]`.
     pub relays: Vec<RelaySettings>,
     /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
@@ -62,6 +64,7 @@ impl Default for Config {
             commands: Default::default(),
             log: Default::default(),
             meeting: Default::default(),
+            pilot: Default::default(),
             relays: Vec::new(),
             migrated: false,
         }
@@ -326,6 +329,24 @@ impl Config {
         clamp_u32(&mut c.clean_words, 1, 10, "commands.clean_words", &mut w);
         clamp_u32(&mut c.enter_min_pause_ms, 0, 10_000, "commands.enter_min_pause_ms", &mut w);
 
+        // Mode pilote.
+        let p = &mut self.pilot;
+        if p.hotkey.trim().is_empty() {
+            p.hotkey = d.pilot.hotkey.clone();
+            w.push(fix("pilot.hotkey", "vide", &p.hotkey));
+        }
+        clamp_u32(&mut p.max_turns, 1, 30, "pilot.max_turns", &mut w);
+        clamp_u32(&mut p.stop_grace_s, 1, 30, "pilot.stop_grace_s", &mut w);
+        clamp_u32(&mut p.confirm_timeout_s, 5, 58, "pilot.confirm_timeout_s", &mut w);
+        clamp_u32(&mut p.task_timeout_s, 30, 1_800, "pilot.task_timeout_s", &mut w);
+        if p.magnitude.trim().is_empty() {
+            p.magnitude = d.pilot.magnitude.clone();
+            w.push(fix("pilot.magnitude", "vide", &p.magnitude));
+        }
+        p.ajanony_variants = clean_variants(std::mem::take(&mut p.ajanony_variants), "pilot.ajanony_variants", 4, 28, &mut w);
+        p.eny_variants = clean_variants(std::mem::take(&mut p.eny_variants), "pilot.eny_variants", 3, 24, &mut w);
+        p.tsia_variants = clean_variants(std::mem::take(&mut p.tsia_variants), "pilot.tsia_variants", 3, 24, &mut w);
+
         // Relais : un par écran, nom d'écran et clé obligatoires.
         let mut relays: Vec<RelaySettings> = Vec::new();
         for mut r in std::mem::take(&mut self.relays) {
@@ -356,13 +377,15 @@ impl Config {
 
 /// Variantes d'une commande vocale : au plus `max_words` mots et `max_chars` caractères, 20 au plus.
 fn clean_variants(list: Vec<String>, field: &str, max_words: usize, max_chars: usize, w: &mut Vec<String>) -> Vec<String> {
+    // Champ de [commands] sans préfixe, des autres sections avec (« pilot.eny_variants »).
+    let field = if field.contains('.') { field.to_string() } else { format!("commands.{field}") };
     let mut kept: Vec<String> = Vec::new();
     for v in list {
         let v = v.trim().to_string();
         let words = v.split_whitespace().count();
         if v.is_empty() || words > max_words || v.chars().count() > max_chars {
             w.push(format!(
-                "Configuration : commands.{field} « {v} » ignorée ({max_words} mots et {max_chars} caractères au plus)."
+                "Configuration : {field} « {v} » ignorée ({max_words} mots et {max_chars} caractères au plus)."
             ));
             continue;
         }
@@ -372,7 +395,7 @@ fn clean_variants(list: Vec<String>, field: &str, max_words: usize, max_chars: u
     }
     if kept.len() > 20 {
         kept.truncate(20);
-        w.push(format!("Configuration : commands.{field} limitée à 20 variantes."));
+        w.push(format!("Configuration : {field} limitée à 20 variantes."));
     }
     kept
 }
@@ -479,6 +502,37 @@ mod tests {
         let (back, warnings) = Config::from_toml_str(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(back, Config::default());
+    }
+
+    /// Une configuration d'avant le mode pilote (sans `[pilot]`, avec des relais) se charge avec
+    /// les défauts du pilote ; réécrite, `[pilot]` passe avant les tableaux `[[relays]]`.
+    #[test]
+    fn section_pilote_migration_et_bornes() {
+        let old = "version = 2\n\n[hotkeys]\ntoggle = \"Ctrl+Alt+Shift+Space\"\n\n[[relays]]\nscreen = \"ubuntu\"\nhost = \"10.0.0.2\"\nport = 47310\nkey = \"dpapi:00\"\n";
+        let (c, warnings) = Config::from_toml_str(old).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(c.pilot, PilotSettings::default());
+        assert_eq!(c.pilot.hotkey, "Ctrl+Alt+Shift+O");
+        assert!(c.pilot.confirmations && c.pilot.quick_commands && c.pilot.check_model);
+        assert_eq!(c.relays.len(), 1);
+        let text = c.to_toml_string().unwrap();
+        let (pilot, relays) = (text.find("[pilot]").unwrap(), text.find("[[relays]]").unwrap());
+        assert!(pilot < relays, "{text}");
+        let (back, w) = Config::from_toml_str(&text).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(back, c);
+
+        let bad = "[pilot]\nhotkey = \"\"\nmax_turns = 0\nstop_grace_s = 99\nconfirm_timeout_s = 120\nmagnitude = \" \"\neny_variants = [\"Hé ni\", \"une phrase bien trop longue\"]\ncommand = [\"powershell.exe\", \"-File\", \"faux.ps1\"]\n";
+        let (c, w) = Config::from_toml_str(bad).unwrap();
+        assert_eq!(c.pilot.hotkey, "Ctrl+Alt+Shift+O");
+        assert_eq!(c.pilot.max_turns, 1);
+        assert_eq!(c.pilot.stop_grace_s, 30);
+        assert_eq!(c.pilot.confirm_timeout_s, 58);
+        assert_eq!(c.pilot.magnitude, "127.0.0.1:10100");
+        assert_eq!(c.pilot.eny_variants, vec!["Hé ni".to_string()]);
+        assert_eq!(c.pilot.command.len(), 3);
+        assert!(w.iter().any(|m| m.contains("pilot.eny_variants")), "{w:?}");
+        assert_eq!(w.len(), 6, "{w:?}");
     }
 
     #[test]

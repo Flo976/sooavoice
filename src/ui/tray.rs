@@ -5,7 +5,7 @@
 //! (liste des micros, entrée « Réessayer le GPU »). L'ancien menu est gardé en vie une génération, au cas
 //! où il serait encore affiché pendant la reconstruction.
 
-use crate::types::{AppEvent, BackendState, DeviceId, EventSink, MenuAction, MenuState, UiStatus};
+use crate::types::{AppEvent, BackendState, DeviceId, EventSink, MenuAction, MenuState, Mode, UiStatus};
 use crate::ui::icons;
 use anyhow::{Context, Result};
 use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -13,7 +13,11 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 // Identifiants fixes des entrées (MenuId = chaîne).
 pub const ID_INFO: &str = "info";
+/// Trois choix exclusifs : micro coupé, dictée (`toggle`, identifiant historique), mode pilote.
+pub const ID_MODE_OFF: &str = "mode_off";
 pub const ID_TOGGLE: &str = "toggle";
+pub const ID_PILOT: &str = "pilot";
+pub const ID_PILOT_WORDS: &str = "pilot_words";
 pub const ID_ADD_WORD: &str = "add_word";
 pub const ID_REPLACEMENTS: &str = "replacements";
 pub const ID_HISTORY: &str = "history";
@@ -45,7 +49,9 @@ pub const ID_DEVICE_PREFIX: &str = "device:";
 /// Traduit un identifiant d'entrée de menu en action. `None` pour les entrées sans action.
 pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
     Some(match id {
-        ID_TOGGLE => MenuAction::ToggleListening,
+        ID_MODE_OFF => MenuAction::SetMode(Mode::Coupe),
+        ID_TOGGLE => MenuAction::SetMode(Mode::Dictee),
+        ID_PILOT => MenuAction::SetMode(Mode::Pilote),
         ID_ADD_WORD => MenuAction::AddWord,
         ID_REPLACEMENTS => MenuAction::Replacements,
         ID_HISTORY => MenuAction::History,
@@ -109,14 +115,18 @@ pub fn info_text(menu: &MenuState) -> String {
     escape_menu_text(&icons::truncate_chars(&s, 80))
 }
 
-/// Texte de l'entrée « Écoute active », raccourci aligné à droite (tabulation Win32).
+/// Texte de l'entrée « Dictée », raccourci aligné à droite (tabulation Win32).
 pub fn toggle_text(menu: &MenuState) -> String {
-    if menu.hotkey_toggle.trim().is_empty() {
-        "Écoute active".to_string()
-    } else {
-        format!("Écoute active\t{}", escape_menu_text(menu.hotkey_toggle.trim()))
-    }
+    with_hotkey("Dictée", &menu.hotkey_toggle)
 }
+
+/// Texte de l'entrée « Mode pilote », raccourci à droite.
+pub fn pilot_text(menu: &MenuState) -> String {
+    with_hotkey("Mode pilote (ordres vocaux)", &menu.hotkey_pilot)
+}
+
+/// Ligne grisée des mots de contrôle du pilote.
+pub const PILOT_WORDS_TEXT: &str = "Pilote : Ajanony = arrêter, Eny = oui, Tsia = non";
 
 /// Libellé d'un micro dans le sous-menu.
 pub fn device_label(name: &str, is_default: bool) -> String {
@@ -189,7 +199,9 @@ impl Structure {
 struct Built {
     menu: Menu,
     info: MenuItem,
+    mode_off: CheckMenuItem,
     toggle: CheckMenuItem,
+    pilot: CheckMenuItem,
     meeting: MenuItem,
     meeting_pause: MenuItem,
     float: CheckMenuItem,
@@ -298,8 +310,11 @@ impl Tray {
 
 fn update_in_place(b: &Built, menu: &MenuState) {
     b.info.set_text(info_text(menu));
+    b.mode_off.set_checked(menu.mode == Mode::Coupe);
     b.toggle.set_text(toggle_text(menu));
-    b.toggle.set_checked(menu.listening);
+    b.toggle.set_checked(menu.mode == Mode::Dictee);
+    b.pilot.set_text(pilot_text(menu));
+    b.pilot.set_checked(menu.mode == Mode::Pilote);
     b.meeting.set_text(meeting_text(menu));
     b.meeting.set_enabled(!menu.meeting.finishing || menu.meeting.active);
     b.meeting_pause.set_text(meeting_pause_text(menu));
@@ -326,7 +341,10 @@ fn update_in_place(b: &Built, menu: &MenuState) {
 fn build_menu(menu: &MenuState) -> Result<Built> {
     let m = Menu::new();
     let info = MenuItem::with_id(ID_INFO, info_text(menu), false, None);
-    let toggle = CheckMenuItem::with_id(ID_TOGGLE, toggle_text(menu), true, menu.listening, None);
+    let mode_off = CheckMenuItem::with_id(ID_MODE_OFF, "Micro coupé", true, menu.mode == Mode::Coupe, None);
+    let toggle = CheckMenuItem::with_id(ID_TOGGLE, toggle_text(menu), true, menu.mode == Mode::Dictee, None);
+    let pilot = CheckMenuItem::with_id(ID_PILOT, pilot_text(menu), true, menu.mode == Mode::Pilote, None);
+    let pilot_words = MenuItem::with_id(ID_PILOT_WORDS, PILOT_WORDS_TEXT, false, None);
     let add_word = MenuItem::with_id(ID_ADD_WORD, "Ajouter un mot…", true, None);
     let repl = MenuItem::with_id(ID_REPLACEMENTS, "Remplacements…", true, None);
     let hist = MenuItem::with_id(ID_HISTORY, "Historique…", true, None);
@@ -403,7 +421,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
 
     m.append(&info)?;
-    m.append(&toggle)?;
+    m.append_items(&[&mode_off, &toggle, &pilot, &pilot_words])?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
@@ -424,7 +442,9 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     Ok(Built {
         menu: m,
         info,
+        mode_off,
         toggle,
+        pilot,
         meeting,
         meeting_pause,
         float,
@@ -451,7 +471,8 @@ mod tests {
 
     fn state() -> MenuState {
         MenuState {
-            listening: false,
+            mode: Mode::Coupe,
+            hotkey_pilot: "Ctrl+Alt+Maj+O".into(),
             float_visible: true,
             autostart: false,
             devices: vec![
@@ -476,7 +497,9 @@ mod tests {
     #[test]
     fn menu_ids_round_trip() {
         let all = [
-            (ID_TOGGLE, MenuAction::ToggleListening),
+            (ID_MODE_OFF, MenuAction::SetMode(Mode::Coupe)),
+            (ID_TOGGLE, MenuAction::SetMode(Mode::Dictee)),
+            (ID_PILOT, MenuAction::SetMode(Mode::Pilote)),
             (ID_ADD_WORD, MenuAction::AddWord),
             (ID_REPLACEMENTS, MenuAction::Replacements),
             (ID_HISTORY, MenuAction::History),
@@ -504,6 +527,7 @@ mod tests {
             assert_eq!(parse_menu_id(id), Some(action));
         }
         assert_eq!(parse_menu_id(ID_INFO), None);
+        assert_eq!(parse_menu_id(ID_PILOT_WORDS), None);
         assert_eq!(parse_menu_id("inconnu"), None);
         assert_eq!(parse_menu_id("clean_words:0"), None);
         assert_eq!(parse_menu_id("clean_words:99"), None);
@@ -517,7 +541,10 @@ mod tests {
     fn texts() {
         let mut s = state();
         assert_eq!(info_text(&s), "GPU : NVIDIA GeForce RTX 5070 Ti");
-        assert_eq!(toggle_text(&s), "Écoute active\tCtrl+Alt+Espace");
+        assert_eq!(toggle_text(&s), "Dictée\tCtrl+Alt+Espace");
+        assert_eq!(pilot_text(&s), "Mode pilote (ordres vocaux)\tCtrl+Alt+Maj+O");
+        s.hotkey_pilot.clear();
+        assert_eq!(pilot_text(&s), "Mode pilote (ordres vocaux)");
         s.backend = BackendState::CpuFallback { reason: "VRAM insuffisante".into() };
         assert_eq!(info_text(&s), "CPU de secours : VRAM insuffisante");
         assert!(retry_visible(&s));
@@ -531,7 +558,7 @@ mod tests {
     fn structure_changes_only_on_devices_or_retry() {
         let a = state();
         let mut b = a.clone();
-        b.listening = true;
+        b.mode = Mode::Pilote;
         b.autostart = true;
         b.selected_device = Some(DeviceId("{b}".into()));
         b.backend = BackendState::Gpu { device_name: "autre".into() };

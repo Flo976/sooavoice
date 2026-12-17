@@ -1,0 +1,490 @@
+//! Ordres simples du mode pilote, exécutés par Sooavoice sans modèle (docs de conception §4.4).
+//!
+//! Correspondance sur la PHRASE ENTIÈRE normalisée (minuscules, sans accents ni ponctuation) :
+//! « défile » est un ordre, « défile jusqu'aux commentaires » part à Freefall. On préfère envoyer
+//! un ordre simple à Freefall (plus lent, mais juste) que déclencher un raccourci par surprise.
+//!
+//! « ouvre X » / « lance X » : table d'applications et de dossiers connus (`ShellExecute`), de
+//! sites connus (adresse dans le navigateur par défaut) ; sinon, si X est court et sans mot de
+//! liaison (« et », « puis », « pour »…), recherche du menu Démarrer (Win, X, Entrée). Une phrase
+//! plus riche (« ouvre Gmail et écris un brouillon ») part à Freefall.
+
+use crate::voicecmd::normalize;
+
+/// Touche d'un raccourci (codes virtuels Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Ctrl,
+    Shift,
+    Alt,
+    Win,
+    Tab,
+    Enter,
+    Esc,
+    PageUp,
+    PageDown,
+    Left,
+    Right,
+    Up,
+    Down,
+    F5,
+    /// « + » du pavé numérique (zoom : accepté partout, quelle que soit la disposition).
+    NumPlus,
+    NumMinus,
+    /// Lettre ou chiffre (code virtuel = caractère ASCII majuscule).
+    Char(char),
+}
+
+/// Ordre simple reconnu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickCommand {
+    /// Raccourci clavier (touches enfoncées dans l'ordre, relâchées à l'envers).
+    Keys { label: &'static str, keys: Vec<Key> },
+    /// Molette : crans (positif = vers le haut), là où est la souris.
+    Scroll { notches: i32 },
+    /// Ouvrir une application, un dossier ou un document connu (`ShellExecute`), `name` = ce qui a été dit.
+    Open { name: String, target: String },
+    /// Ouvrir un site connu dans le navigateur par défaut.
+    Url { name: String, url: String },
+    /// Inconnu de la table : recherche du menu Démarrer.
+    StartSearch { name: String },
+}
+
+impl QuickCommand {
+    /// Description pour le journal, l'historique et l'essai.
+    pub fn describe(&self) -> String {
+        match self {
+            QuickCommand::Keys { label, .. } => (*label).to_string(),
+            QuickCommand::Scroll { notches } if *notches < 0 => format!("molette vers le bas ({} crans)", -notches),
+            QuickCommand::Scroll { notches } => format!("molette vers le haut ({notches} crans)"),
+            QuickCommand::Open { name, target } => format!("ouvre {name} ({target})"),
+            QuickCommand::Url { name, url } => format!("ouvre {name} ({url})"),
+            QuickCommand::StartSearch { name } => format!("recherche « {name} » dans le menu Démarrer"),
+        }
+    }
+}
+
+/// Crans de molette pour « défile » (≈ un demi-écran dans un navigateur).
+const SCROLL_NOTCHES: i32 = 5;
+
+/// Raccourcis : phrases normalisées acceptées → (libellé, touches).
+fn key_table() -> &'static [(&'static [&'static str], &'static str, &'static [Key])] {
+    use Key::*;
+    &[
+        (&["page suivante", "page du dessous"], "Page suivante", &[PageDown]),
+        (&["page precedente", "page du dessus"], "Page précédente", &[PageUp]),
+        (&["onglet suivant", "prochain onglet"], "Ctrl+Tab", &[Ctrl, Tab]),
+        (&["onglet precedent"], "Ctrl+Maj+Tab", &[Ctrl, Shift, Tab]),
+        (&["nouvel onglet", "ouvre un nouvel onglet", "ouvre un onglet"], "Ctrl+T", &[Ctrl, Char('T')]),
+        (
+            &["ferme l onglet", "ferme cet onglet", "fermer l onglet", "ferme l onglet actif"],
+            "Ctrl+W",
+            &[Ctrl, Char('W')],
+        ),
+        (
+            &["retour", "reviens", "reviens en arriere", "retour en arriere", "page precedente du navigateur", "precedent"],
+            "Alt+Gauche",
+            &[Alt, Left],
+        ),
+        (&["avance", "page suivante du navigateur", "va en avant"], "Alt+Droite", &[Alt, Right]),
+        (&["actualise", "actualiser", "rafraichis", "rafraichir", "recharge", "recharge la page", "actualise la page"], "F5", &[F5]),
+        (&["copie", "copier", "copie ca", "copie la selection"], "Ctrl+C", &[Ctrl, Char('C')]),
+        (&["colle", "coller", "colle ca"], "Ctrl+V", &[Ctrl, Char('V')]),
+        (&["coupe", "couper", "coupe ca"], "Ctrl+X", &[Ctrl, Char('X')]),
+        (&["annule", "annuler", "annule ca"], "Ctrl+Z", &[Ctrl, Char('Z')]),
+        (&["retablis", "retablir", "refais"], "Ctrl+Y", &[Ctrl, Char('Y')]),
+        (&["tout selectionner", "selectionne tout", "selectionner tout"], "Ctrl+A", &[Ctrl, Char('A')]),
+        (&["zoom avant", "zoome", "zoomer", "agrandis le texte"], "Ctrl+Plus", &[Ctrl, NumPlus]),
+        (&["zoom arriere", "dezoome", "dezoomer", "reduis le texte"], "Ctrl+Moins", &[Ctrl, NumMinus]),
+        (&["fenetre suivante", "change de fenetre", "fenetre precedente"], "Alt+Tab", &[Alt, Tab]),
+        (&["bureau", "affiche le bureau", "montre le bureau", "va sur le bureau"], "Win+D", &[Win, Char('D')]),
+        (&["agrandis la fenetre", "agrandis", "maximise", "maximise la fenetre", "plein ecran"], "Win+Haut", &[Win, Up]),
+        (&["reduis la fenetre", "reduis", "minimise", "minimise la fenetre"], "Win+Bas", &[Win, Down]),
+        (&["entree", "valide", "appuie sur entree"], "Entrée", &[Enter]),
+        (&["echap", "echappe", "appuie sur echap"], "Échap", &[Esc]),
+    ]
+}
+
+/// Phrases de défilement : (phrases, crans).
+const SCROLL_DOWN: &[&str] = &[
+    "defile", "defiler", "fais defiler", "defile vers le bas", "defile en bas", "descends", "descend", "plus bas",
+    "descends un peu", "defile un peu",
+];
+const SCROLL_UP: &[&str] = &["monte", "remonte", "defile vers le haut", "defile en haut", "plus haut", "remonte un peu"];
+
+/// Verbes d'ouverture (premier mot de la phrase).
+const OPEN_VERBS: &[&str] = &["ouvre", "ouvrez", "ouvrir", "lance", "lancez", "lancer", "demarre", "demarrer"];
+
+/// Articles et mots de remplissage retirés après le verbe (« ouvre le dossier Téléchargements »).
+const OPEN_FILLERS: &[&str] =
+    &["moi", "le", "la", "les", "l", "mes", "mon", "ma", "un", "une", "dossier", "application", "appli", "logiciel", "site", "programme"];
+
+/// Mots de liaison : leur présence fait d'« ouvre X » une tâche à planifier (Freefall).
+const LINK_WORDS: &[&str] = &[
+    "et", "puis", "pour", "avec", "dans", "sur", "en", "a", "de", "du", "des", "qui", "que", "ensuite", "apres",
+    "avant", "sans", "chez", "vers", "par", "au", "aux", "ou",
+];
+
+/// Applications, dossiers et réglages connus : noms dits (normalisés) → cible `ShellExecute`.
+fn app_table() -> &'static [(&'static [&'static str], &'static str)] {
+    &[
+        (&["bloc notes", "bloc note", "blocnotes", "notepad"], "notepad.exe"),
+        (&["calculatrice", "calculette"], "calc.exe"),
+        (&["explorateur", "explorateur de fichiers", "explorateur windows", "fichiers"], "explorer.exe"),
+        (&["telechargements", "telechargement"], "shell:Downloads"),
+        (&["documents", "document"], "shell:Personal"),
+        (&["images", "photos"], "shell:My Pictures"),
+        (&["parametres", "reglages", "parametres windows"], "ms-settings:"),
+        (&["chrome", "google chrome"], "chrome.exe"),
+        (&["edge", "microsoft edge"], "msedge.exe"),
+        (&["firefox"], "firefox.exe"),
+        (&["word", "microsoft word"], "winword.exe"),
+        (&["excel", "microsoft excel"], "excel.exe"),
+        (&["powerpoint", "power point"], "powerpnt.exe"),
+        (&["outlook"], "outlook.exe"),
+        (&["teams", "microsoft teams"], "ms-teams:"),
+        (&["vs code", "vscode", "visual studio code"], "code"),
+        (&["terminal", "invite de commandes"], "wt.exe"),
+        (&["gestionnaire des taches", "gestionnaire de taches"], "taskmgr.exe"),
+        (&["paint"], "mspaint.exe"),
+        (&["corbeille"], "shell:RecycleBinFolder"),
+    ]
+}
+
+/// Sites connus : noms dits (normalisés) → adresse.
+fn site_table() -> &'static [(&'static [&'static str], &'static str)] {
+    &[
+        (&["gmail", "mes mails", "mails", "messagerie gmail"], "https://mail.google.com/"),
+        (&["youtube"], "https://www.youtube.com/"),
+        (&["google"], "https://www.google.com/"),
+        (&["google agenda", "agenda", "calendrier"], "https://calendar.google.com/"),
+        (&["google drive", "drive"], "https://drive.google.com/"),
+        (&["google maps", "maps"], "https://maps.google.com/"),
+        (&["wikipedia", "wikipedia en francais"], "https://fr.wikipedia.org/"),
+        (&["linkedin"], "https://www.linkedin.com/"),
+        (&["facebook"], "https://www.facebook.com/"),
+        (&["whatsapp", "whatsapp web"], "https://web.whatsapp.com/"),
+    ]
+}
+
+/// L'ordre simple, si la phrase ENTIÈRE en est un ; None : la phrase part à Freefall.
+pub fn match_quick(text: &str) -> Option<QuickCommand> {
+    let norm = normalize(text);
+    if norm.is_empty() {
+        return None;
+    }
+    let n = norm.as_str();
+    if SCROLL_DOWN.contains(&n) {
+        return Some(QuickCommand::Scroll { notches: -SCROLL_NOTCHES });
+    }
+    if SCROLL_UP.contains(&n) {
+        return Some(QuickCommand::Scroll { notches: SCROLL_NOTCHES });
+    }
+    for (phrases, label, keys) in key_table() {
+        if phrases.contains(&n) {
+            return Some(QuickCommand::Keys { label, keys: keys.to_vec() });
+        }
+    }
+    match_open(n, text)
+}
+
+/// « ouvre X » : X connu (application, dossier, site) ou court et sans mot de liaison.
+fn match_open(norm: &str, original: &str) -> Option<QuickCommand> {
+    let mut words: Vec<&str> = norm.split(' ').collect();
+    if !OPEN_VERBS.contains(&words[0]) {
+        return None;
+    }
+    words.remove(0);
+    while words.first().is_some_and(|w| OPEN_FILLERS.contains(w)) {
+        words.remove(0);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let name = words.join(" ");
+    if let Some((_, target)) = app_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
+        return Some(QuickCommand::Open { name, target: (*target).to_string() });
+    }
+    if let Some((_, url)) = site_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
+        return Some(QuickCommand::Url { name, url: (*url).to_string() });
+    }
+    if words.len() > 3 || name.chars().count() > 30 || words.iter().any(|w| LINK_WORDS.contains(w)) {
+        return None;
+    }
+    // Recherche du menu Démarrer avec les mots tels qu'ils ont été dits (accents, majuscules).
+    Some(QuickCommand::StartSearch { name: spoken_name(original, words.len()) })
+}
+
+/// Les `n` derniers mots de la phrase d'origine, sans ponctuation finale (« Ouvre Spotify. » →
+/// « Spotify »).
+fn spoken_name(original: &str, n: usize) -> String {
+    let words: Vec<&str> = original.split_whitespace().collect();
+    let tail = &words[words.len().saturating_sub(n)..];
+    tail.join(" ").trim_matches(|c: char| !c.is_alphanumeric()).to_string()
+}
+
+// ------------------------------------------------------------------ exécution (Win32)
+
+/// Exécute l'ordre simple sur CE PC. Garde-fous : bureau sécurisé (écran verrouillé, UAC) et
+/// modificateurs encore tenus.
+pub fn execute(cmd: &QuickCommand) -> Result<(), String> {
+    use crate::win::foreground;
+    if !foreground::input_desktop_is_default() {
+        return Err("écran verrouillé ou fenêtre de sécurité (UAC)".into());
+    }
+    if !foreground::wait_modifiers_released(std::time::Duration::from_millis(1500)) {
+        return Err("Ctrl, Alt, Maj ou Windows encore enfoncé".into());
+    }
+    let _guard = crate::win::inject::INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    match cmd {
+        QuickCommand::Keys { keys, .. } => win::chord(keys),
+        QuickCommand::Scroll { notches } => win::wheel(*notches),
+        QuickCommand::Open { target, .. } => win::shell_open(target).or_else(|e| {
+            // Application absente de « App Paths » : le menu Démarrer la trouve souvent.
+            tracing::debug!("ShellExecute {target} : {e} ; recherche du menu Démarrer");
+            let name = target.trim_end_matches(".exe").trim_end_matches(':');
+            win::start_search(name)
+        }),
+        QuickCommand::Url { url, .. } => win::shell_open(url),
+        QuickCommand::StartSearch { name } => win::start_search(name),
+    }
+}
+
+mod win {
+    use super::Key;
+    use std::time::Duration;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
+        VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
+        VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB, VK_UP,
+    };
+
+    fn vk(k: Key) -> (VIRTUAL_KEY, bool) {
+        match k {
+            Key::Ctrl => (VK_CONTROL, false),
+            Key::Shift => (VK_SHIFT, false),
+            Key::Alt => (VK_MENU, false),
+            Key::Win => (VK_LWIN, true),
+            Key::Tab => (VK_TAB, false),
+            Key::Enter => (VK_RETURN, false),
+            Key::Esc => (VK_ESCAPE, false),
+            Key::PageUp => (VK_PRIOR, true),
+            Key::PageDown => (VK_NEXT, true),
+            Key::Left => (VK_LEFT, true),
+            Key::Right => (VK_RIGHT, true),
+            Key::Up => (VK_UP, true),
+            Key::Down => (VK_DOWN, true),
+            Key::F5 => (VK_F5, false),
+            Key::NumPlus => (VK_ADD, false),
+            Key::NumMinus => (VK_SUBTRACT, false),
+            Key::Char(c) => (VIRTUAL_KEY(c.to_ascii_uppercase() as u16), false),
+        }
+    }
+
+    fn key_input(k: Key, up: bool) -> INPUT {
+        let (v, ext) = vk(k);
+        // SAFETY : conversion de table, sans effet de bord.
+        let scan = unsafe { MapVirtualKeyW(v.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        if ext {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        }
+    }
+
+    fn send(inputs: &[INPUT]) -> u32 {
+        // SAFETY : tableau valide, taille de structure exacte.
+        unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
+    }
+
+    /// Touches enfoncées dans l'ordre puis relâchées à l'envers, d'un seul bloc.
+    pub fn chord(keys: &[Key]) -> Result<(), String> {
+        let mut v: Vec<INPUT> = keys.iter().map(|k| key_input(*k, false)).collect();
+        v.extend(keys.iter().rev().map(|k| key_input(*k, true)));
+        let sent = send(&v) as usize;
+        if sent != v.len() {
+            // Relâche ce qui a pu rester enfoncé.
+            let ups: Vec<INPUT> = keys.iter().rev().map(|k| key_input(*k, true)).collect();
+            send(&ups);
+            return Err(format!("touches refusées par Windows ({sent}/{}) : fenêtre administrateur ?", v.len()));
+        }
+        Ok(())
+    }
+
+    /// Échap deux fois en moins d'une seconde : arrêt propre de Freefall (son « kill switch »).
+    pub fn escape_twice() {
+        let _ = chord(&[Key::Esc]);
+        std::thread::sleep(Duration::from_millis(120));
+        let _ = chord(&[Key::Esc]);
+    }
+
+    pub fn wheel(notches: i32) -> Result<(), String> {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: (notches * 120) as u32, dwFlags: MOUSEEVENTF_WHEEL, time: 0, dwExtraInfo: 0 },
+            },
+        };
+        if send(&[input]) != 1 {
+            return Err("molette refusée par Windows".into());
+        }
+        Ok(())
+    }
+
+    /// `ShellExecuteW(open)` : application, dossier `shell:…`, réglage `ms-settings:` ou adresse web.
+    pub fn shell_open(target: &str) -> Result<(), String> {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, PCWSTR, w};
+        // SAFETY : chaînes valides le temps de l'appel.
+        let h = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        let code = h.0 as isize;
+        if code <= 32 {
+            return Err(format!("ShellExecute a échoué (code {code})"));
+        }
+        Ok(())
+    }
+
+    /// Menu Démarrer : Win, le nom (frappe Unicode), un temps pour la recherche, Entrée.
+    pub fn start_search(name: &str) -> Result<(), String> {
+        chord(&[Key::Win])?;
+        std::thread::sleep(Duration::from_millis(500));
+        let mut v = Vec::new();
+        for u in name.encode_utf16() {
+            for up in [false, true] {
+                v.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: u,
+                            dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+        if send(&v) as usize != v.len() {
+            return Err("frappe refusée dans le menu Démarrer".into());
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        chord(&[Key::Enter])
+    }
+}
+
+/// Échap deux fois (arrêt d'une tâche Freefall).
+pub fn escape_twice() {
+    let _guard = crate::win::inject::INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    win::escape_twice();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(t: &str) -> Option<&'static str> {
+        match match_quick(t)? {
+            QuickCommand::Keys { label, .. } => Some(label),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn ordres_simples_reconnus() {
+        assert_eq!(match_quick("Défile."), Some(QuickCommand::Scroll { notches: -5 }));
+        assert_eq!(match_quick("Défile vers le bas !"), Some(QuickCommand::Scroll { notches: -5 }));
+        assert_eq!(match_quick("descends"), Some(QuickCommand::Scroll { notches: -5 }));
+        assert_eq!(match_quick("Remonte."), Some(QuickCommand::Scroll { notches: 5 }));
+        assert_eq!(keys("Page suivante."), Some("Page suivante"));
+        assert_eq!(keys("Onglet suivant"), Some("Ctrl+Tab"));
+        assert_eq!(keys("Onglet précédent."), Some("Ctrl+Maj+Tab"));
+        assert_eq!(keys("Nouvel onglet"), Some("Ctrl+T"));
+        assert_eq!(keys("Ferme l'onglet."), Some("Ctrl+W"));
+        assert_eq!(keys("Retour."), Some("Alt+Gauche"));
+        assert_eq!(keys("Actualise"), Some("F5"));
+        assert_eq!(keys("Copie."), Some("Ctrl+C"));
+        assert_eq!(keys("Colle !"), Some("Ctrl+V"));
+        assert_eq!(keys("Annule"), Some("Ctrl+Z"));
+        assert_eq!(keys("Rétablis."), Some("Ctrl+Y"));
+        assert_eq!(keys("Tout sélectionner"), Some("Ctrl+A"));
+        assert_eq!(keys("Zoom avant."), Some("Ctrl+Plus"));
+        assert_eq!(keys("Zoom arrière"), Some("Ctrl+Moins"));
+        assert_eq!(keys("Fenêtre suivante"), Some("Alt+Tab"));
+        assert_eq!(keys("Affiche le bureau."), Some("Win+D"));
+        assert_eq!(keys("Agrandis la fenêtre"), Some("Win+Haut"));
+        assert_eq!(keys("Réduis la fenêtre."), Some("Win+Bas"));
+        assert_eq!(keys("Entrée."), Some("Entrée"));
+        assert_eq!(keys("Valide"), Some("Entrée"));
+        match match_quick("Ferme l'onglet.").unwrap() {
+            QuickCommand::Keys { keys, .. } => assert_eq!(keys, vec![Key::Ctrl, Key::Char('W')]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn ouvre_x() {
+        let open = |t: &str| match match_quick(t) {
+            Some(QuickCommand::Open { target, .. }) => target,
+            other => panic!("{t} : {other:?}"),
+        };
+        assert_eq!(open("Ouvre le bloc-notes."), "notepad.exe");
+        assert_eq!(open("Ouvre la calculatrice"), "calc.exe");
+        assert_eq!(open("Ouvre le dossier Téléchargements."), "shell:Downloads");
+        assert_eq!(open("Ouvre mes documents"), "shell:Personal");
+        assert_eq!(open("Ouvre les paramètres."), "ms-settings:");
+        assert_eq!(open("Lance Chrome"), "chrome.exe");
+        assert_eq!(open("Ouvre Excel."), "excel.exe");
+        assert_eq!(open("Lance VS Code"), "code");
+        assert_eq!(open("Ouvre l'explorateur de fichiers"), "explorer.exe");
+        assert_eq!(
+            match_quick("Ouvre Gmail."),
+            Some(QuickCommand::Url { name: "gmail".into(), url: "https://mail.google.com/".into() })
+        );
+        assert_eq!(
+            match_quick("Ouvre YouTube !"),
+            Some(QuickCommand::Url { name: "youtube".into(), url: "https://www.youtube.com/".into() })
+        );
+        // Inconnu, court : recherche du menu Démarrer avec les mots dits.
+        assert_eq!(match_quick("Ouvre Spotify."), Some(QuickCommand::StartSearch { name: "Spotify".into() }));
+        assert_eq!(
+            match_quick("Lance l'application Adobe Acrobat."),
+            Some(QuickCommand::StartSearch { name: "Adobe Acrobat".into() })
+        );
+    }
+
+    #[test]
+    fn phrases_longues_vers_freefall() {
+        for t in [
+            "Ouvre Gmail et écris un brouillon à Paul.",
+            "Ouvre le document de Paul",
+            "Ouvre le dernier fichier téléchargé dans Excel",
+            "Ouvre un nouvel onglet et cherche la météo",
+            "Défile jusqu'aux commentaires.",
+            "Défile vers le bas de la page des résultats",
+            "Copie le texte du deuxième paragraphe",
+            "Colle ça dans le mail",
+            "Retour à la page d'accueil",
+            "Je voudrais que tu actualises la page",
+            "Ferme l'onglet YouTube",
+            "Ouvre",
+            "Ouvre le",
+            "Clique sur envoyer",
+            "Monte le son",
+            "Valide le formulaire",
+            "Entrée dans le menu",
+            "",
+            "…",
+        ] {
+            assert_eq!(match_quick(t), None, "« {t} » ne doit pas être un ordre simple");
+        }
+    }
+}

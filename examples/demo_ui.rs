@@ -37,9 +37,10 @@ fn main() {
     let sink = EventSink::new(tx, msgwin.waker());
     msgwin.on_second_instance(Box::new(|| toast::show("Sooavoice tourne déjà", ToastKind::Info)));
 
-    let mut status = UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None };
+    let mut status = UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None };
     let mut menu = MenuState {
-        listening: false,
+        mode: Mode::Coupe,
+        hotkey_pilot: "Ctrl+Alt+Maj+O".into(),
         float_visible: true,
         autostart: false,
         devices: vec![
@@ -93,12 +94,12 @@ fn main() {
         while let Ok(ev) = rx.try_recv() {
             println!("événement : {ev:?}");
             match ev {
-                AppEvent::Float(FloatEvent::Clicked) | AppEvent::TrayClick | AppEvent::Menu(MenuAction::ToggleListening) => {
+                AppEvent::Float(FloatEvent::Clicked) | AppEvent::TrayClick | AppEvent::Menu(MenuAction::SetMode(_)) => {
                     if matches!(ev, AppEvent::Float(FloatEvent::Clicked)) {
                         clicks_w.set(clicks_w.get() + 1);
                     }
                     status.listen = if status.listen == ListenState::Off { ListenState::Listening } else { ListenState::Off };
-                    menu.listening = status.listen != ListenState::Off;
+                    menu.mode = if status.listen == ListenState::Off { Mode::Coupe } else { Mode::Dictee };
                 }
                 AppEvent::Float(FloatEvent::ContextMenu { x, y }) => {
                     let hwnd = float_w.borrow().hwnd();
@@ -161,12 +162,12 @@ fn main() {
             while step < target {
                 step += 1;
                 let (st, msg, kind) = match step {
-                    1 => (UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None }, "Modèle chargé (GPU)", ToastKind::Info),
-                    2 => (UiStatus { listen: ListenState::Listening, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None }, "Écoute active", ToastKind::Info),
-                    3 => (UiStatus { listen: ListenState::Transcribing, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None }, "Transcription…", ToastKind::Info),
-                    4 => (UiStatus { listen: ListenState::Listening, backend: BackendState::CpuFallback { reason: "VRAM insuffisante (démo)".into() }, error: None }, "CPU de secours : VRAM insuffisante (démo)", ToastKind::Warning),
-                    5 => (UiStatus { listen: ListenState::Listening, backend: BackendState::CpuFallback { reason: "démo".into() }, error: Some("micro débranché (démo)".into()) }, "Erreur : micro débranché (démo)", ToastKind::Error),
-                    6 => (UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None }, "Écoute coupée", ToastKind::Info),
+                    1 => (UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None, pilot: None }, "Modèle chargé (GPU)", ToastKind::Info),
+                    2 => (UiStatus { listen: ListenState::Listening, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None, pilot: None }, "Écoute active", ToastKind::Info),
+                    3 => (UiStatus { listen: ListenState::Transcribing, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None, pilot: None }, "Transcription…", ToastKind::Info),
+                    4 => (UiStatus { listen: ListenState::Listening, backend: BackendState::CpuFallback { reason: "VRAM insuffisante (démo)".into() }, error: None, pilot: None }, "CPU de secours : VRAM insuffisante (démo)", ToastKind::Warning),
+                    5 => (UiStatus { listen: ListenState::Listening, backend: BackendState::CpuFallback { reason: "démo".into() }, error: Some("micro débranché (démo)".into()), pilot: None }, "Erreur : micro débranché (démo)", ToastKind::Error),
+                    6 => (UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: "GPU de démo".into() }, error: None, pilot: None }, "Écoute coupée", ToastKind::Info),
                     _ => {
                         msgloop::quit();
                         return;

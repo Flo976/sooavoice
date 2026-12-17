@@ -46,7 +46,7 @@
 //! « Soit » (et « sois », « soie », « soi ») ne valent « Sooa » que s'ils forment le PREMIER mot
 //! d'un segment de 2 ou 3 mots dont le reste est exactement la commande. Jamais avec « client ».
 
-use crate::types::CommandSettings;
+use crate::types::{CommandSettings, PilotSettings};
 use serde::{Deserialize, Serialize};
 
 /// Commande vocale reconnue, sous une forme transportable : c'est ce que le relais vers une autre
@@ -192,6 +192,80 @@ const ALEFA: Keyword = Keyword {
     first: 'a',
     fuzzy_min_chars: 5,
 };
+
+// ------------------------------------------------------------ mots de contrôle du pilote
+
+/// « Ajanony » (« arrête », ~ « adjanouni ») : arrête la tâche du pilote en cours. Plusieurs mots
+/// possibles (« À jeanne honni »), forme compacte comparée.
+const AJANONY: Keyword = Keyword {
+    forms: &[
+        "ajanony", "ajanoni", "ajanonie", "ajanonis", "ajanonni", "ajanonnie", "ajanouni", "ajanounie", "ajanoun",
+        "adjanoni", "adjanony", "adjanouni", "ajjanoni", "ajannoni", "ajeanoni", "ajeannoni", "ajeanneoni",
+        "ajeannehonni", "ajeanne", "ajanonee", "ajanone", "ajanoy", "ajanauni", "agenoni", "ajanonit",
+    ],
+    excluded: &["ajonc", "ajoncs", "ajoute", "ajouter", "ajourne", "ajanta"],
+    first: 'a',
+    fuzzy_min_chars: 6,
+};
+
+/// « Eny » (« oui », ~ « éni ») : approuve la confirmation demandée. Mot court : formes connues
+/// seulement, jamais à une lettre près (« ni », « nie », « en » sont du français).
+const ENY: Keyword = Keyword {
+    forms: &["eny", "eni", "enie", "enni", "ennie", "enny", "heni", "henni", "heny", "henie", "eeni", "einy", "eniy"],
+    excluded: &[],
+    first: 'e',
+    fuzzy_min_chars: 99,
+};
+
+/// « Tsia » (« non », ~ « tsi-a ») : refuse la confirmation demandée. Formes connues seulement.
+const TSIA: Keyword = Keyword {
+    forms: &["tsia", "tsya", "tsiya", "tsiah", "tsiaa", "tsiha", "tchia", "tchya", "tia", "tya", "sia", "tsi", "chia"],
+    excluded: &[],
+    first: 't',
+    fuzzy_min_chars: 99,
+};
+
+/// Mot de contrôle du mode pilote, prononcé seul entre deux pauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PilotControl {
+    /// « Ajanony » : arrêter la tâche en cours.
+    Stop,
+    /// « Eny » : oui à la confirmation demandée.
+    Yes,
+    /// « Tsia » : non à la confirmation demandée.
+    No,
+}
+
+/// Reconnaisseur des mots de contrôle du pilote (variantes de `[pilot]` comprises).
+#[derive(Debug, Clone, Default)]
+pub struct PilotWords {
+    stop: Vec<String>,
+    yes: Vec<String>,
+    no: Vec<String>,
+}
+
+impl PilotWords {
+    pub fn from_settings(s: &PilotSettings) -> Self {
+        Self { stop: prep_variants(&s.ajanony_variants), yes: prep_variants(&s.eny_variants), no: prep_variants(&s.tsia_variants) }
+    }
+
+    /// Le mot de contrôle, si le segment entier en est un (jamais au milieu d'une phrase).
+    pub fn matches(&self, text: &str) -> Option<PilotControl> {
+        let (_, c) = short_segment(text, MG_ALL_MAX_WORDS, MG_ALL_MAX_COMPACT_CHARS)?;
+        if self.stop.contains(&c) || AJANONY.accepts(&c) {
+            return Some(PilotControl::Stop);
+        }
+        // Mots courts : 2 mots au plus (« Hé ni », « Tsi a »).
+        let words = normalize(text).split(' ').filter(|w| !w.is_empty()).count();
+        if self.yes.contains(&c) || (words <= 2 && ENY.accepts(&c)) {
+            return Some(PilotControl::Yes);
+        }
+        if self.no.contains(&c) || (words <= 2 && TSIA.accepts(&c)) {
+            return Some(PilotControl::No);
+        }
+        None
+    }
+}
 
 /// Mots malgaches : au plus 3 mots (« À pétaou », « À l'effa »), 4 pour « Fafao daholo »
 /// (« Fafa o da olo ») et « Alefa » (« A.L.I.F. »).
@@ -1424,6 +1498,49 @@ mod tests {
             }
             println!("PROMPT {reglage} : {ok}/{} reconnus", attendu.len());
         }
+    }
+
+    #[test]
+    fn mots_de_controle_du_pilote() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        for t in ["Ajanony.", "Ajanoni !", "À jeanne honni.", "A janoni", "Adjanouni", "ajanoni", "À Jeanne."] {
+            assert_eq!(w.matches(t), Some(PilotControl::Stop), "{t}");
+        }
+        for t in ["Eny.", "Éni !", "Hé ni.", "Énie", "Henni"] {
+            assert_eq!(w.matches(t), Some(PilotControl::Yes), "{t}");
+        }
+        for t in ["Tsia.", "Tsya", "Tia.", "Tchia !", "Tsi a"] {
+            assert_eq!(w.matches(t), Some(PilotControl::No), "{t}");
+        }
+        // Jamais au milieu d'une phrase, ni pour du français proche.
+        for t in [
+            "Ajanony la tâche en cours",
+            "Dis à Jeanne de venir",
+            "Il le nie.",
+            "Ni oui ni non",
+            "Ça",
+            "Oui",
+            "Non",
+            "Tiens",
+            "Ennui",
+            "Ajoute",
+            "Ajonc",
+            "Eny et Tsia",
+            "",
+        ] {
+            assert_eq!(w.matches(t), None, "{t}");
+        }
+        // Variantes de la configuration.
+        let s = PilotSettings {
+            ajanony_variants: vec!["Arrête tout".into()],
+            eny_variants: vec!["Ah ni".into()],
+            tsia_variants: vec!["Si ya".into()],
+            ..Default::default()
+        };
+        let w = PilotWords::from_settings(&s);
+        assert_eq!(w.matches("Arrête tout !"), Some(PilotControl::Stop));
+        assert_eq!(w.matches("Ah, ni."), Some(PilotControl::Yes));
+        assert_eq!(w.matches("Si ya"), Some(PilotControl::No));
     }
 
     #[test]

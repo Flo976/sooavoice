@@ -953,6 +953,7 @@ impl OfflineEngine {
             backend: out.backend,
             forced_cut: false,
             meeting: false,
+            pilot: false,
         })
     }
 }
@@ -1133,6 +1134,7 @@ fn engine_thread(
                             backend: o.backend,
                             forced_cut: seg.forced_cut,
                             meeting: seg.meeting,
+                            pilot: seg.pilot,
                         });
                     }
                     None => {

@@ -1,0 +1,370 @@
+//! Freefall lancé par ordre : ligne de commande, lecture de sa sortie, analyse des lignes.
+//!
+//! Une tâche = un processus `python -I -B -X utf8 -m freefall.cli run --live …` (docs de
+//! conception §4.5) : sans fenêtre (`CREATE_NO_WINDOW`), entrée/sortie en tubes. `-X utf8` est
+//! obligatoire : avec une sortie en tube, le Python embarqué écrirait en cp1252 et s'arrêterait sur
+//! le premier caractère hors cp1252 (« → », emoji…) d'un résumé du modèle.
+//!
+//! Sortie lue octet par octet dans un thread (`LineSplitter`) : lignes UTF-8, et la question de
+//! confirmation `[confirm] … Run it? [y/N] ` qui n'a PAS de fin de ligne (`input()` attend la
+//! réponse sur la même ligne) est rendue dès qu'elle est complète.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+use crossbeam_channel::Sender;
+
+use crate::types::PilotSettings;
+
+/// `CREATE_NO_WINDOW` : pas de console pour le Python de Freefall (Sooavoice est une appli fenêtrée).
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Lignes d'erreur gardées (dernier motif d'un refus).
+const STDERR_KEEP: usize = 20;
+
+// ------------------------------------------------------------------ analyse des lignes
+
+/// Résultat final d'une tâche : `result: <statut> after N turn(s), M command(s): <résumé> [<erreur>]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfResult {
+    /// done | asked | unverified | max_turns | timeout | stopped | stuck | error
+    pub status: String,
+    pub turns: u32,
+    pub commands: u32,
+    pub summary: String,
+    pub error: Option<String>,
+}
+
+/// Ligne de sortie de Freefall, analysée.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfLine {
+    /// Début d'un tour de planification (`turn N: frame #… age …`).
+    Turn(u32),
+    /// Geste planifié (`cmd 1.2  click 500 300`).
+    Cmd { turn: u32, n: u32, line: String },
+    /// Le modèle parle à l'utilisateur (`say: "…"`).
+    Say(String),
+    /// Demande de confirmation (`[confirm] <geste>  (<raison>). Run it? [y/N]`) : `what` = geste et raison.
+    Confirm(String),
+    /// Ligne finale.
+    Result(FfResult),
+    /// L'utilisateur a bougé la souris ou tapé : Freefall attend 1,5 s d'inactivité.
+    Interrupted,
+    /// Tout le reste (journal, horloges, refus…).
+    Other(String),
+}
+
+/// Retire l'horodatage du journal de Freefall (`[  1.234] `), s'il y en a un.
+fn strip_clock(line: &str) -> &str {
+    let t = line.trim_start();
+    if let Some(rest) = t.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+        && rest[..end].trim().parse::<f64>().is_ok()
+    {
+        return rest[end + 1..].trim_start();
+    }
+    t
+}
+
+/// Analyse une ligne (sans fin de ligne).
+pub fn parse_line(raw: &str) -> FfLine {
+    let raw = raw.trim_start_matches('\u{feff}').trim_end();
+    let l = strip_clock(raw);
+    if let Some(rest) = l.strip_prefix("[confirm]") {
+        let what = rest.trim();
+        let what = what.strip_suffix("[y/N]").unwrap_or(what).trim_end();
+        let what = what.strip_suffix("Run it?").unwrap_or(what).trim_end();
+        return FfLine::Confirm(what.trim_end_matches('.').trim().to_string());
+    }
+    if let Some(rest) = l.strip_prefix("result:")
+        && let Some(r) = parse_result(rest.trim())
+    {
+        return FfLine::Result(r);
+    }
+    if let Some(rest) = l.strip_prefix("turn ")
+        && let Some((n, _)) = rest.split_once(':')
+        && let Ok(n) = n.trim().parse()
+    {
+        return FfLine::Turn(n);
+    }
+    if let Some(rest) = l.strip_prefix("cmd ")
+        && let Some((num, line)) = rest.split_once(char::is_whitespace)
+        && let Some((t, n)) = num.split_once('.')
+        && let (Ok(turn), Ok(n)) = (t.parse(), n.parse())
+    {
+        return FfLine::Cmd { turn, n, line: line.trim().to_string() };
+    }
+    if let Some(rest) = l.strip_prefix("say:") {
+        return FfLine::Say(rest.trim().trim_matches('"').to_string());
+    }
+    if l.starts_with("interrupted:") {
+        return FfLine::Interrupted;
+    }
+    FfLine::Other(l.to_string())
+}
+
+/// `done after 2 turn(s), 5 command(s): Ouvert. [erreur]` (texte après « result: »).
+fn parse_result(s: &str) -> Option<FfResult> {
+    let (status, rest) = s.split_once(" after ")?;
+    let (turns, rest) = rest.split_once(" turn(s), ")?;
+    let (commands, rest) = rest.split_once(" command(s)")?;
+    let mut r = FfResult {
+        status: status.trim().to_string(),
+        turns: turns.trim().parse().ok()?,
+        commands: commands.trim().parse().ok()?,
+        summary: String::new(),
+        error: None,
+    };
+    // « unverified » : « ; model claimed: <résumé> » (le motif suit sur la ligne « why: »).
+    let rest = rest.strip_prefix("; model claimed:").or_else(|| rest.strip_prefix(':')).unwrap_or(rest).trim();
+    let mut summary = rest;
+    if rest.ends_with(']')
+        && let Some(i) = rest.rfind(" [").or_else(|| rest.starts_with('[').then_some(0))
+    {
+        let err = rest[i..].trim().trim_start_matches('[').trim_end_matches(']');
+        r.error = Some(err.to_string());
+        summary = rest[..i].trim();
+    }
+    r.summary = summary.to_string();
+    Some(r)
+}
+
+/// Découpe un flux d'octets en lignes UTF-8. La question de confirmation, sans fin de ligne, est
+/// rendue dès qu'elle se termine par `[y/N]` (Freefall attend alors la réponse).
+#[derive(Debug, Default)]
+pub struct LineSplitter {
+    buf: Vec<u8>,
+}
+
+impl LineSplitter {
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(i) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=i).collect();
+            out.push(decode(&line[..line.len() - 1]));
+        }
+        // Question en attente de réponse (pas de fin de ligne) : complète, valide en UTF-8.
+        if let Ok(tail) = std::str::from_utf8(&self.buf)
+            && tail.contains("[confirm]")
+            && tail.trim_end().ends_with("[y/N]")
+        {
+            out.push(decode(&std::mem::take(&mut self.buf)));
+        }
+        out
+    }
+
+    /// Fin du flux : la dernière ligne sans fin de ligne.
+    pub fn finish(&mut self) -> Option<String> {
+        (!self.buf.is_empty()).then(|| decode(&std::mem::take(&mut self.buf)))
+    }
+}
+
+fn decode(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(b);
+    s.trim_start_matches('\u{feff}').trim_end_matches('\r').to_string()
+}
+
+// ------------------------------------------------------------------ ligne de commande
+
+/// Programme et arguments d'une tâche. `command` vide : Python embarqué de Freefall ; sinon la
+/// commande de remplacement (faux Freefall des essais), suivie des mêmes arguments de `run`.
+pub fn command_line(s: &PilotSettings, text: &str, runs_dir: &Path) -> (PathBuf, Vec<String>) {
+    let (program, mut args): (PathBuf, Vec<String>) = match s.command.split_first() {
+        Some((p, rest)) => (PathBuf::from(p), rest.to_vec()),
+        None => (
+            s.python.clone(),
+            ["-I", "-B", "-X", "utf8", "-m", "freefall.cli"].iter().map(|a| a.to_string()).collect(),
+        ),
+    };
+    args.extend(
+        ["run", "--live", "--yes-live", "--stt-language", "fr", "--max-turns"].iter().map(|a| a.to_string()),
+    );
+    args.push(s.max_turns.to_string());
+    args.push("--runs-dir".into());
+    args.push(runs_dir.display().to_string());
+    if !s.confirmations {
+        args.push("--no-confirm".into());
+    }
+    // `--text=` : une phrase qui commencerait par « - » ne serait pas prise pour une option.
+    args.push(format!("--text={}", text.trim()));
+    (program, args)
+}
+
+/// Sortie d'un processus de tâche, vue par le thread du pilote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunMsg {
+    Line(String),
+    /// Sortie standard fermée (processus terminé ou sur le point de l'être).
+    Eof,
+}
+
+/// Processus Freefall en cours.
+pub struct Running {
+    pub child: Child,
+    pub stdin: Option<ChildStdin>,
+    /// Dernières lignes d'erreur (motif d'un refus, code 2).
+    pub stderr: Arc<Mutex<Vec<String>>>,
+}
+
+impl Running {
+    /// Lance la tâche ; les lignes de sortie arrivent sur `tx` étiquetées `id`.
+    pub fn spawn(program: &Path, args: &[String], cwd: &Path, id: u64, tx: Sender<(u64, RunMsg)>) -> std::io::Result<Self> {
+        use std::os::windows::process::CommandExt;
+        let _ = std::fs::create_dir_all(cwd);
+        let mut child = Command::new(program)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().expect("stdout en tube");
+        let mut stderr = child.stderr.take().expect("stderr en tube");
+        std::thread::Builder::new().name("sv-pilote-sortie".into()).spawn(move || {
+            let mut split = LineSplitter::default();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for l in split.push(&buf[..n]) {
+                            let _ = tx.send((id, RunMsg::Line(l)));
+                        }
+                    }
+                }
+            }
+            if let Some(l) = split.finish() {
+                let _ = tx.send((id, RunMsg::Line(l)));
+            }
+            let _ = tx.send((id, RunMsg::Eof));
+        })?;
+        let errs = Arc::new(Mutex::new(Vec::new()));
+        let e2 = errs.clone();
+        std::thread::Builder::new().name("sv-pilote-erreurs".into()).spawn(move || {
+            let mut all = Vec::new();
+            let _ = stderr.read_to_end(&mut all);
+            let text = String::from_utf8_lossy(&all);
+            let mut g = e2.lock().unwrap_or_else(|e| e.into_inner());
+            for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                g.push(l.to_string());
+                if g.len() > STDERR_KEEP {
+                    g.remove(0);
+                }
+            }
+        })?;
+        Ok(Self { child, stdin, stderr: errs })
+    }
+
+    /// Répond à la confirmation en attente (« y » ou « n »). Faux si l'entrée est fermée.
+    pub fn answer(&mut self, yes: bool) -> bool {
+        let Some(w) = self.stdin.as_mut() else { return false };
+        w.write_all(if yes { b"y\n" } else { b"n\n" }).and_then(|_| w.flush()).is_ok()
+    }
+
+    /// Dernière ligne d'erreur non vide (motif d'un refus).
+    pub fn last_error(&self) -> Option<String> {
+        self.stderr.lock().ok()?.last().cloned()
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lignes_de_progression() {
+        assert_eq!(parse_line("[  1.234] turn 3: frame #12 age 40 ms, 1280x720"), FfLine::Turn(3));
+        assert_eq!(
+            parse_line("[  2.500] cmd 1.2  click 500 300"),
+            FfLine::Cmd { turn: 1, n: 2, line: "click 500 300".into() }
+        );
+        assert_eq!(
+            parse_line("[  2.600] cmd 2.1  type \"Téléchargements → ok\""),
+            FfLine::Cmd { turn: 2, n: 1, line: "type \"Téléchargements → ok\"".into() }
+        );
+        assert_eq!(parse_line("[  3.000] say: \"Où dois-je l'envoyer ?\""), FfLine::Say("Où dois-je l'envoyer ?".into()));
+        assert_eq!(parse_line("[  4.100] interrupted: waiting for the user to be idle for 1.5 s"), FfLine::Interrupted);
+        assert_eq!(parse_line("[  0.010] provider=openai-compatible decider=local"), FfLine::Other("provider=openai-compatible decider=local".into()));
+        assert_eq!(parse_line("\u{feff}log: C:\\runs\\x.jsonl"), FfLine::Other("log: C:\\runs\\x.jsonl".into()));
+    }
+
+    #[test]
+    fn ligne_de_confirmation() {
+        let l = "[confirm] press return  (the focused element is unknown). Run it? [y/N] ";
+        assert_eq!(parse_line(l), FfLine::Confirm("press return  (the focused element is unknown)".into()));
+        let l = "[confirm] click 812 640 « Envoyer » → Paul  (sends a message). Run it? [y/N]";
+        assert_eq!(parse_line(l), FfLine::Confirm("click 812 640 « Envoyer » → Paul  (sends a message)".into()));
+    }
+
+    #[test]
+    fn ligne_de_resultat() {
+        let r = |l: &str| match parse_line(l) {
+            FfLine::Result(r) => r,
+            other => panic!("pas un résultat : {other:?}"),
+        };
+        let a = r("[ 12.345] result: done after 2 turn(s), 5 command(s): Dossier Téléchargements ouvert ✓");
+        assert_eq!(a.status, "done");
+        assert_eq!((a.turns, a.commands), (2, 5));
+        assert_eq!(a.summary, "Dossier Téléchargements ouvert ✓");
+        assert_eq!(a.error, None);
+        let b = r("result: error after 1 turn(s), 0 command(s) [provider error: connection refused]");
+        assert_eq!(b.status, "error");
+        assert_eq!(b.summary, "");
+        assert_eq!(b.error.as_deref(), Some("provider error: connection refused"));
+        let c = r("result: max_turns after 10 turn(s), 31 command(s): presque fini [stuck on dialog]");
+        assert_eq!(c.summary, "presque fini");
+        assert_eq!(c.error.as_deref(), Some("stuck on dialog"));
+        let d = r("result: unverified after 3 turn(s), 4 command(s); model claimed: brouillon écrit");
+        assert_eq!(d.status, "unverified");
+        assert_eq!(d.summary, "brouillon écrit");
+        let e = r("result: stopped after 0 turn(s), 0 command(s): esc esc");
+        assert_eq!(e.status, "stopped");
+        // Pas un résultat : ligne de journal qui contient le mot.
+        assert!(matches!(parse_line("result: (pending)"), FfLine::Other(_)));
+    }
+
+    #[test]
+    fn decoupage_utf8_et_question_sans_fin_de_ligne() {
+        let mut s = LineSplitter::default();
+        // Caractère multi-octets coupé entre deux lectures.
+        let txt = "turn 1: é→✓\r\nsuite".as_bytes();
+        let cut = 9; // au milieu de « → »
+        assert!(s.push(&txt[..cut]).is_empty());
+        assert_eq!(s.push(&txt[cut..]), vec!["turn 1: é→✓".to_string()]);
+        // La question arrive sans fin de ligne, en deux morceaux.
+        assert_eq!(s.push(b"\n\n[confirm] press return  (x). Run"), vec!["suite".to_string(), String::new()]);
+        assert_eq!(s.push(b" it? [y/N] "), vec!["[confirm] press return  (x). Run it? [y/N] ".to_string()]);
+        assert_eq!(s.finish(), None);
+        assert!(s.push(b"fin sans retour").is_empty());
+        assert_eq!(s.finish().as_deref(), Some("fin sans retour"));
+    }
+
+    #[test]
+    fn ligne_de_commande() {
+        let s = PilotSettings::default();
+        let (p, a) = command_line(&s, " -ouvre Gmail ", Path::new(r"C:\x\runs"));
+        assert_eq!(p, PathBuf::from(r"C:\Program Files\Freefall\brain\python\python.exe"));
+        assert_eq!(
+            a,
+            [
+                "-I", "-B", "-X", "utf8", "-m", "freefall.cli", "run", "--live", "--yes-live", "--stt-language", "fr",
+                "--max-turns", "10", "--runs-dir", r"C:\x\runs", "--text=-ouvre Gmail"
+            ]
+        );
+        let s = PilotSettings { confirmations: false, max_turns: 4, command: vec!["faux.exe".into(), "-v".into()], ..Default::default() };
+        let (p, a) = command_line(&s, "fais", Path::new("r"));
+        assert_eq!(p, PathBuf::from("faux.exe"));
+        assert_eq!(a[0], "-v");
+        assert_eq!(a[1], "run");
+        assert!(a.contains(&"--no-confirm".to_string()));
+        assert_eq!(a.last().unwrap(), "--text=fais");
+        assert_eq!(a[a.iter().position(|x| x == "--max-turns").unwrap() + 1], "4");
+    }
+}

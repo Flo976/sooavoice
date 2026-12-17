@@ -17,6 +17,7 @@ mod history;
 mod logging;
 mod relay;
 mod meeting;
+mod pilot;
 mod supervisor;
 mod types;
 mod ui;
@@ -62,6 +63,19 @@ enum Cmd {
     },
     /// Liste les micros vus par Windows
     Micros,
+    /// Mode pilote sans micro : la phrase suit le même chemin qu'en mode pilote (mots de
+    /// contrôle, ordre simple, ou tâche Freefall). Les lignes tapées ensuite sont dites aussi
+    /// (« Eny », « Tsia », « Ajanony »).
+    PiloteEssai {
+        phrase: String,
+        /// Faux Freefall (testdata\faux-freefall.ps1), sans vérification du modèle : rien
+        /// n'agit sur le bureau à part les ordres simples
+        #[arg(long)]
+        faux: bool,
+        /// Décrit les ordres simples (et Échap Échap) sans les exécuter
+        #[arg(long)]
+        sans_action: bool,
+    },
     /// Essai de bout en bout : WAV → VAD → moteur → frappe dans une zone de texte de test
     #[command(hide = true)]
     EssaiSaisie {
@@ -405,6 +419,7 @@ fn real_main() -> Result<i32> {
             }
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
+        Some(Cmd::PiloteEssai { phrase, faux, sans_action }) => return pilot::essai(&phrase, faux, sans_action),
         Some(Cmd::ApprendreCommandes { depuis_menu }) => apprendre::run(depuis_menu)?,
         Some(Cmd::EssaiSaisie { wav, reference, cpu, collage }) => {
             let opts = bench::BenchOpts { cpu, ..Default::default() };

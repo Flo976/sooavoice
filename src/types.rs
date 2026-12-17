@@ -63,6 +63,9 @@ pub struct SpeechSegment {
     pub forced_cut: bool,
     /// Segment capté par le mode réunion (affiché dans la fenêtre réunion, jamais tapé).
     pub meeting: bool,
+    /// Segment commencé en mode pilote (marqué au début de la parole) : c'est un ordre pour le
+    /// pilote, jamais tapé, même si le mode a changé avant la fin de la transcription.
+    pub pilot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +140,8 @@ pub struct Transcript {
     pub forced_cut: bool,
     /// Phrase du mode réunion : envoyée à la fenêtre réunion, jamais tapée ni mise dans l'historique.
     pub meeting: bool,
+    /// Ordre du mode pilote (voir `SpeechSegment::pilot`) : envoyé au pilote, jamais tapé.
+    pub pilot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -409,19 +414,107 @@ pub enum ListenState {
     Transcribing,
 }
 
+/// Les trois états exclusifs choisis par l'utilisateur : micro coupé, dictée (le texte est tapé),
+/// pilote (chaque phrase est un ordre exécuté sur l'écran). L'écoute du micro est active en
+/// Dictée et en Pilote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Coupe,
+    Dictee,
+    Pilote,
+}
+
+impl Mode {
+    /// Vrai si le micro écoute dans cet état.
+    pub fn listening(self) -> bool {
+        self != Mode::Coupe
+    }
+
+    /// Libellé du journal et des bulles.
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Coupe => "micro coupé",
+            Mode::Dictee => "dictée",
+            Mode::Pilote => "mode pilote",
+        }
+    }
+
+    /// Raccourci de la bascule de l'écoute : Coupé ↔ Dictée ; depuis Pilote → Coupé.
+    pub fn after_toggle(self) -> Mode {
+        match self {
+            Mode::Coupe => Mode::Dictee,
+            Mode::Dictee | Mode::Pilote => Mode::Coupe,
+        }
+    }
+
+    /// Raccourci du pilote : entre en Pilote depuis Coupé ou Dictée ; depuis Pilote, revient à
+    /// l'état d'avant (`before`, Coupé ou Dictée).
+    pub fn after_pilot_toggle(self, before: Mode) -> Mode {
+        match self {
+            Mode::Pilote if before == Mode::Pilote => Mode::Coupe,
+            Mode::Pilote => before,
+            Mode::Coupe | Mode::Dictee => Mode::Pilote,
+        }
+    }
+}
+
+/// Phase du mode pilote (icône et infobulle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PilotPhase {
+    /// Prêt : attend un ordre.
+    Ready,
+    /// Tâche Freefall en cours (Sooavoice n'injecte rien).
+    Task,
+    /// Freefall demande une confirmation : « Eny » (oui) ou « Tsia » (non).
+    Confirm,
+    /// Le modèle local (Magnitude) ne répond pas : les ordres complexes sont refusés.
+    NotReady,
+}
+
+impl PilotPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            PilotPhase::Ready => "prêt",
+            PilotPhase::Task => "tâche en cours",
+            PilotPhase::Confirm => "confirmation demandée, Eny / Tsia",
+            PilotPhase::NotReady => "modèle non prêt",
+        }
+    }
+}
+
+/// Événements du pilote (thread `sv-pilote`) vers l'App.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PilotEvent {
+    /// Nouvelle phase (icône).
+    Phase(PilotPhase),
+    /// Ligne de progression de la tâche Freefall (essai : affichée ; appli : journal).
+    Progress(String),
+    /// Phrase traitée : compte rendu court ; `task_started` si une tâche Freefall a été lancée.
+    Handled { segment_id: u64, outcome: String, task_started: bool },
+    /// Tâche Freefall terminée (`ok` : faite).
+    TaskEnded { ok: bool, summary: String },
+}
+
 /// État affiché par l'icône et le bouton flottant.
 /// Priorité d'affichage : erreur > transcription > écoute > coupé ; CPU de secours = anneau orange en plus.
+/// Mode pilote (`pilot` = Some) : famille violette, avec point ou anneau selon la phase.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiStatus {
     pub listen: ListenState,
     pub backend: BackendState,
     pub error: Option<String>,
+    /// Phase du pilote, seulement en mode pilote.
+    pub pilot: Option<PilotPhase>,
 }
 
 /// Contenu dynamique du menu (reconstruit par `Tray::set_menu_state`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MenuState {
-    pub listening: bool,
+    /// Coupé, dictée ou pilote (trois choix exclusifs du menu).
+    pub mode: Mode,
+    /// Raccourci actif du mode pilote (affichage, vide = aucun).
+    pub hotkey_pilot: String,
     pub float_visible: bool,
     pub autostart: bool,
     pub devices: Vec<InputDeviceInfo>,
@@ -468,11 +561,14 @@ pub enum HotkeyAction {
     MeetingToggle,
     /// Pause / reprise de la réunion.
     MeetingPause,
+    /// Entrer dans le mode pilote / revenir à l'état d'avant.
+    TogglePilot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
-    ToggleListening,
+    /// Un des trois choix exclusifs : micro coupé, dictée, mode pilote.
+    SetMode(Mode),
     AddWord,
     Replacements,
     History,
@@ -573,6 +669,8 @@ pub enum AppEvent {
     Form(crate::ui::forms::FormResult),
     /// Relais vers une autre machine (appairage, changement d'adresse).
     Relay(RelayEvent),
+    /// Mode pilote : phase, progression, fin de tâche.
+    Pilot(PilotEvent),
 }
 
 /// Valeur transportée telle quelle entre threads (les modules d'interface n'en dépendent pas).
@@ -775,6 +873,66 @@ pub struct RelaySettings {
     /// Nom d'hôte annoncé par le relais (information).
     pub hostname: String,
     pub paired_at: String,
+}
+
+/// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
+/// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PilotSettings {
+    /// Raccourci du mode pilote (repli automatique s'il est déjà pris).
+    pub hotkey: String,                // "Ctrl+Alt+Shift+O"
+    /// Ordres simples (défile, copie, ouvre X…) exécutés directement, sans modèle.
+    pub quick_commands: bool,          // true
+    /// Confirmations de sécurité de Freefall (envoyer, supprimer, payer…) demandées à la voix.
+    pub confirmations: bool,           // true
+    /// Tours de planification au plus par tâche (`--max-turns`).
+    pub max_turns: u32,                // 10
+    /// Python embarqué de Freefall.
+    pub python: PathBuf,               // C:\Program Files\Freefall\brain\python\python.exe
+    /// Commande remplaçant `python -I -B -X utf8 -m freefall.cli` (programme puis arguments ; les
+    /// arguments de `run` sont ajoutés après). Vide = Freefall réel. Pour les essais (faux Freefall).
+    pub command: Vec<String>,          // []
+    /// Adresse de Magnitude (vérifiée avant chaque tâche).
+    pub magnitude: String,             // "127.0.0.1:10100"
+    /// Vérifier que Magnitude et le modèle répondent avant de lancer une tâche.
+    pub check_model: bool,             // true
+    /// Tâche planifiée relancée si le modèle ne répond pas (vide = aucune).
+    pub magnitude_task: String,        // "\\Sooavoice\\Magnitude"
+    /// Arrêt d'une tâche : Échap deux fois, puis fin forcée du processus après ce délai (s).
+    pub stop_grace_s: u32,             // 5
+    /// Sans réponse à une confirmation après ce délai (s), elle est refusée (Freefall : 60 s).
+    pub confirm_timeout_s: u32,        // 55
+    /// Durée maximale d'une tâche (s) avant arrêt (Freefall s'arrête seul à 120 s).
+    pub task_timeout_s: u32,           // 300
+    /// Transcriptions supplémentaires de « Ajanony » (arrête la tâche), 4 mots au plus.
+    pub ajanony_variants: Vec<String>, // []
+    /// Transcriptions supplémentaires de « Eny » (oui), 3 mots au plus.
+    pub eny_variants: Vec<String>,     // []
+    /// Transcriptions supplémentaires de « Tsia » (non), 3 mots au plus.
+    pub tsia_variants: Vec<String>,    // []
+}
+
+impl Default for PilotSettings {
+    fn default() -> Self {
+        Self {
+            hotkey: "Ctrl+Alt+Shift+O".into(),
+            quick_commands: true,
+            confirmations: true,
+            max_turns: 10,
+            python: r"C:\Program Files\Freefall\brain\python\python.exe".into(),
+            command: Vec::new(),
+            magnitude: "127.0.0.1:10100".into(),
+            check_model: true,
+            magnitude_task: r"\Sooavoice\Magnitude".into(),
+            stop_grace_s: 5,
+            confirm_timeout_s: 55,
+            task_timeout_s: 300,
+            ajanony_variants: Vec::new(),
+            eny_variants: Vec::new(),
+            tsia_variants: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -996,5 +1154,26 @@ impl Default for CommandSettings {
 impl Default for LogSettings {
     fn default() -> Self {
         Self { level: "info".into(), log_text: false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trois états exclusifs : la bascule de l'écoute fait Coupé ↔ Dictée (Pilote → Coupé) ; le
+    /// raccourci du pilote entre en Pilote et revient à l'état d'avant.
+    #[test]
+    fn transitions_des_etats() {
+        assert_eq!(Mode::Coupe.after_toggle(), Mode::Dictee);
+        assert_eq!(Mode::Dictee.after_toggle(), Mode::Coupe);
+        assert_eq!(Mode::Pilote.after_toggle(), Mode::Coupe);
+        assert_eq!(Mode::Coupe.after_pilot_toggle(Mode::Coupe), Mode::Pilote);
+        assert_eq!(Mode::Dictee.after_pilot_toggle(Mode::Coupe), Mode::Pilote);
+        assert_eq!(Mode::Pilote.after_pilot_toggle(Mode::Dictee), Mode::Dictee);
+        assert_eq!(Mode::Pilote.after_pilot_toggle(Mode::Coupe), Mode::Coupe);
+        assert_eq!(Mode::Pilote.after_pilot_toggle(Mode::Pilote), Mode::Coupe);
+        assert!(!Mode::Coupe.listening() && Mode::Dictee.listening() && Mode::Pilote.listening());
+        assert_eq!(Mode::default(), Mode::Coupe);
     }
 }
