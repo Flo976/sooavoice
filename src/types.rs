@@ -897,6 +897,22 @@ pub const DEFAULT_TOUJOURS_DEMANDER_APPS: &[&str] = &[
     "Code.exe", "Cursor.exe", "Windsurf.exe", "mstsc.exe", "msrdc.exe", "vmconnect.exe",
 ];
 
+/// Éditeurs de documents (`[pilot] editeurs_documents`) : une frappe ou une Entrée y modifie le
+/// document au premier plan. Au banc d'essai, Freefall a tapé « bonjour Florent » dans un
+/// document déjà ouvert (onglet restauré du Bloc-notes) avant d'ouvrir un nouvel onglet : dans
+/// ces programmes, un motif bénin n'est accordé d'office que sur un **nouveau** document
+/// (titre commençant par un mot de `titres_nouveau_document`), sinon il est demandé à la voix.
+pub const DEFAULT_EDITEURS_DOCUMENTS: &[&str] = &[
+    "Notepad.exe", "wordpad.exe", "WINWORD.EXE", "EXCEL.EXE", "POWERPNT.EXE", "soffice.bin", "soffice.exe",
+    "notepad++.exe", "sublime_text.exe", "Obsidian.exe", "Notion.exe", "ONENOTE.EXE",
+];
+
+/// Début de titre d'un nouveau document jamais enregistré (`[pilot] titres_nouveau_document`),
+/// comparé sans casse, sans accents ni astérisque de modification : « Sans titre - Bloc-notes »,
+/// « *Sans titre », « Document1 - Word », « Untitled - Notepad », « Classeur1 - Excel ».
+pub const DEFAULT_TITRES_NOUVEAU_DOCUMENT: &[&str] =
+    &["Sans titre", "Untitled", "Document", "Classeur", "Book", "Présentation", "Presentation", "new"];
+
 /// Mots du titre d'une fenêtre où Entrée peut envoyer, payer ou se connecter
 /// (`[pilot] titres_messagerie`) : messagerie, courrier, réseau social, paiement, connexion,
 /// surtout en application web dans un navigateur (« Boîte de réception - Gmail »,
@@ -989,6 +1005,12 @@ pub struct PilotSettings {
     /// Mots du titre de la fenêtre au premier plan qui la désignent comme messagerie ou courrier
     /// (application web dans un navigateur) : confirmation demandée à la voix.
     pub titres_messagerie: Vec<String>, // DEFAULT_TITRES_MESSAGERIE
+    /// Éditeurs de documents (nom de l'exe) : un motif bénin n'y est accordé d'office que sur
+    /// un nouveau document (`titres_nouveau_document`), pour ne jamais modifier un document
+    /// existant sans « Eny ».
+    pub editeurs_documents: Vec<String>, // DEFAULT_EDITEURS_DOCUMENTS
+    /// Débuts de titre d'un nouveau document jamais enregistré (« Sans titre », « Document1 »…).
+    pub titres_nouveau_document: Vec<String>, // DEFAULT_TITRES_NOUVEAU_DOCUMENT
     /// Programmes sûrs (menu Démarrer, recherche, Calculatrice) : un motif bénin y est accordé
     /// d'office sans regarder le titre de la fenêtre. Hérité de la première version.
     pub auto_confirm_apps: Vec<String>, // menu Démarrer, recherche, Calculatrice
@@ -1037,6 +1059,8 @@ impl Default for PilotSettings {
             motifs_benins: DEFAULT_MOTIFS_BENINS.iter().map(|a| a.to_string()).collect(),
             toujours_demander_apps: DEFAULT_TOUJOURS_DEMANDER_APPS.iter().map(|a| a.to_string()).collect(),
             titres_messagerie: DEFAULT_TITRES_MESSAGERIE.iter().map(|a| a.to_string()).collect(),
+            editeurs_documents: DEFAULT_EDITEURS_DOCUMENTS.iter().map(|a| a.to_string()).collect(),
+            titres_nouveau_document: DEFAULT_TITRES_NOUVEAU_DOCUMENT.iter().map(|a| a.to_string()).collect(),
             auto_confirm_apps: DEFAULT_AUTO_CONFIRM_APPS.iter().map(|a| a.to_string()).collect(),
             max_turns: 8,
             consignes: DEFAULT_CONSIGNES.into(),

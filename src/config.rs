@@ -376,7 +376,14 @@ impl Config {
             p.magnitude = d.pilot.magnitude.clone();
             w.push(fix("pilot.magnitude", "vide", &p.magnitude));
         }
-        for list in [&mut p.auto_confirm_apps, &mut p.toujours_demander_apps, &mut p.motifs_benins, &mut p.titres_messagerie] {
+        for list in [
+            &mut p.auto_confirm_apps,
+            &mut p.toujours_demander_apps,
+            &mut p.motifs_benins,
+            &mut p.titres_messagerie,
+            &mut p.editeurs_documents,
+            &mut p.titres_nouveau_document,
+        ] {
             *list = clean_names(std::mem::take(list));
         }
         p.ajanony_variants = clean_variants(std::mem::take(&mut p.ajanony_variants), "pilot.ajanony_variants", 4, 28, &mut w);

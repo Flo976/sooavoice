@@ -69,6 +69,16 @@ pub fn messaging_title<'a>(title: &str, words: &'a [String]) -> Option<&'a str> 
         .map(String::as_str)
 }
 
+/// Vrai si le titre est celui d'un nouveau document jamais enregistré : il commence (sans casse,
+/// sans accents ni « * » de modification) par un mot de `titres_nouveau_document`, suivi de la
+/// fin, d'une espace ou d'un chiffre (« Document1 » oui, « Documents.txt » non).
+pub fn new_document_title(title: &str, markers: &[String]) -> bool {
+    let t = normalize(title);
+    markers.iter().map(|m| normalize(m)).filter(|m| !m.is_empty()).any(|m| {
+        t.strip_prefix(m.as_str()).is_some_and(|rest| rest.chars().next().is_none_or(|c| c == ' ' || c.is_ascii_digit()))
+    })
+}
+
 /// Motif « opens Run or locks the PC: <touches> » : accordé d'office seulement pour Win+R seul
 /// (`cmd+r`). Win+L verrouille le PC (personne ne pourrait déverrouiller) ; Freefall écrit les
 /// touches triées, tenues comprises (`cmd+l+shift`, `cmd+l+r`) : toute autre combinaison, ou un
@@ -142,6 +152,9 @@ pub fn decide(p: &ConfirmPrompt, s: &PilotSettings, fg: Option<&Foreground>) -> 
     if let Some(w) = messaging_title(&fg.title, &s.titres_messagerie) {
         return Policy::Demande(format!("fenêtre « {} » : messagerie ({w})", fg.title));
     }
+    if exe_in(&fg.exe, &s.editeurs_documents) && !new_document_title(&fg.title, &s.titres_nouveau_document) {
+        return Policy::Demande(format!("document existant « {} » : la frappe le modifierait", fg.title));
+    }
     Policy::Accorde(format!("motif bénin dans {}", fg.exe))
 }
 
@@ -177,6 +190,50 @@ mod tests {
             other => panic!("{other:?}"),
         }
     }
+
+    #[test]
+    fn documents_existants_demandes() {
+        let s = PilotSettings::default();
+        let taper = "type \"bonjour Florent\"  (the focused element is unknown)";
+        // Banc d'essai : onglet restauré du Bloc-notes, document de Florent.
+        for title in ["LISEZ-MOI.txt - Bloc-notes", "*LISEZ-MOI.txt - Bloc-notes", "Documents.txt - Bloc-notes", "Rapport.docx - Word", "Newsletter.txt - Notepad++"] {
+            let exe = if title.ends_with("Word") { "WINWORD.EXE" } else if title.ends_with("++") { "notepad++.exe" } else { "Notepad.exe" };
+            assert!(!accorde(taper, &s, Some(&fg(exe, title))), "{title}");
+            assert!(!accorde(ENTREE, &s, Some(&fg(exe, title))), "{title}");
+        }
+        // Nouveau document : accordé d'office.
+        for (exe, title) in [
+            ("Notepad.exe", "Sans titre - Bloc-notes"),
+            ("Notepad.exe", "*Sans titre - Bloc-notes"),
+            ("notepad.exe", "Untitled - Notepad"),
+            ("WINWORD.EXE", "Document1 - Word"),
+            ("EXCEL.EXE", "Classeur1 - Excel"),
+            ("notepad++.exe", "new 1 - Notepad++"),
+        ] {
+            assert!(accorde(taper, &s, Some(&fg(exe, title))), "{title}");
+        }
+        // Liste vide : plus de distinction.
+        let libre = PilotSettings { editeurs_documents: vec![], ..Default::default() };
+        assert!(accorde(taper, &libre, Some(&fg("Notepad.exe", "LISEZ-MOI.txt - Bloc-notes"))));
+        match decide(&parse_confirm(taper), &s, Some(&fg("Notepad.exe", "LISEZ-MOI.txt - Bloc-notes"))) {
+            Policy::Demande(why) => assert!(why.contains("document existant"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn titres_de_nouveau_document() {
+        let m: Vec<String> = DEFAULT_TITRES.iter().map(|s| s.to_string()).collect();
+        assert!(new_document_title("Sans titre - Bloc-notes", &m));
+        assert!(new_document_title("*Sans titre - Bloc-notes", &m));
+        assert!(new_document_title("Document12 - Word", &m));
+        assert!(!new_document_title("Documents.txt - Bloc-notes", &m));
+        assert!(!new_document_title("Sans titrebis.txt - Bloc-notes", &m));
+        assert!(!new_document_title("Notes sans titre.txt - Bloc-notes", &m));
+        assert!(!new_document_title("", &m));
+    }
+
+    const DEFAULT_TITRES: &[&str] = crate::types::DEFAULT_TITRES_NOUVEAU_DOCUMENT;
 
     #[test]
     fn messageries_toujours_demandees() {

@@ -1070,6 +1070,11 @@ rendrait le pilote très lent. Sooavoice applique donc une **politique** (`[pilo
     Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… ; ex. « Boîte de
     réception - Gmail » dans Chrome) ;
   - terminal au premier plan (Entrée y exécute une commande) ;
+  - éditeur de documents (`editeurs_documents` : Bloc-notes, WordPad, Word, Excel, PowerPoint,
+    LibreOffice, Notepad++, Sublime Text, Obsidian, Notion, OneNote) sur un document **existant** :
+    seule la frappe dans un nouveau document (titre « Sans titre », « Untitled », « Document1 »,
+    « Classeur1 »… : `titres_nouveau_document`) est accordée d'office. Au banc d'essai, Freefall
+    avait tapé dans un document déjà ouvert avant d'ouvrir un nouvel onglet ;
   - Entrée dans la boîte **Exécuter** (Win+R) si son texte n'est pas `shell:<dossier>` : elle
     lancerait n'importe quelle commande ;
   - fenêtre au premier plan inconnue, ou qui change entre deux lectures à 150 ms d'écart (une
@@ -1143,6 +1148,8 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | `motifs_benins` | `["the focused element is unknown", "opens Run or locks the PC"]` | motifs de Freefall accordés d'office (texte entre parenthèses de la demande, sans casse ; « motif » couvre « motif: détail ») ; `[]` = tout à la voix |
 | `toujours_demander_apps` | messageries, courrier, SMS, VS Code / Cursor / Windsurf, Bureau à distance | programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix |
 | `titres_messagerie` | Gmail, Outlook, WhatsApp, Mail, Messages, Chat, LinkedIn, Facebook, Paiement, Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… | mots (entiers) du titre de la fenêtre au premier plan qui la font traiter comme une messagerie (Entrée peut envoyer, payer, se connecter) |
+| `editeurs_documents` | Bloc-notes, WordPad, Word, Excel, PowerPoint, LibreOffice, Notepad++, Sublime Text, Obsidian, Notion, OneNote | éditeurs où un motif bénin n'est accordé d'office que sur un nouveau document ; `[]` = sans distinction |
+| `titres_nouveau_document` | Sans titre, Untitled, Document, Classeur, Book, Présentation, new | débuts de titre d'un nouveau document jamais enregistré |
 | `auto_confirm_apps` | menu Démarrer, recherche, Calculatrice | programmes sûrs : un motif bénin y est accordé sans regarder le titre |
 | `max_turns` | 8 | étapes de planification au plus par tâche (1 à 30 ; 8 suffit au banc d'essai) |
 | `consignes` | voir ci-dessous | texte ajouté après chaque ordre envoyé à Freefall ; `""` = aucun |
