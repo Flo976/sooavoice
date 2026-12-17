@@ -148,8 +148,14 @@ fn request(addr: &SocketAddr, method: &str, path: &str, body: Option<&str>, read
     s.write_all(req.as_bytes())?;
     let mut raw = Vec::new();
     s.take(1 << 20).read_to_end(&mut raw)?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    // En-têtes et corps séparés sur les OCTETS : les tailles des morceaux (« chunked ») comptent
+    // des octets, et un morceau peut couper un caractère multi-octets. Décodage UTF-8 à la fin.
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+    let (head, body) = match split {
+        Some(i) => (&raw[..i], &raw[i + 4..]),
+        None => (&raw[..], &[][..]),
+    };
+    let head = String::from_utf8_lossy(head);
     let code = head
         .lines()
         .next()
@@ -157,20 +163,25 @@ fn request(addr: &SocketAddr, method: &str, path: &str, body: Option<&str>, read
         .and_then(|c| c.parse().ok())
         .ok_or_else(|| std::io::Error::other("réponse HTTP invalide"))?;
     let chunked = head.lines().any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
-    let body = if chunked { dechunk(body) } else { body.to_string() };
-    Ok((code, body))
+    let body = if chunked { dechunk(body) } else { body.to_vec() };
+    Ok((code, String::from_utf8_lossy(&body).into_owned()))
 }
 
-/// Corps « chunked » → corps simple.
-fn dechunk(mut s: &str) -> String {
-    let mut out = String::new();
-    while let Some((size, rest)) = s.split_once("\r\n") {
-        let Ok(n) = usize::from_str_radix(size.trim(), 16) else { break };
+/// Corps « chunked » → corps simple, sur les octets (jamais de découpage d'une chaîne au milieu
+/// d'un caractère : un morceau peut couper « é » en deux).
+fn dechunk(mut s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(i) = s.windows(2).position(|w| w == b"\r\n") {
+        let size = String::from_utf8_lossy(&s[..i]);
+        // Extensions de morceau (« 1a;nom=valeur ») ignorées.
+        let size = size.split(';').next().unwrap_or("").trim();
+        let Ok(n) = usize::from_str_radix(size, 16) else { break };
+        let rest = &s[i + 2..];
         if n == 0 || rest.len() < n {
             break;
         }
-        out.push_str(&rest[..n]);
-        s = rest[n..].trim_start_matches("\r\n");
+        out.extend_from_slice(&rest[..n]);
+        s = rest[n..].strip_prefix(b"\r\n").unwrap_or(&rest[n..]);
     }
     out
 }
@@ -328,6 +339,48 @@ pub(super) mod tests {
         assert_eq!(model_id("", None, Some(&absent)), None);
         assert_eq!(model_id("", None, None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Morceaux qui coupent un caractère multi-octets : plus de panique, texte intact.
+    #[test]
+    fn morceaux_coupant_un_caractere() {
+        let body = "{\"data\":[{\"id\":\"hf:qwen4\",\"description\":\"modèle réglé, été\"}]}".as_bytes();
+        let cut = body.iter().position(|&b| b == 0xC3).unwrap() + 1; // au milieu de « è »
+        let mut wire = Vec::new();
+        for part in [&body[..cut], &body[cut..]] {
+            wire.extend_from_slice(format!("{:x};ext=1\r\n", part.len()).as_bytes());
+            wire.extend_from_slice(part);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(dechunk(&wire), body);
+        // Octets invalides avant le corps : aucune incidence sur les tailles.
+        let mut bad = b"5\r\n\xff\xfeabc\r\n3\r\n\xc3\xa9!\r\n0\r\n\r\n".to_vec();
+        assert_eq!(dechunk(&bad), b"\xff\xfeabc\xc3\xa9!".to_vec());
+        bad.truncate(6);
+        assert!(dechunk(&bad).is_empty());
+        // Par le réseau, dans check() : la liste des modèles reste lue.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let w2 = wire.clone();
+        std::thread::spawn(move || {
+            for i in 0..2 {
+                let Ok((mut c, _)) = l.accept() else { return };
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let mut resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                if i == 0 {
+                    let h = HEALTH_READY.as_bytes();
+                    resp.extend_from_slice(format!("{:x}\r\n", h.len()).as_bytes());
+                    resp.extend_from_slice(h);
+                    resp.extend_from_slice(b"\r\n0\r\n\r\n");
+                } else {
+                    resp.extend_from_slice(&w2);
+                }
+                let _ = c.write_all(&resp);
+            }
+        });
+        assert_eq!(check(&addr, None, Some("hf:qwen4")), Ok(()));
     }
 
     #[test]

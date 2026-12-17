@@ -784,7 +784,7 @@ impl Core {
 
     /// Transcrit un segment avec le backend actif ; erreur GPU → bascule CPU et nouvel essai ;
     /// GPU trop lent → bascule CPU pour les segments suivants.
-    /// `pilot` : segment du mode pilote, prompt précédé des mots de contrôle (Ajanony, Eny, Tsia).
+    /// `pilot` : segment du mode pilote, prompt précédé des mots de contrôle (Ajanony, Tsia).
     fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, pilot: bool) -> Result<CoreOutput> {
         let prompt = match (self.settings.use_prompt, pilot) {
             (false, _) => String::new(),

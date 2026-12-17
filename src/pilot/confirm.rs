@@ -17,11 +17,15 @@ use super::freefall::ConfirmPrompt;
 use crate::types::{ConfirmMode, PilotSettings};
 use crate::voicecmd::normalize;
 
-/// Fenêtre visible au premier plan : programme (nom de l'exe) et titre.
+/// Fenêtre visible au premier plan : programme (nom de l'exe), titre et classe de fenêtre.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Foreground {
     pub exe: String,
     pub title: String,
+    /// Classe de la fenêtre (`ConsoleWindowClass`, `CASCADIA_HOSTING_WINDOW_CLASS`…) : une console
+    /// classique a pour programme son client (python.exe, node.exe, diskpart.exe), pas un terminal
+    /// connu ; seule la classe la trahit.
+    pub class: String,
     /// Boîte « Exécuter » (Win+R) au premier plan : texte de sa zone de saisie (vide si illisible).
     /// Entrée y lance n'importe quelle commande : seul `shell:<dossier>` est accordé d'office.
     pub run_box: Option<String>,
@@ -69,15 +73,37 @@ pub fn messaging_title<'a>(title: &str, words: &'a [String]) -> Option<&'a str> 
         .map(String::as_str)
 }
 
-/// Vrai si le titre est celui d'un nouveau document jamais enregistré : il commence (sans casse,
-/// sans accents ni « * » de modification) par un mot de `titres_nouveau_document`, suivi de la
-/// fin, d'une espace ou d'un chiffre (« Document1 » oui, « Documents.txt » non).
+/// Vrai si le titre est celui d'un nouveau document jamais enregistré. Le nom du document (avant
+/// le premier « - » ou « — » qui sépare le nom du programme, sans « * » de modification) est,
+/// sans casse ni accents, un mot de `titres_nouveau_document` seul ou suivi d'un numéro
+/// (« Document1 », « new 1 », « Sans titre ») ; « Document 2024 contrat.docx » ou
+/// « new clients.txt » sont des documents enregistrés.
 pub fn new_document_title(title: &str, markers: &[String]) -> bool {
-    let t = normalize(title);
+    let doc = title.trim().trim_start_matches('*');
+    let doc = doc.split(" - ").next().unwrap_or(doc);
+    let doc = doc.split(" \u{2014} ").next().unwrap_or(doc);
+    let t = normalize(doc);
     markers.iter().map(|m| normalize(m)).filter(|m| !m.is_empty()).any(|m| {
-        t.strip_prefix(m.as_str()).is_some_and(|rest| rest.chars().next().is_none_or(|c| c == ' ' || c.is_ascii_digit()))
+        t.strip_prefix(m.as_str()).is_some_and(|rest| {
+            let num = rest.strip_prefix(' ').unwrap_or(rest);
+            rest.is_empty() || (!num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+        })
     })
 }
+
+/// Vrai si le geste appuie sur Entrée (`press return`, `key enter`, `press ctrl+return`…) ;
+/// une frappe de texte (`type "…"`) n'en est pas un.
+pub fn presses_enter(command: &str) -> bool {
+    let c = command.trim().to_lowercase();
+    !c.starts_with("type ")
+        && c.split(|ch: char| ch.is_whitespace() || ch == '+').any(|t| matches!(t, "return" | "enter" | "kp_enter"))
+}
+
+/// Menu Démarrer et sa recherche : Entrée y lance le premier résultat, et la recherche Windows
+/// exécute une ligne de commande tapée (« Exécuter la commande »), comme la boîte Exécuter, sans
+/// que son texte soit lisible. Entrée y est toujours demandée, même si l'utilisateur a mis ces
+/// programmes dans `auto_confirm_apps`.
+const START_HOSTS: &[&str] = &["StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe"];
 
 /// Motif « opens Run or locks the PC: <touches> » : accordé d'office seulement pour Win+R seul
 /// (`cmd+r`). Win+L verrouille le PC (personne ne pourrait déverrouiller) ; Freefall écrit les
@@ -104,8 +130,10 @@ fn system_combo_refused(p: &ConfirmPrompt) -> Option<&'static str> {
 /// est demandé à la voix.
 pub fn run_text_safe(text: &str) -> bool {
     let t = text.trim();
+    // Comparaison sur les octets : un caractère multi-octets à cheval sur l'octet 6 (« C:\éé »)
+    // ferait paniquer un découpage `t[..6]` (et mourir le thread du pilote en pleine tâche).
     t.len() > 6
-        && t[..6].eq_ignore_ascii_case("shell:")
+        && t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
         && t[6..].chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-')
 }
 
@@ -137,14 +165,24 @@ pub fn decide(p: &ConfirmPrompt, s: &PilotSettings, fg: Option<&Foreground>) -> 
     if exe_in(&fg.exe, &s.toujours_demander_apps) {
         return Policy::Demande(format!("{} : toujours demandé (messagerie, terminal intégré, bureau à distance)", fg.exe));
     }
-    if crate::win::foreground::is_terminal(&fg.exe, "") {
-        return Policy::Demande(format!("{} : terminal, Entrée y exécute une commande", fg.exe));
+    if crate::win::foreground::is_terminal(&fg.exe, &fg.class) {
+        return Policy::Demande(format!("{} : terminal ou console, Entrée y exécute une commande", fg.exe));
     }
     if let Some(text) = &fg.run_box
         && !p.command.trim_start().to_lowercase().starts_with("type ")
         && !run_text_safe(text)
     {
         return Policy::Demande(format!("boîte Exécuter : « {text} » serait lancé"));
+    }
+    if presses_enter(&p.command) {
+        if exe_in(&fg.exe, &START_HOSTS.iter().map(|s| s.to_string()).collect::<Vec<_>>()) {
+            return Policy::Demande(format!("{} : Entrée dans la recherche Windows lancerait une commande", fg.exe));
+        }
+        // Explorateur et bureau : Entrée ouvre ou EXÉCUTE le fichier sélectionné (setup.exe,
+        // .bat téléchargé). Seule la boîte Exécuter avec `shell:<dossier>` est accordée.
+        if fg.run_box.is_none() && exe_base(&fg.exe) == "explorer" {
+            return Policy::Demande("explorateur ou bureau : Entrée ouvrirait ou exécuterait le fichier sélectionné".into());
+        }
     }
     if exe_in(&fg.exe, &s.auto_confirm_apps) {
         return Policy::Accorde(format!("{}, programme sûr", fg.exe));
@@ -164,7 +202,7 @@ mod tests {
     use crate::pilot::freefall::parse_confirm;
 
     fn fg(exe: &str, title: &str) -> Foreground {
-        Foreground { exe: exe.into(), title: title.into(), run_box: None }
+        Foreground { exe: exe.into(), title: title.into(), ..Default::default() }
     }
 
     fn accorde(what: &str, s: &PilotSettings, f: Option<&Foreground>) -> bool {
@@ -184,7 +222,9 @@ mod tests {
         assert!(accorde("type \"écris à Élodie\"  (The Focused Element Is Unknown)", &s, Some(&bloc)));
         assert!(accorde(WIN_R, &s, Some(&fg("explorer.exe", "Téléchargements"))));
         assert!(accorde(ENTREE, &s, Some(&fg("chrome.exe", "Météo Paris - Recherche Google - Google Chrome"))));
-        assert!(accorde(ENTREE, &s, Some(&fg("SearchHost.exe", ""))));
+        // Recherche Windows : la frappe passe, Entrée (qui lancerait une commande) est demandée.
+        assert!(accorde("type \"calculatrice\"  (the focused element is unknown)", &s, Some(&fg("SearchHost.exe", ""))));
+        assert!(!accorde(ENTREE, &s, Some(&fg("SearchHost.exe", ""))));
         match decide(&parse_confirm(ENTREE), &s, Some(&bloc)) {
             Policy::Accorde(why) => assert_eq!(why, "motif bénin dans Notepad.exe"),
             other => panic!("{other:?}"),
@@ -317,7 +357,7 @@ mod tests {
         }
         assert!(accorde("press win+r  (opens Run or locks the PC: r+cmd)", &s, Some(&bloc)));
         // Boîte Exécuter : Entrée lance la commande ; seul shell:<dossier> passe.
-        let run = |t: &str| Foreground { exe: "explorer.exe".into(), title: "Exécuter".into(), run_box: Some(t.into()) };
+        let run = |t: &str| Foreground { exe: "explorer.exe".into(), title: "Exécuter".into(), run_box: Some(t.into()), ..Default::default() };
         assert!(accorde(ENTREE, &s, Some(&run("shell:Downloads"))));
         assert!(accorde(ENTREE, &s, Some(&run(" shell:My Music "))));
         for t in ["cmd /c del /q C:\\x", "powershell", "shell:Downloads & calc", "", "C:\\x\\setup.exe", "shell:"] {
@@ -364,5 +404,53 @@ mod tests {
         assert!(!is_benign("the focused element is unknown, where Return may send", &b));
         assert!(!is_benign("", &b));
         assert!(!is_benign("sends: cmd+return", &b));
+    }
+
+    /// Relecture (constats du 18/12) : panique sur un texte non ASCII de la boîte Exécuter,
+    /// recherche Windows, explorateur, consoles, documents enregistrés au nom trompeur.
+    #[test]
+    fn constats_de_relecture() {
+        // Octet 6 au milieu d'un « é » : plus de panique, et refusé.
+        for t in ["C:\\éé", "aaaaé", "shellé:x", "éééé", "shell:é"] {
+            assert!(!run_text_safe(t), "{t}");
+        }
+        assert!(run_text_safe("SHELL:Downloads"));
+        let s = PilotSettings::default();
+        let run = |t: &str| Foreground { exe: "explorer.exe".into(), title: "Exécuter".into(), run_box: Some(t.into()), ..Default::default() };
+        assert!(!accorde(ENTREE, &s, Some(&run("C:\\éé"))));
+        // Recherche Windows : Entrée toujours demandée, même listée dans auto_confirm_apps.
+        let listee = PilotSettings { auto_confirm_apps: vec!["SearchHost.exe".into(), "StartMenuExperienceHost".into()], ..Default::default() };
+        for exe in ["SearchHost.exe", "StartMenuExperienceHost.exe", "SearchApp.exe"] {
+            assert!(!accorde(ENTREE, &listee, Some(&fg(exe, ""))), "{exe}");
+            assert!(!accorde("key enter  (the focused element is unknown)", &s, Some(&fg(exe, ""))), "{exe}");
+        }
+        assert!(!crate::types::DEFAULT_AUTO_CONFIRM_APPS.iter().any(|a| START_HOSTS.contains(a)));
+        // Explorateur et bureau : Entrée demandée (fichier exécuté) ; Win+R et la frappe passent.
+        for title in ["Téléchargements", "", "Program Manager"] {
+            assert!(!accorde(ENTREE, &s, Some(&fg("explorer.exe", title))), "{title}");
+        }
+        assert!(accorde(WIN_R, &s, Some(&fg("explorer.exe", "Téléchargements"))));
+        assert!(accorde("type \"setup\"  (the focused element is unknown)", &s, Some(&fg("explorer.exe", "Téléchargements"))));
+        assert!(accorde(ENTREE, &s, Some(&run("shell:Downloads"))));
+        // Console classique d'un programme quelconque : reconnue par sa classe.
+        for exe in ["python.exe", "node.exe", "diskpart.exe"] {
+            let c = Foreground { exe: exe.into(), title: exe.into(), class: "ConsoleWindowClass".into(), run_box: None };
+            assert!(!accorde(ENTREE, &s, Some(&c)), "{exe}");
+        }
+        // Documents enregistrés dont le nom commence par un mot de nouveau document.
+        let taper = "type \"bonjour\"  (the focused element is unknown)";
+        for (exe, title) in [
+            ("WINWORD.EXE", "Document 2024 contrat.docx - Word"),
+            ("notepad++.exe", "new clients.txt - Notepad++"),
+            ("EXCEL.EXE", "Book 2023 comptes.xlsx - Excel"),
+            ("POWERPNT.EXE", "Presentation client.pptx - PowerPoint"),
+            ("Notepad.exe", "Sans titre 2.txt - Bloc-notes"),
+        ] {
+            assert!(!accorde(taper, &s, Some(&fg(exe, title))), "{title}");
+        }
+        assert!(presses_enter("press ctrl+return"));
+        assert!(presses_enter("key Enter"));
+        assert!(!presses_enter("type \"press return\""));
+        assert!(!presses_enter("press win+r"));
     }
 }

@@ -494,6 +494,11 @@ pub enum PilotEvent {
     Handled { segment_id: u64, outcome: String, task_started: bool },
     /// Tâche Freefall terminée (`ok` : faite).
     TaskEnded { ok: bool, summary: String },
+    /// Question de confirmation en attente (texte à garder affiché jusqu'à la réponse), ou None
+    /// quand elle est répondue, refusée au délai ou abandonnée.
+    Question(Option<String>),
+    /// Confirmation accordée d'office (journal ; pas de bulle pendant une tâche).
+    AutoConfirmed(String),
 }
 
 /// État affiché par l'icône et le bouton flottant.
@@ -876,9 +881,10 @@ pub struct RelaySettings {
 }
 
 /// Programmes où Entrée et la frappe sont confirmées d'office (`[pilot] auto_confirm_apps`) :
-/// Entrée y lance le résultat de recherche ou calcule, rien n'est envoyé ni supprimé.
-pub const DEFAULT_AUTO_CONFIRM_APPS: &[&str] =
-    &["StartMenuExperienceHost.exe", "SearchHost.exe", "SearchApp.exe", "CalculatorApp.exe"];
+/// Entrée y calcule, rien n'est envoyé ni supprimé. Plus le menu Démarrer ni la recherche
+/// Windows : Entrée y exécute une ligne de commande tapée, sans que son texte soit lisible
+/// (toujours demandée, voir `confirm::decide`).
+pub const DEFAULT_AUTO_CONFIRM_APPS: &[&str] = &["CalculatorApp.exe"];
 
 /// Motifs de confirmation de Freefall bénins (`[pilot] motifs_benins`) : sous Windows, Freefall
 /// ne voit pas l'élément qui a le focus (« the focused element is unknown », presque chaque
@@ -1011,9 +1017,9 @@ pub struct PilotSettings {
     pub editeurs_documents: Vec<String>, // DEFAULT_EDITEURS_DOCUMENTS
     /// Débuts de titre d'un nouveau document jamais enregistré (« Sans titre », « Document1 »…).
     pub titres_nouveau_document: Vec<String>, // DEFAULT_TITRES_NOUVEAU_DOCUMENT
-    /// Programmes sûrs (menu Démarrer, recherche, Calculatrice) : un motif bénin y est accordé
-    /// d'office sans regarder le titre de la fenêtre. Hérité de la première version.
-    pub auto_confirm_apps: Vec<String>, // menu Démarrer, recherche, Calculatrice
+    /// Programmes sûrs (Calculatrice) : un motif bénin y est accordé d'office sans regarder le
+    /// titre de la fenêtre (sauf Entrée dans la recherche Windows, toujours demandée).
+    pub auto_confirm_apps: Vec<String>, // Calculatrice
     /// Tours de planification au plus par tâche (`--max-turns`).
     pub max_turns: u32,                // 8
     /// Consignes ajoutées après l'ordre dit (texte passé à Freefall) : astuces validées au banc

@@ -251,9 +251,66 @@ pub enum RunMsg {
     Eof,
 }
 
+/// Objet « job » de Windows propre à une tâche, avec `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` : quand
+/// sa dernière poignée se ferme (fin de la tâche, ou fin brutale de Sooavoice : abort de CUDA,
+/// panique, Gestionnaire des tâches), Windows tue Freefall et tout ce qu'il a lancé. Sans lui, un
+/// Freefall orphelin continuerait de cliquer et taper sans personne pour l'arrêter.
+pub struct KillJob(windows::Win32::Foundation::HANDLE);
+
+// SAFETY : une poignée de job est utilisable depuis n'importe quel thread.
+unsafe impl Send for KillJob {}
+
+impl KillJob {
+    pub fn new() -> std::io::Result<Self> {
+        use windows::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        // SAFETY : job anonyme ; structure locale de la taille annoncée.
+        unsafe {
+            let job = Self(CreateJobObjectW(None, windows::core::PCWSTR::null()).map_err(std::io::Error::other)?);
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .map_err(std::io::Error::other)?;
+            Ok(job)
+        }
+    }
+
+    /// Place le processus dans le job (ses futurs enfants y entrent aussi).
+    pub fn assign(&self, child: &Child) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY : poignées valides (job ouvert, processus vivant tenu par `child`).
+        unsafe { AssignProcessToJobObject(self.0, windows::Win32::Foundation::HANDLE(child.as_raw_handle())).map_err(std::io::Error::other) }
+    }
+
+    /// Termine tous les processus du job (Freefall et ses enfants).
+    pub fn terminate(&self) -> bool {
+        // SAFETY : poignée de job ouverte.
+        unsafe { windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1).is_ok() }
+    }
+}
+
+impl Drop for KillJob {
+    fn drop(&mut self) {
+        // SAFETY : poignée possédée, fermée une seule fois.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
 /// Processus Freefall en cours.
 pub struct Running {
     pub child: Child,
+    /// Job qui tue Freefall (et ses enfants) à sa fermeture ; None si Windows l'a refusé.
+    job: Option<KillJob>,
     pub stdin: Option<ChildStdin>,
     /// Dernières lignes d'erreur (motif d'un refus, code 2).
     pub stderr: Arc<Mutex<Vec<String>>>,
@@ -266,7 +323,8 @@ impl Running {
     pub fn spawn(program: &Path, args: &[String], cwd: &Path, id: u64, tx: Sender<(u64, RunMsg)>) -> std::io::Result<Self> {
         use std::os::windows::process::CommandExt;
         let _ = std::fs::create_dir_all(cwd);
-        let mut child = Command::new(program)
+        let job = KillJob::new().map_err(|e| tracing::warn!("pilote : job Windows impossible ({e}) : Freefall survivrait à un arrêt brutal")).ok();
+        let child = Command::new(program)
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
@@ -274,6 +332,16 @@ impl Running {
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
+        // Dans le job tout de suite (avant que Freefall ne lance quoi que ce soit, en pratique).
+        let job = job.filter(|j| match j.assign(&child) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("pilote : Freefall hors du job Windows ({e}) : il survivrait à un arrêt brutal");
+                false
+            }
+        });
+        let mut started = Started { child: Some(child), job };
+        let child = started.child.as_mut().expect("processus lancé");
         let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().expect("stdout en tube");
         let mut stderr = child.stderr.take().expect("stderr en tube");
@@ -311,7 +379,15 @@ impl Running {
                 }
             }
         })?;
-        Ok(Self { child, stdin, stderr: errs, stderr_done })
+        let (child, job) = started.take();
+        Ok(Self { child, job, stdin, stderr: errs, stderr_done })
+    }
+
+    /// Fin forcée : tout le job (Freefall et ses enfants), sinon le processus seul.
+    pub fn kill(&mut self) {
+        if !self.job.as_ref().is_some_and(KillJob::terminate) {
+            let _ = self.child.kill();
+        }
     }
 
     /// Répond à la confirmation en attente (« y » ou « n »). Faux si l'entrée est fermée.
@@ -329,6 +405,31 @@ impl Running {
     /// Dernière ligne d'erreur non vide (motif d'un refus).
     pub fn last_error(&self) -> Option<String> {
         self.stderr.lock().ok()?.last().cloned()
+    }
+}
+
+/// Processus lancé mais pas encore confié à `Running` : si la création d'un thread de lecture
+/// échoue (`?`), il est tué et attendu au lieu d'agir sans que personne ne le surveille.
+struct Started {
+    child: Option<Child>,
+    job: Option<KillJob>,
+}
+
+impl Started {
+    fn take(&mut self) -> (Child, Option<KillJob>) {
+        (self.child.take().expect("processus lancé"), self.job.take())
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            tracing::warn!("pilote : Freefall lancé sans lecture possible de sa sortie, fin forcée");
+            if !self.job.as_ref().is_some_and(KillJob::terminate) {
+                let _ = c.kill();
+            }
+            let _ = c.wait();
+        }
     }
 }
 
@@ -499,5 +600,41 @@ mod tests {
                 assert_eq!(l.next().map(str::to_string), Some(a.last().unwrap().clone()), "{text}");
             }
         }
+    }
+
+    /// Job Windows : Freefall (et ses enfants) meurt quand la poignée du job se ferme, comme à la
+    /// fin brutale de Sooavoice ; `kill` termine tout le job.
+    #[test]
+    fn job_tue_le_processus_a_la_fermeture() {
+        let wait_dead = |c: &mut Child| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if c.try_wait().unwrap().is_some() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            false
+        };
+        let sleeper = || {
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let job = KillJob::new().unwrap();
+        let mut c = sleeper();
+        job.assign(&c).unwrap();
+        assert!(c.try_wait().unwrap().is_none());
+        drop(job);
+        assert!(wait_dead(&mut c), "processus vivant après la fermeture du job");
+        let job = KillJob::new().unwrap();
+        let mut c = sleeper();
+        job.assign(&c).unwrap();
+        assert!(job.terminate());
+        assert!(wait_dead(&mut c));
     }
 }

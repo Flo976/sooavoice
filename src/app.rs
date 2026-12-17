@@ -1117,6 +1117,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     }
     // Mode pilote : thread `sv-pilote` (ordres simples, tâches Freefall).
     let pilot_dir = config::local_data_dir()?.join("pilote");
+    // Traces des tâches de Freefall (texte des ordres, écran) : même rétention que l'historique.
+    let purged = crate::pilot::purge_runs(&pilot_dir.join("runs"), cfg.history.retention_days);
+    if purged > 0 {
+        info!(traces = purged, "pilote : traces de Freefall de plus de {} jours supprimées", cfg.history.retention_days);
+    }
     let record: Option<Recorder> = cfg.history.enabled.then(|| {
         let h = history.clone();
         Box::new(move |e: HistoryEntry| {
@@ -1619,8 +1624,9 @@ impl App {
         self.mode = m;
         crate::vad::set_pilot_capture(m == Mode::Pilote);
         if let Some(p) = self.pilot.as_ref() {
-            // Avant toute phrase encore en cours de transcription : celle-ci n'agira pas.
-            p.set_active(m == Mode::Pilote);
+            // Avant toute phrase encore en cours de transcription : celle-ci n'agira pas, même si
+            // le mode pilote est rouvert avant la fin de sa transcription (segments d'avant).
+            p.set_active_since(m == Mode::Pilote, crate::vad::next_segment_id());
         }
         if was == Mode::Pilote {
             self.pilot_stop("sortie du mode pilote");
@@ -1658,8 +1664,14 @@ impl App {
 
     fn on_pilot(&mut self, ev: PilotEvent) {
         match ev {
-            PilotEvent::Phase(p) => self.pilot_phase = p,
-            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } => {}
+            PilotEvent::Phase(p) => {
+                self.pilot_phase = p;
+                // Pendant une tâche, les bulles laissent passer les clics de Freefall.
+                toast::set_click_through(matches!(p, PilotPhase::Task | PilotPhase::Confirm));
+            }
+            // Question gardée à l'écran jusqu'à la réponse, réaffichée après une autre bulle.
+            PilotEvent::Question(q) => toast::set_sticky(q.as_deref().map(|t| (t, ToastKind::Warning))),
+            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) => {}
         }
     }
 
@@ -2182,6 +2194,12 @@ impl App {
                 Ok(_) => {}
                 Err(e) => warn!("purge de l'historique : {e:#}"),
             }
+            if let Ok(dir) = config::local_data_dir() {
+                let n = crate::pilot::purge_runs(&dir.join("pilote").join("runs"), self.cfg.history.retention_days);
+                if n > 0 {
+                    info!(traces = n, "pilote : traces de Freefall purgées");
+                }
+            }
         }
     }
 
@@ -2270,8 +2288,9 @@ impl App {
     fn apply_pilot_hotkey(&mut self, hk: &mut hotkeys::Hotkeys) {
         let wanted = self.cfg.pilot.hotkey.clone();
         let mut res = hk.set_extra(HotkeyAction::TogglePilot, &wanted).map(|()| wanted.clone());
+        // Pris aussi par un autre raccourci de Sooavoice (réunion, dictée) : replis essayés.
         if let Err(e) = &res
-            && fallback_worthy(e)
+            && (fallback_worthy(e) || matches!(e, hotkeys::HotkeyError::UsedBySooavoice(_)))
         {
             for fb in PILOT_FALLBACKS.iter().filter(|f| !f.eq_ignore_ascii_case(&wanted)) {
                 if hk.set_extra(HotkeyAction::TogglePilot, fb).is_ok() {

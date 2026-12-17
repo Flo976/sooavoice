@@ -49,6 +49,12 @@ pub fn is_discarded(segment_id: u64) -> bool {
 /// phrase commencée avant une bascule parte au bon endroit (ordre ou texte tapé).
 static PILOT_CAPTURE: AtomicBool = AtomicBool::new(false);
 
+/// Identifiant du prochain segment clos : les segments déjà clos ont un identifiant inférieur
+/// (session du mode pilote : voir `PilotHandle::set_active_since`).
+pub fn next_segment_id() -> u64 {
+    NEXT_SEGMENT_ID.load(Ordering::SeqCst)
+}
+
 /// L'App passe en mode pilote (true) ou en sort (false).
 pub fn set_pilot_capture(on: bool) {
     PILOT_CAPTURE.store(on, Ordering::SeqCst);

@@ -212,12 +212,15 @@ const AJANONY: Keyword = Keyword {
 };
 
 /// « Eny » (« oui », ~ « éni ») : approuve la confirmation demandée. Mot court : formes connues
-/// seulement, jamais à une lettre près (« ni », « nie », « en » sont du français).
+/// seulement, jamais à une lettre près (« ni », « nie », « en » sont du français). Pas les
+/// formes anglaises « Any », « Annie » (relevées au banc TTS) : un oui de trop enverrait ou
+/// paierait ; un bruit ou une phrase de télévision transcrits ainsi ne doivent rien approuver
+/// (à ajouter dans `[pilot] eny_variants` pour qui les veut malgré tout).
 const ENY: Keyword = Keyword {
     forms: &[
         "eny", "eni", "enie", "enni", "ennie", "enny", "heni", "henni", "heny", "henie", "eeni", "einy", "eniy",
-        // Banc TTS : « Eny » seul transcrit « Annie ? », « Any ? », « E2 ».
-        "annie", "any", "e2",
+        // Banc TTS : « Eny » seul transcrit « E2 ».
+        "e2",
     ],
     excluded: &[],
     first: 'e',
@@ -1530,8 +1533,12 @@ mod tests {
         for t in ["Ajanuni.", "Achenouni.", "Achanuni.", "Aja noni.", "Așanoi.", "Ajani.", "Ašenny.", "Alshanoni."] {
             assert_eq!(w.matches(t), Some(PilotControl::Stop), "{t}");
         }
-        for t in ["Annie?", "Any?", "Eny?", "E.ni.", "E2"] {
+        for t in ["Eny?", "E.ni.", "E2"] {
             assert_eq!(w.matches(t), Some(PilotControl::Yes), "{t}");
+        }
+        // Formes anglaises : jamais un oui (bruit, télévision).
+        for t in ["Annie?", "Any?", "Any.", "Annie"] {
+            assert_ne!(w.matches(t), Some(PilotControl::Yes), "{t}");
         }
         for t in ["Sia.", "Tja.", "Tsja.", "Siah.", "Ciao.", "Die Sia!", "Tiesa, ya?", "Diasaia."] {
             assert_eq!(w.matches(t), Some(PilotControl::No), "{t}");

@@ -244,7 +244,8 @@ fn match_close(norm: &str, original: &str) -> Option<QuickCommand> {
 }
 
 /// Vrai si la fenêtre (programme `exe`, titre `title`) est celle de X : nom du programme
-/// contenant X (« Chrome » → chrome.exe, « Word » → WINWORD.EXE), titre contenant X en mots
+/// égal à X, ou contenant X d'au moins `CLOSE_EXE_MIN_CHARS` caractères (« Chrome » → chrome.exe, « Word » →
+/// WINWORD.EXE ; « ça » ne désigne pas CalculatorApp.exe), titre contenant X en mots
 /// entiers (« bloc-notes » → « Sans titre - Bloc-notes »), ou programme de la table des
 /// applications pour ce nom (« explorateur » → explorer.exe). Sans casse ni accents.
 pub fn close_matches(name: &str, exe: &str, title: &str) -> bool {
@@ -255,7 +256,7 @@ pub fn close_matches(name: &str, exe: &str, title: &str) -> bool {
     }
     let exe_n = normalize(exe.trim().strip_suffix(".exe").or_else(|| exe.trim().strip_suffix(".EXE")).unwrap_or(exe.trim()));
     let exe_compact: String = exe_n.chars().filter(|c| *c != ' ').collect();
-    if !exe_compact.is_empty() && exe_compact.contains(&compact) {
+    if exe_compact == compact || (compact.chars().count() >= CLOSE_EXE_MIN_CHARS && exe_compact.contains(&compact)) {
         return true;
     }
     if format!(" {} ", normalize(title)).contains(&format!(" {n} ")) {
@@ -273,6 +274,10 @@ pub fn close_refused(name: Option<&str>, exe: &str, class: &str) -> Option<Strin
     (name.is_none() && crate::win::foreground::is_terminal(exe, class))
         .then(|| "Terminal au premier plan : dites « ferme le terminal » pour le fermer".to_string())
 }
+
+/// Longueur minimale d'un nom comparé au nom du programme (sous-chaîne) : « ça », « on » ne
+/// désignent pas CalculatorApp.exe ou OneNote.
+const CLOSE_EXE_MIN_CHARS: usize = 4;
 
 /// Bulle quand X n'est pas au premier plan.
 pub fn not_in_front(name: &str) -> String {
@@ -437,6 +442,54 @@ mod win {
         let _ = chord(&[Key::Esc]);
     }
 
+    /// Touches relâchées (KEYUP) et boutons levés pour ce qui est enfoncé selon GetAsyncKeyState.
+    pub fn release_held() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, VK_LBUTTON,
+            VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MBUTTON, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+        };
+        // SAFETY : lecture d'état clavier, sans effet de bord.
+        let down = |v: VIRTUAL_KEY| unsafe { GetAsyncKeyState(v.0 as i32) } as u16 & 0x8000 != 0;
+        let mut v: Vec<INPUT> = Vec::new();
+        for (key, ext) in [
+            (VK_LSHIFT, false),
+            (VK_RSHIFT, false),
+            (VK_LCONTROL, false),
+            (VK_RCONTROL, true),
+            (VK_LMENU, false),
+            (VK_RMENU, true),
+            (VK_LWIN, true),
+            (VK_RWIN, true),
+        ] {
+            if down(key) {
+                // SAFETY : conversion de table, sans effet de bord.
+                let scan = unsafe { MapVirtualKeyW(key.0 as u32, MAPVK_VK_TO_VSC) as u16 };
+                let mut flags = KEYEVENTF_KEYUP;
+                if ext {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                v.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+                });
+            }
+        }
+        for (button, flag) in [(VK_LBUTTON, MOUSEEVENTF_LEFTUP), (VK_RBUTTON, MOUSEEVENTF_RIGHTUP), (VK_MBUTTON, MOUSEEVENTF_MIDDLEUP)] {
+            if down(button) {
+                v.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flag, time: 0, dwExtraInfo: 0 },
+                    },
+                });
+            }
+        }
+        if !v.is_empty() {
+            let sent = send(&v);
+            tracing::info!(touches = v.len(), envoyees = sent, "pilote : touches ou boutons tenus relâchés");
+        }
+    }
+
     pub fn wheel(notches: i32) -> Result<(), String> {
         let input = INPUT {
             r#type: INPUT_MOUSE,
@@ -511,7 +564,8 @@ mod win {
             w.process_name
         };
         let run_box = run_box_text(w.hwnd, &exe);
-        Some(super::super::confirm::Foreground { exe, title: window_text(w.hwnd), run_box })
+        let class = crate::win::foreground::class_name(w.hwnd);
+        Some(super::super::confirm::Foreground { exe, title: window_text(w.hwnd), class, run_box })
     }
 
     /// Boîte « Exécuter » (Win+R) : dialogue (#32770) d'explorer.exe avec une liste déroulante
@@ -648,6 +702,19 @@ pub fn visible_foreground() -> Option<super::confirm::Foreground> {
     win::visible_foreground()
 }
 
+/// Relâche Ctrl, Alt, Maj, Windows et les boutons de la souris encore enfoncés (état logique),
+/// après une fin forcée de Freefall : son `release_all` n'a pas tourné, un `keydown shift` ou un
+/// `mousedown` resterait tenu. Faux si le bureau de saisie n'est pas celui de l'utilisateur
+/// (session verrouillée) : à réessayer au retour.
+pub fn release_held() -> bool {
+    if !crate::win::foreground::input_desktop_is_default() {
+        return false;
+    }
+    let _guard = crate::win::inject::INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    win::release_held();
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,6 +835,12 @@ mod tests {
         assert!(!close_matches("Excel", "chrome.exe", "Excellence - Google Chrome"));
         assert!(!close_matches("bloc notes", "chrome.exe", "Blocage - Google Chrome"));
         assert!(!close_matches("x", "x.exe", "x"));
+        // Nom court : seulement le nom exact du programme, jamais une sous-chaîne.
+        assert!(!close_matches("ça", "CalculatorApp.exe", "Calculatrice"));
+        assert!(!close_matches("on", "ONENOTE.EXE", "Notes - OneNote"));
+        assert!(!close_matches("app", "CalculatorApp.exe", ""));
+        assert!(close_matches("VLC", "vlc.exe", "Lecteur multimédia VLC"));
+        assert!(close_matches("vlc", "vlc.exe", ""));
         assert!(!close_matches("Chrome", "", ""));
         assert_eq!(not_in_front("Chrome"), "Fenêtre Chrome pas au premier plan");
         // « ferme la fenêtre » sans nom : jamais sur un terminal.

@@ -4,6 +4,11 @@
 //! visible, sinon en bas à droite de la zone de travail. Une seule à la fois (la
 //! nouvelle remplace l'ancienne). Clic = fermeture. Thread principal uniquement.
 //!
+//! Bulle « persistante » (`set_sticky`, question de confirmation du mode pilote) : affichée
+//! jusqu'à son retrait (60 s au plus), et réaffichée quand une autre bulle qui l'a remplacée se
+//! ferme. Pendant une tâche du pilote (`set_click_through`), les bulles laissent passer les
+//! clics : Freefall clique d'après des captures d'écran où elles figurent.
+//!
 //! Pas de notifications système : tray-icon ne les gère pas sous Windows et les toasts WinRT
 //! exigent un AUMID (raccourci du menu Démarrer), absent puisqu'il n'y a pas d'installeur.
 
@@ -11,7 +16,7 @@ use crate::types::ToastKind;
 use crate::ui::float::FLOAT_CLASS;
 use crate::ui::paint::{self, LEFT_WRAP};
 use crate::ui::theme::{self, FontKind, Palette, Rgb, size, space};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,13 +26,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, IsWindow, IsWindowVisible, MA_NOACTIVATE, RegisterClassExW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WM_ERASEBKGND,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 const TOAST_CLASS: PCWSTR = w!("SooavoiceToast");
 /// Durée d'affichage.
 pub const TOAST_MS: u32 = 2_500;
+/// Durée maximale d'une bulle persistante (filet de sécurité : elle est retirée avant).
+pub const STICKY_MS: u32 = 60_000;
 const TIMER_ID: usize = 1;
 /// Largeur maximale du texte (px logiques).
 const TEXT_MAX_W: i32 = 340;
@@ -36,12 +43,37 @@ const BAR_W: i32 = 4;
 
 thread_local! {
     static CURRENT: Cell<isize> = const { Cell::new(0) };
+    /// La bulle affichée est la bulle persistante.
+    static CURRENT_STICKY: Cell<bool> = const { Cell::new(false) };
+    /// Bulle persistante en cours (réaffichée après une autre bulle).
+    static STICKY: RefCell<Option<(String, ToastKind)>> = const { RefCell::new(None) };
+    /// Bulles transparentes aux clics.
+    static CLICK_THROUGH: Cell<bool> = const { Cell::new(false) };
 }
 
 struct ToastData {
     text: String,
     kind: ToastKind,
     dpi: u32,
+    sticky: bool,
+}
+
+/// Bulle persistante (Some) jusqu'à son retrait (None). Thread principal uniquement.
+pub fn set_sticky(toast: Option<(&str, ToastKind)>) {
+    STICKY.with(|s| *s.borrow_mut() = toast.map(|(t, k)| (t.to_string(), k)));
+    match toast {
+        Some((text, kind)) => show_window(text, kind, true),
+        None => {
+            if CURRENT_STICKY.with(Cell::get) {
+                close();
+            }
+        }
+    }
+}
+
+/// Bulles transparentes aux clics (vrai pendant une tâche du pilote), pour les prochaines bulles.
+pub fn set_click_through(on: bool) {
+    CLICK_THROUGH.with(|c| c.set(on));
 }
 
 /// Avertissement (clair, sombre) : ambre de la charte (contraste AA sur `surface`).
@@ -93,6 +125,10 @@ fn toast_size(dpi: u32, text_w: i32, text_h: i32) -> (i32, i32) {
 /// Petite bulle non activante, topmost, près du bouton flottant (ou en bas à droite), 2,5 s.
 /// Une seule à la fois (la nouvelle remplace l'ancienne). Thread principal uniquement.
 pub fn show(text: &str, kind: ToastKind) {
+    show_window(text, kind, false);
+}
+
+fn show_window(text: &str, kind: ToastKind, sticky: bool) {
     close();
     theme::load_fonts();
     unsafe {
@@ -131,9 +167,14 @@ pub fn show(text: &str, kind: ToastKind) {
         };
         let (x, y) = place(work_area(), anchor, w, h, p(8));
 
-        let data = Box::into_raw(Box::new(ToastData { text: text.to_string(), kind, dpi }));
+        let data = Box::into_raw(Box::new(ToastData { text: text.to_string(), kind, dpi, sticky }));
+        let through = CLICK_THROUGH.with(Cell::get);
+        let mut ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if through {
+            ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        }
         let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            ex,
             TOAST_CLASS,
             w!("Sooavoice"),
             WS_POPUP,
@@ -153,10 +194,17 @@ pub fn show(text: &str, kind: ToastKind) {
             }
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, data as isize);
+        if through {
+            // Fenêtre « layered » opaque : visible, mais les clics passent à la fenêtre dessous.
+            use windows::Win32::Foundation::COLORREF;
+            use windows::Win32::UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes};
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
         round_corners(hwnd);
         CURRENT.with(|c| c.set(hwnd.0 as isize));
+        CURRENT_STICKY.with(|c| c.set(sticky));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), TIMER_ID, TOAST_MS, None);
+        SetTimer(Some(hwnd), TIMER_ID, if sticky { STICKY_MS } else { TOAST_MS }, None);
     }
 }
 
@@ -196,6 +244,7 @@ fn paint_toast(c: &paint::Canvas, rc: RECT, d: &ToastData) {
 
 /// Ferme la bulle affichée, s'il y en a une.
 pub fn close() {
+    CURRENT_STICKY.with(|c| c.set(false));
     let cur = CURRENT.with(|c| c.replace(0));
     if cur != 0 {
         let h = HWND(cur as *mut core::ffi::c_void);
@@ -225,11 +274,21 @@ unsafe extern "system" fn toast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER | WM_LBUTTONUP | WM_RBUTTONUP => {
-            if CURRENT.with(|c| c.get()) == hwnd.0 as isize {
+            let sticky = !ptr.is_null() && unsafe { (*ptr).sticky };
+            let was_current = CURRENT.with(|c| c.get()) == hwnd.0 as isize;
+            if was_current {
                 CURRENT.with(|c| c.set(0));
+                CURRENT_STICKY.with(|c| c.set(false));
             }
             unsafe {
                 let _ = DestroyWindow(hwnd);
+            }
+            if sticky {
+                // Délai maximal atteint, ou fermée d'un clic : plus réaffichée.
+                STICKY.with(|s| *s.borrow_mut() = None);
+            } else if was_current && let Some((text, kind)) = STICKY.with(|s| s.borrow().clone()) {
+                // Une autre bulle avait remplacé la question en attente : la question revient.
+                show_window(&text, kind, true);
             }
             LRESULT(0)
         }

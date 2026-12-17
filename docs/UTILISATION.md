@@ -1031,7 +1031,17 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
   la tâche : … » (par exemple un autre agent agit déjà sur l'écran).
 - Le modèle est vérifié avant chaque tâche (Magnitude sur 127.0.0.1:10100). S'il ne répond pas :
   bulle « Modèle pas prêt », point gris, l'ordre est **ignoré** (redites-le) et la tâche planifiée
-  `\Sooavoice\Magnitude` est relancée si elle existe.
+  `\Sooavoice\Magnitude` est relancée si elle existe. En mode pilote, sans tâche, le modèle est
+  revérifié toutes les 20 s : le point gris disparaît de lui-même quand le modèle a fini de
+  charger (et revient s'il s'arrête).
+- Pendant une tâche, les bulles laissent passer les clics (Freefall clique d'après des captures
+  d'écran où elles figurent), et les confirmations accordées d'office n'en affichent plus.
+- Freefall tourne dans un « job » Windows : si Sooavoice s'arrête brutalement (plantage,
+  Gestionnaire des tâches), Windows arrête aussi Freefall, qui ne continue jamais seul. Après une
+  fin forcée de Freefall, Sooavoice relâche Ctrl, Alt, Maj, Windows et les boutons de la souris
+  restés enfoncés (au déverrouillage si la session était verrouillée).
+- Une phrase commencée dans une session du mode pilote que vous avez quittée ne lance rien, même
+  si vous y êtes revenu avant la fin de sa transcription.
 - Les fenêtres lancées **en administrateur** ne peuvent pas être pilotées (sécurité de Windows).
 
 ### Mots de contrôle (malgache, seuls entre deux pauses)
@@ -1044,7 +1054,10 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
 
 **Confirmations** : avant un geste sensible (envoyer, supprimer, payer, Entrée dans un champ
 inconnu…), Freefall demande la permission : cadre ambre, bulle « Confirmer : … ? Dites « Eny »
-(oui) ou « Tsia » (non) ». Sans réponse en 55 s, c'est **non**.
+(oui) ou « Tsia » (non) ». Cette bulle reste affichée jusqu'à la réponse (et revient si une autre
+bulle l'a remplacée). Sans réponse en 55 s, c'est **non**. Un « Eny » dont la parole s'est
+terminée avant l'affichage de la question (dit deux fois, transcrit en retard) n'y répond pas :
+bulle « « Eny » ignoré : dit avant cette question », redites-le.
 
 Sous Windows, Freefall n'a pas l'arbre d'accessibilité : il ne voit pas l'élément qui a le focus
 et demande une confirmation pour presque chaque Entrée ou frappe (« the focused element is
@@ -1052,7 +1065,7 @@ unknown »), et pour Win+R (« opens Run or locks the PC »). Répondre à chaqu
 rendrait le pilote très lent. Sooavoice applique donc une **politique** (`[pilot] confirmations =
 "voix"`, le défaut) :
 
-- **accordé d'office** (« y » tout de suite, journal + bulle « Confirmé d'office : … ») : un motif
+- **accordé d'office** (« y » tout de suite, noté au journal, sans bulle) : un motif
   de `motifs_benins` (par défaut ces deux-là), si la fenêtre au premier plan n'est **pas** une
   messagerie ;
 - **demandé à la voix** :
@@ -1069,12 +1082,19 @@ rendrait le pilote très lent. Sooavoice applique donc une **politique** (`[pilo
     social, paiement, connexion (Gmail, Mail, Messages, Chat, LinkedIn, Facebook, Paiement,
     Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… ; ex. « Boîte de
     réception - Gmail » dans Chrome) ;
-  - terminal au premier plan (Entrée y exécute une commande) ;
+  - terminal au premier plan (Entrée y exécute une commande), y compris une console classique
+    reconnue par sa classe de fenêtre quel que soit le programme (python, node, diskpart…) ;
+  - Entrée dans le menu Démarrer ou la recherche Windows (elle exécute une ligne de commande
+    tapée, sans que Sooavoice puisse lire le texte), même si ces programmes sont dans
+    `auto_confirm_apps` ; la frappe seule y est accordée ;
+  - Entrée dans l'Explorateur ou sur le bureau (elle ouvrirait ou **exécuterait** le fichier
+    sélectionné, un `setup.exe` téléchargé par exemple) ;
   - éditeur de documents (`editeurs_documents` : Bloc-notes, WordPad, Word, Excel, PowerPoint,
     LibreOffice, Notepad++, Sublime Text, Obsidian, Notion, OneNote) sur un document **existant** :
-    seule la frappe dans un nouveau document (titre « Sans titre », « Untitled », « Document1 »,
-    « Classeur1 »… : `titres_nouveau_document`) est accordée d'office. Au banc d'essai, Freefall
-    avait tapé dans un document déjà ouvert avant d'ouvrir un nouvel onglet ;
+    seule la frappe dans un nouveau document (nom « Sans titre », « Untitled », « Document1 »,
+    « Classeur1 », « new 1 »… : un mot de `titres_nouveau_document` seul ou suivi d'un numéro)
+    est accordée d'office ; « Document 2024 contrat.docx » est un document enregistré. Au banc
+    d'essai, Freefall avait tapé dans un document déjà ouvert avant d'ouvrir un nouvel onglet ;
   - Entrée dans la boîte **Exécuter** (Win+R) si son texte n'est pas `shell:<dossier>` : elle
     lancerait n'importe quelle commande ;
   - fenêtre au premier plan inconnue, ou qui change entre deux lectures à 150 ms d'écart (une
@@ -1090,7 +1110,9 @@ Les listes sont des listes **d'exclusion** : un site de messagerie ou de paiemen
 jugée sans danger. Ajoutez-y les sites que vous utilisez, ou `confirmations = "toujours"`.
 
 Le journal (`sooavoice.log`) indique pour chaque demande le geste, le motif et la raison de la
-décision (« pilote : confirmation accordée d'office » / « … demandée à la voix »).
+décision (« pilote : confirmation accordée d'office » / « … demandée à la voix »). Comme le
+reste du texte dicté, le texte tapé par Freefall n'y figure pas sauf `[log] log_text = true` :
+seuls le verbe (`type`, `click`…) et la longueur du texte, ou les touches d'un `press`.
 
 | `confirmations` | Effet |
 |---|---|
@@ -1104,9 +1126,12 @@ Vous pouvez aussi arrêter une tâche avec **Échap deux fois** au clavier, ou e
 pilote. Si Whisper transcrit vos mots autrement, ajoutez les transcriptions dans `config.toml`
 (`[pilot] ajanony_variants`, `eny_variants`, `tsia_variants`).
 
-En mode pilote, le prompt de Whisper commence par « Ajanony, Eny, Tsia » (la dictée garde son
-prompt habituel) : au banc TTS (3 voix françaises de Windows, 2 débits), Ajanony passe de 7 à 16
-reconnus sur 18, Eny de 3 à 10 sur 12, Tsia de 1 à 9 sur 12 (variantes comprises).
+En mode pilote, le prompt de Whisper commence par « Ajanony, Tsia » (la dictée garde son prompt
+habituel) : au banc TTS (3 voix françaises de Windows, 2 débits), Ajanony passe de 7 à 16 reconnus
+sur 18, Tsia de 1 à 9 sur 12 (variantes comprises). « Eny » n'y est **pas** : Whisper recopie
+parfois un mot du prompt sur un bruit ou un quasi-silence, et un « Eny » inventé approuverait un
+envoi ou un paiement. Pour la même raison, « Any » et « Annie » (transcriptions anglaises) ne
+valent pas « Eny » ; ajoutez-les à `eny_variants` si vous y tenez.
 
 **Ordres trop courts.** Une phrase de moins de 3 mots qui n'est ni un mot de contrôle ni un ordre
 simple n'est jamais envoyée à Freefall (bulle « Ordre non compris ») : un mot de contrôle mal
@@ -1150,7 +1175,7 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | `titres_messagerie` | Gmail, Outlook, WhatsApp, Mail, Messages, Chat, LinkedIn, Facebook, Paiement, Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… | mots (entiers) du titre de la fenêtre au premier plan qui la font traiter comme une messagerie (Entrée peut envoyer, payer, se connecter) |
 | `editeurs_documents` | Bloc-notes, WordPad, Word, Excel, PowerPoint, LibreOffice, Notepad++, Sublime Text, Obsidian, Notion, OneNote | éditeurs où un motif bénin n'est accordé d'office que sur un nouveau document ; `[]` = sans distinction |
 | `titres_nouveau_document` | Sans titre, Untitled, Document, Classeur, Book, Présentation, new | débuts de titre d'un nouveau document jamais enregistré |
-| `auto_confirm_apps` | menu Démarrer, recherche, Calculatrice | programmes sûrs : un motif bénin y est accordé sans regarder le titre |
+| `auto_confirm_apps` | Calculatrice | programmes sûrs : un motif bénin y est accordé sans regarder le titre (sauf Entrée dans le menu Démarrer ou la recherche Windows, toujours demandée) |
 | `max_turns` | 8 | étapes de planification au plus par tâche (1 à 30 ; 8 suffit au banc d'essai) |
 | `consignes` | voir ci-dessous | texte ajouté après chaque ordre envoyé à Freefall ; `""` = aucun |
 | `python` | `C:\Program Files\Freefall\brain\python\python.exe` | Python embarqué de Freefall |
@@ -1186,7 +1211,9 @@ Le journal indique « modèle préchauffé » et sa durée.
 
 Les phrases du pilote vont dans l'historique avec la destination « → pilote » (ordre simple,
 mot de contrôle) ou « → Freefall » (tâche). Les traces des tâches de Freefall sont dans
-`%LOCALAPPDATA%\Sooavoice\pilote\runs\`.
+`%LOCALAPPDATA%\Sooavoice\pilote\runs\` ; elles contiennent le texte des ordres et ce que
+Freefall a vu à l'écran, et sont supprimées après `[history] retention_days` jours (30 au plus),
+comme l'historique.
 
 ## 8. Réglages (`%APPDATA%\Sooavoice\config.toml`)
 
@@ -1242,6 +1269,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 |---|---|
 | Réglages, vocabulaire, remplacements | `%APPDATA%\Sooavoice\` |
 | Historique (un fichier par jour, purgé après 30 jours) | `%LOCALAPPDATA%\Sooavoice\historique\` |
+| Traces des tâches du pilote (Freefall, purgées comme l'historique) | `%LOCALAPPDATA%\Sooavoice\pilote\runs\` |
 | Textes de test personnels (`banc-perso.txt`) | `%LOCALAPPDATA%\Sooavoice\` |
 | Modèles | `%LOCALAPPDATA%\Sooavoice\models\` |
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |

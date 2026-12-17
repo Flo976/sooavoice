@@ -139,7 +139,12 @@ while ($true) {
             Write-Statut 'starting' $modele $null 'service en démarrage'
         }
         $limite = (Get-Date).AddSeconds($AttenteService)
-        while ((Get-Date) -lt $limite -and -not (Test-ServicePret)) { Start-Sleep 2 }
+        # status.json rafraîchi à chaque tour : Sooavoice l'ignore au-delà de 120 s (superviseur
+        # présumé mort) ; un démarrage plus long doit rester « starting ».
+        while ((Get-Date) -lt $limite -and -not (Test-ServicePret)) {
+            Start-Sleep 2
+            Write-Statut 'starting' $modele $null 'service en démarrage'
+        }
         if (-not (Test-ServicePret)) {
             Write-Journal "service toujours indisponible après $AttenteService s"
             Write-Statut 'service-down' $modele $null "service indisponible après $AttenteService s"
@@ -182,6 +187,7 @@ while ($true) {
     $r = $e.Residence
     if (-not $r -or $r -eq 'Idle' -or $r -eq 'Unloaded') {
         Write-Journal "chargement du modèle (résidence=$(if ($r) { $r } else { 'absente' })) : $modele"
+        Write-Statut 'loading' $modele $r 'chargement demandé'
         try {
             $sortie = & $Mag models load $modele --json 2>&1 | Out-String
             Write-Journal ("models load : " + ($sortie.Trim() -replace '\s+', ' '))
@@ -197,6 +203,8 @@ while ($true) {
         Start-Sleep 5
         $e = Get-EtatModele $modele
         $r = if ($e) { $e.Residence } else { $null }
+        # Chargement à froid : ~3 min 12 s, plus que les 120 s de fraîcheur de status.json.
+        if ($r -ne 'Ready') { Write-Statut 'loading' $modele $r }
     } while ($r -ne 'Ready' -and (Get-Date) -lt $limite)
 
     if ($r -ne 'Ready') {
@@ -208,6 +216,7 @@ while ($true) {
     }
 
     Write-Journal 'modèle chargé, réchauffage'
+    Write-Statut 'loading' $modele $r 'réchauffage'
     Invoke-Rechauffage $modele
     Write-Statut 'ready' $modele 'Ready'
     $dernierEtat = 'ready'
