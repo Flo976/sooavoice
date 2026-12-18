@@ -320,8 +320,11 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         return String::new();
     }
     // Accord vocal en attente hors du mode pilote : un oui ou un non dit seul va au pilote, jamais
-    // tapé dans la fenêtre active (le pilote n'accepte le oui que touche maintenue).
-    if let Some(p) = ctx.pilot.as_ref().filter(|p| p.accord_ouvert())
+    // tapé dans la fenêtre active (le pilote n'accepte le oui que touche maintenue). Seulement si
+    // sa parole a commencé après l'ouverture de l'accord : un mot dicté juste avant reste de la
+    // dictée (il n'est ni avalé, ni pris pour un refus).
+    let debut_parole = t.speech_end_at.checked_sub(Duration::from_millis(u64::from(t.audio_ms))).unwrap_or(t.speech_end_at);
+    if let Some(p) = ctx.pilot.as_ref().filter(|p| p.accord_ouvert_avant(debut_parole))
         && !t.forced_cut
         && p.mot_d_accord(&t.text)
     {
@@ -1209,6 +1212,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         log_text: cfg.log.log_text,
         kb,
     };
+    // Identifiant de la conversation Claude du pilote : une réponse venue d'une autre conversation
+    // n'est pas prise pour la sienne.
+    let session_claude = crate::pilot::claude_paths(&pilot_env).0.join("session.id");
     if cfg.pilot.cerveau == PilotBrain::Claude {
         let (dir, pc_md) = crate::pilot::claude_paths(&pilot_env);
         crate::pilot::claude::start(crate::pilot::claude::Session::new(dir, pc_md), sink.clone());
@@ -1222,7 +1228,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     };
     // Canal local du pilote (essais par la voie réelle, accords vocaux, hooks de Claude).
     if let Some(p) = pilot.as_ref() {
-        crate::pilot::canal::demarrer(p.clone());
+        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone());
     }
     let ctx = OutputCtx {
         pilot: pilot.clone(),
@@ -1465,22 +1471,61 @@ fn hotkey_label(spec: &str) -> String {
 /// Ce qui dit un texte et rend son numéro : la voix du pilote (un compteur dans les tests).
 trait Diseur {
     fn dire(&self, texte: &str) -> u64;
+    /// Lecture demandée : attend plus longtemps la fin de la parole de l'utilisateur.
+    fn lire(&self, texte: &str) -> u64;
 }
 
 impl Diseur for Voix {
     fn dire(&self, texte: &str) -> u64 {
         Voix::dire(self, texte)
     }
+    fn lire(&self, texte: &str) -> u64 {
+        Voix::lire(self, texte)
+    }
+}
+
+/// Au-delà (une vingtaine de secondes de voix), un texte est une lecture longue : réponse de
+/// ChatGPT ou bloc `[lire]`. Une première ligne ne dépasse jamais cette longueur.
+const LECTURE_LONGUE: usize = 300;
+
+/// Vrai si ce texte est une lecture demandée (elle attend plus longtemps la fin de la parole).
+fn est_une_lecture(texte: &str, lecture: bool) -> bool {
+    lecture || texte.chars().count() > LECTURE_LONGUE
+}
+
+/// Bulle du début d'une lecture longue pendant que le micro écoute : il n'entend rien tant que la
+/// voix parle, et voici comment la couper (sans la touche du pilote aussi). None : texte court, ou
+/// micro coupé (rien ne se perd).
+fn bulle_de_lecture(texte: &str, ecoute: bool, touche: Option<&str>) -> Option<String> {
+    if !ecoute || texte.chars().count() <= LECTURE_LONGUE {
+        return None;
+    }
+    let touche = touche.map(|t| format!("maintenez la touche du pilote ({t}), ou ")).unwrap_or_default();
+    Some(format!(
+        "Lecture à voix haute : le micro n'entend rien pendant qu'elle parle (rien n'est dicté). Pour la couper : {touche}changez d'état d'écoute (raccourci ou icône)."
+    ))
+}
+
+/// Un changement d'état d'écoute (raccourci, icône, raccourci du pilote) fait taire la voix : il
+/// existe toujours un geste sans la touche du pilote. Sauf pendant un accord vocal : sa question
+/// doit être dite en entier.
+fn changement_d_etat_coupe_la_voix(accord_voix: bool) -> bool {
+    !accord_voix
 }
 
 /// Confie `texte` à la voix, ou non : jamais pendant un accord vocal (`accord` : seule sa question
 /// est dite, elle-même confiée avec `accord` à faux), ni quand la voix n'est pas permise (réunion,
 /// session verrouillée) ou absente. Rend son numéro s'il lui a été confié.
 fn confier<D: Diseur>(accord: bool, permise: bool, voix: Option<&D>, texte: &str) -> Option<u64> {
+    confier_texte(accord, permise, voix, texte, false)
+}
+
+/// Le même ; `lecture` : lecture demandée (`Diseur::lire`).
+fn confier_texte<D: Diseur>(accord: bool, permise: bool, voix: Option<&D>, texte: &str, lecture: bool) -> Option<u64> {
     if accord || !permise {
         return None;
     }
-    voix.map(|v| v.dire(texte))
+    voix.map(|v| if lecture { v.lire(texte) } else { v.dire(texte) })
 }
 
 /// Validation des raccourcis pour le dialogue (fonction simple, sans capture).
@@ -1745,6 +1790,9 @@ impl App {
         }
         let was = self.mode;
         self.mode = m;
+        if changement_d_etat_coupe_la_voix(self.accord_voix) {
+            crate::voix::poignee().couper();
+        }
         // Le micro suit maintenant l'état, plus la touche du pilote.
         self.ptt_mic = false;
         crate::vad::set_pilot_capture(m == Mode::Pilote);
@@ -1827,11 +1875,19 @@ impl App {
         let r = Reglage::new(&self.cfg.pilot.voix_nom, self.cfg.pilot.voix_vitesse as f32);
         match &self.voix {
             Some(v) => v.regler(r),
-            None => match Voix::demarrer(r, crate::voix::poignee().clone(), crate::vad::user_speaking) {
+            None => match Voix::demarrer_avec(r, crate::voix::poignee().clone(), crate::vad::user_speaking, Some(self.abandon_de_lecture())) {
                 Ok(v) => self.voix = Some(v),
                 Err(e) => warn!("voix du pilote indisponible : {e:#}"),
             },
         }
+    }
+
+    /// Ce que fait la voix quand elle abandonne une lecture demandée : une bulle, jamais le silence.
+    fn abandon_de_lecture(&self) -> crate::voix::Abandon {
+        let sink = self.sink.clone();
+        Box::new(move || {
+            sink.send(AppEvent::Notify { text: "Lecture abandonnée (vous parliez encore) : le texte est à l'écran.".into(), kind: ToastKind::Warning })
+        })
     }
 
     /// Dit ce qui se dit de `texte` : la première ligne, puis le bloc `[lire]` en entier s'il y en
@@ -1842,13 +1898,21 @@ impl App {
         }
     }
 
-    /// Dit `texte` tel quel (déjà préparé pour la voix). Jamais pendant une réunion (elle
+    /// Dit `texte` tel quel (déjà préparé pour la voix). Une lecture (réponse de ChatGPT, bloc
+    /// `[lire]`) attend jusqu'à une minute que l'utilisateur se taise ; longue, elle est annoncée
+    /// par une bulle si le micro écoute. Jamais pendant une réunion (elle
     /// enregistre les haut-parleurs), ni session verrouillée, ni pendant un accord vocal (seule sa
     /// question est dite, quel que soit le chemin du texte) : la bulle suffit. Les essais en cours
     /// apprennent si le texte a été confié à la voix, et sous quel numéro. `lecture` : réponse de
     /// ChatGPT à lire.
     fn prononcer(&self, texte: &str, lecture: bool) {
-        let n = confier(self.accord_voix, self.voix_permise(), self.voix.as_ref(), texte);
+        let n = confier_texte(self.accord_voix, self.voix_permise(), self.voix.as_ref(), texte, est_une_lecture(texte, lecture));
+        // Lecture longue confiée à la voix alors que le micro écoute : il sera sourd tout ce temps.
+        if n.is_some()
+            && let Some(b) = bulle_de_lecture(texte, self.mode.listening(), self.ptt_key.as_ref().map(|k| k.label.as_str()))
+        {
+            toast::show(&b, ToastKind::Info);
+        }
         // Mesure : relie la phrase (journal du pilote) au texte numéro `n` de la voix. Jamais le texte.
         info!(texte = ?n, lecture, caracteres = texte.chars().count(), "voix : texte du pilote à dire");
         if let Some(p) = self.pilot.as_ref() {
@@ -3223,6 +3287,10 @@ mod tests {
                 self.0.set(self.0.get() + 1);
                 self.0.get()
             }
+            fn lire(&self, _texte: &str) -> u64 {
+                self.0.set(self.0.get() + 100);
+                self.0.get()
+            }
         }
         let v = Compteur(std::cell::Cell::new(0));
         assert_eq!(confier(true, true, Some(&v), "réponse de ChatGPT"), None);
@@ -3232,6 +3300,33 @@ mod tests {
         // Hors accord : confié, avec son numéro (la question de l'accord passe par ce chemin).
         assert_eq!(confier(false, true, Some(&v), "question"), Some(1));
         assert_eq!(confier(false, true, Some(&v), "consigne"), Some(2));
+        // Lecture demandée : même règle (jamais pendant un accord), par la voie qui attend plus.
+        assert_eq!(confier_texte(true, true, Some(&v), "lecture", true), None);
+        assert_eq!(confier_texte(false, true, Some(&v), "lecture", true), Some(102));
+    }
+
+    /// Lecture longue : annoncée quand le micro écoute, avec un geste qui la coupe sans la touche ;
+    /// une réponse courte et la dictée ordinaire ne changent pas.
+    #[test]
+    fn lecture_longue_annoncee_et_coupable() {
+        let court = "C'est fait.";
+        let long = "mot ".repeat(200);
+        // Texte court : dit comme avant, sans bulle, quel que soit l'état du micro.
+        assert!(!est_une_lecture(court, false));
+        assert_eq!(bulle_de_lecture(court, true, Some("F9")), None);
+        assert_eq!(bulle_de_lecture(&"x".repeat(LECTURE_LONGUE), true, None), None, "une première ligne n'est jamais annoncée");
+        // Réponse de ChatGPT, même courte, et bloc long : lectures (attente longue).
+        assert!(est_une_lecture(court, true) && est_une_lecture(&long, false));
+        // Micro coupé : rien ne se perd, pas de bulle.
+        assert_eq!(bulle_de_lecture(&long, false, Some("F9")), None);
+        // Micro ouvert : la bulle dit que rien n'est dicté et donne toujours un geste sans touche.
+        let sans = bulle_de_lecture(&long, true, None).unwrap();
+        assert!(sans.contains("rien n'est dicté") && sans.contains("changez d'état d'écoute") && !sans.contains("touche"), "{sans}");
+        let avec = bulle_de_lecture(&long, true, Some("F9")).unwrap();
+        assert!(avec.contains("touche du pilote (F9)") && avec.contains("changez d'état d'écoute"), "{avec}");
+        // Changer d'état coupe la voix, sauf la question d'un accord.
+        assert!(changement_d_etat_coupe_la_voix(false));
+        assert!(!changement_d_etat_coupe_la_voix(true));
     }
 
     /// Le bouton flottant doit être VISIBLE dès sa création par l'App (défaut float_visible = true).

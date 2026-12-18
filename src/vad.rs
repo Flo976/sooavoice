@@ -970,6 +970,39 @@ pub(crate) mod tests {
         assert_eq!(feed(&mut s, 0, 100, t0).len(), 1);
     }
 
+    /// Usage quotidien : tant que la voix du pilote ne parle pas, la dictée est découpée
+    /// exactement comme sans elle (même phrase, mêmes trames) ; et une fois la voix coupée, la
+    /// phrase suivante est entendue en entier.
+    #[test]
+    fn dictee_ordinaire_inchangee_sans_voix() {
+        static VOICE: AtomicBool = AtomicBool::new(false);
+        let parts = [(20, 0.0), (40, 0.9), (30, 0.0)];
+        let t0 = Instant::now();
+        let decoupe = |avec_source: bool| {
+            let (p, _) = Scripted::new(script(&parts));
+            let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+            if avec_source {
+                s.set_voice_source(|| VOICE.load(Ordering::SeqCst));
+            } else {
+                s.set_voice_source(|| false);
+            }
+            let segs = feed(&mut s, 0, 90, t0);
+            segs.iter().map(|g| (frame_ids(g), g.ptt, g.pilot, g.forced_cut)).collect::<Vec<_>>()
+        };
+        let reference = decoupe(false);
+        assert_eq!(reference.len(), 1);
+        assert_eq!(decoupe(true), reference, "voix silencieuse : rien ne change");
+        // La voix parlait puis est coupée (changement d'état, touche) avant la phrase : entendue.
+        VOICE.store(true, Ordering::SeqCst);
+        let (p, _) = Scripted::new(script(&parts));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        s.set_voice_source(|| VOICE.load(Ordering::SeqCst));
+        assert!(feed(&mut s, 0, 10, t0).is_empty());
+        VOICE.store(false, Ordering::SeqCst);
+        let segs = feed(&mut s, 10, 80, t0);
+        assert_eq!(segs.iter().map(|g| (frame_ids(g), g.ptt, g.pilot, g.forced_cut)).collect::<Vec<_>>(), reference);
+    }
+
     #[test]
     fn pause_closes_segment_with_padding() {
         // 20 silence, 40 parole (trames 20..59), 30 silence
