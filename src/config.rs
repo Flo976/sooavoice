@@ -383,9 +383,19 @@ impl Config {
             &mut p.titres_messagerie,
             &mut p.editeurs_documents,
             &mut p.titres_nouveau_document,
+            &mut p.sites_liste_noire,
         ] {
             *list = clean_names(std::mem::take(list));
         }
+        // Base de connaissance.
+        if !p.seuil_correspondance.is_finite() || !(0.6..=1.0).contains(&p.seuil_correspondance) {
+            let v = if p.seuil_correspondance.is_finite() { p.seuil_correspondance.clamp(0.6, 1.0) } else { d.pilot.seuil_correspondance };
+            w.push(fix("pilot.seuil_correspondance", "hors de [0,6 ; 1]", v));
+            p.seuil_correspondance = v;
+        }
+        clamp_u32(&mut p.sites_visites_min, 1, 1_000, "pilot.sites_visites_min", &mut w);
+        clamp_u32(&mut p.sites_jours, 1, 365, "pilot.sites_jours", &mut w);
+        clamp_u32(&mut p.rescan_minutes, 5, 1_440, "pilot.rescan_minutes", &mut w);
         p.ajanony_variants = clean_variants(std::mem::take(&mut p.ajanony_variants), "pilot.ajanony_variants", 4, 28, &mut w);
         p.eny_variants = clean_variants(std::mem::take(&mut p.eny_variants), "pilot.eny_variants", 3, 24, &mut w);
         p.tsia_variants = clean_variants(std::mem::take(&mut p.tsia_variants), "pilot.tsia_variants", 3, 24, &mut w);
@@ -599,6 +609,26 @@ mod tests {
         assert_eq!(c.pilot.command.len(), 3);
         assert!(w.iter().any(|m| m.contains("pilot.eny_variants")), "{w:?}");
         assert_eq!(w.len(), 6, "{w:?}");
+    }
+
+    /// Réglages de la base de connaissance : défauts, bornes, liste noire nettoyée.
+    #[test]
+    fn section_pilote_base_de_connaissance() {
+        let (c, w) = Config::from_toml_str("[pilot]\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(c.pilot.connaissance && !c.pilot.repli_menu_demarrer);
+        assert_eq!((c.pilot.seuil_correspondance, c.pilot.sites_visites_min, c.pilot.sites_jours, c.pilot.rescan_minutes), (0.8, 5, 90, 30));
+        assert!(c.pilot.sites_liste_noire.iter().any(|m| m == "banque"));
+        assert!(c.pilot.consigne_connexion.contains("mot de passe"));
+        let bad = "[pilot]\nseuil_correspondance = 2.5\nsites_visites_min = 0\nsites_jours = 900\nrescan_minutes = 1\nsites_liste_noire = [\" banque \", \"BANQUE\", \"\", \"exemple\"]\nrepli_menu_demarrer = true\n";
+        let (c, w) = Config::from_toml_str(bad).unwrap();
+        assert_eq!(c.pilot.seuil_correspondance, 1.0);
+        assert_eq!((c.pilot.sites_visites_min, c.pilot.sites_jours, c.pilot.rescan_minutes), (1, 365, 5));
+        assert_eq!(c.pilot.sites_liste_noire, vec!["banque".to_string(), "exemple".into()]);
+        assert!(c.pilot.repli_menu_demarrer);
+        assert_eq!(w.len(), 4, "{w:?}");
+        let (c, _) = Config::from_toml_str("[pilot]\nseuil_correspondance = 0.1\n").unwrap();
+        assert_eq!(c.pilot.seuil_correspondance, 0.6);
     }
 
     /// `[pilot]` d'une version précédente (sans les réglages de confirmation, ancien booléen) :

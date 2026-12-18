@@ -1130,6 +1130,29 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             }
         }) as Recorder
     });
+    // Base de connaissance du PC : fil `sv-connaissance` (scan au démarrage puis périodique).
+    let kb = if cfg.pilot.connaissance {
+        let kb_dir = config::local_data_dir()?.join("connaissance");
+        match crate::pilot::kb::KbHandle::spawn(crate::pilot::kb::KbConfig::from_settings(&cfg.pilot, &kb_dir), kb_dir) {
+            Ok(k) => {
+                if let Some(md) = k.pc_md_path() {
+                    info!("base de connaissance : {}", md.display());
+                }
+                Some(k)
+            }
+            Err(e) => {
+                error!("base de connaissance indisponible : {e:#}");
+                None
+            }
+        }
+    } else {
+        // Base désactivée : aucune copie d'historique (laissée par un arrêt brutal pendant un scan)
+        // ne reste sur le disque.
+        if let Ok(d) = config::local_data_dir() {
+            crate::pilot::kb::scan::remove_copies(&d.join("connaissance").join("tmp"), std::time::Duration::ZERO);
+        }
+        None
+    };
     let pilot_env = PilotEnv {
         desktop: Box::new(RealDesktop),
         record,
@@ -1137,6 +1160,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         freefall_config: config::freefall_config_path(),
         work_dir: pilot_dir,
         log_text: cfg.log.log_text,
+        kb,
     };
     let pilot = match PilotHandle::spawn(cfg.pilot.clone(), pilot_env, sink.clone()) {
         Ok(p) => Some(p),
@@ -3190,7 +3214,7 @@ mod tests {
         let done = Arc::new(Mutex::new(Vec::new()));
         let (ptx, prx) = unbounded();
         let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, ..Default::default() };
-        let env = PilotEnv { desktop: Box::new(NoDesk(done.clone())), record: None, work_dir: dir.join("pilote"), status_file: None, freefall_config: None, log_text: false };
+        let env = PilotEnv { desktop: Box::new(NoDesk(done.clone())), record: None, work_dir: dir.join("pilote"), status_file: None, freefall_config: None, log_text: false, kb: None };
         let pilot = PilotHandle::spawn(s, env, EventSink::detached(ptx)).unwrap();
         pilot.set_active(true);
         let ctx = mk(Some(pilot.clone()), tx.clone());

@@ -1007,21 +1007,123 @@ commentaires » part à Freefall) :
 | « Entrée », « Valide » / « Échap » | Entrée / Échap |
 | « Ouvre … » / « Lance … » | voir ci-dessous |
 
-**« Ouvre X »** : Bloc-notes, Calculatrice, Explorateur, Téléchargements, Documents, Images,
-Paramètres, Chrome, Edge, Firefox, Word, Excel, PowerPoint, Outlook, Teams, VS Code, Terminal,
-Gestionnaire des tâches, Paint, Corbeille ; sites : Gmail, YouTube, Google, Agenda, Drive, Maps,
-Wikipédia, LinkedIn, Facebook, WhatsApp. Un autre nom court (3 mots au plus, sans « et »,
-« pour », « dans »…) est cherché dans le menu Démarrer (Win, le nom, Entrée) : « Ouvre Spotify ».
-Le nom n'est tapé, et Entrée appuyée, que si le menu Démarrer est réellement ouvert au premier
-plan (attente de 2 s au plus) ; sinon rien n'est tapé (bulle « menu Démarrer non ouvert »).
+**« Ouvre X »** (ou « Lance X ») : X est cherché, dans l'ordre :
+
+1. dans les **alias** que vous avez appris (« Retiens : mon CRM, c'est app.exemple.fr », voir
+   plus bas) ;
+2. dans la **table intégrée** : Bloc-notes, Calculatrice, Explorateur, Téléchargements, Documents,
+   Images, Paramètres, Chrome, Edge, Firefox, Word, Excel, PowerPoint, Outlook, Teams, VS Code,
+   Terminal, Gestionnaire des tâches, Paint, Corbeille ; sites : Gmail, YouTube, Google, Agenda,
+   Drive, Maps, Wikipédia, LinkedIn, Facebook, WhatsApp, Malt, Amazon, Leboncoin… ;
+3. dans la **base de connaissance du PC** (ci-dessous) : applications installées, sites que vous
+   visitez souvent, dossiers et projets, avec une correspondance tolérante aux transcriptions
+   (sans accents, « Malte » ~ « Malt », « Affinity » ~ « Affinity Photo 2 », « Acrobat » ~
+   « Adobe Acrobat ») ; avant l'adresse : « Ouvre Paint.net » lance l'application Paint.NET si
+   elle est installée ;
+4. comme **adresse** dite ou écrite : « Ouvre malt.fr », « Ouvre le site exemple point com » ;
+5. sinon, un nom court (3 mots au plus, sans « et », « pour », « dans »…) est **cherché sur
+   Google**, dans le profil Chrome par défaut (« Default ») si la base connaît Chrome, sinon dans
+   le navigateur par défaut : « Ouvre Steam » (non installé) ouvre la recherche.
+
+La correspondance est volontairement **stricte** : « Ouvre X » ne lance jamais autre chose que X.
+Une lettre d'écart n'est tolérée que pour un nom de 6 lettres ou plus (« Affiniti »), ou en fin de
+mot pour 5 lettres (« Malte ») : « Ouvre Point » n'ouvre pas Paint.
+« Ouvre Star » n'ouvre pas « Star Wars Outlaws », « Ouvre Windows » n'ouvre pas « Outils
+Windows » (le nom commence d'autres applications), deux applications aussi proches l'une que
+l'autre (« Affinity Photo » / « Affinity Designer » pour « Ouvre Affinity ») : dans le doute,
+recherche Google. Ce que vous ouvrez souvent l'emporte ensuite (voir « Apprentissage »).
+
+La **recherche du menu Démarrer** (Win, le nom, Entrée) n'est plus le repli : elle avait lancé
+un jeu à la place d'une application. `repli_menu_demarrer = true` la rétablit à la place de
+Google ; le nom n'est alors tapé, et Entrée appuyée, que si le menu Démarrer est réellement ouvert
+au premier plan (attente de 2 s au plus ; sinon bulle « menu Démarrer non ouvert »).
 Une phrase plus riche (« Ouvre Gmail et écris un brouillon à Paul ») part à Freefall.
 
-**« Ouvre X et / puis … »** avec X de la liste ci-dessus (« Ouvre la calculatrice et calcule 12
-fois 7 ») : Sooavoice ouvre X lui-même d'abord (sans passer par le menu Démarrer, donc sans
-« Eny » à dire pour Entrée dans la recherche Windows), attend sa fenêtre (5 s au plus), puis
-passe la phrase entière à Freefall avec la note « X vient d'être ouvert, ne l'ouvre pas une
-deuxième fois ». X absent de la liste (« Ouvre Spotify et… ») : Freefall l'ouvre lui-même par le
-menu Démarrer, et Entrée y est demandée à la voix. `quick_commands = false` désactive aussi ceci.
+**« Ouvre X et / puis … »** avec X connu (alias, table, adresse, base : « Ouvre la calculatrice
+et calcule 12 fois 7 ») : Sooavoice ouvre X lui-même d'abord (sans passer par le menu Démarrer,
+donc sans « Eny » à dire pour Entrée dans la recherche Windows), attend sa fenêtre (5 s au plus),
+puis passe la phrase entière à Freefall avec la note « X vient d'être ouvert, ne l'ouvre pas une
+deuxième fois ». X inconnu (« Ouvre Steam et… ») : Freefall l'ouvre lui-même par le menu
+Démarrer, et Entrée y est demandée à la voix. `quick_commands = false` désactive aussi ceci.
+
+### Base de connaissance du PC
+
+Sooavoice apprend ce que contient **ce** PC pour ouvrir juste du premier coup, sans recherche
+Windows à l'aveugle. Tout reste sur le PC.
+
+- **Applications** : raccourcis du menu Démarrer (le vôtre et celui de tous les utilisateurs ;
+  désinstalleurs, aides, « Lisez-moi » écartés), applis du Store (comme `Get-StartApps`, lancées
+  par `shell:AppsFolder\…` ou leur adresse de protocole, par exemple les jeux Steam), « App
+  Paths » du registre.
+- **Sites** : historique de Chrome (tous les profils) et d'Edge, lu dans une **copie** (le fichier
+  est verrouillé par le navigateur). Seulement les **domaines** visités **au moins 5 fois sur 90
+  jours** (`sites_visites_min`, `sites_jours`), avec le titre de leur page d'accueil : jamais
+  d'adresse complète, de chemin ni de paramètres. Une **liste noire** (`sites_liste_noire` :
+  banques, paiement, impôts, santé, sites pour adultes par défaut) écarte tout domaine qui en
+  contient un motif, aussi des fichiers récents. La navigation privée n'est jamais lue.
+- **Profils Chrome** : noms lus dans `Local State` (nom du profil, du raccourci, du compte, et le
+  domaine du compte : « jean@dexyu.com » → « dexyu » ; pas gmail, outlook…).
+- **Dossiers** : accès rapide de l'Explorateur, récents de Windows, projets
+  `%USERPROFILE%\dev\*`. Les fichiers récents qui lancent un programme (`.exe`, `.msi`, scripts
+  `.js`, `.vbs`, `.ps1`, `.hta`, raccourcis…) ne sont jamais gardés : « ouvre facture » n'ouvre
+  qu'un document.
+
+Mise à jour : scan complet au démarrage de Sooavoice puis toutes les 30 min (`rescan_minutes`),
+dans un fil à part (`sv-connaissance`) qui ne ralentit jamais la dictée ; une application
+installée devient lançable quelques secondes après (surveillance du menu Démarrer). Limite : une
+appli du **Store** (sans raccourci dans le menu Démarrer) n'arrive qu'au scan complet suivant
+(30 min au plus) ; `sooavoice.exe connaissance` l'ajoute tout de suite. Un historique de navigateur
+illisible (copie faite pendant une écriture, réessayée une fois) : la liste des sites est gardée
+telle quelle jusqu'au scan suivant. Les copies de l'historique sont lues en lecture seule puis
+supprimées ; une copie laissée par un arrêt brutal du PC est supprimée au démarrage suivant de
+Sooavoice (aussi quand `connaissance = false`). La résolution
+d'un « ouvre X » lit une copie en mémoire (moins d'une milliseconde). Le scan peut être lancé à la
+main : `sooavoice.exe connaissance` (affiche les nombres trouvés).
+
+Fichiers : `%LOCALAPPDATA%\Sooavoice\connaissance\pc.sqlite` (la base) et **`PC.md`** à côté,
+réécrit à chaque mise à jour, lisible par vous ou par Claude : applications, sites fréquents avec
+leur profil Chrome, profils, dossiers, alias. `connaissance = false` désactive tout (ni scan ni
+fichier ; « ouvre X » se limite à la table, aux adresses et à Google).
+
+**Profils Chrome.** Un site de la base s'ouvre dans le profil Chrome où vous le visitez **le plus**
+(`chrome.exe --profile-directory="Profile 5" https://…`) ; plus visité dans Edge : navigateur par
+défaut. À la voix :
+
+| Dites | Effet |
+|---|---|
+| « Ouvre Chrome avec le profil Dexyu » | Chrome dans ce profil (page de démarrage) |
+| « Ouvre Supabase avec le profil Travail » | le site dans ce profil (inconnu : recherche Google dans ce profil) |
+| « Ouvre Chrome avec le profil Dexyu et connecte-toi sur Supabase » | Sooavoice ouvre le site dans le profil, puis Freefall se connecte |
+
+Un nom porté par deux profils : le plus utilisé l'emporte. Profil inconnu : bulle « Profil Chrome
+« X » inconnu », rien n'est ouvert. Sans base de connaissance (désactivée, ou pas encore chargée
+juste après le démarrage) : la phrase part à Freefall comme une tâche ordinaire. Ajoutez vos propres noms de profil par l'apprentissage
+(« Retiens : développeur, c'est le profil Dexyu »).
+
+**« … et connecte-toi ».** Toute tâche qui demande de se connecter (« Ouvre X et connecte-toi »,
+« Connecte-toi sur Supabase », même si X est inconnu ou que les ordres simples sont désactivés)
+part à Freefall avec la consigne `consigne_connexion` : cliquer
+« Se connecter » ou « Continuer avec Google », laisser la saisie automatique de Chrome remplir,
+**ne jamais taper de mot de passe**, et s'arrêter (question ou fin) dès qu'un mot de passe ou un
+code de validation (2FA) est demandé : à vous de le saisir.
+
+### Apprentissage
+
+| Dites | Effet |
+|---|---|
+| « Retiens : mon CRM, c'est app.exemple.fr » / « Retiens que mon CRM c'est app.exemple.fr » | alias : « Ouvre mon CRM » ouvre ce site (bulle « Retenu : mon CRM → app.exemple.fr ») |
+| « Retiens : la compta, c'est le dossier Factures » | alias vers un dossier de la base |
+| « Retiens : musique, c'est Spotify » | alias vers une application de la base |
+| « Retiens : développeur, c'est le profil Dexyu » | nom de profil Chrome |
+| « Oublie mon CRM » | supprime l'alias (bulle « Oublié : mon CRM ») |
+
+Articles et possessifs en tête sont ignorés (« mon CRM » = « le CRM » = « CRM »). Y doit être
+une adresse, une application, un dossier, un site ou un profil connus : sinon bulle « … introuvable :
+rien retenu ». Pour un site, seul le domaine est retenu ; un site de la liste noire n'est jamais
+retenu (bulle « Site de la liste noire : rien retenu »). Chaque ouverture **réussie** par un ordre
+simple augmente le score de sa cible (départage des noms proches) ; un ordre raté, une
+recherche Google (même dans un profil) ou un site de la liste noire n'apprennent rien. Un motif
+ajouté à la liste noire efface aussi, au scan suivant, les scores et alias qui le contiennent.
 
 ### Ordres complexes : Freefall
 
@@ -1050,6 +1152,112 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
 - Une phrase commencée dans une session du mode pilote que vous avez quittée ne lance rien, même
   si vous y êtes revenu avant la fin de sa transcription.
 - Les fenêtres lancées **en administrateur** ne peuvent pas être pilotées (sécurité de Windows).
+
+### Déléguer à Claude Code ou ChatGPT (mot-clé en tête de phrase)
+
+Ce que Freefall ne sait pas faire (une question, une tâche de fond sur des fichiers ou des
+commandes) se confie à **Claude Code** ou à **ChatGPT** en commençant la phrase par leur nom :
+
+| Dites | Effet |
+|---|---|
+| « Claude, corrige le test qui échoue » / « Demande à Claude de … » / « Dis à Claude … » | Claude Code dans un **nouvel onglet Windows Terminal**, visible, dossier `ClaudePilote` |
+| « Claude, dans Sooavoice, lance les tests » / « Claude, dans le dossier Factures, renomme les PDF » | même chose, dans ce dossier (base de connaissance : projets `dev\*`, accès rapide, alias) |
+| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande tapée, Entrée |
+
+- **Mot-clé en tête seulement**, et pour « Claude, … » / « ChatGPT, … » suivi d'une ponctuation
+  (virgule, deux-points, point) : « Claude est en retard » ou « écris à Claude que … » partent à
+  Freefall comme avant, « Ouvre Claude » ouvre l'application. Variantes de transcription
+  comprises : « Clode », « Claud », « Claude Code », « Chat GPT », « chatte GPT », « Chat G P T »…
+  Sans mot-clé, rien ne change.
+- **Claude** est lancé directement (`wt.exe -w 0 nt -d <dossier> claude.exe
+  --dangerously-skip-permissions "<demande>"`, sans shell), **tout autorisé** : il agit sans
+  demander de permission. `claude.exe` est cherché dans `%USERPROFILE%\.local\bin` puis dans le
+  PATH. Dans la demande, `;` devient une virgule (Windows Terminal y couperait la commande), `"`
+  devient “ ”, `%` devient `％` ; `&`, `|`, `<`, `>` restent tels quels (aucun shell).
+- **Dossier par défaut** : `%USERPROFILE%\ClaudePilote`, créé au premier usage avec un `CLAUDE.md`
+  (lancé à la voix depuis Sooavoice, tout autorisé, réponses courtes en français, description du PC
+  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md`). Ce `CLAUDE.md` n'est jamais réécrit :
+  modifiez-le à votre goût. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
+  signalé dans la bulle, la demande entière est passée à Claude.
+- **Dossiers acceptés** (Claude y travaille « tout autorisé ») : projets `%USERPROFILE%\dev\*`,
+  accès rapide de l'Explorateur, et dossiers appris par alias (« Retiens : compta, c'est le
+  dossier Factures ») ; jamais un dossier seulement **récent** (Téléchargements, archive
+  décompressée). Le nom doit être exact, sauf s'il est annoncé par « dossier », « projet »… :
+  « Claude, dans le code ajoute des logs » ne part pas dans le projet « codex ».
+- **Suite d'une conversation** : si la fenêtre au premier plan est déjà un terminal où tourne Claude
+  Code (titre posé par Claude Code, « ✳ … » ou « Claude Code », et un `claude.exe` lancé **dans
+  cette fenêtre**), ou l'application ChatGPT, la demande y est **tapée puis envoyée** (Entrée) au lieu d'ouvrir une
+  nouvelle conversation. Avec un dossier nommé, toujours un nouvel onglet. La fenêtre est
+  revérifiée juste avant la frappe : si elle a changé, rien n'est tapé. Ce cas voulu ne change rien
+  aux protections des terminaux ailleurs (la dictée n'y tape toujours rien sans `allow_terminals`,
+  Freefall y demande toujours confirmation, « ferme la fenêtre » y reste refusé).
+- Bulles : « Claude : demande envoyée (dossier X) », « Claude : demande envoyée (conversation en
+  cours) », « ChatGPT : demande envoyée » ; en cas d'échec « … : demande non envoyée (motif) ».
+  Historique : « → Claude », « → ChatGPT ». Le journal ne contient jamais le texte de la demande,
+  ni le nom d'un dossier dit à la voix.
+- **Pendant une tâche Freefall**, une demande déléguée **arrête d'abord la tâche** (comme
+  « Ajanony »), puis part dès qu'elle est finie.
+- Limites : Windows ne dit pas quel onglet de Windows Terminal est au premier plan. La suite
+  n'est donc tapée que si **chaque** onglet de cette fenêtre porte un `claude.exe` (un onglet
+  PowerShell resté avec le titre de Claude Code après sa fermeture suffit à ouvrir un nouvel
+  onglet à la place). Une console ouverte hors de Windows Terminal puis confiée à lui (terminal
+  par défaut de Windows : raccourci PowerShell, `claude` lancé depuis l'Explorateur) n'est pas
+  reliée à sa fenêtre : nouvel onglet. ChatGPT Desktop est l'application du paquet OpenAI du
+  Store trouvée dans la base, sinon son identifiant (`OpenAI.Codex_2p2nqsd0c76g0!App`) ; une
+  application web « ChatGPT » de Chrome ou d'Edge n'est jamais prise pour elle.
+
+### Ranger les fenêtres et aller sur un onglet
+
+Ordres rapides (sans modèle, en moins de 300 ms pour une mosaïque), reconnus sur la **phrase
+entière** comme les ordres simples, après le mot-clé de délégation et avant Freefall
+(`quick_commands = false` les désactive aussi) :
+
+| Dites | Effet |
+|---|---|
+| « Range l'écran », « Organise les fenêtres », « Mosaïque » | **principale + pile** : la fenêtre active à gauche (60 % de la largeur, toute la hauteur), les 3 fenêtres les plus récentes empilées à droite, les autres réduites. 1 fenêtre : agrandie ; 2 : 60/40 |
+| « Mets Word et Excel côte à côte », « Chrome, Word et Excel en colonnes » | seules ces fenêtres sont placées, en colonnes égales dans l'ordre dit (4 au plus) ; les autres sont réduites |
+| « Mets Word à gauche et Excel à droite » | deux colonnes égales, du côté dit (le verbe « mets », « place » ou « dispose » est exigé : « Clique à gauche et … à droite » part à Freefall) |
+| « Va sur l'onglet Gmail », « Passe à l'onglet facture Orange » | l'onglet est trouvé dans toutes les fenêtres de Chrome et d'Edge, sélectionné, et sa fenêtre mise au premier plan (restaurée si réduite) |
+| « Annule le rangement », « Remets comme avant » | position, taille et état (agrandie, réduite, normale) de chaque fenêtre touchée par le **dernier** rangement (un seul niveau), puis la fenêtre active d'alors au premier plan |
+
+- **Écran** : celui de la fenêtre active ; la mosaïque ne touche que les fenêtres de cet écran
+  (les autres écrans restent tels quels). Une disposition nommée amène les fenêtres nommées sur
+  cet écran, même réduites.
+- **Fenêtres prises en compte** (« utiles ») : visibles, sur le bureau virtuel courant, de
+  premier niveau, avec un titre, d'au moins 200×150 ; jamais la barre des tâches, le bureau, le
+  menu Démarrer et la recherche, ni les fenêtres de Sooavoice. La mosaïque laisse les fenêtres déjà
+  réduites ; une disposition nommée les restaure. Une fenêtre qui ne répond plus n'est pas touchée.
+- **Désigner une fenêtre** : par son programme (« Chrome », « Word », « bloc-notes »), son titre
+  (« Rapport annuel »), un nom de la base de connaissance (nom d'application, site, alias), ou un
+  **onglet** de Chrome / Edge (« Gmail », « l'onglet YouTube »), sans accents ni casse, avec la
+  même tolérance aux transcriptions que « Ouvre X ». Deux fenêtres du même programme : la plus
+  récente. Un nom introuvable : bulle « X introuvable : rien n'est placé », **aucune** fenêtre ne
+  bouge.
+- **Un onglet dans une disposition** (« Mets Gmail et Word côte à côte » alors que Gmail est un
+  onglet parmi d'autres) : l'onglet est d'abord **détaché dans sa propre fenêtre** par le menu de
+  l'onglet de Chrome (« Déplacer l'onglet vers une nouvelle fenêtre », ou « … vers une autre
+  fenêtre » → « Nouvelle fenêtre »), puis placé. L'onglet n'est **jamais fermé puis rouvert** :
+  formulaire, connexion, vidéo restent tels quels. Un onglet seul dans sa fenêtre : la fenêtre est
+  placée telle quelle. « Annule le rangement » remet les fenêtres en place mais ne rattache pas
+  l'onglet détaché (glissez-le dans l'autre fenêtre).
+- **Onglets illisibles** (UI Automation indisponible) : « Va sur l'onglet X » passe par la
+  recherche d'onglets de Chrome (Ctrl+Maj+A, le nom, Entrée), seulement si Chrome est resté au
+  premier plan à chaque étape ; dans une disposition, le titre de la fenêtre (onglet actif) sert,
+  et la fenêtre entière est placée.
+- **Fenêtres administrateur** : si Sooavoice n'est pas lui-même lancé en administrateur, Windows
+  refuse de les déplacer ; elles sont laissées telles quelles et la bulle le dit (« 1 fenêtre
+  administrateur ignorée »).
+- Placement **au pixel près** : les bordures invisibles de Windows 10/11 sont compensées (pas de
+  marge entre les fenêtres) ; tout est calculé en pixels physiques, quelle que soit la mise à
+  l'échelle de l'écran. Une fenêtre agrandie est restaurée avant d'être placée ; la fenêtre
+  principale (ou la première nommée) est activée à la fin, les autres ne prennent pas le focus.
+  Une application qui impose une taille minimale peut déborder un peu de sa case.
+- Aucune frappe n'est envoyée, sauf dans le repli Ctrl+Maj+A de Chrome (et Échap pour refermer
+  le menu d'un onglet s'il n'a pas l'élément attendu, seulement si le navigateur est au premier
+  plan). Pendant une tâche Freefall, ces ordres sont ignorés comme les autres. Pas de rangement
+  automatique à l'ouverture d'une fenêtre, pas de bureaux virtuels, pas d'onglets Firefox.
+- Le journal note l'ordre (noms dits), le temps et les nombres de fenêtres ; jamais les titres des
+  fenêtres ou des onglets.
 
 ### Mots de contrôle (malgache, seuls entre deux pauses)
 
@@ -1162,13 +1370,19 @@ reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus lo
 
 ```
 sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action   # dit ce qui serait fait
+sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action        # résolu par la base enregistrée
 sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall
 sooavoice.exe pilote-essai "Ouvre Gmail et écris un brouillon à Paul"         # pour de vrai
+sooavoice.exe pilote-essai "Claude, dans Sooavoice, lance les tests" --sans-action  # dossier et ligne de commande
+sooavoice.exe pilote-essai "Range l'écran" --sans-action                 # plan : fenêtre → rectangle
 ```
 
 Même chemin qu'en mode pilote ; les lignes tapées ensuite sont dites comme des phrases
 (« Eny », « Ajanony »). `--faux` utilise `testdata\faux-freefall.ps1` (aucune action de Freefall,
-pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sans les exécuter.
+pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sans les exécuter, et
+pour une délégation affiche le dossier et la ligne de commande échappée sans rien lancer ni créer ;
+pour un rangement, il lit les vraies fenêtres et affiche le plan calculé (fenêtre → rectangle en
+pixels physiques, réduite, agrandie, onglet qui serait détaché) sans rien déplacer.
 
 ### Réglages (`[pilot]` de `config.toml`)
 
@@ -1196,6 +1410,14 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | `confirm_timeout_s` | 55 | délai de réponse à une confirmation (Freefall : 60 s) |
 | `task_timeout_s` | 300 | durée maximale d'une tâche |
 | `ajanony_variants`, `eny_variants`, `tsia_variants` | `[]` | transcriptions supplémentaires des mots de contrôle |
+| `connaissance` | true | base de connaissance du PC (scans, `PC.md`, alias, profils Chrome) |
+| `seuil_correspondance` | 0.8 | sévérité de la correspondance floue de « ouvre X » (0,6 à 1 ; 1 = noms exacts seulement) |
+| `repli_menu_demarrer` | false | « ouvre X » inconnu : recherche du menu Démarrer au lieu de Google |
+| `sites_liste_noire` | banques, paiement, impôts, santé, sites pour adultes | motifs d'hôtes (sans casse) jamais gardés dans la base |
+| `sites_visites_min` | 5 | visites au moins d'un domaine sur la période (1 à 1000) |
+| `sites_jours` | 90 | période d'historique lue (1 à 365 jours) |
+| `rescan_minutes` | 30 | scan complet toutes les N minutes (5 à 1440) |
+| `consigne_connexion` | voir « … et connecte-toi » | consigne ajoutée à Freefall pour une connexion à un site |
 
 **Consignes.** `freefall run` ignore les notes par application (`freefall notes`) : Sooavoice
 ajoute donc lui-même des astuces après l'ordre dit (« ouvre Téléchargements. Consignes : … »),

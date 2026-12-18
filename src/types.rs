@@ -989,6 +989,10 @@ impl<'de> Deserialize<'de> for ConfirmMode {
 /// avant « done »). Courtes : chaque mot coûte des jetons à chaque tour.
 pub const DEFAULT_CONSIGNES: &str = "Consignes : pour écrire dans un éditeur déjà ouvert (Bloc-notes…), ouvre d'abord un nouvel onglet avec Ctrl+N ; pour ouvrir un dossier spécial (Téléchargements, Documents, Bureau…), utilise Win+R puis shell:Downloads / shell:Personal / shell:Desktop ; dans un navigateur, Ctrl+L puis tape l'adresse ou la recherche et Entrée ; ne réponds done qu'après avoir vérifié à l'écran que c'est fait.";
 
+/// Consigne de connexion (« ouvre Chrome avec le profil X et connecte-toi sur Y ») : Freefall
+/// clique, la saisie automatique de Chrome remplit, aucun mot de passe n'est jamais tapé.
+pub const DEFAULT_CONSIGNE_CONNEXION: &str = "Connexion : clique « Se connecter » ou « Continuer avec Google », choisis le compte proposé et laisse la saisie automatique de Chrome remplir les champs ; ne tape jamais de mot de passe ; si un mot de passe ou un code de validation (2FA) est demandé, arrête-toi (ask ou done) et laisse l'utilisateur le saisir.";
+
 /// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
 /// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1054,6 +1058,24 @@ pub struct PilotSettings {
     pub eny_variants: Vec<String>,     // []
     /// Transcriptions supplémentaires de « Tsia » (non), 3 mots au plus.
     pub tsia_variants: Vec<String>,    // []
+    /// Base de connaissance du PC (applications, sites fréquents, profils Chrome, dossiers) :
+    /// fil `sv-connaissance`, `%LOCALAPPDATA%\Sooavoice\connaissance` (pc.sqlite, PC.md).
+    pub connaissance: bool,            // true
+    /// Seuil de la correspondance floue de « ouvre X » avec la base (0,6 à 1 ; plus haut = plus
+    /// strict). Dans le doute, rien n'est lancé : recherche Google.
+    pub seuil_correspondance: f64,     // 0.8
+    /// « ouvre X » inconnu : recherche du menu Démarrer (Win, X, Entrée) au lieu de Google.
+    pub repli_menu_demarrer: bool,     // false
+    /// Motifs d'hôtes jamais gardés dans la base (banques, santé, sites pour adultes…), sans casse.
+    pub sites_liste_noire: Vec<String>, // DEFAULT_SITES_LISTE_NOIRE
+    /// Visites au moins d'un domaine sur la période pour entrer dans la base.
+    pub sites_visites_min: u32,        // 5
+    /// Période d'historique lue (jours).
+    pub sites_jours: u32,              // 90
+    /// Scan complet de la base toutes les N minutes (et au démarrage).
+    pub rescan_minutes: u32,           // 30
+    /// Consigne ajoutée à Freefall pour « … et connecte-toi sur X » : jamais de mot de passe tapé.
+    pub consigne_connexion: String,    // DEFAULT_CONSIGNE_CONNEXION
 }
 
 impl Default for PilotSettings {
@@ -1083,6 +1105,14 @@ impl Default for PilotSettings {
             ajanony_variants: Vec::new(),
             eny_variants: Vec::new(),
             tsia_variants: Vec::new(),
+            connaissance: true,
+            seuil_correspondance: crate::pilot::kb::DEFAULT_THRESHOLD,
+            repli_menu_demarrer: false,
+            sites_liste_noire: crate::pilot::kb::privacy::DEFAULT_SITES_LISTE_NOIRE.iter().map(|a| a.to_string()).collect(),
+            sites_visites_min: 5,
+            sites_jours: 90,
+            rescan_minutes: 30,
+            consigne_connexion: DEFAULT_CONSIGNE_CONNEXION.into(),
         }
     }
 }

@@ -202,6 +202,11 @@ pub fn process_name_of(pid: u32) -> String {
     process_info(pid).0
 }
 
+/// Nom de l'exécutable et élévation (`None` : inconnue) du processus `pid` (rangement des fenêtres).
+pub fn process_name_and_elevation(pid: u32) -> (String, Option<bool>) {
+    process_info(pid)
+}
+
 /// Nom de l'exécutable et élévation du processus `pid`.
 fn process_info(pid: u32) -> (String, Option<bool>) {
     if pid == 0 {
