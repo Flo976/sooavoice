@@ -104,6 +104,17 @@ fn note_dictation_onset(at: Instant) {
     }
 }
 
+/// Dernière trame reçue pendant une parole de dictée ou de pilote (hors réunion). Un instant et non
+/// un drapeau : il se périme seul si la capture s'arrête en pleine parole.
+static LAST_SPEECH: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+const SPEECH_STALE: Duration = Duration::from_millis(300);
+
+/// L'utilisateur est en train de parler, ou tient la touche du pilote : la voix attend.
+pub fn user_speaking() -> bool {
+    PTT.load(Ordering::SeqCst) == PttState::Held as u8
+        || LAST_SPEECH.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < SPEECH_STALE)
+}
+
 /// Pause courte recherchée pour une coupe forcée (au moins 160 ms sous le seuil bas).
 const FORCED_CUT_MIN_PAUSE_MS: u32 = 160;
 
@@ -248,6 +259,8 @@ pub struct Segmenter {
     /// Touche du pilote et « touche seulement » (`PTT`, `PILOT_KEY_ONLY`, remplaçables en test).
     ptt_source: &'static AtomicU8,
     key_only_source: &'static AtomicBool,
+    /// La voix du pilote parle (`voix::poignee`, remplaçable en test).
+    voice_source: fn() -> bool,
     /// Phrase en cours dite touche maintenue : aucune pause ne la ferme.
     ptt: bool,
     /// Trames de parole de cette phrase, et trames écoulées depuis le relâchement.
@@ -290,6 +303,7 @@ impl Segmenter {
             pilot: false,
             ptt_source: &PTT,
             key_only_source: &PILOT_KEY_ONLY,
+            voice_source: || crate::voix::poignee().parle(),
             ptt: false,
             ptt_voiced: 0,
             ptt_tail: 0,
@@ -340,6 +354,9 @@ impl Segmenter {
             }
         }
         self.pending.extend_from_slice(rest);
+        if self.triggered && !self.meeting {
+            *LAST_SPEECH.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         (out, first_err)
     }
 
@@ -404,7 +421,7 @@ impl Segmenter {
 
     // ------------------------------------------------------------------- interne
 
-    fn step(&mut self, f: Frame) -> Option<SpeechSegment> {
+    fn step(&mut self, mut f: Frame) -> Option<SpeechSegment> {
         let fc = self.fc;
         let frame_start = instant_minus_samples(f.end_at, FRAME_SAMPLES);
         let listen_start = *self.listen_start.get_or_insert(frame_start);
@@ -418,6 +435,12 @@ impl Segmenter {
             if held && !self.ptt_done {
                 return self.begin_ptt(f, frame_start);
             }
+        }
+        // La voix du pilote sort des haut-parleurs : ce que le micro entend n'est pas l'utilisateur.
+        // La réunion, elle, enregistre tout ; la touche maintenue est traitée plus haut.
+        let voice = !self.meeting && (self.voice_source)();
+        if voice {
+            f.prob = 0.0;
         }
         // Mode pilote à touche : hors de la touche, rien n'est une parole.
         let deaf = !self.meeting && self.key_only_source.load(Ordering::SeqCst) && self.pilot_source.load(Ordering::SeqCst);
@@ -437,6 +460,9 @@ impl Segmenter {
                 self.last_speech = self.seg.len();
                 self.silence_run = 0;
                 self.seg.push(f);
+            } else if voice {
+                // Jamais la voix dans la marge avant de la phrase suivante.
+                self.pre.clear();
             } else {
                 self.pre.push_back(f);
                 while self.pre.len() > fc.pre_pad {
@@ -628,6 +654,12 @@ impl Segmenter {
     pub fn set_ptt_source(&mut self, key: &'static AtomicU8, key_only: &'static AtomicBool) {
         self.ptt_source = key;
         self.key_only_source = key_only;
+    }
+
+    /// « La voix parle » (tests).
+    #[cfg(test)]
+    pub fn set_voice_source(&mut self, src: fn() -> bool) {
+        self.voice_source = src;
     }
 
     fn make_segment(
@@ -895,6 +927,47 @@ pub(crate) mod tests {
         segs.extend(feed(&mut s, 72, 12, t0));
         assert_eq!(segs.iter().map(|s| s.ptt).collect::<Vec<_>>(), [false, true]);
         assert!(!segs[0].pilot);
+    }
+
+    /// La voix du pilote parle : dictée sourde, sans trace dans la marge avant ; touche maintenue
+    /// et réunion écoutent toujours.
+    #[test]
+    fn sourd_pendant_la_voix() {
+        static VOICE: AtomicBool = AtomicBool::new(false);
+        static PILOT: AtomicBool = AtomicBool::new(false);
+        static KEY_ONLY: AtomicBool = AtomicBool::new(false);
+        static KEY: AtomicU8 = AtomicU8::new(0);
+        let new = |parts: &[(usize, f32)]| {
+            let (p, _) = Scripted::new(script(parts));
+            let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+            s.set_pilot_source(&PILOT);
+            s.set_ptt_source(&KEY, &KEY_ONLY);
+            s.set_voice_source(|| VOICE.load(Ordering::SeqCst));
+            s
+        };
+        let t0 = Instant::now();
+        let parts = [(40, 0.9), (30, 0.9), (30, 0.0)];
+        // Trames 0 à 39 : la voix ; ensuite l'utilisateur.
+        let mut s = new(&parts);
+        VOICE.store(true, Ordering::SeqCst);
+        assert!(feed(&mut s, 0, 40, t0).is_empty());
+        assert!(!s.in_speech());
+        VOICE.store(false, Ordering::SeqCst);
+        let segs = feed(&mut s, 40, 60, t0);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(frame_ids(&segs[0]).0, 40, "rien de la voix dans la phrase");
+        // Touche maintenue : entendue.
+        let mut s = new(&parts);
+        VOICE.store(true, Ordering::SeqCst);
+        KEY.store(PttState::Held as u8, Ordering::SeqCst);
+        feed(&mut s, 0, 40, t0);
+        assert!(s.in_speech() && user_speaking());
+        KEY.store(PttState::Up as u8, Ordering::SeqCst);
+        assert_eq!(feed(&mut s, 40, 60, t0).len(), 1);
+        // Réunion : entendue.
+        let mut s = new(&parts);
+        s.set_meeting(true);
+        assert_eq!(feed(&mut s, 0, 100, t0).len(), 1);
     }
 
     #[test]

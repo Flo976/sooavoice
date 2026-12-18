@@ -120,6 +120,8 @@ impl PttKey {
                 match tracker.step(down, down && other_down(vk), now) {
                     Some(Action::Begin) => {
                         up_at = None;
+                        // Avant la capture : la voix ne doit pas entrer dans la phrase.
+                        crate::voix::poignee().couper();
                         set_ptt(PttState::Held);
                         sink.send(AppEvent::PilotKey(true));
                     }

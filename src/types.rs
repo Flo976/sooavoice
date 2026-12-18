@@ -504,6 +504,11 @@ pub enum PilotEvent {
     Question(Option<String>),
     /// Confirmation accordée d'office (journal ; pas de bulle pendant une tâche).
     AutoConfirmed(String),
+    /// À dire à voix haute : réponse de Claude, échec ou refus (texte entier, l'App en garde ce
+    /// qui se dit).
+    Dire(String),
+    /// Faire taire la voix (« Ajanony »).
+    Taire,
 }
 
 /// État affiché par l'icône et le bouton flottant.
@@ -529,6 +534,9 @@ pub struct MenuState {
     pub pilot_hands_free: bool,
     /// Touche à maintenir pour parler au pilote (affichage, vide = aucune).
     pub pilot_key: String,
+    /// Réponses du pilote à voix haute (`[pilot] voix`), et voix choisie (`voix_nom`).
+    pub voix: bool,
+    pub voix_nom: String,
     pub float_visible: bool,
     pub autostart: bool,
     pub devices: Vec<InputDeviceInfo>,
@@ -585,6 +593,10 @@ pub enum MenuAction {
     SetMode(Mode),
     /// Pilote : touche maintenue ↔ mains libres.
     TogglePilotHandsFree,
+    /// Réponses du pilote à voix haute : oui / non.
+    ToggleVoix,
+    /// Voix du pilote (nom de `voix::VOIX`), avec une phrase d'exemple.
+    SetVoix(String),
     AddWord,
     Replacements,
     History,
@@ -1069,6 +1081,12 @@ pub struct PilotSettings {
     /// Qui reçoit ce qui n'est pas un ordre simple : « claude » (session Claude Code permanente et
     /// visible) ou « freefall » (modèle local).
     pub cerveau: PilotBrain,           // "claude"
+    /// Dire à voix haute les réponses de Claude, les confirmations demandées et les échecs.
+    pub voix: bool,                    // true
+    /// Voix : F1 à F5, M1 à M5 (locales) ou « Windows ».
+    pub voix_nom: String,              // "F1"
+    /// Vitesse de la voix (0,7 à 1,5).
+    pub voix_vitesse: f64,             // 1.0
     /// Raccourci du mode pilote (repli automatique s'il est déjà pris).
     pub hotkey: String,                // "Ctrl+Alt+Shift+O"
     /// Ordres simples (défile, copie, ouvre X…) exécutés directement, sans modèle.
@@ -1155,6 +1173,9 @@ impl Default for PilotSettings {
             ecoute: PilotListen::Touche,
             touche: crate::win::ptt::DEFAULT_KEY.into(),
             cerveau: PilotBrain::Claude,
+            voix: true,
+            voix_nom: crate::voix::VOIX[0].into(),
+            voix_vitesse: 1.0,
             hotkey: "Ctrl+Alt+Shift+O".into(),
             quick_commands: true,
             confirmations: ConfirmMode::Voix,

@@ -7,6 +7,7 @@
 
 use crate::types::{AppEvent, BackendState, DeviceId, EventSink, MenuAction, MenuState, Mode, UiStatus};
 use crate::ui::icons;
+use crate::voix::VOIX;
 use anyhow::{Context, Result};
 use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -19,6 +20,9 @@ pub const ID_TOGGLE: &str = "toggle";
 pub const ID_PILOT: &str = "pilot";
 pub const ID_PILOT_WORDS: &str = "pilot_words";
 pub const ID_PILOT_HANDS_FREE: &str = "pilot_hands_free";
+pub const ID_VOIX: &str = "pilot_voice";
+/// Préfixe du sous-menu « Voix » (`voix:F1`).
+pub const ID_VOIX_PREFIX: &str = "voix:";
 pub const ID_ADD_WORD: &str = "add_word";
 pub const ID_REPLACEMENTS: &str = "replacements";
 pub const ID_HISTORY: &str = "history";
@@ -54,6 +58,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_TOGGLE => MenuAction::SetMode(Mode::Dictee),
         ID_PILOT => MenuAction::SetMode(Mode::Pilote),
         ID_PILOT_HANDS_FREE => MenuAction::TogglePilotHandsFree,
+        ID_VOIX => MenuAction::ToggleVoix,
         ID_ADD_WORD => MenuAction::AddWord,
         ID_REPLACEMENTS => MenuAction::Replacements,
         ID_HISTORY => MenuAction::History,
@@ -80,6 +85,10 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
                 return None;
             }
             MenuAction::SetCleanWords(n)
+        }
+        other if other.starts_with(ID_VOIX_PREFIX) => {
+            let nom = &other[ID_VOIX_PREFIX.len()..];
+            MenuAction::SetVoix(VOIX.iter().find(|v| **v == nom)?.to_string())
         }
         other => {
             let dev = other.strip_prefix(ID_DEVICE_PREFIX)?;
@@ -136,6 +145,15 @@ pub fn hands_free_text(menu: &MenuState) -> String {
         "Pilote mains libres (aucune touche réglée)".into()
     } else {
         format!("Pilote mains libres (sinon : maintenir {} pour parler)", menu.pilot_key)
+    }
+}
+
+/// Libellé d'une voix dans le sous-menu.
+pub fn voix_label(nom: &str) -> String {
+    match nom.as_bytes().first() {
+        Some(b'F') => format!("{nom} (femme)"),
+        Some(b'M') => format!("{nom} (homme)"),
+        _ => format!("Voix de {nom}"),
     }
 }
 
@@ -214,6 +232,9 @@ struct Built {
     toggle: CheckMenuItem,
     pilot: CheckMenuItem,
     hands_free: CheckMenuItem,
+    voix: CheckMenuItem,
+    voix_sub: Submenu,
+    voix_noms: Vec<(&'static str, CheckMenuItem)>,
     meeting: MenuItem,
     meeting_pause: MenuItem,
     float: CheckMenuItem,
@@ -329,6 +350,11 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.pilot.set_checked(menu.mode == Mode::Pilote);
     b.hands_free.set_text(hands_free_text(menu));
     b.hands_free.set_checked(menu.pilot_hands_free);
+    b.voix.set_checked(menu.voix);
+    b.voix_sub.set_enabled(menu.voix);
+    for (nom, item) in &b.voix_noms {
+        item.set_checked(menu.voix_nom == *nom);
+    }
     b.meeting.set_text(meeting_text(menu));
     b.meeting.set_enabled(!menu.meeting.finishing || menu.meeting.active);
     b.meeting_pause.set_text(meeting_pause_text(menu));
@@ -359,6 +385,14 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let toggle = CheckMenuItem::with_id(ID_TOGGLE, toggle_text(menu), true, menu.mode == Mode::Dictee, None);
     let pilot = CheckMenuItem::with_id(ID_PILOT, pilot_text(menu), true, menu.mode == Mode::Pilote, None);
     let hands_free = CheckMenuItem::with_id(ID_PILOT_HANDS_FREE, hands_free_text(menu), true, menu.pilot_hands_free, None);
+    let voix = CheckMenuItem::with_id(ID_VOIX, "Réponses à voix haute", true, menu.voix, None);
+    let voix_sub = Submenu::new("Voix", menu.voix);
+    let mut voix_noms = Vec::new();
+    for nom in VOIX {
+        let item = CheckMenuItem::with_id(format!("{ID_VOIX_PREFIX}{nom}"), voix_label(nom), true, menu.voix_nom == nom, None);
+        voix_sub.append(&item)?;
+        voix_noms.push((nom, item));
+    }
     let pilot_words = MenuItem::with_id(ID_PILOT_WORDS, PILOT_WORDS_TEXT, false, None);
     let add_word = MenuItem::with_id(ID_ADD_WORD, "Ajouter un mot…", true, None);
     let repl = MenuItem::with_id(ID_REPLACEMENTS, "Remplacements…", true, None);
@@ -436,7 +470,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
 
     m.append(&info)?;
-    m.append_items(&[&mode_off, &toggle, &pilot, &hands_free, &pilot_words])?;
+    m.append_items(&[&mode_off, &toggle, &pilot, &hands_free, &voix, &voix_sub, &pilot_words])?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
@@ -461,6 +495,9 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         toggle,
         pilot,
         hands_free,
+        voix,
+        voix_sub,
+        voix_noms,
         meeting,
         meeting_pause,
         float,
@@ -491,6 +528,8 @@ mod tests {
             hotkey_pilot: "Ctrl+Alt+Maj+O".into(),
             pilot_hands_free: false,
             pilot_key: "Ctrl droit".into(),
+            voix: true,
+            voix_nom: "F1".into(),
             float_visible: true,
             autostart: false,
             devices: vec![
@@ -519,6 +558,9 @@ mod tests {
             (ID_TOGGLE, MenuAction::SetMode(Mode::Dictee)),
             (ID_PILOT, MenuAction::SetMode(Mode::Pilote)),
             (ID_PILOT_HANDS_FREE, MenuAction::TogglePilotHandsFree),
+            (ID_VOIX, MenuAction::ToggleVoix),
+            ("voix:M3", MenuAction::SetVoix("M3".into())),
+            ("voix:Windows", MenuAction::SetVoix("Windows".into())),
             (ID_ADD_WORD, MenuAction::AddWord),
             (ID_REPLACEMENTS, MenuAction::Replacements),
             (ID_HISTORY, MenuAction::History),
@@ -548,6 +590,7 @@ mod tests {
         assert_eq!(parse_menu_id(ID_INFO), None);
         assert_eq!(parse_menu_id(ID_PILOT_WORDS), None);
         assert_eq!(parse_menu_id("inconnu"), None);
+        assert_eq!(parse_menu_id("voix:F9"), None);
         assert_eq!(parse_menu_id("clean_words:0"), None);
         assert_eq!(parse_menu_id("clean_words:99"), None);
         assert_eq!(parse_menu_id("clean_words:x"), None);
@@ -569,6 +612,7 @@ mod tests {
         assert!(retry_visible(&s));
         s.last_error = Some("micro débranché".into());
         assert_eq!(info_text(&s), "Erreur : micro débranché");
+        assert_eq!([voix_label("F1"), voix_label("M5"), voix_label("Windows")], ["F1 (femme)", "M5 (homme)", "Voix de Windows"]);
         assert_eq!(device_label("Casque R&D", false), "Casque R&&D");
         assert_eq!(device_label("Micro", true), "Micro (par défaut de Windows)");
     }
@@ -579,6 +623,8 @@ mod tests {
         let mut b = a.clone();
         b.mode = Mode::Pilote;
         b.autostart = true;
+        b.voix = false;
+        b.voix_nom = "M2".into();
         b.selected_device = Some(DeviceId("{b}".into()));
         b.backend = BackendState::Gpu { device_name: "autre".into() };
         assert_eq!(Structure::of(&a), Structure::of(&b));

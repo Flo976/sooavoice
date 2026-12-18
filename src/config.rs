@@ -372,6 +372,17 @@ impl Config {
             let old = std::mem::replace(&mut p.touche, d.pilot.touche.clone());
             w.push(fix("pilot.touche", &format!("« {old} » inconnue"), &p.touche));
         }
+        match crate::voix::VOIX.iter().find(|v| v.eq_ignore_ascii_case(p.voix_nom.trim())) {
+            Some(v) => p.voix_nom = v.to_string(),
+            None => {
+                let old = std::mem::replace(&mut p.voix_nom, d.pilot.voix_nom.clone());
+                w.push(fix("pilot.voix_nom", &format!("« {old} » inconnue"), &p.voix_nom));
+            }
+        }
+        if !(0.7..=1.5).contains(&p.voix_vitesse) {
+            p.voix_vitesse = if p.voix_vitesse.is_nan() { d.pilot.voix_vitesse } else { p.voix_vitesse.clamp(0.7, 1.5) };
+            w.push(fix("pilot.voix_vitesse", "hors de [0,7 ; 1,5]", p.voix_vitesse));
+        }
         clamp_u32(&mut p.max_turns, 1, 30, "pilot.max_turns", &mut w);
         clamp_u32(&mut p.stop_grace_s, 1, 30, "pilot.stop_grace_s", &mut w);
         clamp_u32(&mut p.confirm_timeout_s, 5, 58, "pilot.confirm_timeout_s", &mut w);
@@ -613,6 +624,24 @@ mod tests {
         assert_eq!(c.pilot.command.len(), 3);
         assert!(w.iter().any(|m| m.contains("pilot.eny_variants")), "{w:?}");
         assert_eq!(w.len(), 6, "{w:?}");
+    }
+
+    /// Réponses à voix haute : défauts, nom sans casse, bornes.
+    #[test]
+    fn section_pilote_voix() {
+        let (c, w) = Config::from_toml_str("[pilot]\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(c.pilot.voix);
+        assert_eq!((c.pilot.voix_nom.as_str(), c.pilot.voix_vitesse), ("F1", 1.0));
+        let (c, w) = Config::from_toml_str("[pilot]\nvoix = false\nvoix_nom = \" windows \"\nvoix_vitesse = 1.1\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!c.pilot.voix);
+        assert_eq!((c.pilot.voix_nom.as_str(), c.pilot.voix_vitesse), ("Windows", 1.1));
+        let (c, w) = Config::from_toml_str("[pilot]\nvoix_nom = \"F9\"\nvoix_vitesse = 4.0\n").unwrap();
+        assert_eq!((c.pilot.voix_nom.as_str(), c.pilot.voix_vitesse), ("F1", 1.5));
+        assert_eq!(w.len(), 2, "{w:?}");
+        let (c, _) = Config::from_toml_str("[pilot]\nvoix_vitesse = nan\n").unwrap();
+        assert_eq!(c.pilot.voix_vitesse, 1.0);
     }
 
     /// Réglages de la base de connaissance : défauts, bornes, liste noire nettoyée.

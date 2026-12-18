@@ -9,7 +9,7 @@
 //!   quand il se termine, rien ne peut donc être pris pour une commande.
 //! - Claude Code met lui-même en file une demande reçue pendant qu'il travaille.
 //! - Fin de réponse : un hook `Stop` (`sooavoice claude-reponse`) dépose le texte dans un fichier,
-//!   affiché en bulle puis supprimé.
+//!   affiché en bulle, dit à voix haute (`parole`) puis supprimé.
 //!
 //! Journal : jamais le texte des demandes ni des réponses.
 
@@ -23,7 +23,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use tracing::{info, warn};
 
 use super::delegate;
-use crate::types::{AppEvent, EventSink, ToastKind};
+use crate::types::{AppEvent, EventSink, PilotEvent, ToastKind};
 
 /// Nom de la fenêtre Windows Terminal de la session.
 const WINDOW: &str = "sooavoice-pilote";
@@ -385,7 +385,14 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, sink: EventSink) {
                 }
                 Err(e) => {
                     warn!(action = cmd.describe(), "pilote : session Claude : {e}");
-                    notify(if cmd == Cmd::Interrupt { "Aucune tâche en cours.".into() } else { format!("Claude : {e}") }, ToastKind::Warning);
+                    if cmd == Cmd::Interrupt {
+                        // Pas dit : « Ajanony » demande aussi le silence.
+                        notify("Aucune tâche en cours.".into(), ToastKind::Warning);
+                    } else {
+                        let msg = format!("Claude : {e}");
+                        sink.send(AppEvent::Pilot(PilotEvent::Dire(msg.clone())));
+                        notify(msg, ToastKind::Warning);
+                    }
                 }
             },
             Err(RecvTimeoutError::Timeout) => {}
@@ -394,6 +401,7 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, sink: EventSink) {
         for t in session.take_replies() {
             info!(caracteres = t.chars().count(), "pilote : réponse de Claude");
             notify(bubble(&t), ToastKind::Info);
+            sink.send(AppEvent::Pilot(PilotEvent::Dire(t)));
         }
     }
 }

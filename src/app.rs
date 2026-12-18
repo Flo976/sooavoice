@@ -20,6 +20,7 @@ use crate::voicecmd::{
     CleanCommand, CleanKind, Command, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext, EnterRefusal,
     PasteCommand, check_enter,
 };
+use crate::voix::{Reglage, Voix};
 use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -976,6 +977,10 @@ struct App {
     ptt_held: bool,
     /// Micro ouvert seulement pour la phrase dite touche maintenue.
     ptt_mic: bool,
+    /// Voix du pilote (None : `[pilot] voix = false`, ou pilote indisponible).
+    voix: Option<Voix>,
+    /// Session verrouillée : la voix se tait.
+    locked: bool,
     busy: bool,
     backend: BackendState,
     error: Option<String>,
@@ -1237,6 +1242,8 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         ptt_key: None,
         ptt_held: false,
         ptt_mic: false,
+        voix: None,
+        locked: false,
         busy: false,
         backend: BackendState::Loading,
         error: audio_unavailable,
@@ -1360,6 +1367,9 @@ fn model_path(models_dir: &std::path::Path, p: &std::path::Path) -> PathBuf {
 /// Raccourcis de repli si un défaut est déjà pris par une autre application (ex. Ctrl+Alt+M).
 const TOGGLE_FALLBACKS: &[&str] = &["Ctrl+Alt+Shift+Space", "Ctrl+Alt+Shift+F9"];
 const ADD_FALLBACKS: &[&str] = &["Ctrl+Alt+Shift+M", "Ctrl+Alt+Shift+F10"];
+/// Dit au choix d'une voix dans le menu.
+const VOIX_EXEMPLE: &str = "Bonjour, voici ma voix. Le rendez-vous est à 14h30 : je le confirme ?";
+
 /// Replis du raccourci du mode pilote (« O » comme ordre ; M, R, P déjà pris).
 const PILOT_FALLBACKS: &[&str] = &["Ctrl+Alt+Shift+O", "Ctrl+Alt+Shift+F8"];
 
@@ -1445,6 +1455,7 @@ impl App {
             Err(e) => warn!("raccourcis globaux indisponibles : {e:#}"),
         }
         self.apply_pilot_key();
+        self.apply_voix();
         let status = self.ui_status();
         match Tray::new(&status, &self.menu_state(), self.sink.clone()) {
             Ok(t) => {
@@ -1528,6 +1539,8 @@ impl App {
             hotkey_pilot: self.pilot_hotkey.clone(),
             pilot_hands_free: self.cfg.pilot.ecoute == PilotListen::MainsLibres,
             pilot_key: self.ptt_key.as_ref().map(|k| k.label.clone()).unwrap_or_default(),
+            voix: self.cfg.pilot.voix,
+            voix_nom: self.cfg.pilot.voix_nom.clone(),
             float_visible: self.cfg.ui.float_visible,
             autostart: self.autostart,
             devices: self.devices.clone(),
@@ -1736,6 +1749,34 @@ impl App {
         }
     }
 
+    /// Démarre ou arrête la voix du pilote selon `[pilot] voix`, ou lui donne ses réglages.
+    fn apply_voix(&mut self) {
+        if !self.cfg.pilot.voix || self.pilot.is_none() {
+            self.voix = None;
+            return;
+        }
+        let r = Reglage::new(&self.cfg.pilot.voix_nom, self.cfg.pilot.voix_vitesse as f32);
+        match &self.voix {
+            Some(v) => v.regler(r),
+            None => match Voix::demarrer(r, crate::voix::poignee().clone(), crate::vad::user_speaking) {
+                Ok(v) => self.voix = Some(v),
+                Err(e) => warn!("voix du pilote indisponible : {e:#}"),
+            },
+        }
+    }
+
+    /// Dit ce qui se dit de `texte`. Jamais pendant une réunion (elle enregistre les haut-parleurs)
+    /// ni session verrouillée : la bulle suffit.
+    fn dire(&self, texte: &str) {
+        // Bureau relu aussi : Windows signale une reconnexion alors que l'écran reste verrouillé.
+        let permis = self.meeting.live.is_none() && !self.locked && foreground::input_desktop_is_default();
+        if let Some(v) = self.voix.as_ref().filter(|_| permis)
+            && let Some(t) = crate::pilot::parole::a_dire(texte)
+        {
+            v.dire(&t);
+        }
+    }
+
     /// Arrête la tâche du pilote en cours, s'il y en a une.
     fn pilot_stop(&self, why: &'static str) {
         if let Some(p) = self.pilot.as_ref() {
@@ -1763,7 +1804,14 @@ impl App {
                 toast::set_click_through(matches!(p, PilotPhase::Task | PilotPhase::Confirm));
             }
             // Question gardée à l'écran jusqu'à la réponse, réaffichée après une autre bulle.
-            PilotEvent::Question(q) => toast::set_sticky(q.as_deref().map(|t| (t, ToastKind::Warning))),
+            PilotEvent::Question(q) => {
+                toast::set_sticky(q.as_deref().map(|t| (t, ToastKind::Warning)));
+                if let Some(q) = q {
+                    self.dire(&q);
+                }
+            }
+            PilotEvent::Dire(t) => self.dire(&t),
+            PilotEvent::Taire => crate::voix::poignee().couper(),
             PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) => {}
         }
     }
@@ -1831,7 +1879,9 @@ impl App {
     /// coupée SANS garder la phrase en cours ni les phrases en attente (rien n'est tapé, rien n'entre
     /// dans l'historique). Au retour, l'écoute reste coupée et une bulle le dit.
     fn on_session_lock(&mut self, locked: bool) {
+        self.locked = locked;
         if locked {
+            crate::voix::poignee().couper();
             // Une tâche du pilote s'arrête aussi (rien ne doit agir sur une session verrouillée).
             self.pilot_stop("session verrouillée");
             if self.mode.listening() || self.ptt_mic {
@@ -1922,6 +1972,24 @@ impl App {
                     format!("Pilote : maintenez {key} pour parler, relâchez pour envoyer.")
                 };
                 toast::show(&msg, ToastKind::Info);
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleVoix => {
+                self.cfg.pilot.voix = !self.cfg.pilot.voix;
+                self.apply_voix();
+                self.save_config();
+                info!(actif = self.cfg.pilot.voix, "réponses à voix haute");
+                let msg = if self.cfg.pilot.voix { "Réponses à voix haute activées." } else { "Réponses à voix haute coupées." };
+                toast::show(msg, ToastKind::Info);
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::SetVoix(nom) => {
+                info!(voix = %nom, "voix du pilote");
+                self.cfg.pilot.voix_nom = nom;
+                crate::voix::poignee().couper();
+                self.apply_voix();
+                self.dire(VOIX_EXEMPLE);
+                self.save_config();
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::AddWord => {
@@ -2334,6 +2402,7 @@ impl App {
         self.float = None;
         self.tray = None;
         self.hotkeys = None;
+        self.voix = None;
         if let Some(a) = self.audio.take() {
             a.stop();
             a.shutdown();
@@ -2541,6 +2610,7 @@ impl App {
             prints,
             sources: None,
         };
+        crate::voix::poignee().couper();
         match LiveSession::start(ctx, title.clone()) {
             Ok(live) => {
                 self.meeting.live = Some(live);

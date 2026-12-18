@@ -412,6 +412,8 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
   Tsia = non » rappelle les mots de contrôle du pilote.
 - **Pilote mains libres** : coché, le pilote écoute tout ce qui est dit ; décoché (défaut), il
   n'entend que ce que vous dites en maintenant **Ctrl droit** (§ 7 bis).
+- **Réponses à voix haute** (coché par défaut) et **Voix** : le pilote vous parle ; choisir une voix
+  la fait entendre (§ 7 bis).
 - **Démarrer une réunion** / **Arrêter la réunion**, **Mettre la réunion en pause**,
   **Empreintes vocales…**, **Ouvrir le dossier des réunions** : voir § 7.
 - **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
@@ -1002,7 +1004,8 @@ contexte d'une demande à l'autre.
 
 - Première demande : la fenêtre s'ouvre. Les suivantes y sont écrites **sans la mettre devant** :
   vous pouvez continuer à travailler. Une demande faite pendant qu'elle travaille attend son tour.
-- La réponse s'affiche dans une bulle (début seulement si elle est longue).
+- La réponse s'affiche dans une bulle (début seulement si elle est longue), et l'essentiel est dit à
+  voix haute.
 
 | Dites | Effet |
 |---|---|
@@ -1022,6 +1025,26 @@ contexte d'une demande à l'autre.
   Sooavoice ne la ferme pas : elle est retrouvée au lancement suivant.
 - « Claude, dans Sooavoice, … » ouvre toujours un onglet à part dans ce dossier.
 - `[pilot] cerveau = "freefall"` revient à l'ancien fonctionnement (tout en local).
+
+### Le pilote vous répond à voix haute
+
+Dès que Claude a un résultat ou une question, il le **dit** dans les haut-parleurs (sortie par
+défaut de Windows). La voix est fabriquée sur le PC.
+
+- **Ce qui est dit** : la première ligne de la réponse de Claude, et sa question finale s'il en pose
+  une, au plus 300 caractères environ. Le reste est dans la bulle et dans la conversation. Sont
+  dits aussi : les confirmations demandées par Freefall, les échecs et les ordres refusés ou non
+  compris. Un ordre réussi n'est pas annoncé, ni une tâche Freefall finie : la bulle suffit.
+- **Répondre** : maintenez Ctrl droit et parlez. L'appui fait **taire la voix tout de suite**, et ce
+  qu'elle avait encore à dire est abandonné. « Ajanony » la fait taire aussi.
+- **Pendant que la voix parle, le micro est sourd** (dictée et mains libres), sinon elle serait prise
+  pour vous : attendez la fin, ou maintenez la touche.
+- Si vous êtes en train de parler, la voix attend que vous ayez fini ; au bout de 10 s elle renonce,
+  la bulle suffit.
+- **Jamais** pendant une réunion (elle enregistre les haut-parleurs) ni session verrouillée.
+- Menu de l'icône : **Réponses à voix haute** (oui / non), **Voix** (F1 à F5, M1 à M5, voix de
+  Windows ; chaque choix dit une phrase d'exemple). Vitesse : `[pilot] voix_vitesse`.
+- Sans le modèle de voix (`scripts\fetch-models.ps1`), c'est la voix française de Windows.
 
 ### Entrer et sortir
 
@@ -1324,7 +1347,7 @@ entière** comme les ordres simples, après le mot-clé de délégation et avant
 
 | Dites | Effet |
 |---|---|
-| **« Ajanony »** (« arrête », ~ « adjanouni ») | arrête la tâche : Échap deux fois (Freefall relâche les touches tenues), puis fin forcée après 5 s |
+| **« Ajanony »** (« arrête », ~ « adjanouni ») | arrête la tâche : Échap deux fois (Freefall relâche les touches tenues), puis fin forcée après 5 s ; fait taire la voix |
 | **« Eny »** (« oui », ~ « éni ») | approuve la confirmation demandée |
 | **« Tsia »** (« non », ~ « tsi-a ») | refuse la confirmation demandée |
 
@@ -1456,6 +1479,9 @@ pixels physiques, réduite, agrandie, onglet qui serait détaché) sans rien dé
 | `ecoute` | `"touche"` | `"touche"` : le pilote n'entend que la touche maintenue ; `"mains_libres"` : tout ce qui est dit en mode pilote |
 | `touche` | `"Ctrl droit"` | touche à maintenir pour parler au pilote |
 | `cerveau` | `"claude"` | qui reçoit ce qui n'est pas un ordre simple : `"claude"` ou `"freefall"` |
+| `voix` | true | dire à voix haute les réponses de Claude, les confirmations et les échecs |
+| `voix_nom` | `"F1"` | `"F1"` à `"F5"` (femmes), `"M1"` à `"M5"` (hommes), `"Windows"` |
+| `voix_vitesse` | 1.0 | vitesse de la voix (0,7 à 1,5) |
 | `hotkey` | `Ctrl+Alt+Shift+O` | raccourci du mode pilote |
 | `quick_commands` | true | ordres simples exécutés directement, et X de « ouvre X et … » ouvert avant Freefall (false = tout part à Freefall) |
 | `confirmations` | `"voix"` | `"voix"` : motifs bénins accordés d'office hors messageries, le reste à la voix ; `"toujours"` : tout à la voix ; `"jamais"` : `--no-confirm` (ancien `true` = `"voix"`, `false` = `"jamais"`) |
@@ -1616,6 +1642,8 @@ Rien de personnel n'est écrit dans le dépôt.
 | Pilote : « Freefall a refusé la tâche : … another agent is acting » | Une autre tâche Freefall tourne déjà (autre programme) : attendre sa fin. |
 | Pilote : un ordre simple part à Freefall | Seule la phrase exacte compte (« Défile. », pas « Défile un peu plus bas s'il te plaît ») : redire l'ordre seul. |
 | Pilote : « Ajanony », « Eny » ou « Tsia » mal compris | Les dire seuls, après une pause ; ajouter la transcription vue dans l'historique à `[pilot] …_variants`. |
+| Pilote : il ne parle pas | Menu **Réponses à voix haute** coché ? Réunion en cours ? Vérifier la sortie par défaut de Windows, puis `sooavoice.exe voix-essai "Bonjour."`. |
+| Une phrase dictée pendant que le pilote parlait a disparu | Le micro est sourd pendant la voix : maintenir la touche pour lui couper la parole. |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 
 Lancé depuis WSL, l'exe tourne dans la session 0 de Windows (sans bureau) : ni icône, ni frappe,

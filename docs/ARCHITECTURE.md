@@ -445,6 +445,10 @@ ne relaie pas les frappes simulées. Correctifs :
   phrase commencée en pilote reste un ordre même si l'état change pendant sa transcription.
 - **Aiguillage** dans `app::deliver` : `t.pilot` → `PilotHandle::utterance` (jamais tapé) ;
   pendant une tâche du pilote, une phrase de dictée n'est pas tapée (historique « non tapée »).
+- **Réponses à voix haute** (`voix.rs`, fil `sv-voix`) : le pilote émet `PilotEvent::Dire` /
+  `Taire`, l'App filtre (`pilot/parole.rs`) et se tait en réunion ou session verrouillée. Le
+  `Segmenter` est sourd tant que `voix::poignee().parle()` (sauf touche maintenue et réunion) ;
+  `win/ptt.rs` coupe la voix avant la capture ; la voix attend `vad::user_speaking()`, 10 s au plus.
 - **`src/pilot/`** : fil `sv-pilote` (boucle `select!`, tic 100 ms) qui possède la tâche.
   - `quick.rs` : ordres simples sur la phrase **entière** normalisée (touches `SendInput`, molette,
     `ShellExecuteW` pour « ouvre X », recherche du menu Démarrer en repli), sous `INPUT_LOCK`.

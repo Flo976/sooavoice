@@ -81,6 +81,8 @@ const EXIT_WAIT: Duration = Duration::from_secs(3);
 const TASK_TOO_LONG: &str = "délai de la tâche dépassé";
 /// Ajouté à la bulle d'une tâche que Claude reprend.
 const TAKEN_OVER: &str = "\nClaude prend la suite.";
+/// Dit alors à voix haute : le résultat viendra de Claude.
+const TAKEN_OVER_SAID: &str = "Freefall n'a pas fini. Claude prend la suite.";
 /// Dernières étapes de Freefall transmises à Claude.
 const STEPS_KEPT: usize = 8;
 /// Fin de tâche : attente de la fin de la sortie d'erreur (motif d'un refus).
@@ -509,7 +511,7 @@ impl Worker {
                     self.recover_from_panic();
                     if panics >= MAX_PANICS {
                         error!("sv-pilote : trop de paniques, thread arrêté");
-                        self.notify("Mode pilote arrêté (erreur interne répétée, voir le journal). Redémarrez Sooavoice.", ToastKind::Error);
+                        self.refuse("Mode pilote arrêté (erreur interne répétée, voir le journal). Redémarrez Sooavoice.", ToastKind::Error);
                         break;
                     }
                 }
@@ -542,7 +544,7 @@ impl Worker {
         }
         self.phase = PilotPhase::NotReady;
         self.set_phase(PilotPhase::Ready);
-        self.notify("Erreur interne du pilote : tâche arrêtée (voir le journal).", ToastKind::Error);
+        self.refuse("Erreur interne du pilote : tâche arrêtée (voir le journal).", ToastKind::Error);
     }
 
     fn run(&mut self) {
@@ -619,6 +621,17 @@ impl Worker {
         self.sink.send(AppEvent::Notify { text: text.into(), kind });
     }
 
+    /// Échec ou refus : en bulle et à voix haute.
+    fn refuse(&self, text: impl Into<String>, kind: ToastKind) {
+        let text = text.into();
+        self.dire(text.clone());
+        self.notify(text, kind);
+    }
+
+    fn dire(&self, text: impl Into<String>) {
+        self.sink.send(AppEvent::Pilot(PilotEvent::Dire(text.into())));
+    }
+
     fn set_phase(&mut self, p: PilotPhase) {
         if p != self.phase {
             self.phase = p;
@@ -664,6 +677,9 @@ impl Worker {
         let after_cut = std::mem::replace(&mut self.prev_forced_cut, u.forced_cut);
         let fragment = !u.ptt && (u.forced_cut || after_cut);
         let mut task_started = false;
+        if matches!(decision, Decision::Control(PilotControl::Stop) | Decision::Session(claude::Cmd::Interrupt)) {
+            self.sink.send(AppEvent::Pilot(PilotEvent::Taire));
+        }
         let outcome: String = match decision {
             Decision::Empty => return,
             Decision::Control(PilotControl::Stop) => {
@@ -696,7 +712,7 @@ impl Worker {
                 // fois, transcrit en retard). Jamais pris pour un oui à celle-ci.
                 info!(segment = u.segment_id, "pilote : « Eny » ignoré (dit avant la question en attente)");
                 self.record(&u, false, "→ pilote (Eny d'avant la question)");
-                self.notify("« Eny » ignoré : dit avant cette question. Écoutez-la, puis redites « Eny ».", ToastKind::Warning);
+                self.refuse("« Eny » ignoré : dit avant cette question. Écoutez-la, puis redites « Eny ».", ToastKind::Warning);
                 "Eny ignoré : dit avant la question".into()
             }
             Decision::Control(c) => {
@@ -710,7 +726,7 @@ impl Worker {
                     // Réponse à une question de Claude.
                     self.session(claude::Cmd::Say(if yes { "Oui." } else { "Non." }.into()))
                 } else {
-                    self.notify("Rien à confirmer.", ToastKind::Info);
+                    self.refuse("Rien à confirmer.", ToastKind::Info);
                     format!("{} : rien à confirmer", if yes { "Eny" } else { "Tsia" })
                 }
             }
@@ -731,14 +747,14 @@ impl Worker {
             }
             _ if self.task.is_some() => {
                 self.record(&u, false, "→ pilote (tâche en cours)");
-                self.notify("Tâche en cours : dites « Ajanony » pour l'arrêter.", ToastKind::Info);
+                self.refuse("Tâche en cours : dites « Ajanony » pour l'arrêter.", ToastKind::Info);
                 "ignorée : tâche en cours".into()
             }
             _ if !current => {
                 // Phrase transcrite après la sortie du mode pilote : rien ne doit agir.
                 info!(segment = u.segment_id, "pilote : ordre ignoré (mode pilote quitté)");
                 self.record(&u, false, "→ pilote (mode quitté)");
-                self.notify("Mode pilote quitté : ordre ignoré.", ToastKind::Info);
+                self.refuse("Mode pilote quitté : ordre ignoré.", ToastKind::Info);
                 "ignorée : mode pilote quitté".into()
             }
             _ if fragment => {
@@ -746,7 +762,7 @@ impl Worker {
                 info!(segment = u.segment_id, coupe = u.forced_cut, "pilote : ordre ignoré (phrase coupée)");
                 self.record(&u, false, "→ pilote (phrase coupée)");
                 if !after_cut {
-                    self.notify("Ordre trop long (coupé) : ignoré. Redites-le plus brièvement.", ToastKind::Warning);
+                    self.refuse("Ordre trop long (coupé) : ignoré. Redites-le plus brièvement.", ToastKind::Warning);
                 }
                 "ignorée : phrase coupée".into()
             }
@@ -755,6 +771,7 @@ impl Worker {
             Decision::TooShort(t) => {
                 info!(segment = u.segment_id, "pilote : ordre ignoré (trop court)");
                 self.record(&u, false, "→ pilote (trop court)");
+                self.dire("Ordre non compris.");
                 self.notify(
                     format!("Ordre non compris : « {t} ». Dites un ordre complet, ou « Ajanony », « Eny », « Tsia » seuls."),
                     ToastKind::Info,
@@ -771,7 +788,7 @@ impl Worker {
                         format!("délégation : {agent}")
                     }
                     Err(e) => {
-                        self.notify(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning);
+                        self.refuse(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning);
                         format!("délégation refusée : {agent} ({e})")
                     }
                 }
@@ -785,7 +802,7 @@ impl Worker {
                         "apprentissage : alias modifié".into()
                     }
                     Err(msg) => {
-                        self.notify(msg, ToastKind::Warning);
+                        self.refuse(msg, ToastKind::Warning);
                         "apprentissage : rien retenu".into()
                     }
                 }
@@ -806,7 +823,7 @@ impl Worker {
                     }
                     Err(e) => {
                         warn!(segment = u.segment_id, ordre = %d, "pilote : rangement refusé : {e}");
-                        self.notify(arrange::capitalize(&e), ToastKind::Warning);
+                        self.refuse(arrange::capitalize(&e), ToastKind::Warning);
                         format!("rangement refusé : {d} ({e})")
                     }
                 }
@@ -837,7 +854,7 @@ impl Worker {
                         } else {
                             format!("Ordre non exécuté ({d}) : {e}")
                         };
-                        self.notify(msg, ToastKind::Warning);
+                        self.refuse(msg, ToastKind::Warning);
                         format!("ordre simple refusé : {d} ({e})")
                     }
                 }
@@ -886,7 +903,7 @@ impl Worker {
             }
             Err(e) => {
                 warn!("pilote : {} refusée : {e}", cmd.describe());
-                self.notify(format!("Claude : {e}"), ToastKind::Warning);
+                self.refuse(format!("Claude : {e}"), ToastKind::Warning);
                 format!("{} refusée : {e}", cmd.describe())
             }
         }
@@ -895,6 +912,7 @@ impl Worker {
     /// Tâche que Freefall n'a pas finie : la conversation Claude la reprend.
     fn relay(&mut self, r: &claude::Reprise) {
         info!(statut = r.statut, etapes = r.etapes.len(), "pilote : tâche Freefall transmise à Claude");
+        self.dire(TAKEN_OVER_SAID);
         self.session(claude::Cmd::Say(r.message()));
     }
 
@@ -1111,7 +1129,7 @@ impl Worker {
                 self.set_phase(PilotPhase::NotReady);
                 // L'icône repassera à « prêt » d'elle-même quand le modèle répondra.
                 self.next_check = Some(Instant::now() + RECHECK_EVERY);
-                self.notify(
+                self.refuse(
                     format!("Modèle pas prêt ({why}) : ordre ignoré. Redites-le dans un moment."),
                     ToastKind::Warning,
                 );
@@ -1135,7 +1153,11 @@ impl Worker {
             Err(e) => {
                 let msg = format!("Freefall n'a pas pu être lancé ({}) : {e}", program.display());
                 warn!("pilote : {msg}");
-                self.notify(if claude { format!("{msg}{TAKEN_OVER}") } else { msg.clone() }, ToastKind::Error);
+                if claude {
+                    self.notify(format!("{msg}{TAKEN_OVER}"), ToastKind::Error);
+                } else {
+                    self.refuse(msg.clone(), ToastKind::Error);
+                }
                 self.set_phase(PilotPhase::Ready);
                 return Err(msg);
             }
@@ -1325,7 +1347,7 @@ impl Worker {
         if let Some((_, deadline, _)) = &t.confirm
             && now >= *deadline
         {
-            self.notify("Pas de réponse à la confirmation : refusée.", ToastKind::Info);
+            self.refuse("Pas de réponse à la confirmation : refusée.", ToastKind::Info);
             self.answer(false, "délai");
             return;
         }
@@ -1369,8 +1391,8 @@ impl Worker {
         let claude = self.s.cerveau == PilotBrain::Claude;
         // « stopped » : arrêtée par l'utilisateur (Ajanony, Échap deux fois, sortie, verrouillage…).
         let relay = claude && !matches!(status.as_str(), "done" | "stopped");
-        self.notify(if relay { format!("{msg}{TAKEN_OVER}") } else { msg.clone() }, kind);
         if relay {
+            self.notify(format!("{msg}{TAKEN_OVER}"), kind);
             self.relay(&claude::Reprise {
                 demande: &t.request,
                 statut: &status,
@@ -1378,6 +1400,10 @@ impl Worker {
                 etapes: &Vec::from(t.steps),
                 refus: t.refused,
             });
+        } else if matches!(status.as_str(), "done" | "stopped") {
+            self.notify(msg.clone(), kind);
+        } else {
+            self.refuse(msg.clone(), kind);
         }
         self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary: msg, status, detail }));
         if self.active && self.s.check_model && !claude {
@@ -1388,12 +1414,12 @@ impl Worker {
             let agent = d.agent.name();
             if !self.active {
                 info!(agent, "pilote : délégation abandonnée (mode pilote quitté)");
-                self.notify(format!("{agent} : demande abandonnée (mode pilote quitté)."), ToastKind::Info);
+                self.refuse(format!("{agent} : demande abandonnée (mode pilote quitté)."), ToastKind::Info);
                 return;
             }
             match self.delegate(d) {
                 Ok(msg) => self.notify(msg, ToastKind::Info),
-                Err(e) => self.notify(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning),
+                Err(e) => self.refuse(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning),
             }
         }
     }
@@ -1729,6 +1755,14 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
             AppEvent::Pilot(PilotEvent::Progress(l)) => println!("  {l}"),
             AppEvent::Pilot(PilotEvent::Question(Some(q))) => println!("[question] {q}"),
             AppEvent::Pilot(PilotEvent::Question(None)) => {}
+            AppEvent::Pilot(PilotEvent::Dire(t)) => {
+                if ordre.is_none()
+                    && let Some(t) = parole::a_dire(&t)
+                {
+                    println!("[voix] {t}");
+                }
+            }
+            AppEvent::Pilot(PilotEvent::Taire) => {}
             AppEvent::Pilot(PilotEvent::AutoConfirmed(what)) => println!("[confirmé d'office] {what}"),
             AppEvent::Pilot(PilotEvent::Handled { segment_id, outcome, task_started }) => {
                 println!("[traité] {outcome}");
@@ -2110,6 +2144,45 @@ mod tests {
         h.say("Tsia");
         h.until(ended);
         assert_eq!(sessions(&h).len(), 3);
+    }
+
+    /// À voix haute : échecs, refus et questions, jamais un succès ; « Ajanony » demande le silence.
+    #[test]
+    fn ce_qui_est_dit() {
+        let dits = |evs: &[AppEvent]| -> Vec<String> {
+            evs.iter()
+                .filter_map(|e| match e {
+                    AppEvent::Pilot(PilotEvent::Dire(t) | PilotEvent::Question(Some(t))) => Some(t.clone()),
+                    AppEvent::Pilot(PilotEvent::Taire) => Some("[silence]".into()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut h = Harness::new("voix", |_| {});
+        h.say("Défile.");
+        assert!(dits(&h.until(handled)).is_empty(), "succès d'un ordre simple");
+        h.say("Kenny.");
+        assert_eq!(dits(&h.until(handled)), ["Ordre non compris."]);
+        h.say("Ajanony");
+        assert_eq!(dits(&h.until(handled)), ["[silence]"]);
+        h.say("Trie les factures par date");
+        assert!(dits(&h.until(ended)).is_empty(), "tâche faite");
+        h.say("Fais ça, lequel");
+        let d = dits(&h.until(ended));
+        assert!(d.len() == 1 && d[0].starts_with("Freefall demande : Quel fichier ?"), "{d:?}");
+        h.say("Fais ça, echec");
+        let d = dits(&h.until(ended));
+        assert!(d.len() == 1 && d[0].contains("provider error"), "{d:?}");
+        h.say("Clique ici, confirme");
+        let d = dits(&h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Question(Some(_))))));
+        assert!(d.len() == 1 && d[0].starts_with("Confirmer : "), "{d:?}");
+        // Arrêtée par l'utilisateur : rien à lui apprendre.
+        h.say("Ajanony");
+        assert_eq!(dits(&h.until(ended)), ["[silence]"]);
+        // Claude reprend : une phrase courte, il répondra lui-même.
+        let mut h = Harness::new("voixclaude", |s| s.cerveau = PilotBrain::Claude);
+        h.say("Freefall, fais ça, echec");
+        assert_eq!(dits(&h.until(ended)), [TAKEN_OVER_SAID]);
     }
 
     /// Délai dépassé : transmise, sauf si l'utilisateur l'arrête entre-temps.

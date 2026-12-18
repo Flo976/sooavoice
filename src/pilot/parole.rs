@@ -13,7 +13,6 @@ struct Ligne {
 }
 
 /// Texte à dire, ou None s'il n'y a rien à dire (« Ignoré. », code seul, réponse vide).
-#[allow(dead_code)] // branché avec la voix (étape suivante)
 pub fn a_dire(reponse: &str) -> Option<String> {
     let lignes = lignes_utiles(reponse);
     // Un titre (« ## Résultat ») n'apprend rien, sauf s'il est seul.
@@ -254,6 +253,14 @@ fn raccourcir(p: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Question de confirmation de Freefall : le geste et la façon de répondre.
+    #[test]
+    fn confirmation_de_freefall() {
+        let q = "Confirmer : click 812 640 « Envoyer »  (sends a message) ? Dites « Eny » (oui) ou « Tsia » (non).";
+        let d = a_dire(q).unwrap();
+        assert!(d.contains("Envoyer") && d.contains("sends a message") && d.ends_with("Dites « Eny » (oui) ou « Tsia » (non)."), "{d}");
+    }
 
     fn dit(t: &str) -> String {
         a_dire(t).unwrap_or_default()

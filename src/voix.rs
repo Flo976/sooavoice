@@ -15,7 +15,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsModelConfig, OfflineTtsSupertonicModelConfig};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -38,6 +38,8 @@ const FONDU_MS: u32 = 5;
 const TRAINE: Duration = Duration::from_millis(300);
 /// Flux fermé ce temps après la fin prévue (aussi quand la sortie est bloquée).
 const FERMETURE: Duration = Duration::from_secs(2);
+/// Attente au plus que l'utilisateur ait fini de parler ; au-delà, le texte n'est pas dit.
+const ATTENTE_MAX: Duration = Duration::from_secs(10);
 
 // =========================================================================== texte
 
@@ -584,8 +586,14 @@ impl Poignee {
     }
 }
 
+/// Poignée de la voix de l'application : lue par le micro, coupée par la touche du pilote.
+pub fn poignee() -> &'static Poignee {
+    static VOIX_DE_L_APPLI: LazyLock<Poignee> = LazyLock::new(Poignee::default);
+    &VOIX_DE_L_APPLI
+}
+
 enum Ordre {
-    Dire { n: u64, texte: String },
+    Dire { n: u64, texte: String, demande: Instant },
     Regler(Reglage),
     Arreter,
 }
@@ -600,14 +608,15 @@ pub struct Voix {
 }
 
 impl Voix {
-    /// Rien de bloquant : le modèle est chargé dans le fil.
-    pub fn demarrer(reglage: Reglage, poignee: Poignee) -> Result<Self> {
+    /// Rien de bloquant : le modèle est chargé dans le fil. `occupe` : l'utilisateur est en train
+    /// de parler, un texte ne commence pas.
+    pub fn demarrer(reglage: Reglage, poignee: Poignee, occupe: fn() -> bool) -> Result<Self> {
         let (ordres, rx) = unbounded();
         let traite = Arc::new(AtomicU64::new(0));
         let (p, t) = (poignee.clone(), traite.clone());
         let fil = std::thread::Builder::new()
             .name("sv-voix".into())
-            .spawn(move || boucle(reglage, rx, p, t))
+            .spawn(move || boucle(reglage, rx, p, t, occupe))
             .context("création du fil sv-voix")?;
         Ok(Self { ordres, poignee, traite, fil: Some(fil) })
     }
@@ -615,11 +624,10 @@ impl Voix {
     /// Dit `texte` après ce qui est déjà en file. Non bloquant.
     pub fn dire(&self, texte: &str) {
         let n = self.poignee.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.ordres.send(Ordre::Dire { n, texte: texte.into() });
+        let _ = self.ordres.send(Ordre::Dire { n, texte: texte.into(), demande: Instant::now() });
     }
 
     /// Change de voix et de vitesse pour les textes demandés ensuite.
-    #[allow(dead_code)] // menu « Voix » (branchement au pilote)
     pub fn regler(&self, reglage: Reglage) {
         let _ = self.ordres.send(Ordre::Regler(reglage));
     }
@@ -659,7 +667,7 @@ struct Sortie {
     fin: Instant,
 }
 
-fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, traite: Arc<AtomicU64>) {
+fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, traite: Arc<AtomicU64>, occupe: fn() -> bool) {
     let mut synth = Synthetiseur::default();
     synth.preparer(&reglage);
     let mut sortie: Option<Sortie> = None;
@@ -668,8 +676,9 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
             .as_ref()
             .map_or(Duration::from_secs(3600), |s| (s.fin + FERMETURE).saturating_duration_since(Instant::now()));
         match ordres.recv_timeout(attente) {
-            Ok(Ordre::Dire { n, texte }) => {
-                if let Err(e) = dire(n, &texte, &mut synth, &reglage, &mut sortie, &poignee) {
+            Ok(Ordre::Dire { n, texte, demande }) => {
+                let libre = || attendre_silence(n, demande + ATTENTE_MAX, &poignee, occupe);
+                if let Err(e) = dire(n, &texte, &mut synth, &reglage, &mut sortie, &poignee, libre) {
                     warn!("voix : {e:#}");
                     sortie = None;
                     poignee.poser_suite(false);
@@ -691,6 +700,29 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
     poignee.poser_suite(false);
 }
 
+/// Attend que l'utilisateur ait fini de parler. Vrai : la voix est déjà marquée « en cours » (micro
+/// sourd), le texte `n` peut partir ; faux : coupé, ou trop attendu (la bulle suffit).
+fn attendre_silence(n: u64, limite: Instant, poignee: &Poignee, occupe: impl Fn() -> bool) -> bool {
+    loop {
+        if poignee.coupee(n) {
+            return false;
+        }
+        if !occupe() {
+            poignee.poser_suite(true);
+            // Parole commencée entre les deux : elle passe d'abord.
+            if !occupe() {
+                return true;
+            }
+            poignee.poser_suite(false);
+        }
+        if Instant::now() >= limite {
+            info!("voix : texte abandonné (l'utilisateur parle)");
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
 fn dire(
     n: u64,
     texte: &str,
@@ -698,6 +730,7 @@ fn dire(
     reglage: &Reglage,
     sortie: &mut Option<Sortie>,
     poignee: &Poignee,
+    libre: impl Fn() -> bool,
 ) -> Result<()> {
     let t0 = Instant::now();
     for (i, phrase) in phrases(texte).iter().enumerate() {
@@ -712,10 +745,13 @@ fn dire(
         let a = synth.synthetiser(reglage, phrase)?;
         let mut ech = vec![0.0; if i > 0 { (s.frequence * PAUSE_MS / 1000) as usize } else { 0 }];
         ech.extend(crate::audio::resample(&a.echantillons, a.frequence, s.frequence)?);
-        s.fin = s.fin.max(Instant::now()) + Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64);
         if i == 0 {
             info!("voix : première phrase prête en {} ms", t0.elapsed().as_millis());
+            if !libre() {
+                break;
+            }
         }
+        s.fin = s.fin.max(Instant::now()) + Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64);
         poignee.poser_suite(true);
         let _ = s.vers_rappel.send(Lecture { n, echantillons: ech });
     }
@@ -861,7 +897,7 @@ pub fn essai(texte: &str, nom: &str, vitesse: f32, wav: Option<&Path>) -> Result
         bail!("rien à dire");
     }
     let Some(wav) = wav else {
-        let voix = Voix::demarrer(reglage, Poignee::default())?;
+        let voix = Voix::demarrer(reglage, Poignee::default(), || false)?;
         voix.dire(texte);
         voix.attendre();
         return Ok(());
@@ -1061,12 +1097,39 @@ mod tests {
         assert!(!b.p.parle());
     }
 
+    /// L'utilisateur parle : le texte attend, part dès qu'il a fini, ou est abandonné.
+    #[test]
+    fn attend_la_fin_de_la_parole() {
+        let p = Poignee::default();
+        let n = p.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let dans = |ms| Instant::now() + Duration::from_millis(ms);
+        let reste = std::cell::Cell::new(3);
+        let occupe = || {
+            assert!(reste.get() == 0 || !p.parle(), "micro ouvert tant que l'utilisateur parle");
+            reste.replace(reste.get().max(1) - 1) > 0
+        };
+        assert!(attendre_silence(n, dans(5_000), &p, occupe));
+        assert!(p.parle(), "micro sourd avant le premier son");
+        p.poser_suite(false);
+        // Parole commencée au tout dernier moment.
+        let appels = std::cell::Cell::new(0);
+        let juste_apres = || appels.replace(appels.get() + 1) == 1;
+        assert!(attendre_silence(n, dans(5_000), &p, juste_apres));
+        assert_eq!(appels.get(), 4);
+        p.poser_suite(false);
+        assert!(!attendre_silence(n, dans(60), &p, || true), "trop attendu");
+        assert!(!p.parle());
+        p.couper();
+        assert!(!attendre_silence(n, dans(5_000), &p, || false), "coupé pendant l'attente");
+        assert!(!p.parle());
+    }
+
     /// Joue vraiment du son : phrase entière, puis coupure en route.
     #[test]
     #[ignore]
     fn voix_reelle() {
         let p = Poignee::default();
-        let v = Voix::demarrer(Reglage::new("F1", 1.0), p.clone()).unwrap();
+        let v = Voix::demarrer(Reglage::new("F1", 1.0), p.clone(), || false).unwrap();
         v.dire("C'est fait. Le devis part à 14h30.");
         v.attendre();
         v.dire("Cette phrase est assez longue pour être coupée bien avant sa fin, normalement.");
