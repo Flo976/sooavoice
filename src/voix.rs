@@ -681,8 +681,14 @@ impl Poignee {
         self.0.origine.elapsed().as_millis() as u64
     }
 
-    fn coupee(&self, n: u64) -> bool {
+    pub(crate) fn coupee(&self, n: u64) -> bool {
         self.0.coupe.load(Ordering::SeqCst) >= n
+    }
+
+    /// Numéro d'un texte fictif, pour les essais des autres modules (rien n'est dit).
+    #[cfg(test)]
+    pub(crate) fn numero_d_essai(&self) -> u64 {
+        self.numeroter()
     }
 
     fn poser_suite(&self, oui: bool) {
@@ -719,6 +725,27 @@ fn attente_de(lecture: bool) -> Duration {
     if lecture { ATTENTE_LECTURE } else { ATTENTE_MAX }
 }
 
+/// Ce que devient un texte après l'attente du silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attente {
+    /// Il part, ou il a été coupé exprès : rien à signaler.
+    Normale,
+    /// Trop attendu : abandonné, noté au journal (la bulle de la réponse suffit).
+    Abandon,
+    /// Lecture demandée abandonnée : notée au journal ET signalée à l'utilisateur.
+    AbandonSignale,
+}
+
+/// `ok` : le texte peut partir ; `coupee` : coupé exprès pendant l'attente (jamais signalé comme
+/// un abandon) ; `lecture` : lecture demandée.
+fn issue_de_l_attente(ok: bool, coupee: bool, lecture: bool) -> Attente {
+    match (ok || coupee, lecture) {
+        (true, _) => Attente::Normale,
+        (false, false) => Attente::Abandon,
+        (false, true) => Attente::AbandonSignale,
+    }
+}
+
 /// Fil `sv-voix` : synthèse phrase par phrase, lecture sur la sortie par défaut.
 pub struct Voix {
     ordres: Sender<Ordre>,
@@ -732,18 +759,26 @@ impl Voix {
     /// Rien de bloquant : le modèle est chargé dans le fil. `occupe` : l'utilisateur est en train
     /// de parler, un texte ne commence pas.
     pub fn demarrer(reglage: Reglage, poignee: Poignee, occupe: fn() -> bool) -> Result<Self> {
-        Self::demarrer_avec(reglage, poignee, occupe, None)
+        Self::demarrer_avec(reglage, poignee, occupe, occupe, None)
     }
 
-    /// Le même ; `sur_abandon` est appelé (depuis le fil de la voix) quand une lecture demandée
-    /// est abandonnée parce que l'utilisateur parlait encore : à lui de le dire, la voix se tait.
-    pub fn demarrer_avec(reglage: Reglage, poignee: Poignee, occupe: fn() -> bool, sur_abandon: Option<Abandon>) -> Result<Self> {
+    /// Le même ; `occupe_lecture` remplace `occupe` pour une lecture demandée (elle peut exiger un
+    /// silence plus long, pour ne pas partir à la première respiration d'une dictée) ;
+    /// `sur_abandon` est appelé (depuis le fil de la voix) quand une lecture demandée est
+    /// abandonnée parce que l'utilisateur parlait encore : à lui de le dire, la voix se tait.
+    pub fn demarrer_avec(
+        reglage: Reglage,
+        poignee: Poignee,
+        occupe: fn() -> bool,
+        occupe_lecture: fn() -> bool,
+        sur_abandon: Option<Abandon>,
+    ) -> Result<Self> {
         let (ordres, rx) = unbounded();
         let traite = Arc::new(AtomicU64::new(0));
         let (p, t) = (poignee.clone(), traite.clone());
         let fil = std::thread::Builder::new()
             .name("sv-voix".into())
-            .spawn(move || boucle(reglage, rx, p, t, occupe, sur_abandon))
+            .spawn(move || boucle(reglage, rx, p, t, occupe, occupe_lecture, sur_abandon))
             .context("création du fil sv-voix")?;
         Ok(Self { ordres, poignee, traite, fil: Some(fil) })
     }
@@ -822,7 +857,15 @@ struct Sortie {
     coupe: u64,
 }
 
-fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, traite: Arc<AtomicU64>, occupe: fn() -> bool, sur_abandon: Option<Abandon>) {
+fn boucle(
+    mut reglage: Reglage,
+    ordres: Receiver<Ordre>,
+    poignee: Poignee,
+    traite: Arc<AtomicU64>,
+    occupe: fn() -> bool,
+    occupe_lecture: fn() -> bool,
+    sur_abandon: Option<Abandon>,
+) {
     let mut synth = Synthetiseur::default();
     synth.preparer(&reglage);
     let mut sortie: Option<Sortie> = None;
@@ -835,15 +878,17 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
         match ordres.recv_timeout(attente) {
             Ok(Ordre::Dire { n, texte, demande, lecture }) => {
                 let attente = attente_de(lecture);
+                // Une lecture n'interrompt pas une dictée : elle attend son vrai silence.
+                let occupe = occupe_pour(lecture, occupe, occupe_lecture);
                 // Trop attendu (et non coupé) : le texte est abandonné.
-                let abandonne = std::cell::Cell::new(false);
+                let issue = std::cell::Cell::new(Attente::Normale);
                 let libre = || {
                     let ok = attendre_silence(n, demande + attente, &poignee, occupe);
-                    abandonne.set(!ok && !poignee.coupee(n));
+                    issue.set(issue_de_l_attente(ok, poignee.coupee(n), lecture));
                     ok
                 };
                 let r = sans_panique(|| dire(n, &texte, demande, &mut synth, &reglage, &mut sortie, &poignee, libre));
-                if abandonne.get() {
+                if issue.get() != Attente::Normale {
                     // Jamais le texte : sa longueur seulement.
                     info!(
                         texte = n,
@@ -853,7 +898,7 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
                         attente.as_secs()
                     );
                     // Une lecture demandée ne disparaît pas sans un mot.
-                    if lecture && let Some(f) = &sur_abandon {
+                    if issue.get() == Attente::AbandonSignale && let Some(f) = &sur_abandon {
                         f();
                     }
                 }
@@ -887,6 +932,11 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
     drop(sortie);
     poignee.poser_suite(false);
     poignee.perd(dernier);
+}
+
+/// Le test « l'utilisateur parle » d'un texte : celui des lectures pour une lecture demandée.
+fn occupe_pour(lecture: bool, occupe: fn() -> bool, occupe_lecture: fn() -> bool) -> fn() -> bool {
+    if lecture { occupe_lecture } else { occupe }
 }
 
 /// Une panique ne perd que le texte en cours : la voix continue avec le suivant.
@@ -1521,10 +1571,48 @@ mod tests {
         assert_eq!(attente_de(false), ATTENTE_MAX);
         assert_eq!(ATTENTE_MAX, Duration::from_secs(10), "délai ordinaire inchangé");
         assert!(attente_de(true) >= 6 * ATTENTE_MAX);
+        // Abandon : journal seul pour une première ligne, signalé pour une lecture ; une coupure
+        // volontaire ou un départ ne sont jamais des abandons.
+        assert_eq!(issue_de_l_attente(false, false, false), Attente::Abandon);
+        assert_eq!(issue_de_l_attente(false, false, true), Attente::AbandonSignale);
+        for lecture in [false, true] {
+            assert_eq!(issue_de_l_attente(true, false, lecture), Attente::Normale);
+            assert_eq!(issue_de_l_attente(false, true, lecture), Attente::Normale);
+        }
         assert!(!p.parle());
         p.couper();
         assert!(!attendre_silence(n, dans(5_000), &p, || false), "coupé pendant l'attente");
         assert!(!p.parle());
+    }
+
+    /// Une lecture demandée n'utilise pas le même test de parole qu'une première ligne : pendant
+    /// une dictée (parole récente), la première ligne part à la première respiration, la lecture
+    /// attend le vrai silence, et elle est abandonnée plutôt que dite par-dessus la dictée.
+    #[test]
+    fn lecture_attend_le_vrai_silence() {
+        fn respiration() -> bool {
+            false
+        }
+        fn dictee() -> bool {
+            true
+        }
+        assert!(!occupe_pour(false, respiration, dictee)(), "première ligne : test ordinaire");
+        assert!(occupe_pour(true, respiration, dictee)(), "lecture : test du vrai silence");
+        let p = Poignee::default();
+        let n = p.numeroter();
+        let dans = |ms| Instant::now() + Duration::from_millis(ms);
+        // Dictée en cours pendant tout le délai : jamais dite, micro jamais rendu sourd.
+        let ok = attendre_silence(n, dans(90), &p, || {
+            assert!(!p.parle(), "micro ouvert tant que la dictée dure");
+            occupe_pour(true, respiration, dictee)()
+        });
+        assert!(!ok && !p.parle());
+        assert_eq!(issue_de_l_attente(ok, p.coupee(n), true), Attente::AbandonSignale);
+        // La dictée s'arrête (vrai silence) : la lecture part.
+        let debut = Instant::now();
+        assert!(attendre_silence(n, dans(5_000), &p, || debut.elapsed() < Duration::from_millis(80)));
+        assert!(p.parle());
+        p.poser_suite(false);
     }
 
     /// Joue vraiment du son : phrase entière, puis coupure en route.

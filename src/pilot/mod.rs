@@ -828,12 +828,12 @@ enum Etape {
     Dite { debut: Instant, fin: Instant, depuis: Instant, consigne: Option<u64> },
 }
 
-/// Début de la parole d'une phrase (fin réelle moins durée du son).
 /// Vrai si une parole commencée à `debut` peut répondre à un accord ouvert à `ouverture`.
-fn parole_apres(ouverture: Option<Instant>, debut: Instant) -> bool {
+pub(crate) fn parole_apres(ouverture: Option<Instant>, debut: Instant) -> bool {
     ouverture.is_some_and(|o| debut >= o)
 }
 
+/// Début de la parole d'une phrase (fin réelle moins durée du son).
 fn debut_parole(u: &Utterance) -> Instant {
     u.speech_end_at.checked_sub(Duration::from_millis(u64::from(u.audio_ms))).unwrap_or(u.speech_end_at)
 }
@@ -1789,12 +1789,12 @@ impl Worker {
                     self.vers_claude = Some(claude::demandes_postees());
                 }
                 // Confiée au fil de la conversation sans que son effet soit connu ici (une demande
-                // `Say` est suivie par son relevé) : « demandée », jamais le nom d'un fait.
+                // `Say` est suivie par son relevé) : « … : demandé », jamais le nom d'un fait.
                 let en_file = msg.is_none() && !matches!(cmd, claude::Cmd::Say(_));
                 if let Some(m) = msg {
                     self.notify(m, ToastKind::Info);
                 }
-                if en_file { format!("{} demandée", cmd.describe()) } else { cmd.describe().into() }
+                if en_file { format!("{} : demandé", cmd.describe()) } else { cmd.describe().into() }
             }
             Err(e) => {
                 self.oublier_demande(notee);
@@ -4597,7 +4597,7 @@ mod tests {
             assert_eq!(Harness::verdict(&rx), (false, "non"), "{arret}");
             let evs = h.until(handled);
             assert!(
-                matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Handled { outcome, .. })) if outcome.starts_with("accord : non") && outcome.contains("interruption de Claude demandée")),
+                matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Handled { outcome, .. })) if outcome.starts_with("accord : non") && outcome.contains("interruption de Claude : demandé")),
                 "{arret} : {evs:?}"
             );
             assert!(evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::Taire))), "{arret} : {evs:?}");
