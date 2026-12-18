@@ -1189,7 +1189,7 @@ entière** comme les ordres simples, après le mot-clé de délégation et avant
 |---|---|
 | « Range l'écran », « Organise les fenêtres », « Mosaïque » | **principale + pile** : la fenêtre active à gauche (60 % de la largeur, toute la hauteur), les 3 fenêtres les plus récentes empilées à droite, les autres réduites. 1 fenêtre : agrandie ; 2 : 60/40 |
 | « Mets Word et Excel côte à côte », « Chrome, Word et Excel en colonnes » | seules ces fenêtres sont placées, en colonnes égales dans l'ordre dit (4 au plus) ; les autres sont réduites |
-| « Mets Word à gauche et Excel à droite » | deux colonnes égales, du côté dit |
+| « Mets Word à gauche et Excel à droite » | deux colonnes égales, du côté dit (le verbe « mets », « place » ou « dispose » est exigé : « Clique à gauche et … à droite » part à Freefall) |
 | « Va sur l'onglet Gmail », « Passe à l'onglet facture Orange » | l'onglet est trouvé dans toutes les fenêtres de Chrome et d'Edge, sélectionné, et sa fenêtre mise au premier plan (restaurée si réduite) |
 | « Annule le rangement », « Remets comme avant » | position, taille et état (agrandie, réduite, normale) de chaque fenêtre touchée par le **dernier** rangement (un seul niveau), puis la fenêtre active d'alors au premier plan |
 

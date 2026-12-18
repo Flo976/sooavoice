@@ -65,6 +65,8 @@ fn phrases_disposition_nommee() {
         "Mets Word à gauche Excel à droite",
         "Mets Word à gauche et Excel à droite puis ferme Chrome",
         "Tourne à gauche et à droite",
+        "Clique à gauche et tape bonjour à droite",
+        "Word à gauche et Excel à droite",
         "Mets la musique",
     ] {
         assert_eq!(parse(p), None, "{p}");

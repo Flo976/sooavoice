@@ -135,6 +135,9 @@ const TAB_PREFIXES: &[&str] = &[
 /// Verbes en tête d'une disposition nommée (facultatifs : « Word et Excel côte à côte »).
 const NAMED_VERBS: &[&str] = &["mets", "met", "mettre", "place", "places", "placer", "dispose", "affiche", "range", "organise"];
 
+/// Verbes exigés pour « X à gauche et Y à droite ».
+const PLACE_VERBS: &[&str] = &["mets", "met", "mettre", "place", "places", "placer", "dispose"];
+
 /// Fins d'une disposition en colonnes.
 const COLUMN_ENDS: &[&str] = &[
     "cote a cote",
@@ -295,7 +298,11 @@ fn parse_named(n: &str) -> Option<ArrangeOrder> {
             return Some(ArrangeOrder::Named { targets, layout: Layout::Columns });
         }
     }
-    // Gauche / droite.
+    // Gauche / droite : verbe de placement obligatoire (« clique à gauche et tape X à droite » est
+    // une tâche pour Freefall).
+    if !words.first().is_some_and(|w| PLACE_VERBS.contains(w)) {
+        return None;
+    }
     let body = strip_verb(&words);
     let pos = |side: &str| body.windows(2).position(|p| p[0] == "a" && p[1] == side);
     let (g, d) = (pos("gauche")?, pos("droite")?);
