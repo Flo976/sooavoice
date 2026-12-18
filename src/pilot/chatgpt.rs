@@ -56,8 +56,9 @@ const READ_POLL: Duration = Duration::from_millis(400);
 /// Lectures identiques de suite qui font une réponse finie.
 const STABLE: u32 = 3;
 /// Si le bouton d'arrêt n'a jamais été vu (son nom a pu changer), il ne prouve rien : stabilité
-/// plus longue.
-const STABLE_SANS_ARRET: u32 = 8;
+/// bien plus longue (8 s), pour ne pas prendre une pause de la réponse (recherche, outil) pour sa
+/// fin. Une pause plus longue encore donnerait une réponse partielle : le journal dit `arret_vu`.
+const STABLE_SANS_ARRET: u32 = 20;
 /// Sans début de réponse après ce délai : « ChatGPT réfléchit… ».
 const PATIENCE: Duration = Duration::from_secs(8);
 /// Page de connexion vue sans réponse depuis ce délai : échec sans attendre la limite.
@@ -65,6 +66,10 @@ const CONNEXION_WAIT: Duration = Duration::from_secs(5);
 /// Éléments lus au plus dans la fenêtre, et profondeur.
 const MAX_NOEUDS: usize = 30_000;
 const MAX_PROFONDEUR: usize = 96;
+/// Zone vidée sans seconde preuve : la demande est sans doute partie. Le motif va à Claude, qui ne
+/// doit pas la renvoyer à l'aveugle (elle partirait deux fois).
+const SANS_SECONDE_PREUVE: &str = "la zone de saisie de ChatGPT s'est vidée, mais ni réponse en cours ni demande visible dans la conversation : \
+     envoi non vérifié. La demande est probablement partie : ne pas la renvoyer, regarder d'abord la conversation de ChatGPT";
 /// Rendu par la lecture quand l'attente est abandonnée (« Ajanony »).
 pub const ABANDON: &str = "lecture abandonnée";
 
@@ -150,9 +155,34 @@ fn contient(n: &Noeud, f: &dyn Fn(&Noeud) -> bool) -> bool {
 
 /// Place de la zone de saisie parmi les lignes.
 const SAISIE: &str = "\u{0}saisie";
+/// Ligne qui ouvre et ferme un bloc de code parmi les lignes : la fenêtre rend du texte affiché,
+/// sans Markdown ; ces barrières le rétablissent (la voix ne dit pas le code, Claude le reçoit).
+const BARRIERE: &str = "```";
+
+/// Bloc de code d'une réponse : classe posée par la coloration (`language-…`, `hljs`), ou rôle
+/// ARIA `code` hors d'une phrase.
+fn est_bloc_de_code(n: &Noeud, en_ligne: bool) -> bool {
+    let c = n.classe.to_lowercase();
+    let classe = c.split_whitespace().any(|m| m.starts_with("language-") || m == "hljs" || m == "code-block" || m == "whitespace-pre" || m == "whitespace-pre!");
+    !n.enfants.is_empty() && (classe || (!en_ligne && matches!(n.aria.to_lowercase().as_str(), "code" | "pre")))
+}
+
+/// Texte d'un bloc de code : ses morceaux (un par mot coloré) mis bout à bout, tels quels.
+fn texte_brut(n: &Noeud, out: &mut String) {
+    if est_commande(n) {
+        return;
+    }
+    if n.enfants.is_empty() {
+        out.push_str(&n.nom);
+    }
+    for e in &n.enfants {
+        texte_brut(e, out);
+    }
+}
 
 /// Texte de l'arbre, ligne par ligne, dans l'ordre de l'écran : sans les commandes ; la zone de
 /// saisie est remplacée par [`SAISIE`]. Les morceaux d'un même paragraphe (gras, lien) sont réunis.
+/// Un bloc de code est rendu entre deux lignes [`BARRIERE`].
 fn lignes(arbre: &Noeud) -> Vec<String> {
     fn finir(out: &mut Vec<String>, cur: &mut String) {
         let l = cur.trim();
@@ -168,6 +198,15 @@ fn lignes(arbre: &Noeud) -> Vec<String> {
             return;
         }
         if est_commande(n) {
+            return;
+        }
+        if est_bloc_de_code(n, parent_mixte) {
+            finir(out, cur);
+            let mut code = String::new();
+            texte_brut(n, &mut code);
+            out.push(BARRIERE.into());
+            out.extend(code.lines().map(str::trim_end).filter(|l| !l.is_empty() && *l != BARRIERE).map(String::from));
+            out.push(BARRIERE.into());
             return;
         }
         if n.enfants.is_empty() {
@@ -253,18 +292,41 @@ fn est_libelle(ligne: &str) -> bool {
     n.is_empty() || LIBELLES.contains(&n.as_str()) || DEBUTS_DE_LIBELLES.iter().any(|d| n.starts_with(d)) || titre(ligne).is_some()
 }
 
+/// Lignes de texte sans les libellés ; entre deux [`BARRIERE`], tout est gardé tel quel.
+fn sans_libelles<'a>(lignes: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut code = false;
+    let mut out = Vec::new();
+    for l in lignes {
+        if l == BARRIERE {
+            code = !code;
+            out.push(l);
+        } else if code {
+            out.push(l);
+        } else if !est_libelle(l) {
+            out.push(l.trim());
+        }
+    }
+    out
+}
+
 /// Stratégie 1a : tours ouverts par un titre, jusqu'au titre suivant ou à la zone de saisie.
 fn tours_par_titres(lignes: &[String]) -> Vec<Tour> {
     let mut out: Vec<Tour> = Vec::new();
     let mut ouvert = false;
+    // Dans un bloc de code, rien n'est un titre ni un libellé.
+    let mut code = false;
     for l in lignes {
+        if l == BARRIERE {
+            code = !code;
+        }
         if l == SAISIE {
             ouvert = false;
-        } else if let Some((auteur, reste)) = titre(l) {
+            code = false;
+        } else if let Some((auteur, reste)) = titre(l).filter(|_| !code) {
             out.push(Tour { auteur, texte: reste.to_string() });
             ouvert = true;
         } else if ouvert
-            && !est_libelle(l)
+            && (code || l == BARRIERE || !est_libelle(l))
             && let Some(t) = out.last_mut()
         {
             if !t.texte.is_empty() {
@@ -339,8 +401,7 @@ fn correspond(ligne: &str, demande: &str) -> bool {
 fn apres_demande<S: AsRef<str>>(lignes: &[S], demande: &str) -> (usize, Option<String>) {
     let places: Vec<usize> = lignes.iter().enumerate().filter(|(_, l)| l.as_ref() != SAISIE && correspond(l.as_ref(), demande)).map(|(i, _)| i).collect();
     let Some(&derniere) = places.last() else { return (0, None) };
-    let suite: Vec<&str> =
-        lignes[derniere + 1..].iter().map(|l| -> &str { l.as_ref() }).take_while(|l| *l != SAISIE).filter(|l| !est_libelle(l)).map(str::trim).collect();
+    let suite = sans_libelles(lignes[derniere + 1..].iter().map(|l| -> &str { l.as_ref() }).take_while(|l| *l != SAISIE));
     (places.len(), Some(suite.join("\n")).filter(|t| !t.is_empty()))
 }
 
@@ -648,12 +709,9 @@ impl Page {
         }
     }
 
-    /// État de la conversation maintenant (`demande` laissée vide).
-    fn repere(&self) -> Repere {
-        match self.capture() {
-            Some(v) => Repere::de(&v.arbre, v.document.as_ref().and_then(texte_document)),
-            None => Repere::default(),
-        }
+    /// État de la conversation maintenant (`demande` laissée vide) ; `None` : fenêtre illisible.
+    fn repere(&self) -> Option<Repere> {
+        self.capture().map(|v| Repere::de(&v.arbre, v.document.as_ref().and_then(texte_document)))
     }
 
     /// Lecture de la fenêtre pour l'attente de la réponse ; `None` : illisible cette fois.
@@ -806,7 +864,12 @@ pub fn send_marked(hwnd: isize, text: &str) -> Result<Repere, String> {
         return Err(format!("ChatGPT répond encore à la demande précédente après {} s ; rien écrit", GENERATION_WAIT.as_secs()));
     }
     let attente_ms = t.elapsed().as_millis() as u64;
-    let mut avant = page.repere();
+    // Conversation illisible : aucune seconde preuve ne serait possible après l'envoi. Mieux vaut
+    // ne rien écrire qu'envoyer sans pouvoir le prouver.
+    let Some(mut avant) = page.repere() else {
+        warn!(champ_ms, attente_ms, "pilote : conversation de ChatGPT illisible avant l'envoi");
+        return Err("conversation de ChatGPT illisible par UI Automation : l'envoi ne pourrait pas être vérifié ; rien écrit".into());
+    };
     avant.demande = text.to_string();
     let t = Instant::now();
     let ecrit = !same_text(&draft, text);
@@ -847,7 +910,7 @@ pub fn send_marked(hwnd: isize, text: &str) -> Result<Repere, String> {
         }
         None if vide => {
             warn!(champ_ms, attente_ms, ecriture_ms, envoi_ms, total_ms, "pilote : envoi à ChatGPT sans seconde preuve");
-            Err("la zone de saisie de ChatGPT s'est vidée, mais ni réponse en cours ni demande visible dans la conversation : envoi non vérifié, vérifier avant de renvoyer".into())
+            Err(SANS_SECONDE_PREUVE.into())
         }
         None => {
             warn!(champ_ms, attente_ms, ecriture_ms, envoi_ms, total_ms, "pilote : envoi à ChatGPT sans preuve");
@@ -857,16 +920,26 @@ pub fn send_marked(hwnd: isize, text: &str) -> Result<Repere, String> {
 }
 
 /// Après Ctrl+Maj+O : attend que plus aucun message ne soit visible. `Err` : des messages sont
-/// encore là à l'échéance (la nouvelle conversation ne s'est pas ouverte). Une conversation dont
-/// les messages ne sont pas reconnus passe pour vide : ce contrôle ne prouve pas le vide.
+/// encore là à l'échéance (la nouvelle conversation ne s'est pas ouverte), ou la fenêtre est
+/// illisible. Une conversation dont les messages ne sont pas reconnus passe pour vide : ce contrôle
+/// ne prouve pas le vide.
 pub fn new_conversation(hwnd: isize, limite: Duration) -> Result<(), String> {
     let _com = super::arrange::tabs::Com::init();
     let page = Page::open(hwnd)?;
-    let vide = || match page.capture() {
-        Some(v) => tours(&v.arbre, &lignes(&v.arbre)).is_empty().then_some(()),
-        None => Some(()),
+    let mut lisible = false;
+    let vide = || {
+        let v = page.capture();
+        lisible = v.is_some();
+        v.and_then(|v| conversation_vide(&v.arbre).then_some(()))
     };
-    wait_pas(limite, READ_POLL, vide).ok_or_else(|| "nouvelle conversation non ouverte ; rien écrit".to_string())
+    let r = wait_pas(limite, READ_POLL, vide);
+    info!(lisible, vide = r.is_some(), "pilote : contrôle de la nouvelle conversation de ChatGPT");
+    r.ok_or_else(|| if lisible { "nouvelle conversation non ouverte ; rien écrit" } else { "conversation de ChatGPT illisible par UI Automation ; rien écrit" }.to_string())
+}
+
+/// Aucun message reconnu dans la fenêtre (pur).
+fn conversation_vide(arbre: &Noeud) -> bool {
+    tours(arbre, &lignes(arbre)).is_empty()
 }
 
 // ------------------------------------------------------------------ lecture de la réponse
@@ -876,7 +949,7 @@ pub fn new_conversation(hwnd: isize, limite: Duration) -> Result<(), String> {
 #[allow(dead_code)] // Interface du module : `send_marked` prend lui-même ce repère.
 pub fn repere(hwnd: isize) -> Repere {
     let _com = super::arrange::tabs::Com::init();
-    Page::open(hwnd).map(|p| p.repere()).unwrap_or_default()
+    Page::open(hwnd).ok().and_then(|p| p.repere()).unwrap_or_default()
 }
 
 /// Attend la réponse à la demande envoyée après `avant` et la rend une fois finie (bouton d'arrêt
@@ -1020,6 +1093,32 @@ mod tests {
         );
     }
 
+    /// Bloc de code : rendu entre barrières, tel quel ; la voix ne le dit pas, Claude le reçoit.
+    #[test]
+    fn bloc_de_code() {
+        let code = classe(g(vec![t("x"), t(" = "), t("{"), t("\n    1"), t("\n}"), t("\n")]), "whitespace-pre! language-python");
+        let bloc = g(vec![g(vec![t("python")]), bouton("Copier le code"), g(vec![code])]);
+        let en_ligne = Noeud { aria: "code".into(), ..n("Text", "cargo", vec![t("cargo")]) };
+        let reponse = article("ChatGPT a dit :", vec![g(vec![paragraphe(vec![t("Lance "), en_ligne, t(" ainsi :")]), bloc, paragraphe(vec![t("C'est tout.")])])]);
+        let question = article("Vous avez dit :", vec![g(vec![t("Un script ?")])]);
+        let a = fenetre(vec![question, reponse], vec![]);
+        let attendu = "Lance cargo ainsi :\npython\n```\nx = {\n    1\n}\n```\nC'est tout.";
+        let r0 = avant(&fenetre(vec![], vec![]), "Un script ?");
+        assert_eq!(nouvelle(&r0, &a, None), Verdict::Reponse(attendu.into(), "tours"));
+        // Sans titres ni marques : même texte par la demande.
+        let nu = fenetre(vec![g(vec![g(vec![t("Un script ?")]), g(vec![t("Lance cargo ainsi :")]), g(vec![t("python")]), Noeud { aria: "code".into(), ..g(vec![t("x = {\n    1\n}")]) }, g(vec![t("C'est tout.")])])], vec![]);
+        assert_eq!(nouvelle(&r0, &nu, None), Verdict::Reponse(attendu.into(), "apres_demande"));
+        // À voix haute : le code n'est pas dit.
+        let dit = crate::pilot::parole::lecture(attendu).unwrap();
+        assert!(dit.contains("Lance cargo ainsi") && dit.ends_with("C'est tout.") && !dit.contains("x =") && !dit.contains('`'), "{dit}");
+        // Le texte d'un message (« whitespace-pre-wrap ») n'est pas du code.
+        assert!(!est_bloc_de_code(&classe(g(vec![t("Bonjour")]), "whitespace-pre-wrap"), false));
+        // Une réponse qui n'est que du code : rien à dire.
+        assert_eq!(crate::pilot::parole::lecture("```\nx = 1\n```"), None);
+        // Conversation vide ou non, pour le contrôle après Ctrl+Maj+O.
+        assert!(conversation_vide(&fenetre(vec![], vec![])) && !conversation_vide(&a));
+    }
+
     #[test]
     fn strategie_des_titres() {
         let question = article("Vous avez dit :", vec![g(vec![t("Capitale du Pérou ?")])]);
@@ -1155,7 +1254,8 @@ mod tests {
         assert_eq!(v.pas(obs(Some("C'est Lima. Oui."), false), s(4), limite), Pas::Encore, "le texte a encore bougé");
         assert_eq!(v.pas(obs(Some("C'est Lima. Oui."), false), s(5), limite), Pas::Encore);
         assert_eq!(v.pas(obs(Some("C'est Lima. Oui."), false), s(5), limite), Pas::Fini(Ok("C'est Lima. Oui.".into())));
-        // Bouton d'arrêt jamais vu : stabilité plus longue.
+        // Bouton d'arrêt jamais vu : stabilité bien plus longue (8 s), une pause courte ne finit rien.
+        assert!(STABLE_SANS_ARRET as u128 * READ_POLL.as_millis() >= 8_000);
         let mut v = Suivi::default();
         for _ in 0..STABLE_SANS_ARRET - 1 {
             assert_eq!(v.pas(obs(Some("Lima."), false), s(3), limite), Pas::Encore);
