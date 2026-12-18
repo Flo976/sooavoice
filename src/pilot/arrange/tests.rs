@@ -458,3 +458,12 @@ fn essai_sans_action() {
         println!("{} : {} ({} lignes, {} ms)", order.describe(), if r.is_ok() { "plan" } else { "refus" }, r.map(|o| o.lines.len()).unwrap_or(0), t0.elapsed().as_millis());
     }
 }
+
+/// Un onglet non détaché : l'erreur (journal, historique) porte le nom dit, jamais le titre lu.
+#[test]
+fn erreur_sans_titre_d_onglet() {
+    let t = tab(1, "Boîte de réception (12) - prenom.nom@exemple.fr", false);
+    let e = detach_error("Gmail", "nouvelle fenêtre de l'onglet non apparue");
+    assert_eq!(e, "onglet Gmail non détaché : nouvelle fenêtre de l'onglet non apparue ; rien n'est placé");
+    assert!(!e.contains(&t.title) && !e.contains("prenom.nom"));
+}

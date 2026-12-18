@@ -282,6 +282,11 @@ fn run(shared: &Arc<Shared>, rx: &Receiver<KbMsg>, cfg: &KbConfig, dir: &std::pa
             None
         }
     };
+    if first {
+        // Copies complètes de l'historique laissées par un arrêt brutal (PC éteint pendant un
+        // scan) : supprimées tout de suite, aucun scan ne tourne encore.
+        scan::remove_copies(&cfg.scan.tmp, Duration::ZERO);
+    }
     let mut rescan = false;
     let stop = reload(shared, rx, &mut store, cfg, dir, &mut rescan);
     shared.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -430,7 +435,8 @@ mod tests {
         assert_eq!(idx.alias("mon crm").map(|a| a.label.as_str()), Some("app.exemple.fr"));
         assert_eq!(idx.success.get("app.exemple.fr"), Some(&1));
         let md = std::fs::read_to_string(kb.pc_md_path().unwrap()).unwrap();
-        assert!(md.contains("- mon CRM → https://app.exemple.fr/"), "{md}");
+        assert!(md.contains("- mon CRM → app.exemple.fr"), "{md}");
+        assert!(!md.contains("https://"), "{md}");
         kb.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

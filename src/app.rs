@@ -1146,6 +1146,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             }
         }
     } else {
+        // Base désactivée : aucune copie d'historique (laissée par un arrêt brutal pendant un scan)
+        // ne reste sur le disque.
+        if let Ok(d) = config::local_data_dir() {
+            crate::pilot::kb::scan::remove_copies(&d.join("connaissance").join("tmp"), std::time::Duration::ZERO);
+        }
         None
     };
     let pilot_env = PilotEnv {

@@ -7,8 +7,10 @@
 //! - mots entiers en tête du nom (« affinity » ~ « affinity photo ») ou suite de mots entiers du
 //!   nom (« acrobat » ~ « adobe acrobat »), seulement si le nom dit couvre au moins la moitié des
 //!   lettres du nom connu (« star » ne désigne pas « Star Wars Outlaws ») : 0,8 à 0,95 ;
-//! - distance d'édition faible, même première lettre, noms assez longs (« malte » ~ « malt ») :
-//!   0,85 (une lettre), 0,8 (deux lettres, noms de 9 lettres et plus).
+//! - distance d'édition faible, même première lettre, noms assez longs : 0,85 (une lettre, noms
+//!   de 6 lettres et plus, « affiniti » ~ « affinity »), 0,8 (deux lettres, noms de 9 lettres et
+//!   plus). À 5 lettres, seulement une lettre en plus ou en moins à la fin (« malte » ~ « malt ») :
+//!   « point » n'est pas « paint », « canal » n'est pas « canva », « slack » n'est pas « stack ».
 //!
 //! Le seuil (`[pilot] seuil_correspondance`, 0,8 par défaut) et la règle d'ambiguïté de
 //! `Index::resolve` font le reste : dans le doute, rien n'est lancé (recherche Google).
@@ -52,9 +54,11 @@ pub fn score(q: &str, k: &str) -> f64 {
     }
     if qlen >= 4 && qc.chars().next() == kc.chars().next() {
         let longest = qlen.max(klen);
+        // À 5 lettres : une lettre ajoutée ou retirée en fin de mot seulement.
+        let end_only = longest == 5 && (qc.starts_with(kc.as_str()) || kc.starts_with(qc.as_str()));
         let allowed = if longest >= 9 {
             2
-        } else if longest >= 5 {
+        } else if longest >= 6 || end_only {
             1
         } else {
             0
@@ -155,8 +159,13 @@ mod tests {
         // Trop partiel : jamais « Star Wars Outlaws » pour « star ».
         assert!(score("star", "star wars outlaws") < 0.8);
         assert!(score("microsoft", "microsoft edge webview runtime") < 0.8);
-        // Mots courts : pas de flou (« paint » / « point », « word » / « ward »).
+        // Mots courts : pas de flou (« paint » / « point », « word » / « ward »), sauf une lettre
+        // en fin de mot à 5 lettres (« malte » / « malt »).
         assert_eq!(score("word", "ward"), 0.0);
+        assert!(score("point", "paint") < 0.8);
+        assert!(score("canal", "canva") < 0.8);
+        assert!(score("slack", "stack") < 0.8);
+        assert!(score("canva", "canvas") >= 0.85);
         assert!(score("note", "notion") < 0.8);
         // Première lettre différente : pas de flou.
         assert_eq!(score("steam", "teams"), 0.0);

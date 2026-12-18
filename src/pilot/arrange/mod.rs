@@ -1101,13 +1101,14 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
     }
     // Détachements d'abord (jamais de fermeture : « Déplacer l'onglet vers une nouvelle fenêtre »).
     let mut hwnds: Vec<isize> = Vec::new();
-    for s in &resolved {
+    for (k, s) in resolved.iter().enumerate() {
         match s {
             Placing::Window(h) => hwnds.push(*h),
             Placing::Detach(i) => {
                 let Some(Ok((uia, _))) = &tab_reader else { return Err("onglets illisibles".into()) };
                 let tab = &live[*i];
-                let h = uia.detach(tab).map_err(|e| format!("onglet « {} » non détaché : {e} ; rien n'est placé", tab.info.title))?;
+                let spoken = targets.get(k).map(|t| t.spoken.as_str()).unwrap_or("?");
+                let h = uia.detach(tab).map_err(|e| detach_error(spoken, &e))?;
                 hwnds.push(h);
             }
         }
@@ -1120,6 +1121,13 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
     let plan = named_plan(&slot_wins, &wins, monitor, work, own_pid, self_elevated);
     let names: Vec<&str> = targets.iter().map(|t| t.spoken.as_str()).collect();
     apply_plan(&plan, &wins, run, &format!("Disposition : {}", names.join(" | ")))
+}
+
+/// Erreur d'un onglet non détaché : le nom DIT, jamais le titre de l'onglet (lu par UI
+/// Automation, il peut être privé : objet d'un courriel, navigation privée), car l'erreur part
+/// dans le journal et l'historique du pilote.
+fn detach_error(spoken: &str, e: &str) -> String {
+    format!("onglet {spoken} non détaché : {e} ; rien n'est placé")
 }
 
 /// « Va sur l'onglet X » : UI Automation ; sinon la recherche d'onglets de Chrome.

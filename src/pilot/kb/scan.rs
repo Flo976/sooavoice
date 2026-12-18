@@ -173,6 +173,28 @@ $recent = @(Get-ChildItem -LiteralPath ([Environment]::GetFolderPath('Recent')) 
 })
 @{ apps = $apps; quick = $quick; recent = $recent } | ConvertTo-Json -Depth 4 -Compress"#;
 
+/// Extensions de fichiers qui lancent un programme (PATHEXT, scripts, installeurs, raccourcis) :
+/// jamais ouvertes par « ouvre X » depuis les récents (une pièce jointe « facture.js » ouverte une
+/// fois serait relancée par la voix).
+const RISKY_EXTENSIONS: &[&str] = &[
+    "com", "exe", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "msc", "hta", "scr", "pif", "msi", "msp", "ps1",
+    "psm1", "psd1", "reg", "lnk", "url", "appref-ms", "application", "cpl", "jar", "inf", "scf", "settingcontent-ms",
+    "library-ms", "search-ms", "appx", "msix", "appxbundle", "msixbundle", "gadget", "chm", "ws", "sct", "xll", "dll", "sys",
+];
+
+/// Vrai si le fichier `path` lance un programme (extension de `RISKY_EXTENSIONS`, sans casse ;
+/// fichier sans extension compris : on ne sait pas ce qu'il est).
+pub fn risky_file(path: &str) -> bool {
+    let name = last_component(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => {
+            let ext = ext.trim().to_ascii_lowercase();
+            ext.is_empty() || RISKY_EXTENSIONS.contains(&ext.as_str())
+        }
+        _ => true,
+    }
+}
+
 /// Nombre maximal de fichiers récents gardés.
 const MAX_RECENT_FILES: usize = 40;
 
@@ -231,7 +253,7 @@ pub fn parse_shell_json(json: &str) -> Result<ShellScan, String> {
                 _ => f,
             }
         };
-        if name.is_empty() || (!is_dir && files >= MAX_RECENT_FILES) {
+        if name.is_empty() || (!is_dir && (files >= MAX_RECENT_FILES || risky_file(p))) {
             continue;
         }
         files += usize::from(!is_dir);
@@ -306,9 +328,9 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// Sites fréquents (Chrome tous profils + Edge) et profils Chrome avec leurs visites.
-/// Erreur si des profils existent mais qu'aucun historique n'a pu être lu (base gardée).
+/// Erreur si un historique existant n'a pas pu être lu (base gardée en entier).
 pub fn scan_history(cfg: &ScanSettings) -> Result<(Vec<Entry>, Vec<Profile>), String> {
-    remove_stale_copies(&cfg.tmp);
+    remove_copies(&cfg.tmp, Duration::from_secs(600));
     let (chrome_dir, edge_dir) = chrome::user_data_dirs();
     let mut visits = Vec::new();
     let mut profiles: Vec<Profile> = Vec::new();
@@ -318,7 +340,12 @@ pub fn scan_history(cfg: &ScanSettings) -> Result<(Vec<Entry>, Vec<Profile>), St
             return;
         }
         tried += 1;
-        match chrome::read_history(&history, &cfg.tmp, cfg.days, browser) {
+        // Copie faite pendant une écriture du navigateur (base incohérente) : un second essai.
+        let r = chrome::read_history(&history, &cfg.tmp, cfg.days, browser.clone()).or_else(|_| {
+            std::thread::sleep(Duration::from_millis(500));
+            chrome::read_history(&history, &cfg.tmp, cfg.days, browser)
+        });
+        match r {
             Ok(v) => {
                 read += 1;
                 visits.extend(v);
@@ -337,8 +364,10 @@ pub fn scan_history(cfg: &ScanSettings) -> Result<(Vec<Entry>, Vec<Profile>), St
             read_one(ud.join(&p.dir).join("History"), Browser::Edge, &mut visits);
         }
     }
-    if tried > 0 && read == 0 {
-        return Err(format!("aucun historique lisible : {last_err}"));
+    // Un seul historique illisible : rien n'est remplacé (une source en échec garde ses anciennes
+    // données ; sinon les sites vus surtout dans ce profil disparaîtraient jusqu'au scan suivant).
+    if read < tried {
+        return Err(format!("{} historique(s) sur {tried} illisible(s), base gardée : {last_err}", tried - read));
     }
     let sites = privacy::aggregate(&visits, cfg.min_visits, &cfg.blacklist);
     drop(visits);
@@ -353,11 +382,13 @@ pub fn scan_history(cfg: &ScanSettings) -> Result<(Vec<Entry>, Vec<Profile>), St
 }
 
 /// Copies d'historique laissées par un scan interrompu (arrêt brutal du PC) : supprimées si
-/// elles ont plus de 10 minutes (une copie en cours de lecture est plus récente).
-fn remove_stale_copies(tmp: &Path) {
+/// elles ont plus de `min_age` (avant un scan : 10 minutes, une copie en cours de lecture est plus
+/// récente ; au démarrage du fil ou base désactivée : toutes, aucun scan ne tourne).
+pub fn remove_copies(tmp: &Path, min_age: Duration) {
     let Ok(rd) = std::fs::read_dir(tmp) else { return };
     for e in rd.flatten() {
-        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(600));
+        let old = min_age.is_zero()
+            || e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > min_age);
         if old && e.file_name().to_string_lossy().starts_with("historique-") {
             let _ = std::fs::remove_dir_all(e.path());
         }
@@ -376,6 +407,10 @@ pub fn scan_start_menu_into(store: &mut Store, report: &mut ScanReport) {
 /// Scan complet, source par source ; une source en échec garde ses anciennes données.
 pub fn full_scan(store: &mut Store, cfg: &ScanSettings) -> ScanReport {
     let mut report = ScanReport::default();
+    // Liste noire (motif ajouté depuis) : succès et alias de site retirés de la base.
+    if let Err(e) = store.purge_blacklisted(&cfg.blacklist) {
+        report.errors.push(format!("liste noire : {e}"));
+    }
     scan_start_menu_into(store, &mut report);
     let put = |store: &mut Store, report: &mut ScanReport, source: &str, label: &str, entries: &[Entry]| match store.replace_source(source, entries) {
         Ok(()) => report.counts.push((label.into(), entries.len())),
@@ -444,12 +479,44 @@ mod tests {
         assert_eq!(s.apps[1].target, "jeux://lance/42");
         assert_eq!(s.quick.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["Documents", "Factures"]);
         assert_eq!(s.recent.len(), 2);
+        // Récents exécutables (script, installeur, raccourci) : jamais gardés.
+        let risky = parse_shell_json(
+            r#"{"apps":[],"quick":[],"recent":[{"p":"C:\\Dl\\facture.js","d":false},{"p":"C:\\Dl\\setup.MSI","d":false},{"p":"C:\\Dl\\x.hta","d":false},{"p":"C:\\Dl\\sans-extension","d":false},{"p":"C:\\Docs\\rapport.docx","d":false},{"p":"C:\\Dl\\app.exe","d":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(risky.recent.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["rapport", "app.exe"]);
         assert_eq!((s.recent[0].kind, s.recent[0].name.as_str()), (Kind::Folder, "Factures"));
         assert_eq!((s.recent[1].kind, s.recent[1].name.as_str()), (Kind::File, "rapport annuel"));
         // Un seul élément : objet au lieu d'un tableau (ConvertTo-Json).
         let one = parse_shell_json(r#"{"apps":{"n":"Paint","id":"Microsoft.Paint!App"},"quick":null,"recent":[]}"#).unwrap();
         assert_eq!(one.apps.len(), 1);
         assert!(parse_shell_json("pas du json").is_err());
+    }
+
+    #[test]
+    fn fichiers_executables() {
+        for p in [r"C:\a\x.js", r"C:\a\x.EXE", r"C:\a\x.ps1", r"C:\a\x.lnk", r"C:\a\x.url", r"C:\a\x", r"C:\a\.bashrc", r"C:\a\x.appref-ms"] {
+            assert!(risky_file(p), "{p}");
+        }
+        for p in [r"C:\a\rapport.docx", r"C:\a\photo.JPG", r"C:\a\devis 2026.pdf", r"C:\a\notes.txt"] {
+            assert!(!risky_file(p), "{p}");
+        }
+    }
+
+    /// Copies orphelines supprimées (toutes au démarrage, les anciennes avant un scan).
+    #[test]
+    fn copies_orphelines() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-kb-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("historique-1-2")).unwrap();
+        std::fs::write(dir.join("historique-1-2").join("History"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("autre")).unwrap();
+        remove_copies(&dir, Duration::from_secs(600));
+        assert!(dir.join("historique-1-2").exists(), "copie récente gardée avant un scan");
+        remove_copies(&dir, Duration::ZERO);
+        assert!(!dir.join("historique-1-2").exists());
+        assert!(dir.join("autre").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

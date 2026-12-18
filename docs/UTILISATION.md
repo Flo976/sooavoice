@@ -1015,15 +1015,19 @@ commentaires » part à Freefall) :
    Images, Paramètres, Chrome, Edge, Firefox, Word, Excel, PowerPoint, Outlook, Teams, VS Code,
    Terminal, Gestionnaire des tâches, Paint, Corbeille ; sites : Gmail, YouTube, Google, Agenda,
    Drive, Maps, Wikipédia, LinkedIn, Facebook, WhatsApp, Malt, Amazon, Leboncoin… ;
-3. comme **adresse** dite ou écrite : « Ouvre malt.fr », « Ouvre le site exemple point com » ;
-4. dans la **base de connaissance du PC** (ci-dessous) : applications installées, sites que vous
+3. dans la **base de connaissance du PC** (ci-dessous) : applications installées, sites que vous
    visitez souvent, dossiers et projets, avec une correspondance tolérante aux transcriptions
    (sans accents, « Malte » ~ « Malt », « Affinity » ~ « Affinity Photo 2 », « Acrobat » ~
-   « Adobe Acrobat ») ;
+   « Adobe Acrobat ») ; avant l'adresse : « Ouvre Paint.net » lance l'application Paint.NET si
+   elle est installée ;
+4. comme **adresse** dite ou écrite : « Ouvre malt.fr », « Ouvre le site exemple point com » ;
 5. sinon, un nom court (3 mots au plus, sans « et », « pour », « dans »…) est **cherché sur
-   Google** dans le navigateur par défaut : « Ouvre Steam » (non installé) ouvre la recherche.
+   Google**, dans le profil Chrome par défaut (« Default ») si la base connaît Chrome, sinon dans
+   le navigateur par défaut : « Ouvre Steam » (non installé) ouvre la recherche.
 
 La correspondance est volontairement **stricte** : « Ouvre X » ne lance jamais autre chose que X.
+Une lettre d'écart n'est tolérée que pour un nom de 6 lettres ou plus (« Affiniti »), ou en fin de
+mot pour 5 lettres (« Malte ») : « Ouvre Point » n'ouvre pas Paint.
 « Ouvre Star » n'ouvre pas « Star Wars Outlaws », « Ouvre Windows » n'ouvre pas « Outils
 Windows » (le nom commence d'autres applications), deux applications aussi proches l'une que
 l'autre (« Affinity Photo » / « Affinity Designer » pour « Ouvre Affinity ») : dans le doute,
@@ -1060,11 +1064,19 @@ Windows à l'aveugle. Tout reste sur le PC.
 - **Profils Chrome** : noms lus dans `Local State` (nom du profil, du raccourci, du compte, et le
   domaine du compte : « jean@dexyu.com » → « dexyu » ; pas gmail, outlook…).
 - **Dossiers** : accès rapide de l'Explorateur, récents de Windows, projets
-  `%USERPROFILE%\dev\*`.
+  `%USERPROFILE%\dev\*`. Les fichiers récents qui lancent un programme (`.exe`, `.msi`, scripts
+  `.js`, `.vbs`, `.ps1`, `.hta`, raccourcis…) ne sont jamais gardés : « ouvre facture » n'ouvre
+  qu'un document.
 
 Mise à jour : scan complet au démarrage de Sooavoice puis toutes les 30 min (`rescan_minutes`),
 dans un fil à part (`sv-connaissance`) qui ne ralentit jamais la dictée ; une application
-installée devient lançable quelques secondes après (surveillance du menu Démarrer). La résolution
+installée devient lançable quelques secondes après (surveillance du menu Démarrer). Limite : une
+appli du **Store** (sans raccourci dans le menu Démarrer) n'arrive qu'au scan complet suivant
+(30 min au plus) ; `sooavoice.exe connaissance` l'ajoute tout de suite. Un historique de navigateur
+illisible (copie faite pendant une écriture, réessayée une fois) : la liste des sites est gardée
+telle quelle jusqu'au scan suivant. Les copies de l'historique sont lues en lecture seule puis
+supprimées ; une copie laissée par un arrêt brutal du PC est supprimée au démarrage suivant de
+Sooavoice (aussi quand `connaissance = false`). La résolution
 d'un « ouvre X » lit une copie en mémoire (moins d'une milliseconde). Le scan peut être lancé à la
 main : `sooavoice.exe connaissance` (affiche les nombres trouvés).
 
@@ -1084,10 +1096,13 @@ défaut. À la voix :
 | « Ouvre Chrome avec le profil Dexyu et connecte-toi sur Supabase » | Sooavoice ouvre le site dans le profil, puis Freefall se connecte |
 
 Un nom porté par deux profils : le plus utilisé l'emporte. Profil inconnu : bulle « Profil Chrome
-« X » inconnu », rien n'est ouvert. Ajoutez vos propres noms de profil par l'apprentissage
+« X » inconnu », rien n'est ouvert. Sans base de connaissance (désactivée, ou pas encore chargée
+juste après le démarrage) : la phrase part à Freefall comme une tâche ordinaire. Ajoutez vos propres noms de profil par l'apprentissage
 (« Retiens : développeur, c'est le profil Dexyu »).
 
-**« … et connecte-toi ».** Freefall reçoit en plus la consigne `consigne_connexion` : cliquer
+**« … et connecte-toi ».** Toute tâche qui demande de se connecter (« Ouvre X et connecte-toi »,
+« Connecte-toi sur Supabase », même si X est inconnu ou que les ordres simples sont désactivés)
+part à Freefall avec la consigne `consigne_connexion` : cliquer
 « Se connecter » ou « Continuer avec Google », laisser la saisie automatique de Chrome remplir,
 **ne jamais taper de mot de passe**, et s'arrêter (question ou fin) dès qu'un mot de passe ou un
 code de validation (2FA) est demandé : à vous de le saisir.
@@ -1104,9 +1119,11 @@ code de validation (2FA) est demandé : à vous de le saisir.
 
 Articles et possessifs en tête sont ignorés (« mon CRM » = « le CRM » = « CRM »). Y doit être
 une adresse, une application, un dossier, un site ou un profil connus : sinon bulle « … introuvable :
-rien retenu ». Pour un site, seul le domaine est retenu. Chaque ouverture **réussie** par un ordre
-simple augmente le score de sa cible (départage des noms proches) ; un ordre raté ou une
-recherche Google n'apprennent rien.
+rien retenu ». Pour un site, seul le domaine est retenu ; un site de la liste noire n'est jamais
+retenu (bulle « Site de la liste noire : rien retenu »). Chaque ouverture **réussie** par un ordre
+simple augmente le score de sa cible (départage des noms proches) ; un ordre raté, une
+recherche Google (même dans un profil) ou un site de la liste noire n'apprennent rien. Un motif
+ajouté à la liste noire efface aussi, au scan suivant, les scores et alias qui le contiennent.
 
 ### Ordres complexes : Freefall
 
@@ -1144,7 +1161,7 @@ commandes) se confie à **Claude Code** ou à **ChatGPT** en commençant la phra
 | Dites | Effet |
 |---|---|
 | « Claude, corrige le test qui échoue » / « Demande à Claude de … » / « Dis à Claude … » | Claude Code dans un **nouvel onglet Windows Terminal**, visible, dossier `ClaudePilote` |
-| « Claude, dans Sooavoice, lance les tests » / « Claude, dans le dossier Factures, renomme les PDF » | même chose, dans ce dossier (base de connaissance : projets `dev\*`, dossiers fréquents, alias) |
+| « Claude, dans Sooavoice, lance les tests » / « Claude, dans le dossier Factures, renomme les PDF » | même chose, dans ce dossier (base de connaissance : projets `dev\*`, accès rapide, alias) |
 | « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande tapée, Entrée |
 
 - **Mot-clé en tête seulement**, et pour « Claude, … » / « ChatGPT, … » suivi d'une ponctuation
@@ -1162,22 +1179,32 @@ commandes) se confie à **Claude Code** ou à **ChatGPT** en commençant la phra
   dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md`). Ce `CLAUDE.md` n'est jamais réécrit :
   modifiez-le à votre goût. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
   signalé dans la bulle, la demande entière est passée à Claude.
+- **Dossiers acceptés** (Claude y travaille « tout autorisé ») : projets `%USERPROFILE%\dev\*`,
+  accès rapide de l'Explorateur, et dossiers appris par alias (« Retiens : compta, c'est le
+  dossier Factures ») ; jamais un dossier seulement **récent** (Téléchargements, archive
+  décompressée). Le nom doit être exact, sauf s'il est annoncé par « dossier », « projet »… :
+  « Claude, dans le code ajoute des logs » ne part pas dans le projet « codex ».
 - **Suite d'une conversation** : si la fenêtre au premier plan est déjà un terminal où tourne Claude
-  Code (titre posé par Claude Code, « ✳ … » ou « Claude Code », et un `claude.exe` vivant), ou
-  l'application ChatGPT, la demande y est **tapée puis envoyée** (Entrée) au lieu d'ouvrir une
+  Code (titre posé par Claude Code, « ✳ … » ou « Claude Code », et un `claude.exe` lancé **dans
+  cette fenêtre**), ou l'application ChatGPT, la demande y est **tapée puis envoyée** (Entrée) au lieu d'ouvrir une
   nouvelle conversation. Avec un dossier nommé, toujours un nouvel onglet. La fenêtre est
   revérifiée juste avant la frappe : si elle a changé, rien n'est tapé. Ce cas voulu ne change rien
   aux protections des terminaux ailleurs (la dictée n'y tape toujours rien sans `allow_terminals`,
   Freefall y demande toujours confirmation, « ferme la fenêtre » y reste refusé).
 - Bulles : « Claude : demande envoyée (dossier X) », « Claude : demande envoyée (conversation en
   cours) », « ChatGPT : demande envoyée » ; en cas d'échec « … : demande non envoyée (motif) ».
-  Historique : « → Claude », « → ChatGPT ». Le journal ne contient jamais le texte de la demande.
+  Historique : « → Claude », « → ChatGPT ». Le journal ne contient jamais le texte de la demande,
+  ni le nom d'un dossier dit à la voix.
 - **Pendant une tâche Freefall**, une demande déléguée **arrête d'abord la tâche** (comme
   « Ajanony »), puis part dès qu'elle est finie.
-- Limites : une invite PowerShell restée avec le titre de Claude Code après sa fermeture n'est pas
-  prise pour Claude tant qu'aucun `claude.exe` ne tourne ; si un autre Claude Code tourne ailleurs,
-  dites un dossier pour forcer un nouvel onglet. ChatGPT Desktop est cherché dans la base
-  (application « ChatGPT »), sinon par son identifiant du Store (`OpenAI.Codex_2p2nqsd0c76g0!App`).
+- Limites : Windows ne dit pas quel onglet de Windows Terminal est au premier plan. La suite
+  n'est donc tapée que si **chaque** onglet de cette fenêtre porte un `claude.exe` (un onglet
+  PowerShell resté avec le titre de Claude Code après sa fermeture suffit à ouvrir un nouvel
+  onglet à la place). Une console ouverte hors de Windows Terminal puis confiée à lui (terminal
+  par défaut de Windows : raccourci PowerShell, `claude` lancé depuis l'Explorateur) n'est pas
+  reliée à sa fenêtre : nouvel onglet. ChatGPT Desktop est l'application du paquet OpenAI du
+  Store trouvée dans la base, sinon son identifiant (`OpenAI.Codex_2p2nqsd0c76g0!App`) ; une
+  application web « ChatGPT » de Chrome ou d'Edge n'est jamais prise pour elle.
 
 ### Ranger les fenêtres et aller sur un onglet
 

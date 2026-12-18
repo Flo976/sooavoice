@@ -166,23 +166,39 @@ pub fn read_history(history: &Path, tmp: &Path, days: u32, browser: Browser) -> 
                 let _ = std::fs::copy(&side, dir.join(format!("History{ext}")));
             }
         }
-        let conn = rusqlite::Connection::open(&copy).map_err(|e| format!("ouverture de la copie : {e}"))?;
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
-        let mut st = conn
-            .prepare(
-                "SELECT u.url, COALESCE(u.title, ''), COUNT(*) FROM visits v JOIN urls u ON u.id = v.url \
-                 WHERE v.visit_time >= ?1 GROUP BY v.url",
-            )
-            .map_err(|e| format!("lecture de l'historique : {e}"))?;
-        let rows = st
-            .query_map([chrome_time_days_ago(days)], |r| {
-                Ok(RawVisit { url: r.get(0)?, title: r.get(1)?, count: r.get::<_, i64>(2)?.clamp(0, u32::MAX as i64) as u32, browser: browser.clone() })
-            })
-            .map_err(|e| format!("lecture de l'historique : {e}"))?;
-        Ok(rows.flatten().collect::<Vec<_>>())
+        let since = chrome_time_days_ago(days);
+        read_copy(&copy, since, &browser).or_else(|first| {
+            // Copie prise au milieu d'une écriture du navigateur (journal à annuler) : impossible en
+            // lecture seule. Seule la COPIE est remise en état (jamais l'original), puis relue en
+            // lecture seule.
+            if let Ok(c) = rusqlite::Connection::open(&copy) {
+                let _ = c.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0));
+            }
+            read_copy(&copy, since, &browser).map_err(|_| first)
+        })
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
+}
+
+/// Lecture de la copie, ouverte en LECTURE SEULE.
+fn read_copy(copy: &Path, since: i64, browser: &Browser) -> Result<Vec<RawVisit>, String> {
+    use rusqlite::OpenFlags;
+    let conn = rusqlite::Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("ouverture de la copie : {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let mut st = conn
+        .prepare(
+            "SELECT u.url, COALESCE(u.title, ''), COUNT(*) FROM visits v JOIN urls u ON u.id = v.url \
+             WHERE v.visit_time >= ?1 GROUP BY v.url",
+        )
+        .map_err(|e| format!("lecture de l'historique : {e}"))?;
+    let rows = st
+        .query_map([since], |r| {
+            Ok(RawVisit { url: r.get(0)?, title: r.get(1)?, count: r.get::<_, i64>(2)?.clamp(0, u32::MAX as i64) as u32, browser: browser.clone() })
+        })
+        .map_err(|e| format!("lecture de l'historique : {e}"))?;
+    Ok(rows.flatten().collect::<Vec<_>>())
 }
 
 #[cfg(test)]
@@ -240,6 +256,45 @@ mod tests {
         let args = chrome_args("Profile 5", Some("https://app.exemple.fr/")).unwrap();
         assert_eq!(command_params(&args), "\"--profile-directory=Profile 5\" https://app.exemple.fr/");
         assert_eq!(command_params(&chrome_args("Default", None).unwrap()), "--profile-directory=Default");
+    }
+
+    /// Historique fictif (schéma de Chrome réduit), en mode WAL avec des données encore dans le
+    /// `-wal` : copie lue en lecture seule, original intact, copie supprimée.
+    #[test]
+    fn historique_fictif_en_lecture_seule() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-kb-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = dir.join("History");
+        let conn = rusqlite::Connection::open(&history).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT);
+             CREATE TABLE visits(id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER);",
+        )
+        .unwrap();
+        let now = chrome_time_days_ago(0);
+        conn.execute("INSERT INTO urls VALUES(1, 'https://exemple.fr/a', 'Exemple'), (2, 'https://autre.fr/', NULL)", []).unwrap();
+        for (i, (u, t)) in [(1, now), (1, now - 1), (2, now), (2, chrome_time_days_ago(200))].iter().enumerate() {
+            conn.execute("INSERT INTO visits VALUES(?1, ?2, ?3)", rusqlite::params![i as i64 + 1, u, t]).unwrap();
+        }
+        // Connexion encore ouverte (navigateur lancé) : les données sont dans le -wal.
+        assert!(dir.join("History-wal").is_file());
+        let tmp = dir.join("tmp");
+        let mut v = read_history(&history, &tmp, 90, Browser::Chrome("Default".into())).unwrap();
+        v.sort_by(|a, b| a.url.cmp(&b.url));
+        assert_eq!(v.iter().map(|x| (x.url.as_str(), x.count)).collect::<Vec<_>>(), vec![("https://autre.fr/", 1), ("https://exemple.fr/a", 2)]);
+        assert_eq!(v[1].title, "Exemple");
+        // Copie supprimée, original toujours lisible.
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM visits", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 4);
+        drop(conn);
+        // Fichier qui n'est pas une base : erreur, pas de panique.
+        std::fs::write(dir.join("Faux"), "pas une base").unwrap();
+        assert!(read_history(&dir.join("Faux"), &tmp, 90, Browser::Edge).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

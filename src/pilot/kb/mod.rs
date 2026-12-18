@@ -80,7 +80,8 @@ pub struct Entry {
     pub name: String,
     /// Cible : `ShellExecute` (raccourci .lnk, `shell:AppsFolder\…`, exe, chemin) ou hôte d'un site.
     pub target: String,
-    /// Source du scan (« demarrer », « store », « apppaths », « historique », « dossiers »).
+    /// Source du scan (« demarrer », « store », « apppaths », « historique », « projets »,
+    /// « acces-rapide », « recents »).
     pub source: String,
     /// Sites : visites sur la période ; autres : 0.
     pub visits: u32,
@@ -180,6 +181,12 @@ pub const DEFAULT_THRESHOLD: f64 = 0.8;
 /// complet identique.
 const DERIVED_EXACT: f64 = 0.97;
 
+/// Score minimal d'un nom « exact » (identique, sans espaces, mots dans un autre ordre, dérivé).
+pub const EXACT_ONLY: f64 = 0.95;
+
+/// Sources des dossiers où Claude peut être lancé sans alias (projets, accès rapide).
+const WORK_FOLDER_SOURCES: &[&str] = &["projets", "acces-rapide"];
+
 /// Écart de score sous lequel deux éléments partiels ou flous sont ex aequo (doute).
 const TIE: f64 = 0.02;
 
@@ -275,6 +282,11 @@ impl Index {
     /// (toutes si vide). Exact d'abord ; partiel ou flou seulement au-dessus de `threshold` et
     /// sans ex aequo (sinon : None, dans le doute rien n'est lancé).
     pub fn resolve(&self, spoken: &str, kinds: &[Kind], threshold: f64) -> Option<&Entry> {
+        self.resolve_by(spoken, |e| kinds.is_empty() || kinds.contains(&e.kind), threshold)
+    }
+
+    /// `resolve` parmi les éléments que `keep` accepte.
+    fn resolve_by(&self, spoken: &str, keep: impl Fn(&Entry) -> bool, threshold: f64) -> Option<&Entry> {
         let q = normalize(spoken);
         if q.is_empty() {
             return None;
@@ -282,7 +294,7 @@ impl Index {
         let mut cands: Vec<(f64, &Entry)> = self
             .entries
             .iter()
-            .filter(|i| kinds.is_empty() || kinds.contains(&i.entry.kind))
+            .filter(|i| keep(&i.entry))
             .filter_map(|i| {
                 // Nom complet identique : 1 ; nom dérivé identique (sans version, sans « www ») : 0,97,
                 // pour que « Python » préfère l'appli « Python » à « Python 3.12 (64 bits) ».
@@ -323,7 +335,7 @@ impl Index {
         let family = self
             .entries
             .iter()
-            .filter(|i| kinds.is_empty() || kinds.contains(&i.entry.kind))
+            .filter(|i| keep(&i.entry))
             .filter(|i| i.keys.iter().any(|k| k.starts_with(&word_prefix)))
             .map(|i| &i.entry);
         let contested = group
@@ -345,6 +357,21 @@ impl Index {
             return Some(e);
         }
         self.resolve(spoken, &[Kind::Folder], threshold)
+    }
+
+    /// Dossier de travail d'une délégation à Claude, lancé en mode « tout autorisé » : alias appris
+    /// (choix explicite), sinon projets `dev\*` et accès rapide seulement (jamais un dossier récent :
+    /// Téléchargements, archive décompressée, dépôt inconnu). `fuzzy` : correspondance floue permise
+    /// (dossier marqué, « dans le dossier X ») ; sinon nom exact ou dérivé exact (« dans le code »
+    /// n'est pas le dossier « codex »).
+    pub fn resolve_work_folder(&self, spoken: &str, fuzzy: bool, threshold: f64) -> Option<&Entry> {
+        if let Some(Alias { target: AliasTarget::Shell(t), .. }) = self.alias(spoken)
+            && let Some(e) = self.entries().find(|e| e.kind == Kind::Folder && e.target.eq_ignore_ascii_case(t))
+        {
+            return Some(e);
+        }
+        let threshold = if fuzzy { threshold } else { threshold.max(EXACT_ONLY) };
+        self.resolve_by(spoken, |e| e.kind == Kind::Folder && WORK_FOLDER_SOURCES.contains(&e.source.as_str()), threshold)
     }
 
     /// Site connu par son hôte (avec ou sans « www. »).
@@ -434,7 +461,7 @@ pub(crate) mod tests {
     }
 
     pub fn folder(name: &str, path: &str) -> Entry {
-        Entry { kind: Kind::Folder, name: name.into(), target: path.into(), source: "dossiers".into(), visits: 0, profile: None }
+        Entry { kind: Kind::Folder, name: name.into(), target: path.into(), source: "acces-rapide".into(), visits: 0, profile: None }
     }
 
     pub fn profile(dir: &str, names: &[&str], visits: u32) -> Profile {
@@ -529,6 +556,29 @@ pub(crate) mod tests {
         assert_eq!(target(&i, "Outil Alpha"), None);
         i.success.insert(r"C:\Menu\Alpha Lite.lnk".into(), 3);
         assert_eq!(target(&i, "Outil Alpha"), Some(r"C:\Menu\Alpha Lite.lnk"));
+    }
+
+    /// Dossier de travail de Claude (« tout autorisé ») : projets et accès rapide, exacts sauf
+    /// dossier marqué ; jamais un dossier récent sans alias.
+    #[test]
+    fn dossier_de_travail() {
+        let mut entries: Vec<Entry> = sample().entries().cloned().collect();
+        entries.push(Entry { source: "projets".into(), ..folder("codex", r"C:\Users\x\dev\codex") });
+        entries.push(Entry { source: "recents".into(), ..folder("sooavoice-fix", r"C:\Users\x\Downloads\sooavoice-fix") });
+        entries.push(Entry { source: "recents".into(), ..folder("Rapports", r"D:\Rapports") });
+        let mut i = Index::new(entries, vec![], vec![], HashMap::new(), None);
+        let w = |i: &Index, s: &str, fuzzy: bool| i.resolve_work_folder(s, fuzzy, DEFAULT_THRESHOLD).map(|e| e.target.clone());
+        assert_eq!(w(&i, "Sooavoice", false).as_deref(), Some(r"C:\Users\x\dev\sooavoice"));
+        assert_eq!(w(&i, "codex", false).as_deref(), Some(r"C:\Users\x\dev\codex"));
+        // « dans le code » : pas le dossier « codex » sans marque explicite.
+        assert_eq!(w(&i, "code", false), None);
+        assert_eq!(w(&i, "code", true).as_deref(), Some(r"C:\Users\x\dev\codex"));
+        // Dossier récent (téléchargé, décompressé) : jamais, même au nom exact.
+        assert_eq!(w(&i, "sooavoice fix", false), None);
+        assert_eq!(w(&i, "Rapports", true), None);
+        // Sauf par un alias appris (choix explicite).
+        i.set_alias(Alias { key: "rapports".into(), name: "rapports".into(), target: AliasTarget::Shell(r"D:\Rapports".into()), label: "Rapports".into() });
+        assert_eq!(w(&i, "Rapports", false).as_deref(), Some(r"D:\Rapports"));
     }
 
     #[test]

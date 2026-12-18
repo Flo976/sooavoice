@@ -59,7 +59,8 @@ pub fn render(index: &Index) -> String {
     for a in &index.aliases {
         let what = match &a.target {
             AliasTarget::Profile(d) => format!("profil Chrome {} (`{d}`)", profile_label(d)),
-            AliasTarget::Site(u) => u.clone(),
+            // Hôte seul, comme la liste des sites : jamais d'adresse dans PC.md.
+            AliasTarget::Site(u) => super::privacy::host_of(u).unwrap_or_else(|| a.label.clone()),
             AliasTarget::Shell(t) => format!("`{t}`"),
         };
         let _ = writeln!(s, "- {} → {what}", a.name);
@@ -87,6 +88,17 @@ mod tests {
         assert!(md.contains("- outil.dev — 12 visites — navigateur par défaut"));
         assert!(md.contains("- `Profile 5` — Travail, dexyu — 300 visites"));
         assert!(md.contains("- développeur → profil Chrome Travail (`Profile 5`)"));
+        // Alias de site : l'hôte seul.
+        let mut i = sample();
+        i.set_alias(super::super::Alias {
+            key: "crm".into(),
+            name: "mon CRM".into(),
+            target: super::super::AliasTarget::Site("https://app.exemple.fr/".into()),
+            label: "app.exemple.fr".into(),
+        });
+        let md2 = super::render(&i);
+        assert!(md2.contains("- mon CRM → app.exemple.fr\n"), "{md2}");
+        assert!(!md2.contains("https://"), "{md2}");
         assert!(md.contains("## Dossiers (2)"));
         // Jamais d'adresse complète : seulement des hôtes.
         assert!(!md.contains("https://www.malt.fr/"));

@@ -124,6 +124,29 @@ impl Store {
             .map(|_| ())
     }
 
+    /// Supprime les succès et les alias de site d'un motif de la liste noire (motif ajouté après
+    /// coup, base d'une version précédente) : aucune trace de banque ou de santé ne reste.
+    pub fn purge_blacklisted(&self, blacklist: &[String]) -> rusqlite::Result<usize> {
+        let mut gone = 0;
+        let targets: Vec<String> = {
+            let mut st = self.conn.prepare("SELECT target FROM success")?;
+            st.query_map([], |r| r.get::<_, String>(0))?.flatten().filter(|t| super::privacy::blacklisted(t, blacklist)).collect()
+        };
+        for t in targets {
+            gone += self.conn.execute("DELETE FROM success WHERE target = ?1", [&t])?;
+        }
+        let aliases: Vec<(String, String)> = {
+            let mut st = self.conn.prepare("SELECT key, value FROM aliases WHERE kind = 'site'")?;
+            st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.flatten().collect()
+        };
+        for (k, v) in aliases {
+            if super::privacy::host_of(&v).is_some_and(|h| super::privacy::blacklisted(&h, blacklist)) {
+                gone += self.conn.execute("DELETE FROM aliases WHERE key = ?1", [&k])?;
+            }
+        }
+        Ok(gone)
+    }
+
     /// Index en mémoire à partir de la base ; les sites d'un motif de la liste noire (ajouté
     /// depuis le dernier scan) sont écartés.
     pub fn load_index(&self, blacklist: &[String]) -> rusqlite::Result<Index> {
@@ -136,6 +159,10 @@ impl Store {
             for (kind, target, name, source, visits, profile) in rows.flatten() {
                 let Some(kind) = Kind::parse(&kind) else { continue };
                 if kind == Kind::Site && super::privacy::blacklisted(&target, blacklist) {
+                    continue;
+                }
+                // Fichier récent exécutable (base d'une version précédente) : jamais ouvert à la voix.
+                if kind == Kind::File && super::scan::risky_file(&target) {
                     continue;
                 }
                 entries.push(Entry { kind, target, name, source, visits: visits.clamp(0, u32::MAX as i64) as u32, profile });
@@ -167,6 +194,9 @@ impl Store {
             let mut st = self.conn.prepare("SELECT target, count FROM success")?;
             let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             for (t, n) in rows.flatten() {
+                if super::privacy::blacklisted(&t, blacklist) {
+                    continue;
+                }
                 success.insert(t, n.clamp(0, u32::MAX as i64) as u32);
             }
         }
@@ -204,5 +234,18 @@ mod tests {
         assert_eq!(i.len(), 2);
         assert!(s.delete_alias("crm").unwrap());
         assert!(!s.delete_alias("crm").unwrap());
+        // Liste noire : succès et alias de site purgés, ignorés au chargement en attendant.
+        s.add_success("mabanque.fr").unwrap();
+        s.put_alias(&Alias { key: "banque".into(), name: "ma banque".into(), target: AliasTarget::Site("https://www.mabanque.fr/".into()), label: "www.mabanque.fr".into() })
+            .unwrap();
+        s.replace_source("recents", &[Entry { kind: Kind::File, name: "facture".into(), target: r"C:\Dl\facture.js".into(), source: "recents".into(), visits: 0, profile: None }])
+            .unwrap();
+        let bl = ["mabanque".to_string()];
+        let i = s.load_index(&bl).unwrap();
+        assert!(!i.success.contains_key("mabanque.fr"));
+        assert!(i.entries().all(|e| e.kind != Kind::File), "fichier exécutable écarté au chargement");
+        assert_eq!(s.purge_blacklisted(&bl).unwrap(), 2);
+        assert_eq!(s.load_index(&[]).unwrap().success.get("mabanque.fr"), None);
+        assert!(s.load_index(&[]).unwrap().alias("ma banque").is_none());
     }
 }

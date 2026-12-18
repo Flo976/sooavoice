@@ -18,8 +18,10 @@
 //! nouvelle conversation (Ctrl+Maj+O), demande tapée (frappe Unicode), Entrée.
 //!
 //! Continuité : si la fenêtre au premier plan est déjà un terminal où tourne Claude Code (titre
-//! posé par Claude Code, et un processus claude.exe vivant) ou l'application ChatGPT, la demande
-//! y est tapée puis envoyée (conversation en cours). Ce cas voulu ne passe pas par les garde-fous
+//! posé par Claude Code, et un claude.exe lancé DANS cette fenêtre : descendant de son processus,
+//! dans chacun de ses onglets) ou l'application ChatGPT, la demande y est tapée puis envoyée
+//! (conversation en cours). Un claude.exe ailleurs sur le PC ne suffit jamais : un onglet dont
+//! Claude Code est sorti garde son titre, la demande partirait dans PowerShell. Ce cas voulu ne passe pas par les garde-fous
 //! « terminal » de la dictée ni de Freefall (`confirm.rs`), qui restent entiers ailleurs : la
 //! fenêtre est revérifiée juste avant la frappe et entre deux paquets.
 //!
@@ -228,7 +230,9 @@ fn extract_folder(rest: &str, kb: Option<&Index>, threshold: f64, d: &mut Delega
     if i >= toks.len() {
         return;
     }
-    let resolve = |name: &str| kb.and_then(|k| k.resolve_folder(name, threshold)).map(|e| Folder { name: e.name.clone(), path: e.target.clone() });
+    // Claude part en mode « tout autorisé » : projets et accès rapide seulement (ou alias), et nom
+    // exact sauf dossier marqué (« dans le code » n'est pas le dossier « codex »).
+    let resolve = |name: &str| kb.and_then(|k| k.resolve_work_folder(name, marked, threshold)).map(|e| Folder { name: e.name.clone(), path: e.target.clone() });
     // Nom suivi d'une virgule (ou de deux-points) : tout ce qui est avant est le nom.
     let comma = rest[toks[i].start..].find([',', ':']).map(|p| p + toks[i].start);
     if let Some(c) = comma {
@@ -274,6 +278,20 @@ pub const CHATGPT_EXE: &str = "ChatGPT.exe";
 /// Application ChatGPT du Store si la base ne la connaît pas.
 pub const CHATGPT_DEFAULT_APP: &str = r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App";
 
+/// Cible de ChatGPT Desktop : une application du paquet OpenAI du Store (celle qui lance
+/// ChatGPT.exe), « ChatGPT » de préférence ; jamais une application web (PWA de Chrome ou d'Edge
+/// nommée « ChatGPT ») ni une autre appli au nom proche : la délégation attend ChatGPT.exe.
+pub fn chatgpt_target(kb: Option<&Index>) -> String {
+    const PREFIX: &str = r"shell:appsfolder\openai.";
+    let Some(idx) = kb else { return CHATGPT_DEFAULT_APP.to_string() };
+    let mut apps: Vec<&super::kb::Entry> = idx
+        .entries()
+        .filter(|e| e.kind == super::kb::Kind::App && e.target.to_lowercase().starts_with(PREFIX))
+        .collect();
+    apps.sort_by_key(|e| normalize(&e.name) != "chatgpt");
+    apps.first().map(|e| e.target.clone()).unwrap_or_else(|| CHATGPT_DEFAULT_APP.to_string())
+}
+
 /// Titre posé par Claude Code sur son onglet : son nom, ou son signe d'état en tête (« ✳ sujet »
 /// au repos, caractères braille animés pendant le travail). Un titre qui contient seulement
 /// « claude » (chemin d'un dossier dans une invite PowerShell) ne compte pas.
@@ -286,12 +304,81 @@ pub fn claude_title(title: &str) -> bool {
 }
 
 /// Vrai si la demande va dans la conversation en cours de la fenêtre au premier plan (pur) :
-/// terminal dont le titre est celui de Claude Code avec un claude.exe vivant, ou ChatGPT Desktop.
-pub fn continues(agent: Agent, exe: &str, title: &str, class: &str, claude_running: bool) -> bool {
+/// terminal dont le titre est celui de Claude Code et où tourne claude.exe (`claude_here`, voir
+/// `claude_in_window`), ou ChatGPT Desktop.
+pub fn continues(agent: Agent, exe: &str, title: &str, class: &str, claude_here: bool) -> bool {
     match agent {
-        Agent::Claude => claude_running && crate::win::foreground::is_terminal(exe, class) && claude_title(title),
+        Agent::Claude => claude_here && crate::win::foreground::is_terminal(exe, class) && claude_title(title),
         Agent::ChatGpt => exe.eq_ignore_ascii_case(CHATGPT_EXE),
     }
+}
+
+/// Processus d'un instantané : identifiant, parent, nom de l'exécutable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub parent: u32,
+    pub exe: String,
+}
+
+/// Terminaux à onglets ou à fenêtre graphique : chaque processus fils est un onglet (ou une
+/// session) ; ses hôtes de pseudo-console (OpenConsole, conhost) n'en sont pas.
+const TAB_HOSTS: &[&str] = &[
+    "WindowsTerminal.exe", "WindowsTerminalPreview.exe", "mintty.exe", "alacritty.exe", "wezterm.exe", "wezterm-gui.exe",
+    "kitty.exe", "Hyper.exe", "Tabby.exe", "ConEmu.exe", "ConEmu64.exe", "Cmder.exe", "Warp.exe", "rio.exe", "ghostty.exe",
+    "FluentTerminal.App.exe", "MobaXterm.exe", "Termius.exe",
+];
+const PTY_HOSTS: &[&str] = &["OpenConsole.exe", "conhost.exe"];
+
+/// Vrai si Claude Code tourne DANS la fenêtre dont le processus est `root` (pur) :
+/// - console classique (le processus de la fenêtre est son client : shell ou claude.exe) :
+///   claude.exe est ce processus ou l'un de ses descendants ;
+/// - terminal à onglets (Windows Terminal…) : l'onglet au premier plan n'est pas connu des
+///   processus, donc CHAQUE onglet (processus fils, hors hôtes de pseudo-console) doit porter
+///   claude.exe ; un seul onglet sans Claude Code (un PowerShell dont Claude est sorti) suffit à
+///   refuser (nouvel onglet). Windows Terminal recevant des consoles lancées ailleurs (terminal
+///   par défaut de Windows : hôte OpenConsole hors de Windows Terminal) : onglets inconnus, refus.
+///
+/// Un claude.exe vivant ailleurs sur le PC ne compte jamais.
+pub fn claude_in_window(procs: &[Proc], root: u32) -> bool {
+    let is = |p: &Proc, names: &[&str]| names.iter().any(|n| p.exe.eq_ignore_ascii_case(n));
+    let is_claude = |p: &Proc| p.exe.eq_ignore_ascii_case("claude.exe");
+    let by_pid = |pid: u32| procs.iter().find(|p| p.pid == pid);
+    // `anc` est-il un ancêtre de `p` ? (chaîne bornée : un identifiant réutilisé ferait une boucle)
+    let descends = |p: &Proc, anc: u32| {
+        let mut cur = p.parent;
+        for _ in 0..64 {
+            if cur == 0 {
+                return false;
+            }
+            if cur == anc {
+                return true;
+            }
+            match by_pid(cur) {
+                Some(x) if x.parent != cur => cur = x.parent,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let hosts_claude = |pid: u32| by_pid(pid).is_some_and(is_claude) || procs.iter().any(|p| is_claude(p) && descends(p, pid));
+    if root == 0 {
+        return false;
+    }
+    let Some(r) = by_pid(root) else { return false };
+    if is_claude(r) {
+        return true;
+    }
+    if !is(r, TAB_HOSTS) {
+        return hosts_claude(root);
+    }
+    if r.exe.to_ascii_lowercase().starts_with("windowsterminal")
+        && procs.iter().any(|p| p.exe.eq_ignore_ascii_case("OpenConsole.exe") && by_pid(p.parent).is_none_or(|h| !h.exe.to_ascii_lowercase().starts_with("windowsterminal")))
+    {
+        return false;
+    }
+    let tabs: Vec<u32> = procs.iter().filter(|p| p.parent == root && p.pid != root && !is(p, PTY_HOSTS)).map(|p| p.pid).collect();
+    !tabs.is_empty() && tabs.iter().all(|&t| hosts_claude(t))
 }
 
 // ------------------------------------------------------------------ plan
@@ -319,6 +406,8 @@ pub struct Plan {
     pub pc_md: PathBuf,
     /// Cible `ShellExecute` de ChatGPT Desktop.
     pub chatgpt_app: String,
+    /// Dossier nommé à la voix mais introuvable (journal : jamais son nom).
+    pub dir_missing: bool,
 }
 
 impl Plan {
@@ -327,6 +416,18 @@ impl Plan {
         match (self.agent, self.mode) {
             (a, Mode::Continue) => format!("{} : conversation en cours", a.name()),
             (Agent::Claude, Mode::New) => format!("Claude : nouvel onglet (dossier {})", self.dir_label),
+            (Agent::ChatGpt, Mode::New) => "ChatGPT : nouvelle conversation".into(),
+        }
+    }
+
+    /// Description pour le journal : sans le texte de la demande NI le nom d'un dossier (dit à la
+    /// voix, il fait partie de la demande).
+    pub fn describe_redacted(&self) -> String {
+        match (self.agent, self.mode) {
+            (a, Mode::Continue) => format!("{} : conversation en cours", a.name()),
+            (Agent::Claude, Mode::New) if self.dir_missing => "Claude : nouvel onglet (ClaudePilote, dossier nommé introuvable)".into(),
+            (Agent::Claude, Mode::New) if self.dir.is_some() => "Claude : nouvel onglet (dossier de la base)".into(),
+            (Agent::Claude, Mode::New) => "Claude : nouvel onglet (ClaudePilote)".into(),
             (Agent::ChatGpt, Mode::New) => "ChatGPT : nouvelle conversation".into(),
         }
     }
@@ -577,11 +678,13 @@ fn type_in_front(agent: Agent, text: &str) -> Result<(), String> {
     }
     let _guard = inject::INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fg = super::quick::visible_foreground().ok_or("aucune fenêtre au premier plan")?;
-    let running = agent == Agent::Claude && claude_running();
-    if !continues(agent, &fg.exe, &fg.title, &fg.class, running) {
+    let w = foreground::foreground_window().ok_or("aucune fenêtre au premier plan")?;
+    // Claude Code doit tourner dans CETTE fenêtre (pas seulement quelque part sur le PC).
+    let here = agent == Agent::Claude && claude_in_window(&processes(), w.pid);
+    if !continues(agent, &fg.exe, &fg.title, &fg.class, here) {
         return Err(format!("{} n'est plus au premier plan : rien tapé", agent.name()));
     }
-    let hwnd = foreground::foreground_window().map(|w| w.hwnd).ok_or("aucune fenêtre au premier plan")?;
+    let hwnd = w.hwnd;
     let same = || foreground::foreground_window().map(|w| w.hwnd) == Some(hwnd);
     for (i, chunk) in inject::plan_chunks_pos(text, 40).iter().enumerate() {
         if i > 0 && (!same() || foreground::modifiers_down()) {
@@ -604,29 +707,31 @@ fn type_in_front(agent: Agent, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Un processus claude.exe tourne-t-il sur ce PC (instantané des processus) ?
-pub fn claude_running() -> bool {
+/// Instantané des processus (identifiant, parent, exécutable) ; vide si illisible.
+pub fn processes() -> Vec<Proc> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
+    let mut out = Vec::new();
     // SAFETY : instantané fermé avant de sortir ; structure locale de taille déclarée.
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut found = false;
         let mut ok = Process32FirstW(snap, &mut e).is_ok();
         while ok {
             let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("claude.exe") {
-                found = true;
-                break;
-            }
+            out.push(Proc { pid: e.th32ProcessID, parent: e.th32ParentProcessID, exe: String::from_utf16_lossy(&e.szExeFile[..len]) });
             ok = Process32NextW(snap, &mut e).is_ok();
         }
         let _ = CloseHandle(snap);
-        found
     }
+    out
+}
+
+/// Claude Code tourne-t-il dans la fenêtre au premier plan (`claude_in_window`) ?
+pub fn claude_in_foreground() -> bool {
+    crate::win::foreground::foreground_window().is_some_and(|w| claude_in_window(&processes(), w.pid))
 }
 
 // ------------------------------------------------------------------ tests
@@ -711,6 +816,14 @@ mod tests {
         let d = p("Claude, dans ce code il y a un bug, trouve-le.");
         assert_eq!((d.folder, d.folder_missing), (None, None));
         assert_eq!(d.text, "dans ce code il y a un bug, trouve-le.");
+        // « dans le X » sans virgule ni marque : nom exact seulement (« code » n'est pas « codex »).
+        let mut e: Vec<kb::Entry> = i.entries().cloned().collect();
+        e.push(kb::Entry { source: "projets".into(), ..kb::tests::folder("codex", r"C:\Users\x\dev\codex") });
+        let j = kb::Index::new(e, vec![], vec![], Default::default(), None);
+        let d = parse("Claude, dans le code ajoute des logs.", Some(&j), kb::DEFAULT_THRESHOLD).unwrap();
+        assert_eq!((d.folder, d.text.as_str()), (None, "dans le code ajoute des logs."));
+        let d = parse("Claude, dans le dossier code, ajoute des logs.", Some(&j), kb::DEFAULT_THRESHOLD).unwrap();
+        assert_eq!(d.folder.map(|f| f.name), Some("codex".to_string()));
         // Sans base : la demande telle quelle.
         let d = parse("Claude, dans Sooavoice, fais X.", None, kb::DEFAULT_THRESHOLD).unwrap();
         assert_eq!((d.folder, d.text.as_str()), (None, "dans Sooavoice, fais X."));
@@ -760,7 +873,7 @@ mod tests {
         assert!(continues(Agent::Claude, wt.0, "⠐ Corrige le bug", wt.1, true));
         assert!(continues(Agent::Claude, wt.0, "Claude Code", wt.1, true));
         assert!(continues(Agent::Claude, "conhost.exe", "claude", "ConsoleWindowClass", true));
-        // Aucun claude.exe : jamais (titre resté après la fin de Claude Code).
+        // Aucun claude.exe dans cette fenêtre : jamais (titre resté après la fin de Claude Code).
         assert!(!continues(Agent::Claude, wt.0, "✳ Claude Code", wt.1, false));
         // Invite PowerShell dont le chemin contient « claude » : pas Claude Code.
         assert!(!continues(Agent::Claude, wt.0, r"PS C:\Users\x\.claude", wt.1, true));
@@ -772,6 +885,76 @@ mod tests {
         assert!(continues(Agent::ChatGpt, "ChatGPT.exe", "ChatGPT", "Chrome_WidgetWin_1", false));
         assert!(!continues(Agent::ChatGpt, "chrome.exe", "ChatGPT - Google Chrome", "Chrome_WidgetWin_1", false));
         assert!(!continues(Agent::ChatGpt, wt.0, "✳ Claude Code", wt.1, true));
+    }
+
+    fn proc(pid: u32, parent: u32, exe: &str) -> Proc {
+        Proc { pid, parent, exe: exe.into() }
+    }
+
+    /// Claude Code doit tourner DANS la fenêtre au premier plan, pas ailleurs sur le PC.
+    #[test]
+    fn claude_dans_la_fenetre() {
+        // Windows Terminal (10) : un onglet Claude (pwsh 12 → claude 13), hôte OpenConsole (11).
+        let mut p = vec![
+            proc(4, 0, "System"),
+            proc(10, 1, "WindowsTerminal.exe"),
+            proc(11, 10, "OpenConsole.exe"),
+            proc(12, 10, "pwsh.exe"),
+            proc(13, 12, "claude.exe"),
+            proc(14, 13, "claude.exe"),
+        ];
+        assert!(claude_in_window(&p, 10));
+        // Deuxième onglet : PowerShell dont Claude est sorti (titre « ✳ … » resté) → refus.
+        p.push(proc(15, 10, "OpenConsole.exe"));
+        p.push(proc(16, 10, "powershell.exe"));
+        assert!(!claude_in_window(&p, 10));
+        // Claude lancé directement dans l'onglet (wt nt … claude.exe) : compte.
+        p.retain(|x| x.pid != 16);
+        p.push(proc(17, 10, "claude.exe"));
+        assert!(claude_in_window(&p, 10));
+        // Une console venue d'ailleurs (terminal par défaut : OpenConsole sous svchost) : onglets
+        // inconnus, refus.
+        p.push(proc(20, 1, "svchost.exe"));
+        p.push(proc(21, 20, "OpenConsole.exe"));
+        assert!(!claude_in_window(&p, 10));
+        // Claude Code dans une AUTRE fenêtre que celle au premier plan : jamais.
+        let q = vec![
+            proc(30, 1, "WindowsTerminal.exe"),
+            proc(31, 30, "OpenConsole.exe"),
+            proc(32, 30, "powershell.exe"),
+            proc(40, 1, "explorer.exe"),
+            proc(41, 40, "powershell.exe"),
+            proc(42, 41, "claude.exe"),
+        ];
+        assert!(!claude_in_window(&q, 30));
+        // Console classique : le processus de la fenêtre est son client (shell).
+        assert!(claude_in_window(&q, 41));
+        assert!(!claude_in_window(&q, 40 + 100));
+        assert!(!claude_in_window(&q, 0));
+        // Fenêtre sans aucun onglet connu : refus.
+        assert!(!claude_in_window(&[proc(50, 1, "WindowsTerminal.exe")], 50));
+        // Identifiants réutilisés en boucle : pas de blocage.
+        let boucle = vec![proc(60, 61, "pwsh.exe"), proc(61, 60, "cmd.exe"), proc(62, 61, "claude.exe")];
+        assert!(claude_in_window(&boucle, 60));
+        assert!(!claude_in_window(&boucle, 70));
+    }
+
+    /// ChatGPT Desktop : l'appli du paquet OpenAI, jamais une application web au même nom.
+    #[test]
+    fn cible_chatgpt() {
+        use kb::{Entry, Index, Kind};
+        let app = |name: &str, target: &str, source: &str| Entry { kind: Kind::App, name: name.into(), target: target.into(), source: source.into(), visits: 0, profile: None };
+        let idx = |e: Vec<Entry>| Index::new(e, vec![], vec![], Default::default(), None);
+        assert_eq!(chatgpt_target(None), CHATGPT_DEFAULT_APP);
+        // Application web de Chrome nommée « ChatGPT » (raccourci du menu Démarrer) : écartée.
+        let pwa = idx(vec![app("ChatGPT", r"C:\Menu\ChatGPT.lnk", "demarrer"), app("ChatGPT Atlas", r"C:\Menu\Atlas.lnk", "demarrer")]);
+        assert_eq!(chatgpt_target(Some(&pwa)), CHATGPT_DEFAULT_APP);
+        let store = idx(vec![
+            app("ChatGPT Atlas", r"C:\Menu\Atlas.lnk", "demarrer"),
+            app("Outil OpenAI", r"shell:AppsFolder\OpenAI.Outil_x!App", "store"),
+            app("ChatGPT", r"shell:AppsFolder\OpenAI.ChatGPT_x!App", "store"),
+        ]);
+        assert_eq!(chatgpt_target(Some(&store)), r"shell:AppsFolder\OpenAI.ChatGPT_x!App");
     }
 
     /// Ligne de commande réelle sur CE PC (wt.exe et claude.exe trouvés), sans rien lancer ni créer.
@@ -787,10 +970,11 @@ mod tests {
             default_dir: default_dir(),
             pc_md: PathBuf::from("PC.md"),
             chatgpt_app: CHATGPT_DEFAULT_APP.into(),
+            dir_missing: false,
         };
         let (wt, args) = claude_command(&plan).unwrap();
         println!("{} {}", quote_arg(&wt.display().to_string()), command_params(&args));
-        println!("claude.exe vivant : {}", claude_running());
+        println!("Claude Code dans la fenêtre au premier plan : {}", claude_in_foreground());
     }
 
     #[test]
@@ -814,6 +998,7 @@ mod tests {
             default_dir: dir.clone(),
             pc_md: pc.into(),
             chatgpt_app: CHATGPT_DEFAULT_APP.into(),
+            dir_missing: false,
         };
         assert_eq!(working_dir(&plan), dir);
         assert_eq!(plan.sent_message(), "Claude : demande envoyée (dossier inexistant)");
@@ -823,6 +1008,15 @@ mod tests {
         plan.mode = Mode::New;
         assert_eq!(plan.sent_message(), "ChatGPT : demande envoyée");
         assert!(!plan.describe().contains('x'));
+        // Journal : jamais le nom d'un dossier dit à la voix.
+        plan.agent = Agent::Claude;
+        plan.dir_label = "ClaudePilote, « Dossier-médical » introuvable".into();
+        plan.dir_missing = true;
+        assert!(plan.describe().contains("Dossier-médical"));
+        assert_eq!(plan.describe_redacted(), "Claude : nouvel onglet (ClaudePilote, dossier nommé introuvable)");
+        plan.dir_missing = false;
+        plan.dir_label = "sooavoice".into();
+        assert_eq!(plan.describe_redacted(), "Claude : nouvel onglet (dossier de la base)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

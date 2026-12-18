@@ -164,8 +164,9 @@ pub trait Desktop: Send {
     fn release_held(&mut self) -> bool {
         true
     }
-    /// Un processus claude.exe tourne (continuité dans un terminal Claude Code).
-    fn claude_running(&mut self) -> bool {
+    /// Claude Code tourne DANS la fenêtre au premier plan (continuité dans un terminal Claude
+    /// Code ; `delegate::claude_in_window`).
+    fn claude_in_foreground(&mut self) -> bool {
         false
     }
     /// Délégation à Claude Code ou ChatGPT (`delegate::execute` sur le vrai bureau).
@@ -197,8 +198,8 @@ impl Desktop for RealDesktop {
     fn release_held(&mut self) -> bool {
         quick::release_held()
     }
-    fn claude_running(&mut self) -> bool {
-        delegate::claude_running()
+    fn claude_in_foreground(&mut self) -> bool {
+        delegate::claude_in_foreground()
     }
     fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
         delegate::execute(plan)
@@ -734,9 +735,12 @@ impl Worker {
         self.sink.send(AppEvent::Pilot(PilotEvent::Handled { segment_id: u.segment_id, outcome, task_started }));
     }
 
-    /// Ouverture réussie par un ordre simple : score de la cible augmenté (jamais une recherche).
+    /// Ouverture réussie par un ordre simple : score de la cible augmenté (jamais une recherche,
+    /// jamais un site de la liste noire : pas de trace de banque ou de santé dans la base).
     fn success(&self, q: &QuickCommand) {
-        if let (Some(kb), Some(key)) = (&self.env.kb, q.learn_key()) {
+        if let (Some(kb), Some(key)) = (&self.env.kb, q.learn_key())
+            && !kb::privacy::blacklisted(&key, &self.s.sites_liste_noire)
+        {
             kb.success(&key);
         }
     }
@@ -747,16 +751,12 @@ impl Worker {
     fn delegate(&mut self, d: delegate::Delegation) -> Result<String, String> {
         use delegate::{Agent, Mode};
         let fg = if d.folder.is_none() { self.env.desktop.foreground() } else { None };
-        let running = d.agent == Agent::Claude
+        let here = d.agent == Agent::Claude
             && fg.as_ref().is_some_and(|f| crate::win::foreground::is_terminal(&f.exe, &f.class))
-            && self.env.desktop.claude_running();
-        let cont = fg.as_ref().is_some_and(|f| delegate::continues(d.agent, &f.exe, &f.title, &f.class, running));
+            && self.env.desktop.claude_in_foreground();
+        let cont = fg.as_ref().is_some_and(|f| delegate::continues(d.agent, &f.exe, &f.title, &f.class, here));
         let index = self.env.kb.as_ref().map(|k| k.index());
-        let chatgpt_app = index
-            .as_deref()
-            .and_then(|i| i.resolve("chatgpt", &[kb::Kind::App], self.s.seuil_correspondance))
-            .map(|e| e.target.clone())
-            .unwrap_or_else(|| delegate::CHATGPT_DEFAULT_APP.to_string());
+        let chatgpt_app = delegate::chatgpt_target(index.as_deref());
         drop(index);
         let pc_md = self
             .env
@@ -766,6 +766,7 @@ impl Worker {
             .or_else(|| crate::config::local_data_dir().ok().map(|d| d.join("connaissance").join("PC.md")))
             .unwrap_or_else(|| PathBuf::from("PC.md"));
         let default_dir = delegate::default_dir();
+        let dir_missing = d.folder_missing.is_some() || d.folder.as_ref().is_some_and(|f| !std::path::Path::new(&f.path).is_dir());
         let mut dir_label = match &d.folder {
             Some(f) => f.name.clone(),
             None => "ClaudePilote".to_string(),
@@ -787,6 +788,7 @@ impl Worker {
             default_dir,
             pc_md,
             chatgpt_app,
+            dir_missing,
         };
         info!(
             agent = d.agent.name(),
@@ -798,7 +800,8 @@ impl Worker {
         match self.env.desktop.delegate(&plan) {
             Ok(()) => Ok(plan.sent_message()),
             Err(e) => {
-                warn!(agent = d.agent.name(), action = %plan.describe(), "pilote : délégation refusée : {e}");
+                // Jamais le nom d'un dossier dit à la voix dans le journal.
+                warn!(agent = d.agent.name(), action = %plan.describe_redacted(), "pilote : délégation refusée : {e}");
                 Err(e)
             }
         }
@@ -819,6 +822,13 @@ impl Worker {
                     return Err(format!("« {value} » introuvable : rien retenu."));
                 };
                 drop(index);
+                // Site de la liste noire (banque, santé…) : jamais dans la base ni dans PC.md.
+                if let kb::AliasTarget::Site(u) = &target
+                    && kb::privacy::host_of(u).is_some_and(|h| kb::privacy::blacklisted(&h, &self.s.sites_liste_noire))
+                {
+                    info!("pilote : apprentissage refusé (site de la liste noire)");
+                    return Err("Site de la liste noire : rien retenu.".into());
+                }
                 let msg = kb::learn::remembered_message(&name, &label);
                 info!(nature = target.kind_str(), "pilote : alias appris");
                 handle.learn(kb::Alias { key, name, target, label });
@@ -890,29 +900,30 @@ impl Worker {
     /// fenêtre au premier plan change (au plus `OPEN_FIRST_WAIT`, le pilote ne fait rien d'autre
     /// pendant ce temps : aucune tâche n'est en cours). Ouverture refusée : phrase telle quelle.
     fn open_first(&mut self, text: &str) -> String {
+        // « … et connecte-toi », « connecte-toi sur X » : consigne de connexion (jamais de mot de
+        // passe tapé), que X soit ouvert ici ou non (site inconnu, profil inconnu, ordres simples
+        // désactivés).
+        let login = quick::wants_login(text);
+        let consigne = self.s.consigne_connexion.clone();
+        let with_login = move |t: String, login: bool| if login { freefall::task_text(&t, &consigne) } else { t };
         if !self.s.quick_commands {
-            return text.to_string();
+            return with_login(text.to_string(), login);
         }
         let index = self.env.kb.as_ref().map(|k| k.index());
         let prefix = quick::open_prefix_with(text, &quick::Resolver::new(index.as_deref(), &self.s));
         drop(index);
-        let Some(quick::Prefix { cmd: q, login }) = prefix else {
-            return text.to_string();
+        let Some(quick::Prefix { cmd: q, login: prefix_login }) = prefix else {
+            return with_login(text.to_string(), login);
         };
+        let login = login || prefix_login;
         let name = match &q {
             QuickCommand::Open { name, .. } | QuickCommand::Url { name, .. } | QuickCommand::Chrome { name, .. } => name.clone(),
-            _ => return text.to_string(),
-        };
-        // « … et connecte-toi » : consigne de connexion (jamais de mot de passe tapé).
-        let consigne = login.then(|| self.s.consigne_connexion.clone());
-        let with_login = move |t: String| match &consigne {
-            Some(c) => freefall::task_text(&t, c),
-            None => t,
+            _ => return with_login(text.to_string(), login),
         };
         let before = self.env.desktop.foreground();
         if let Err(e) = self.env.desktop.quick(&q) {
             warn!(ordre = %q.describe(), "pilote : ouverture avant la tâche refusée, Freefall ouvrira : {e}");
-            return with_login(text.to_string());
+            return with_login(text.to_string(), login);
         }
         self.success(&q);
         let deadline = Instant::now() + OPEN_FIRST_WAIT;
@@ -928,7 +939,7 @@ impl Worker {
             }
         }
         info!(ordre = %q.describe(), fenetre = appeared, connexion = login, "pilote : ouvert avant la tâche Freefall");
-        with_login(open_first_text(text, &name))
+        with_login(open_first_text(text, &name), login)
     }
 
     /// Lance une tâche Freefall (modèle vérifié d'abord).
@@ -1349,8 +1360,8 @@ impl Desktop for DryDesktop {
     fn foreground(&mut self) -> Option<Foreground> {
         quick::visible_foreground()
     }
-    fn claude_running(&mut self) -> bool {
-        delegate::claude_running()
+    fn claude_in_foreground(&mut self) -> bool {
+        delegate::claude_in_foreground()
     }
     fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
         use delegate::{Agent, Mode};
@@ -1575,6 +1586,40 @@ mod tests {
         assert!(task.as_deref().is_some_and(|l| l.contains("Déjà fait") && l.contains("ne tape jamais de mot de passe")), "{evs:?}");
     }
 
+    /// Liste noire : ni succès ni alias pour un site de banque ou de santé.
+    #[test]
+    fn liste_noire_dans_le_pilote() {
+        let kb = kb::KbHandle::detached(kb::tests::sample());
+        let mut h = Harness::with_kb("listenoire", |_| {}, Some(kb.clone()));
+        h.say("Ouvre mabanque.fr.");
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["ouvre mabanque.fr (https://mabanque.fr/)".to_string()]);
+        assert!(kb.index().success.is_empty(), "{:?}", kb.index().success);
+        h.say("Retiens : ma banque, c'est mabanque.fr.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("liste noire")), "{evs:?}");
+        assert!(kb.index().alias("ma banque").is_none());
+    }
+
+    /// « … et connecte-toi » : consigne de connexion même si rien n'est ouvert par Sooavoice.
+    #[test]
+    fn connexion_sans_ouverture() {
+        let mut h = Harness::new("connexion", |_| {});
+        h.say("Ouvre Bidulesite et connecte-toi.");
+        let evs = h.until(ended);
+        assert!(h.desk.0.lock().unwrap().is_empty());
+        let task = evs.iter().find_map(|e| match e {
+            AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("task: ") => Some(l.clone()),
+            _ => None,
+        });
+        assert!(task.as_deref().is_some_and(|l| l.contains("ne tape jamais de mot de passe") && !l.contains("Déjà fait")), "{evs:?}");
+        // Ordres simples désactivés : la consigne aussi.
+        let mut h = Harness::new("connexion2", |s| s.quick_commands = false);
+        h.say("Connecte-toi sur Supabase avec Google.");
+        let evs = h.until(ended);
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("task: ") && l.contains("ne tape jamais de mot de passe"))), "{evs:?}");
+    }
+
     /// Mot-clé en tête : délégation avant les ordres simples et Freefall ; « ouvre Claude » reste
     /// un ordre simple, « Claude » au milieu d'une phrase part à Freefall.
     #[test]
@@ -1694,7 +1739,7 @@ mod tests {
             self.0.lock().unwrap().push("relâche".into());
             true
         }
-        fn claude_running(&mut self) -> bool {
+        fn claude_in_foreground(&mut self) -> bool {
             self.2.load(Ordering::SeqCst)
         }
         fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
