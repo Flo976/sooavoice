@@ -574,7 +574,9 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, 
 /// Réponse en bulle : sans mise en forme Markdown, tronquée à un mot.
 pub fn bubble(text: &str) -> String {
     let plain = text.replace("**", "").replace('`', "");
-    let lines: Vec<&str> = plain.lines().map(|l| l.trim().trim_start_matches('#').trim()).filter(|l| !l.is_empty()).collect();
+    // Les balises `[lire]` de la lecture à voix haute ne s'affichent pas.
+    let lines: Vec<&str> =
+        plain.lines().map(|l| l.trim().trim_start_matches('#').trim()).filter(|l| !l.is_empty() && !super::parole::balise(l)).collect();
     let mut out = lines.join("\n");
     if out.chars().count() > BUBBLE_CHARS {
         let cut: String = out.chars().take(BUBBLE_CHARS).collect();
@@ -756,6 +758,7 @@ mod tests {
     #[test]
     fn bulle_de_reponse() {
         assert_eq!(bubble("## Fait\n\n**Relance envoyée** à `Cart'In`."), "Claude : Fait\nRelance envoyée à Cart'In.");
+        assert_eq!(bubble("Voici le brouillon.\n[lire]\nBonjour.\n[/LIRE]\nJe l'envoie ?"), "Claude : Voici le brouillon.\nBonjour.\nJe l'envoie ?");
         let long = bubble(&"mot ".repeat(400));
         assert!(long.contains("montre Claude") && long.chars().count() < BUBBLE_CHARS + 60, "{long}");
     }

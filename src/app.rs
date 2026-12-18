@@ -1819,10 +1819,16 @@ impl App {
         if self.accord_voix {
             return;
         }
-        if let Some(v) = self.voix.as_ref().filter(|_| self.voix_permise())
-            && let Some(t) = crate::pilot::parole::a_dire(texte)
-        {
-            v.dire(&t);
+        // Première ligne, puis le bloc `[lire]` en entier s'il y en a un.
+        for t in crate::pilot::parole::dits(texte) {
+            self.prononcer(&t);
+        }
+    }
+
+    /// Dit `texte` tel quel (déjà préparé pour la voix), aux mêmes conditions que `dire`.
+    fn prononcer(&self, texte: &str) {
+        if let Some(v) = self.voix.as_ref().filter(|_| self.voix_permise()) {
+            v.dire(texte);
         }
     }
 
@@ -1903,6 +1909,7 @@ impl App {
                 }
             }
             PilotEvent::Dire(t) => self.dire(&t),
+            PilotEvent::Lire(t) => self.prononcer(&t),
             PilotEvent::Taire => crate::voix::poignee().couper(),
             PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) => {}
         }

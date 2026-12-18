@@ -98,6 +98,10 @@ enum Cmd {
         /// Décrit l'ordre sans l'exécuter
         #[arg(long)]
         sans_action: bool,
+        /// Avec « ChatGPT, <demande> » : attend la réponse et l'imprime entre « --- réponse de
+        /// ChatGPT » et « --- fin ». Code 1 si elle n'a pas pu être lue
+        #[arg(long)]
+        lire: bool,
     },
     /// Ce que montre le bureau, pour Claude Code : fenêtres, écrans et session en texte, puis une
     /// capture PNG dans %TEMP%\sooavoice-pilote-ecran (supprimée après 10 minutes)
@@ -482,7 +486,7 @@ fn real_main() -> Result<i32> {
         Some(Cmd::PiloteEssai { phrase, faux, sans_action, touche, attendre, local }) => {
             return pilot::essai(&phrase, faux, sans_action, touche, attendre, local);
         }
-        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action }) => return pilot::ordre(&ordre, freefall, sans_action),
+        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) => return pilot::ordre(&ordre, freefall, sans_action, lire),
         Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
         Some(Cmd::PiloteUi { action }) => return Ok(pilot::outils::ui::executer(&action)),
         Some(Cmd::PiloteFichier { action }) => return Ok(pilot::outils::fichier::executer(&action)),
