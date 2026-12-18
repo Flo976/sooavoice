@@ -469,6 +469,90 @@ ne relaie pas les frappes simulées. Correctifs :
   arrêtée. Limite : pas d'objet Job, un plantage de Sooavoice laisse Freefall finir seul sa tâche
   (bornée par `--max-turns`).
 
+### 2.17 Mode pilote : cerveau Claude, constats et verrous (état du 18/12/2026)
+
+Le § 2.16 décrit le premier pilote (Freefall seul). Depuis, `[pilot] cerveau = "claude"` est le
+défaut, et cinq lots ont été fusionnés (canal, verrou, lecture, fenêtres, outils). Le code fait foi.
+
+**Règle de conception : la confiance.** Rien n'est annoncé « fait » sur la foi d'un appel sans
+erreur. Chaque action rend trois degrés : fait et constaté ; fait, non vérifié ; échec. Les types
+portent ce degré (`quick::Effet { verifie, note }`, `arrange::Outcome { verified }`,
+`PilotEvent::Resultat { ok, verifie, note }`), et il descend jusqu'au code de sortie des
+sous-commandes et jusqu'à la consigne de Claude.
+
+- **Aiguillage** (`pilot/mod.rs`, `classify_with` puis `to_claude`) : mot de contrôle ; ordre
+  simple, rangement ou délégation à ChatGPT, exécutés par l'exe ; tout le reste, dont « ouvre
+  <nom inconnu> » et les tournures de question, va à la conversation Claude. « Freefall, … » reste
+  une tâche Freefall, sauf pour envoyer, payer ou supprimer.
+- **Conversation Claude** (`pilot/claude.rs`) : une session Claude Code permanente dans Windows
+  Terminal, dossier `%USERPROFILE%\ClaudePilote`, lancée avec `--dangerously-skip-permissions`,
+  `--disallowedTools AskUserQuestion`, la consigne `pilot/consigne_claude.md` (jetons `{exe}` et
+  `{pc_md}`) et un fichier de réglages (`reglages.json`) dans `%LOCALAPPDATA%\Sooavoice\pilote\claude`.
+  Les demandes sont écrites dans sa console par un processus auxiliaire (`claude-ecrire`) ; un hook
+  `Stop` (`claude-reponse`) dépose chaque réponse pour la bulle et la voix. Une conversation ouverte
+  avant une mise à jour garde son ancienne consigne (`Session::perimee`, bulle). Le `CLAUDE.md` du
+  dossier (`delegate::claude_md`) reprend l'essentiel de la consigne ; il n'est jamais réécrit s'il
+  existe.
+- **Ouvertures constatées** (`pilot/quick.rs`) : après le lancement, `constate` compare les
+  fenêtres d'avant et d'après (`Attendu::Programme` ou `Navigateur`), 5 s au plus. Fenêtre venue
+  devant sans être reconnue : `Ok` non vérifié avec une note. Le profil Chrome d'une fenêtre ne se
+  lit pas (`PROFILE_UNVERIFIABLE`). « Ouvre X et … » : X est ouvert d'abord, puis Claude reçoit la
+  phrase précédée d'une note entre crochets (`note_prefixe`, `note_prefixe_echec`).
+- **Rangement constaté** (`pilot/arrange/`) : `plan_effect` relit chaque fenêtre après le placement
+  (`SlotState`, tolérance `PLACE_TOLERANCE` = 8 px) ; l'annulation est relue aussi. La fenêtre de
+  la conversation du pilote est marquée (`mark_pilot_session`, sous-commande cachée
+  `console-fenetre`) pour départager « le terminal ».
+- **ChatGPT** (`pilot/chatgpt.rs`, `pilot/delegate.rs`) : écriture dans l'application par UI
+  Automation, envoi prouvé deux fois (zone vidée, puis demande visible ou réponse commencée),
+  lecture de la réponse (`read_reply_until`, 120 s au plus, fil `sv-lecture`). « … et lis-moi la
+  réponse » (`delegate::read_aloud`) la fait lire en entier ; `pilote-ordre --lire` l'imprime pour
+  Claude.
+- **Voix** (`voix.rs`, `pilot/parole.rs`) : première ligne de la réponse (300 caractères) et
+  question finale ; bloc `[lire]` … `[/lire]` dit en entier (`parole::dits`, `LECTURE_MAX` = 4000),
+  comme la réponse de ChatGPT (`PilotEvent::Lire`).
+- **Outils pour Claude** (`pilot/outils/`) : `pilote-ecran` (état en texte, capture PNG),
+  `pilote-ui` (UI Automation : lire, cliquer, écrire, attendre ; ni souris ni clavier simulés),
+  `pilote-fichier` (recherche par le nom, ouverture constatée). Codes communs : 0 fait et constaté,
+  1 échec ou effet non constaté, 2 ambigu ou introuvable, 3 refusé. `pilote-ordre` : 0 parti (ligne
+  « vérifié : oui|non »), 1 échec, 2 non reconnu ou nom inconnu ; le code vient de
+  `PilotEvent::Resultat`, jamais du texte d'une bulle.
+- **Canal local** (`pilot/canal.rs`) : tube nommé `\\.\pipe\sooavoice-pilote-<SID>` servi par
+  l'application (utilisateur courant seul, clients distants refusés, une ligne JSON par message).
+  Requêtes : `essai` (phrase injectée dans le vrai pilote, événements renvoyés), `accord`, `connu`,
+  `memoire_ecrire` / `memoire_lire`, `outil`, `reponse`. `pilote-essai` s'en sert pour passer par la
+  voie réelle (codes 0, 1, 3 délai, 4 application absente) ; `--local`, `--faux` et `--sans-action`
+  gardent un pilote propre à la commande (`Origine::Local`).
+- **Accord vocal** (`Worker::accord_demande`, `accord_tick`, `accord_phrase`) : la voix est tue, la
+  question est dite mot pour mot (`PilotEvent::SilenceAccord`, `QuestionAccord`), et un oui ne
+  compte que venu du micro, touche maintenue ou phrase entière du mode pilote, parole commencée
+  après le début réel de la question. Refus sans question possible (`muet` : réunion, session
+  verrouillée, voix coupée, aucune touche), pilote pris (`occupe`), sans réponse (`delai`), autre
+  phrase dite. Un oui d'`Origine::Essai` ne vaut jamais accord.
+- **Verrous** (`pilot/verrou.rs`) : `classer(outil, entrée, contexte)` rend `Libre`, `Accord`
+  (paiement, suppression définitive, envoi à un destinataire non confirmé) ou `Refus { motif }` ;
+  `noter` suit les onglets du navigateur d'un appel à l'autre. Fonctions pures, sans effet. Elles
+  sont appelées par un hook de la conversation Claude (avant et après chaque outil), qui demande
+  l'accord par le canal et renvoie le refus à Claude. <!-- à vérifier après fusion du hook -->
+  Les limites du classement (analyse lexicale ; scripts écrits puis lancés, frappes simulées et
+  Freefall non vus) sont en tête de `verrou.rs`. `pilote-ui cliquer` a son propre verrou
+  (`outils::geste_verrouille_dans`), dont le point d'accord (`demander_accord`) refuse toujours
+  dans cette version.
+- **Mesure des délais** : une ligne `pilote : phrase traitée` par phrase (`Worker::traitee`) :
+  décision, origine, `detection_ms`, `transcription_ms`, `attente_ms`, `action_ms`, `total_ms`.
+  Jamais le texte des demandes, des questions ni des réponses dans le journal.
+
+Non vérifié sur un vrai bureau à la date de ce texte : la capture et le parcours UI Automation des
+outils, la lecture de la fenêtre de ChatGPT, le processus `console-fenetre`, la détection du début
+et de la fin de la question d'un accord sur la vraie voix. Les rapports des lots le détaillent.
+
+### 2.18 Ce que l'application mobile exigera
+
+- Un canal d'accord à distance : le oui d'un verrou ne peut plus venir du micro du PC.
+- Les questions et les réponses hors de la voix locale (texte, ou voix du téléphone).
+- La reprise d'une demande sans écran : état et résultat lisibles sans voir le bureau.
+- L'état « session verrouillée » : ce qui reste possible, ce qui est refusé, et le dire.
+- Un journal consultable de ce qui a été fait et de ce qui a été vérifié.
+
 ## 3. Arborescence et répartition
 
 ```
@@ -503,7 +587,16 @@ src/pilot/mod.rs           mode pilote — fil du pilote, classement des phrases
 src/pilot/quick.rs         mode pilote — ordres simples (touches, molette, « ouvre X »)
 src/pilot/freefall.rs      mode pilote — processus Freefall et lecture de sa sortie
 src/pilot/claude.rs        mode pilote — conversation Claude permanente, reprise des tâches de Freefall
-src/pilot/parole.rs        mode pilote — ce qui est dit à voix haute d'une réponse de Claude
+src/pilot/parole.rs        mode pilote — ce qui est dit à voix haute d'une réponse de Claude, bloc [lire]
+src/pilot/consigne_claude.md  mode pilote — consigne de la conversation Claude (jetons {exe}, {pc_md})
+src/pilot/delegate.rs      mode pilote — « Claude, … » / « ChatGPT, … », CLAUDE.md du dossier ClaudePilote
+src/pilot/chatgpt.rs       mode pilote — application ChatGPT : envoi prouvé, lecture de la réponse
+src/pilot/arrange/         mode pilote — rangement des fenêtres et onglets, effet relu
+src/pilot/kb/              mode pilote — base de connaissance du PC, PC.md
+src/pilot/confirm.rs       mode pilote — politique des confirmations de Freefall
+src/pilot/canal.rs         mode pilote — tube nommé local : essai par la voie réelle, accord vocal
+src/pilot/verrou.rs        mode pilote — classement pur des appels d'outil de Claude (verrous)
+src/pilot/outils/          mode pilote — pilote-ecran, pilote-ui, pilote-fichier (outils de Claude)
 src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/ui/mod.rs              agent 4

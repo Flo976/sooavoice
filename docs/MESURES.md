@@ -9,6 +9,25 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
+## Mode pilote : délais (18 décembre 2026)
+
+**Aucune mesure n'a encore été faite** sur le pilote fusionné (cerveau Claude, ouvertures et
+rangement vérifiés, verrous, outils) : ni avec la voix, ni sur le vrai bureau. Seuls les tests
+unitaires ont tourné. Ce qui est en place pour mesurer :
+
+- une ligne « pilote : phrase traitée » par phrase dans `sooavoice.log` : `detection_ms` (fin de la
+  parole → fin détectée), `transcription_ms`, `attente_ms`, `action_ms`, `total_ms`, avec la
+  décision et l'origine (`micro`, `essai`, `local`) ;
+- « pilote : ordre simple exécuté » : `execution_ms` (lancement) et `fenetre_ms` (attente de la
+  fenêtre, 5 s au plus) ;
+- « pilote : accord » : `attente_ms` entre la demande et le verdict ;
+- `sooavoice.exe pilote-essai "<phrase>" --touche` : durée de chaque événement et délai jusqu'à la
+  réponse de Claude, par la voie réelle (UTILISATION.md § 7 bis, « Essai sans micro »).
+
+À mesurer en premier : le délai entre la fin de la parole et le premier effet visible d'un ordre
+simple ; le délai jusqu'à la première parole de Claude ; le coût de la vérification d'une ouverture
+et d'un rangement ; la durée d'un accord vocal (question dite, réponse, verdict).
+
 ## Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 
 **Le cas réel** : 02/11/2026 08:09-09:03, Google Meet, 54 min, **un seul** interlocuteur
