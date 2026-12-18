@@ -319,6 +319,28 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         }
         return String::new();
     }
+    // Accord vocal en attente hors du mode pilote : un oui ou un non dit seul va au pilote, jamais
+    // tapé dans la fenêtre active (le pilote n'accepte le oui que touche maintenue).
+    if let Some(p) = ctx.pilot.as_ref().filter(|p| p.accord_ouvert())
+        && !t.forced_cut
+        && p.mot_d_accord(&t.text)
+    {
+        info!(segment = t.segment_id, "réponse transmise au pilote (accord en attente)");
+        p.utterance(Utterance {
+            segment_id: t.segment_id,
+            text: t.text.clone(),
+            detected_at: t.detected_at,
+            backend: t.backend,
+            forced_cut: false,
+            ptt: false,
+            origine: Origine::Micro,
+            speech_end_at: t.speech_end_at,
+            transcribed_at: t.transcribed_at,
+            audio_ms: t.audio_ms,
+            inference_ms: t.inference_ms,
+        });
+        return String::new();
+    }
     // Tâche du pilote en cours hors du mode pilote (sortie pendant la tâche) : « Ajanony »,
     // « Eny », « Tsia » dits seuls vont au pilote, jamais tapés.
     if let Some(p) = ctx.pilot.as_ref().filter(|p| p.task_active())
@@ -989,6 +1011,8 @@ struct App {
     ptt_mic: bool,
     /// Voix du pilote (None : `[pilot] voix = false`, ou pilote indisponible).
     voix: Option<Voix>,
+    /// Accord vocal en attente : la voix ne dit que sa question (rien ne doit parler avant elle).
+    accord_voix: bool,
     /// Session verrouillée : la voix se tait.
     locked: bool,
     busy: bool,
@@ -1257,6 +1281,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         ptt_held: false,
         ptt_mic: false,
         voix: None,
+        accord_voix: false,
         locked: false,
         busy: false,
         backend: BackendState::Loading,
@@ -1790,21 +1815,32 @@ impl App {
     /// Dit ce qui se dit de `texte`. Jamais pendant une réunion (elle enregistre les haut-parleurs)
     /// ni session verrouillée : la bulle suffit.
     fn dire(&self, texte: &str) {
-        // Bureau relu aussi : Windows signale une reconnexion alors que l'écran reste verrouillé.
-        let permis = self.meeting.live.is_none() && !self.locked && foreground::input_desktop_is_default();
-        if let Some(v) = self.voix.as_ref().filter(|_| permis)
+        // Accord vocal en attente : seule sa question est dite (la bulle suffit pour le reste).
+        if self.accord_voix {
+            return;
+        }
+        if let Some(v) = self.voix.as_ref().filter(|_| self.voix_permise())
             && let Some(t) = crate::pilot::parole::a_dire(texte)
         {
             v.dire(&t);
         }
     }
 
+    /// Bureau relu aussi : Windows signale une reconnexion alors que l'écran reste verrouillé.
+    fn voix_permise(&self) -> bool {
+        self.meeting.live.is_none() && !self.locked && foreground::input_desktop_is_default()
+    }
+
     /// Dit au pilote si une question peut être dite maintenant (mêmes conditions que `dire`, le
-    /// bureau de saisie étant relu par le pilote lui-même) : sinon, un accord vocal demandé est
-    /// refusé au lieu d'attendre une réponse à une question que personne n'a entendue.
+    /// bureau de saisie étant relu par le pilote lui-même) et si un oui peut lui parvenir : sinon,
+    /// un accord vocal demandé est refusé au lieu d'attendre une réponse impossible. Lui dit aussi
+    /// si ce oui peut être dit sans la touche (mode pilote en mains libres).
     fn maj_voix_possible(&self) {
         if let Some(p) = self.pilot.as_ref() {
-            p.set_voix_possible(self.voix.is_some() && self.meeting.live.is_none() && !self.locked);
+            let touche = self.ptt_key.is_some();
+            let sans_touche = self.mode == Mode::Pilote && !(self.cfg.pilot.ecoute == PilotListen::Touche && touche);
+            p.set_sans_touche(sans_touche);
+            p.set_voix_possible(self.voix.is_some() && self.meeting.live.is_none() && !self.locked && (sans_touche || touche));
         }
     }
 
@@ -1836,9 +1872,34 @@ impl App {
             }
             // Question gardée à l'écran jusqu'à la réponse, réaffichée après une autre bulle.
             PilotEvent::Question(q) => {
+                if q.is_none() {
+                    self.accord_voix = false;
+                }
                 toast::set_sticky(q.as_deref().map(|t| (t, ToastKind::Warning)));
                 if let Some(q) = q {
                     self.dire(&q);
+                }
+            }
+            // Accord vocal : la voix se tait et sa file est vidée ; jusqu'à la fin de l'accord, elle
+            // ne dira que la question (le pilote relève son début réel pour accepter un oui).
+            PilotEvent::SilenceAccord(id) => {
+                self.accord_voix = true;
+                crate::voix::poignee().couper();
+                if let Some(p) = self.pilot.as_ref() {
+                    p.voix_tue(id);
+                }
+            }
+            // Question d'un accord : affichée jusqu'à la réponse, dite mot pour mot (sans
+            // `parole::a_dire`, qui abrège) ; impossible à dire : le pilote refuse l'accord.
+            PilotEvent::QuestionAccord { id, texte } => {
+                toast::set_sticky(Some((&texte, ToastKind::Warning)));
+                match self.voix.as_ref().filter(|_| self.voix_permise()) {
+                    Some(v) => v.dire(&texte),
+                    None => {
+                        if let Some(p) = self.pilot.as_ref() {
+                            p.question_muette(id);
+                        }
+                    }
                 }
             }
             PilotEvent::Dire(t) => self.dire(&t),

@@ -19,6 +19,7 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -393,11 +394,23 @@ static SUBSCRIBER: Mutex<Option<Sender<Releve>>> = Mutex::new(None);
 /// Dernière demande écrite dans la conversation : (instant, premier outil déjà journalisé).
 static LAST_REQUEST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
 
+/// Demandes (`Cmd::Say`) confiées au fil `sv-claude` depuis le démarrage.
+static POSTED: AtomicU64 = AtomicU64::new(0);
+/// Une demande écrite depuis plus longtemps n'est plus tenue pour « en attente de réponse ».
+const PENDING_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// Numéro d'ordre de la dernière demande confiée au fil `sv-claude` (0 : aucune, ou pas de fil).
+/// Lu par le pilote juste après `post` : c'est le numéro de SA demande (lui seul en confie).
+pub fn demandes_postees() -> u64 {
+    POSTED.load(Ordering::SeqCst)
+}
+
 /// Ce que le fil `sv-claude` annonce à son abonné.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Releve {
-    /// Demande écrite dans la conversation (ou non : `ok` faux).
-    Demande { ok: bool },
+    /// Demande numéro `seq` écrite dans la conversation (ou non : `ok` faux) ; `attente` : demandes
+    /// écrites avant elle et encore sans réponse (la prochaine réponse peut être la leur).
+    Demande { ok: bool, seq: u64, attente: u32 },
     /// Réponse de Claude relevée (texte entier).
     Reponse(String),
 }
@@ -463,7 +476,19 @@ pub fn start(session: Session, sink: EventSink) {
 /// l'exécute tout de suite et rend la bulle.
 pub fn post(cmd: Cmd, dir: PathBuf, pc_md: PathBuf) -> Result<Option<String>, String> {
     match LINK.get() {
-        Some(tx) => tx.send(cmd).map(|_| None).map_err(|_| "fil sv-claude arrêté".into()),
+        Some(tx) => {
+            let said = matches!(cmd, Cmd::Say(_));
+            // Compté avant l'envoi : le fil ne traite jamais une demande dont le numéro n'existe pas encore.
+            if said {
+                POSTED.fetch_add(1, Ordering::SeqCst);
+            }
+            tx.send(cmd).map(|_| None).map_err(|_| {
+                if said {
+                    POSTED.fetch_sub(1, Ordering::SeqCst);
+                }
+                "fil sv-claude arrêté".into()
+            })
+        }
         None => Session::new(dir, pc_md).run(&cmd).map(Some),
     }
 }
@@ -473,6 +498,8 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, 
     session.take_replies();
     let notify = |text: String, kind| sink.send(AppEvent::Notify { text, kind });
     let mut seen = VecDeque::new();
+    // Numéro de la dernière demande traitée (même compte que `POSTED`), demandes sans réponse.
+    let (mut seq, mut pending) = (0u64, 0u32);
     loop {
         // (identifiant, texte, voie) des réponses arrivées à ce tour.
         let mut replies: Vec<(String, String, &'static str)> = Vec::new();
@@ -481,6 +508,14 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, 
                 Ok(cmd) => {
                     let (t0, before) = (Instant::now(), session.started);
                     let said = matches!(cmd, Cmd::Say(_));
+                    if said {
+                        seq += 1;
+                    }
+                    // Demandes trop anciennes, interrompues ou effacées : plus de réponse attendue.
+                    let stale = LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|(at, _)| at.elapsed() > PENDING_MAX);
+                    if stale || matches!(cmd, Cmd::Interrupt | Cmd::Clear) {
+                        pending = 0;
+                    }
                     match session.run(&cmd) {
                         Ok(msg) => {
                             info!(action = cmd.describe(), "pilote : session Claude");
@@ -491,14 +526,15 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, 
                                     "pilote : demande écrite à Claude"
                                 );
                                 *LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), false));
-                                publish(Releve::Demande { ok: true });
+                                publish(Releve::Demande { ok: true, seq, attente: pending });
+                                pending += 1;
                             }
                             notify(msg, ToastKind::Info);
                         }
                         Err(e) => {
                             warn!(action = cmd.describe(), "pilote : session Claude : {e}");
                             if said {
-                                publish(Releve::Demande { ok: false });
+                                publish(Releve::Demande { ok: false, seq, attente: pending });
                             }
                             if cmd == Cmd::Interrupt {
                                 // Pas dit : « Ajanony » demande aussi le silence.
@@ -529,6 +565,7 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, 
             info!(caracteres = t.chars().count(), depuis_demande_ms = depuis, voie, "pilote : réponse de Claude");
             notify(bubble(&t), ToastKind::Info);
             sink.send(AppEvent::Pilot(PilotEvent::Dire(t.clone())));
+            pending = pending.saturating_sub(1);
             publish(Releve::Reponse(t));
         }
     }
