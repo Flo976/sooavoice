@@ -278,10 +278,22 @@ fn extract_folder(rest: &str, kb: Option<&Index>, threshold: f64, d: &mut Delega
 const READ_VERBS: &[&str] = &["lis", "lit", "lie", "lies", "lisez", "lire", "relis"];
 const TELL_VERBS: &[&str] = &["dis", "dit", "dites"];
 
-/// Nombre de mots de `w` (tout `w`, sinon None) qui demandent de lire la réponse à voix haute :
-/// « (et) lis(-moi) (la|sa) réponse », « lis-la-moi », « dis-moi ce qu'il répond », « (réponds) à
-/// voix haute ».
-fn read_suffix(w: &[&str]) -> bool {
+/// Suite de lecture reconnue dans les derniers mots d'une demande.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suite {
+    /// Sans équivoque : « lis(-moi) la réponse », « dis-moi ce qu'il répond », ou toute suite
+    /// introduite par « et », « puis », « ensuite ».
+    Sure,
+    /// « lis-la-moi », « (réponds) à voix haute » sans mot de liaison : seulement après une virgule
+    /// ou une fin de phrase (sinon
+    /// « comment lire un texte à voix haute » perdrait sa fin).
+    ApresVirgule,
+}
+
+/// `w` en entier demande-t-il de lire la réponse à voix haute ? « (et) lis(-moi) (la|sa) réponse »,
+/// « et lis-la(-moi) », « dis-moi ce qu'il répond », « réponds à voix haute », « , à voix haute ».
+/// None : non, ces mots font partie de la demande.
+fn read_suffix(w: &[&str]) -> Option<Suite> {
     // Mange les mots de `opts` en tête de `w`, un de chaque liste au plus, dans l'ordre.
     fn skip<'a, 'b>(mut w: &'a [&'b str], opts: &[&[&str]]) -> &'a [&'b str] {
         for o in opts {
@@ -292,33 +304,51 @@ fn read_suffix(w: &[&str]) -> bool {
         w
     }
     const TO_ME: &[&str] = &["moi", "nous"];
-    let aloud = |w: &[&str]| w.is_empty() || w == ["a", "voix", "haute"];
+    const ALOUD: [&str; 3] = ["a", "voix", "haute"];
+    let aloud = |w: &[&str]| w.is_empty() || w == ALOUD;
     // « et », « puis », « ensuite », « et puis », « et ensuite ».
+    let all = w;
     let w = skip(w, &[&["et"], &["puis", "ensuite"]]);
-    let Some((verb, rest)) = w.split_first() else { return false };
+    let linked = w.len() < all.len();
+    let weak = if linked { Suite::Sure } else { Suite::ApresVirgule };
+    let (verb, rest) = w.split_first()?;
     if READ_VERBS.contains(verb) {
-        // « lis(-moi) (la|sa) réponse », « lis-la(-moi) », « lis(-moi) ce qu'il répond ».
+        // « lis(-moi) (la|sa) réponse », « lis(-moi) ce qu'il répond ».
         let r = skip(rest, &[TO_ME]);
         let answer = skip(r, &[&["la", "sa", "ta"]]);
         if answer.first() == Some(&"reponse") && aloud(&answer[1..]) {
-            return true;
+            return Some(Suite::Sure);
         }
-        if r.first().is_some_and(|x| ["la", "le", "les"].contains(x)) && aloud(skip(&r[1..], &[TO_ME])) {
-            return true;
+        if what_it_says(r).is_some_and(aloud) {
+            return Some(Suite::Sure);
         }
-        return what_it_says(r).is_some_and(aloud);
+        // « lis-la-moi », « lis-le à voix haute » : à qui la lecture est destinée est dit. « lis-la »
+        // tout court (« voici ma lettre, lis-la ») s'adresse à ChatGPT, sauf après « et ».
+        if r.first().is_some_and(|x| ["la", "le", "les"].contains(x)) {
+            let end = skip(&r[1..], &[TO_ME]);
+            let to_me = end.len() < r.len() - 1;
+            if end == ALOUD || (end.is_empty() && to_me) {
+                return Some(weak);
+            }
+            if end.is_empty() && linked {
+                return Some(Suite::Sure);
+            }
+        }
+        return None;
     }
     if TELL_VERBS.contains(verb) {
         let r = skip(rest, &[TO_ME]);
         let answer = skip(r, &[&["la", "sa"]]);
         if answer.len() < r.len() && answer.first() == Some(&"reponse") && aloud(&answer[1..]) {
-            return true;
+            return Some(Suite::Sure);
         }
-        return what_it_says(r).is_some_and(aloud);
+        return what_it_says(r).is_some_and(aloud).then_some(Suite::Sure);
     }
-    // « (réponds(-moi)) à voix haute ».
-    let r = skip(w, &[&["reponds", "repond", "reponde", "repondez"], TO_ME]);
-    r == ["a", "voix", "haute"]
+    // « (réponds(-moi)) à voix haute » : après un mot de liaison ou une virgule (« pourquoi il me
+    // répond à voix haute » est une question).
+    let r = skip(w, &[&["reponds", "repond", "reponde", "repondez"]]);
+    let answered = r.len() < w.len();
+    (skip(r, &[TO_ME]) == ALOUD && (answered || r == ALOUD)).then_some(weak)
 }
 
 /// « ce qu'il répond », « ce qu'elle dit », « ce qu'il a répondu », « ce qu'il en pense » : le reste.
@@ -337,7 +367,12 @@ pub fn read_aloud(text: &str) -> Option<String> {
     let toks = tokens(text);
     let words: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
     // La suite la plus longue d'abord (« et lis… » plutôt que « lis… »).
-    let at = (1..words.len()).find(|&i| read_suffix(&words[i..]))?;
+    let at = (1..words.len()).find(|&i| match read_suffix(&words[i..]) {
+        Some(Suite::Sure) => true,
+        // Virgule (ou fin de phrase) juste avant la suite.
+        Some(Suite::ApresVirgule) => text[toks[i - 1].end..toks[i].start].contains([',', ';', '.', '?', '!', '…']),
+        None => false,
+    })?;
     let rest = text[..toks[at].start].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–' | '—' | '.' | '…'));
     rest.chars().any(char::is_alphanumeric).then(|| rest.to_string())
 }
@@ -794,6 +829,22 @@ fn send_chatgpt(text: &str) -> Result<(), String> {
 /// n'arrive après quelques secondes.
 pub type Lecteur = Box<dyn FnOnce(&std::sync::atomic::AtomicBool, &dyn Fn()) -> Result<String, String> + Send>;
 
+/// `pilote-ordre … --lire` : la réponse est lue par la commande elle-même, après l'ordre.
+static KEEP_REPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Le repère du prochain envoi est gardé même si le pilote ne lit pas la réponse (`--lire`).
+pub fn keep_reply() {
+    KEEP_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// La réponse à la dernière demande ne sera pas lue : son repère (qui contient le texte de la
+/// conversation) n'est pas gardé en mémoire.
+pub fn forget_reply() {
+    if !KEEP_REPLY.load(std::sync::atomic::Ordering::SeqCst) {
+        *LAST_CHATGPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 /// Lecteur de la réponse à la demande que `execute` vient d'envoyer à ChatGPT (une seule fois par
 /// envoi). `Err` : aucun envoi réussi à lire.
 pub fn chatgpt_reader() -> Result<Lecteur, String> {
@@ -1092,7 +1143,11 @@ mod tests {
             ("une idée de titre et puis lis-la-moi", "une idée de titre"),
             ("un poème sur la pluie et lis-le à voix haute", "un poème sur la pluie"),
             ("quelle heure est-il à Tokyo ? Réponds à voix haute.", "quelle heure est-il à Tokyo ?"),
-            ("la météo de demain à voix haute", "la météo de demain"),
+            ("la météo de demain, à voix haute", "la météo de demain"),
+            ("la météo de demain et à voix haute", "la météo de demain"),
+            ("la météo de demain, réponds-moi à voix haute", "la météo de demain"),
+            ("un poème sur la pluie, lis-le-moi", "un poème sur la pluie"),
+            ("un poème sur la pluie et lis-le", "un poème sur la pluie"),
             ("si le musée est ouvert et dis-moi la réponse", "si le musée est ouvert"),
         ] {
             assert_eq!(r(dit).as_deref(), Some(demande), "{dit}");
@@ -1105,6 +1160,14 @@ mod tests {
             "pourquoi je lis la réponse trop vite",
             "ce que dit la loi et dis-moi",
             "de lire la réponse du client et de la résumer",
+            // Tournures qui font partie de la demande : rien n'est retiré.
+            "comment lire un texte à voix haute",
+            "un conseil pour le discours que je lis à voix haute",
+            "la météo de demain à voix haute",
+            "voici ma lettre, lis-la",
+            "voici ma lettre : corrige-la puis relis-la à voix haute pour toi",
+            "ce poème lis-le-moi",
+            "pourquoi il me répond à voix haute",
             "",
         ] {
             assert_eq!(r(dit), None, "{dit}");

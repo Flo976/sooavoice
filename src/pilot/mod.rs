@@ -96,6 +96,8 @@ const STDERR_WAIT: Duration = Duration::from_millis(500);
 const CHATGPT_THINKING: &str = "ChatGPT réfléchit…";
 /// Dit avant la lecture de la réponse de ChatGPT.
 const CHATGPT_REPLIES_SAID: &str = "ChatGPT répond :";
+/// Bulle d'une attente abandonnée parce qu'une autre demande part dans ChatGPT.
+const REPLY_DROPPED: &str = "ChatGPT : réponse précédente non lue (nouvelle demande).";
 /// Bulle d'une demande envoyée dont la réponse sera lue (l'essai en ligne de commande l'attend).
 const REPLY_AWAITED: &str = "réponse attendue";
 /// Début de la réponse de ChatGPT montré en bulle.
@@ -731,6 +733,10 @@ impl Worker {
             Decision::Empty => return,
             Decision::Control(PilotControl::Stop) if reading_dropped && self.task.is_none() => {
                 self.record(&u, true, "→ pilote");
+                // Claude travaille peut-être en même temps : « Ajanony » l'arrête aussi.
+                if claude {
+                    self.session(claude::Cmd::Interrupt);
+                }
                 self.notify("ChatGPT : réponse non lue (arrêt demandé).", ToastKind::Info);
                 "attente de la réponse de ChatGPT abandonnée (Ajanony)".into()
             }
@@ -994,6 +1000,11 @@ impl Worker {
         // « … et lis-moi la réponse » : la suite n'est pas écrite dans ChatGPT, la réponse est lue.
         let read = d.agent == Agent::ChatGpt && delegate::read_aloud(&d.text).map(|t| d.text = t).is_some();
         let request = if read { format!("ChatGPT, {} (puis lire sa réponse à voix haute)", d.text) } else { String::new() };
+        // Toute nouvelle demande à ChatGPT remplace la conversation attendue : le lecteur en cours
+        // prendrait la réponse à celle-ci pour la sienne.
+        if d.agent == Agent::ChatGpt && self.drop_reading() {
+            self.notify(REPLY_DROPPED, ToastKind::Info);
+        }
         let fg = if d.folder.is_none() { self.env.desktop.foreground() } else { None };
         let here = d.agent == Agent::Claude
             && fg.as_ref().is_some_and(|f| crate::win::foreground::is_terminal(&f.exe, &f.class))
@@ -1050,7 +1061,13 @@ impl Worker {
                     format!("{}, mais sa réponse ne sera pas lue ({e})", plan.sent_message())
                 }
             }),
-            Ok(()) => Ok(plan.sent_message()),
+            Ok(()) => {
+                // Réponse non demandée : son repère n'est pas gardé.
+                if plan.agent == Agent::ChatGpt {
+                    delegate::forget_reply();
+                }
+                Ok(plan.sent_message())
+            }
             Err(e) => {
                 // Jamais le nom d'un dossier dit à la voix dans le journal.
                 warn!(agent = d.agent.name(), action = %plan.describe_redacted(), "pilote : délégation refusée : {e}");
@@ -1936,6 +1953,10 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>, lire: 
             return Ok(2);
         }
     }
+    if lire {
+        // Le pilote ne lit pas la réponse : la commande le fera, avec le repère de l'envoi.
+        delegate::keep_reply();
+    }
     let (tx, rx) = unbounded();
     let sink = EventSink::detached(tx);
     let desktop: Box<dyn Desktop> = if sans_action { Box::new(DryDesktop) } else { Box::new(RealDesktop) };
@@ -2526,7 +2547,23 @@ mod tests {
             assert!(Instant::now() < fin, "le fil de lecture n'a pas vu l'abandon");
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(!h.desk.0.lock().unwrap().iter().any(|l| l.starts_with("session")), "abandon : rien à Claude");
+        // Rien n'est transmis à Claude ; il est seulement interrompu, comme par tout « Ajanony ».
+        let sessions: Vec<String> = h.desk.0.lock().unwrap().iter().filter(|l| l.starts_with("session")).cloned().collect();
+        assert_eq!(sessions, ["session Interrupt"]);
+        // Nouvelle demande à ChatGPT pendant l'attente, même sans lecture : l'attente est abandonnée
+        // (son lecteur prendrait la réponse à la nouvelle demande pour la sienne).
+        h.desk.0.lock().unwrap().clear();
+        h.say("ChatGPT, une autre histoire LENT et lis la réponse");
+        h.until(|e| matches!(e, AppEvent::Notify { text, .. } if text == CHATGPT_THINKING));
+        h.say("ChatGPT, la capitale de la Bolivie.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n == REPLY_DROPPED) && !evs.iter().any(lire), "{evs:?}");
+        let fin = Instant::now() + Duration::from_secs(5);
+        while !h.desk.0.lock().unwrap().iter().any(|l| l == "lecture abandonnée") {
+            assert!(Instant::now() < fin, "le fil de lecture n'a pas vu l'abandon");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!h.desk.0.lock().unwrap().iter().any(|l| l.starts_with("session")), "rien à Claude");
         // Aucune réponse : Claude reprend, avec le motif, sans renvoyer la demande.
         h.desk.0.lock().unwrap().clear();
         h.say("ChatGPT, une idée MUET, puis lis la réponse.");
@@ -2632,7 +2669,8 @@ mod tests {
             Ok(None)
         }
         /// Réponse fictive d'après la dernière demande : « MUET » : aucune réponse ; « LENT » :
-        /// attend d'être abandonnée ; « CODE » : rien qui se dise.
+        /// attend d'être abandonnée ; « CODE » : rien qui se dise. Texte tel que la fenêtre le
+        /// rend : sans Markdown, le code entre barrières posées par `chatgpt::lignes`.
         fn chatgpt_reader(&mut self) -> Result<delegate::Lecteur, String> {
             let log = self.0.clone();
             let last = log.lock().unwrap().last().cloned().unwrap_or_default();
@@ -2649,7 +2687,7 @@ mod tests {
                 if last.contains("MUET") {
                     return Err("aucune réponse en 120 s".into());
                 }
-                Ok(if last.contains("CODE") { "```\nx = 1\n```".into() } else { "## Résumé\n\nC'est **Lima**.\n- un\n- deux".into() })
+                Ok(if last.contains("CODE") { "```\nx = 1\n```".into() } else { "Résumé\nC'est Lima.\nun\ndeux".into() })
             }))
         }
         fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
