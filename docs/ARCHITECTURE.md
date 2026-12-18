@@ -435,6 +435,36 @@ ne relaie pas les frappes simulées. Correctifs :
 - Relais : frappe `xdotool type` seulement si chaque caractère est dans le groupe XKB actif
   (`keymap.rs`), sinon collage avec restauration du presse-papiers.
 
+### 2.16 Mode pilote (ajout du 17/12/2026, spec `docs/superpowers/specs/2026-12-17-mode-pilote-design.md`)
+
+- **Trois états exclusifs** `types::Mode` : `Coupe`, `Dictee`, `Pilote` (`App::set_mode`, seul
+  point d'entrée ; `after_toggle` / `after_pilot_toggle` testés). Raccourci `[pilot] hotkey`
+  (défaut Ctrl+Alt+Maj+O, repli Ctrl+Alt+Maj+F8), menu à trois coches.
+- **Marquage à la capture** : `vad::set_pilot_capture` (drapeau atomique) est lu par le
+  `Segmenter` au **début** de la parole ; le segment puis le `Transcript` portent `pilot`. Une
+  phrase commencée en pilote reste un ordre même si l'état change pendant sa transcription.
+- **Aiguillage** dans `app::deliver` : `t.pilot` → `PilotHandle::utterance` (jamais tapé) ;
+  pendant une tâche du pilote, une phrase de dictée n'est pas tapée (historique « non tapée »).
+- **`src/pilot/`** : fil `sv-pilote` (boucle `select!`, tic 100 ms) qui possède la tâche.
+  - `quick.rs` : ordres simples sur la phrase **entière** normalisée (touches `SendInput`, molette,
+    `ShellExecuteW` pour « ouvre X », recherche du menu Démarrer en repli), sous `INPUT_LOCK`.
+  - `freefall.rs` : enfant `python -I -B -X utf8 -m freefall.cli run --live --yes-live …`
+    (`CREATE_NO_WINDOW`, stdio en tubes, fils de lecture UTF-8), découpe en lignes avec la
+    question `[confirm] … [y/N]` sans fin de ligne, lecture de `result: <statut> …`, réponse `y`/`n`
+    sur stdin. Codes : 0 / 1 / 2 (refus, motif sur stderr) / 130.
+  - `magnitude.rs` : prêt = `status.json` du superviseur (s'il est frais) + `GET /health`
+    (`Ready`) + `GET /inference/v1/models` non vide, HTTP/1.1 minimal en `std` ; sinon
+    `schtasks /Run` de la tâche du superviseur (au plus toutes les 2 min).
+  - `mod.rs` : `classify` (mots de contrôle `voicecmd::PilotWords` : Ajanony / Eny / Tsia, puis
+    ordre simple, puis tâche), une tâche à la fois, arrêt = Échap ×2 puis `TerminateProcess`
+    après `stop_grace_s`, réponse « n » d'office après `confirm_timeout_s` (avant les 60 s de
+    Freefall), bulles et `PilotEvent` vers l'App (phase → icône violette, point ambre, cadre).
+  - Trait `Desktop` : le vrai bureau, ou un enregistreur pour les tests / `pilote-essai
+    --sans-action`. Tests de bout en bout avec `testdata/faux-freefall.ps1`.
+- Sortie du mode pilote, verrouillage, erreur audio, moteur indisponible, réunion : la tâche est
+  arrêtée. Limite : pas d'objet Job, un plantage de Sooavoice laisse Freefall finir seul sa tâche
+  (bornée par `--max-turns`).
+
 ## 3. Arborescence et répartition
 
 ```
@@ -464,6 +494,11 @@ src/win/instance.rs        agent 3
 src/win/synergy.rs         ajout « Sooa colle » — écran Synergy actif
 src/voicecmd.rs            ajout « Sooa colle » / « Sooaclean » — reconnaissance des commandes
 src/erase.rs               ajout « Sooaclean » — tampon de ce qui a été tapé, calcul de l'effacement
+src/pilot/mod.rs           mode pilote — fil du pilote, classement des phrases, tâche Freefall
+src/pilot/quick.rs         mode pilote — ordres simples (touches, molette, « ouvre X »)
+src/pilot/freefall.rs      mode pilote — processus Freefall et lecture de sa sortie
+src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
+testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/ui/mod.rs              agent 4
 src/ui/msgloop.rs          agent 4
 src/ui/icons.rs            agent 4

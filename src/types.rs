@@ -63,6 +63,9 @@ pub struct SpeechSegment {
     pub forced_cut: bool,
     /// Segment capté par le mode réunion (affiché dans la fenêtre réunion, jamais tapé).
     pub meeting: bool,
+    /// Segment commencé en mode pilote (marqué au début de la parole) : c'est un ordre pour le
+    /// pilote, jamais tapé, même si le mode a changé avant la fin de la transcription.
+    pub pilot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +140,8 @@ pub struct Transcript {
     pub forced_cut: bool,
     /// Phrase du mode réunion : envoyée à la fenêtre réunion, jamais tapée ni mise dans l'historique.
     pub meeting: bool,
+    /// Ordre du mode pilote (voir `SpeechSegment::pilot`) : envoyé au pilote, jamais tapé.
+    pub pilot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -409,19 +414,112 @@ pub enum ListenState {
     Transcribing,
 }
 
+/// Les trois états exclusifs choisis par l'utilisateur : micro coupé, dictée (le texte est tapé),
+/// pilote (chaque phrase est un ordre exécuté sur l'écran). L'écoute du micro est active en
+/// Dictée et en Pilote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Coupe,
+    Dictee,
+    Pilote,
+}
+
+impl Mode {
+    /// Vrai si le micro écoute dans cet état.
+    pub fn listening(self) -> bool {
+        self != Mode::Coupe
+    }
+
+    /// Libellé du journal et des bulles.
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Coupe => "micro coupé",
+            Mode::Dictee => "dictée",
+            Mode::Pilote => "mode pilote",
+        }
+    }
+
+    /// Raccourci de la bascule de l'écoute : Coupé ↔ Dictée ; depuis Pilote → Coupé.
+    pub fn after_toggle(self) -> Mode {
+        match self {
+            Mode::Coupe => Mode::Dictee,
+            Mode::Dictee | Mode::Pilote => Mode::Coupe,
+        }
+    }
+
+    /// Raccourci du pilote : entre en Pilote depuis Coupé ou Dictée ; depuis Pilote, revient à
+    /// l'état d'avant (`before`, Coupé ou Dictée).
+    pub fn after_pilot_toggle(self, before: Mode) -> Mode {
+        match self {
+            Mode::Pilote if before == Mode::Pilote => Mode::Coupe,
+            Mode::Pilote => before,
+            Mode::Coupe | Mode::Dictee => Mode::Pilote,
+        }
+    }
+}
+
+/// Phase du mode pilote (icône et infobulle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PilotPhase {
+    /// Prêt : attend un ordre.
+    Ready,
+    /// Tâche Freefall en cours (Sooavoice n'injecte rien).
+    Task,
+    /// Freefall demande une confirmation : « Eny » (oui) ou « Tsia » (non).
+    Confirm,
+    /// Le modèle local (Magnitude) ne répond pas : les ordres complexes sont refusés.
+    NotReady,
+}
+
+impl PilotPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            PilotPhase::Ready => "prêt",
+            PilotPhase::Task => "tâche en cours",
+            PilotPhase::Confirm => "confirmation demandée, Eny / Tsia",
+            PilotPhase::NotReady => "modèle non prêt",
+        }
+    }
+}
+
+/// Événements du pilote (thread `sv-pilote`) vers l'App.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PilotEvent {
+    /// Nouvelle phase (icône).
+    Phase(PilotPhase),
+    /// Ligne de progression de la tâche Freefall (essai : affichée ; appli : journal).
+    Progress(String),
+    /// Phrase traitée : compte rendu court ; `task_started` si une tâche Freefall a été lancée.
+    Handled { segment_id: u64, outcome: String, task_started: bool },
+    /// Tâche Freefall terminée (`ok` : faite).
+    TaskEnded { ok: bool, summary: String },
+    /// Question de confirmation en attente (texte à garder affiché jusqu'à la réponse), ou None
+    /// quand elle est répondue, refusée au délai ou abandonnée.
+    Question(Option<String>),
+    /// Confirmation accordée d'office (journal ; pas de bulle pendant une tâche).
+    AutoConfirmed(String),
+}
+
 /// État affiché par l'icône et le bouton flottant.
 /// Priorité d'affichage : erreur > transcription > écoute > coupé ; CPU de secours = anneau orange en plus.
+/// Mode pilote (`pilot` = Some) : famille violette, avec point ou anneau selon la phase.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UiStatus {
     pub listen: ListenState,
     pub backend: BackendState,
     pub error: Option<String>,
+    /// Phase du pilote, seulement en mode pilote.
+    pub pilot: Option<PilotPhase>,
 }
 
 /// Contenu dynamique du menu (reconstruit par `Tray::set_menu_state`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MenuState {
-    pub listening: bool,
+    /// Coupé, dictée ou pilote (trois choix exclusifs du menu).
+    pub mode: Mode,
+    /// Raccourci actif du mode pilote (affichage, vide = aucun).
+    pub hotkey_pilot: String,
     pub float_visible: bool,
     pub autostart: bool,
     pub devices: Vec<InputDeviceInfo>,
@@ -468,11 +566,14 @@ pub enum HotkeyAction {
     MeetingToggle,
     /// Pause / reprise de la réunion.
     MeetingPause,
+    /// Entrer dans le mode pilote / revenir à l'état d'avant.
+    TogglePilot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
-    ToggleListening,
+    /// Un des trois choix exclusifs : micro coupé, dictée, mode pilote.
+    SetMode(Mode),
     AddWord,
     Replacements,
     History,
@@ -573,6 +674,8 @@ pub enum AppEvent {
     Form(crate::ui::forms::FormResult),
     /// Relais vers une autre machine (appairage, changement d'adresse).
     Relay(RelayEvent),
+    /// Mode pilote : phase, progression, fin de tâche.
+    Pilot(PilotEvent),
 }
 
 /// Valeur transportée telle quelle entre threads (les modules d'interface n'en dépendent pas).
@@ -775,6 +878,213 @@ pub struct RelaySettings {
     /// Nom d'hôte annoncé par le relais (information).
     pub hostname: String,
     pub paired_at: String,
+}
+
+/// Programmes où Entrée et la frappe sont confirmées d'office (`[pilot] auto_confirm_apps`) :
+/// Entrée y calcule, rien n'est envoyé ni supprimé. Plus le menu Démarrer ni la recherche
+/// Windows : Entrée y exécute une ligne de commande tapée, sans que son texte soit lisible
+/// (toujours demandée, voir `confirm::decide`).
+pub const DEFAULT_AUTO_CONFIRM_APPS: &[&str] = &["CalculatorApp.exe"];
+
+/// Motifs de confirmation de Freefall bénins (`[pilot] motifs_benins`) : sous Windows, Freefall
+/// ne voit pas l'élément qui a le focus (« the focused element is unknown », presque chaque
+/// Entrée ou frappe) et Win+R ouvre la boîte Exécuter (« opens Run or locks the PC: cmd+r » ;
+/// Win+L, qui verrouille le PC, est toujours demandé).
+pub const DEFAULT_MOTIFS_BENINS: &[&str] = &["the focused element is unknown", "opens Run or locks the PC"];
+
+/// Programmes où Entrée peut envoyer ou exécuter (`[pilot] toujours_demander_apps`) : toute
+/// confirmation y est demandée à la voix, même pour un motif bénin. Messageries, courrier et SMS
+/// (Lien avec Windows : PhoneExperienceHost), éditeurs à terminal intégré (VS Code, Cursor,
+/// Windsurf), bureau à distance (les touches partent vers une autre machine).
+pub const DEFAULT_TOUJOURS_DEMANDER_APPS: &[&str] = &[
+    "WhatsApp.Root.exe", "WhatsApp.exe", "Signal.exe", "Telegram.exe", "ms-teams.exe", "Teams.exe", "Slack.exe",
+    "Discord.exe", "olk.exe", "OUTLOOK.EXE", "thunderbird.exe", "Messenger.exe", "HxOutlook.exe",
+    "PhoneExperienceHost.exe", "Skype.exe", "Viber.exe", "Zoom.exe", "Element.exe", "WeChat.exe", "LINE.exe",
+    "Code.exe", "Cursor.exe", "Windsurf.exe", "mstsc.exe", "msrdc.exe", "vmconnect.exe",
+];
+
+/// Éditeurs de documents (`[pilot] editeurs_documents`) : une frappe ou une Entrée y modifie le
+/// document au premier plan. Au banc d'essai, Freefall a tapé « bonjour Florent » dans un
+/// document déjà ouvert (onglet restauré du Bloc-notes) avant d'ouvrir un nouvel onglet : dans
+/// ces programmes, un motif bénin n'est accordé d'office que sur un **nouveau** document
+/// (titre commençant par un mot de `titres_nouveau_document`), sinon il est demandé à la voix.
+pub const DEFAULT_EDITEURS_DOCUMENTS: &[&str] = &[
+    "Notepad.exe", "wordpad.exe", "WINWORD.EXE", "EXCEL.EXE", "POWERPNT.EXE", "soffice.bin", "soffice.exe",
+    "notepad++.exe", "sublime_text.exe", "Obsidian.exe", "Notion.exe", "ONENOTE.EXE",
+];
+
+/// Début de titre d'un nouveau document jamais enregistré (`[pilot] titres_nouveau_document`),
+/// comparé sans casse, sans accents ni astérisque de modification : « Sans titre - Bloc-notes »,
+/// « *Sans titre », « Document1 - Word », « Untitled - Notepad », « Classeur1 - Excel ».
+pub const DEFAULT_TITRES_NOUVEAU_DOCUMENT: &[&str] =
+    &["Sans titre", "Untitled", "Document", "Classeur", "Book", "Présentation", "Presentation", "new"];
+
+/// Mots du titre d'une fenêtre où Entrée peut envoyer, payer ou se connecter
+/// (`[pilot] titres_messagerie`) : messagerie, courrier, réseau social, paiement, connexion,
+/// surtout en application web dans un navigateur (« Boîte de réception - Gmail »,
+/// « Paiement sécurisé »…). Une fenêtre dont le titre contient l'un d'eux (mots entiers, sans
+/// casse ni accents) est traitée comme `toujours_demander_apps`.
+pub const DEFAULT_TITRES_MESSAGERIE: &[&str] = &[
+    "Gmail", "Outlook", "WhatsApp", "Messenger", "Slack", "Teams", "Discord", "Telegram", "Signal", "Thunderbird",
+    "Mail", "Courrier", "Messagerie", "Messages", "Boîte de réception", "Inbox", "Chat", "LinkedIn", "Instagram",
+    "Facebook", "Skype", "Viber", "Paiement", "Payment", "Checkout", "PayPal", "Panier", "Banque", "Bank",
+    "Connexion", "Se connecter", "Login", "Log in", "Sign in", "Mot de passe", "Password",
+];
+
+/// Politique des confirmations de Freefall (`[pilot] confirmations`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfirmMode {
+    /// Motifs bénins accordés d'office (hors messageries), les autres demandés à la voix.
+    #[default]
+    Voix,
+    /// `--no-confirm` : Freefall ne demande plus rien (sauf quitter / fermer une application).
+    Jamais,
+    /// Tout est demandé à la voix, même les motifs bénins.
+    Toujours,
+}
+
+impl ConfirmMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConfirmMode::Voix => "voix",
+            ConfirmMode::Jamais => "jamais",
+            ConfirmMode::Toujours => "toujours",
+        }
+    }
+}
+
+impl Serialize for ConfirmMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+/// Accepte aussi l'ancien booléen (`confirmations = true` → « voix », `false` → « jamais ») ;
+/// sans casse.
+impl<'de> Deserialize<'de> for ConfirmMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(ConfirmMode::Voix),
+            Raw::Bool(false) => Ok(ConfirmMode::Jamais),
+            Raw::Text(t) => match t.trim().to_lowercase().as_str() {
+                "voix" | "oui" | "true" => Ok(ConfirmMode::Voix),
+                "jamais" | "non" | "false" | "aucune" => Ok(ConfirmMode::Jamais),
+                "toujours" | "tout" => Ok(ConfirmMode::Toujours),
+                // Valeur inconnue : « voix », le réglage sûr (jamais tout le fichier rejeté pour
+                // une faute de frappe ; réécrit « voix » au prochain enregistrement).
+                _ => Ok(ConfirmMode::Voix),
+            },
+        }
+    }
+}
+
+/// Consignes par défaut du mode pilote (leçons du banc d'essai Qwen4 : nouvel onglet dans un
+/// éditeur, Win+R shell: pour les dossiers spéciaux, barre d'adresse du navigateur, vérification
+/// avant « done »). Courtes : chaque mot coûte des jetons à chaque tour.
+pub const DEFAULT_CONSIGNES: &str = "Consignes : pour écrire dans un éditeur déjà ouvert (Bloc-notes…), ouvre d'abord un nouvel onglet avec Ctrl+N ; pour ouvrir un dossier spécial (Téléchargements, Documents, Bureau…), utilise Win+R puis shell:Downloads / shell:Personal / shell:Desktop ; dans un navigateur, Ctrl+L puis tape l'adresse ou la recherche et Entrée ; ne réponds done qu'après avoir vérifié à l'écran que c'est fait.";
+
+/// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
+/// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PilotSettings {
+    /// Raccourci du mode pilote (repli automatique s'il est déjà pris).
+    pub hotkey: String,                // "Ctrl+Alt+Shift+O"
+    /// Ordres simples (défile, copie, ouvre X…) exécutés directement, sans modèle.
+    pub quick_commands: bool,          // true
+    /// Confirmations de sécurité de Freefall : « voix » (motifs bénins accordés d'office hors
+    /// messageries, les autres demandés à la voix), « jamais » (`--no-confirm`), « toujours »
+    /// (tout à la voix). L'ancien `true` vaut « voix », `false` « jamais ».
+    pub confirmations: ConfirmMode,    // "voix"
+    /// Motifs de Freefall accordés d'office (texte entre parenthèses de la demande, sans casse ;
+    /// « motif » couvre aussi « motif: détail »). Tout autre motif est demandé à la voix.
+    pub motifs_benins: Vec<String>,    // DEFAULT_MOTIFS_BENINS
+    /// Programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix :
+    /// messageries et courrier, où Entrée envoie.
+    pub toujours_demander_apps: Vec<String>, // DEFAULT_TOUJOURS_DEMANDER_APPS
+    /// Mots du titre de la fenêtre au premier plan qui la désignent comme messagerie ou courrier
+    /// (application web dans un navigateur) : confirmation demandée à la voix.
+    pub titres_messagerie: Vec<String>, // DEFAULT_TITRES_MESSAGERIE
+    /// Éditeurs de documents (nom de l'exe) : un motif bénin n'y est accordé d'office que sur
+    /// un nouveau document (`titres_nouveau_document`), pour ne jamais modifier un document
+    /// existant sans « Eny ».
+    pub editeurs_documents: Vec<String>, // DEFAULT_EDITEURS_DOCUMENTS
+    /// Débuts de titre d'un nouveau document jamais enregistré (« Sans titre », « Document1 »…).
+    pub titres_nouveau_document: Vec<String>, // DEFAULT_TITRES_NOUVEAU_DOCUMENT
+    /// Programmes sûrs (Calculatrice) : un motif bénin y est accordé d'office sans regarder le
+    /// titre de la fenêtre (sauf Entrée dans la recherche Windows, toujours demandée).
+    pub auto_confirm_apps: Vec<String>, // Calculatrice
+    /// Tours de planification au plus par tâche (`--max-turns`).
+    pub max_turns: u32,                // 8
+    /// Consignes ajoutées après l'ordre dit (texte passé à Freefall) : astuces validées au banc
+    /// d'essai, car `freefall run` ignore les notes par application. Vide = aucune.
+    pub consignes: String,             // DEFAULT_CONSIGNES
+    /// Python embarqué de Freefall.
+    pub python: PathBuf,               // C:\Program Files\Freefall\brain\python\python.exe
+    /// Commande remplaçant `python -I -B -X utf8 -m freefall.cli` (programme puis arguments ; les
+    /// arguments de `run` sont ajoutés après). Vide = Freefall réel. Pour les essais (faux Freefall).
+    pub command: Vec<String>,          // []
+    /// Adresse de Magnitude (vérifiée avant chaque tâche).
+    pub magnitude: String,             // "127.0.0.1:10100"
+    /// Vérifier que Magnitude et le modèle répondent avant de lancer une tâche.
+    pub check_model: bool,             // true
+    /// Identifiant du modèle attendu dans Magnitude (vérification et préchauffage). Vide =
+    /// celui de Freefall (`provider` de ~/.config/freefall/config.toml), sinon modele.txt.
+    pub model: String,                 // ""
+    /// Préchauffer le modèle à l'entrée dans le mode pilote (une requête minuscule, au plus
+    /// une fois toutes les 5 min) : le premier ordre ne paie pas le démarrage à froid.
+    pub warm_up: bool,                 // true
+    /// Tâche planifiée relancée si le modèle ne répond pas (vide = aucune).
+    pub magnitude_task: String,        // "\\Sooavoice\\Magnitude"
+    /// Arrêt d'une tâche : Échap deux fois, puis fin forcée du processus après ce délai (s).
+    pub stop_grace_s: u32,             // 5
+    /// Sans réponse à une confirmation après ce délai (s), elle est refusée (Freefall : 60 s).
+    pub confirm_timeout_s: u32,        // 55
+    /// Durée maximale d'une tâche (s) avant arrêt (Freefall s'arrête seul à 120 s).
+    pub task_timeout_s: u32,           // 300
+    /// Transcriptions supplémentaires de « Ajanony » (arrête la tâche), 4 mots au plus.
+    pub ajanony_variants: Vec<String>, // []
+    /// Transcriptions supplémentaires de « Eny » (oui), 3 mots au plus.
+    pub eny_variants: Vec<String>,     // []
+    /// Transcriptions supplémentaires de « Tsia » (non), 3 mots au plus.
+    pub tsia_variants: Vec<String>,    // []
+}
+
+impl Default for PilotSettings {
+    fn default() -> Self {
+        Self {
+            hotkey: "Ctrl+Alt+Shift+O".into(),
+            quick_commands: true,
+            confirmations: ConfirmMode::Voix,
+            motifs_benins: DEFAULT_MOTIFS_BENINS.iter().map(|a| a.to_string()).collect(),
+            toujours_demander_apps: DEFAULT_TOUJOURS_DEMANDER_APPS.iter().map(|a| a.to_string()).collect(),
+            titres_messagerie: DEFAULT_TITRES_MESSAGERIE.iter().map(|a| a.to_string()).collect(),
+            editeurs_documents: DEFAULT_EDITEURS_DOCUMENTS.iter().map(|a| a.to_string()).collect(),
+            titres_nouveau_document: DEFAULT_TITRES_NOUVEAU_DOCUMENT.iter().map(|a| a.to_string()).collect(),
+            auto_confirm_apps: DEFAULT_AUTO_CONFIRM_APPS.iter().map(|a| a.to_string()).collect(),
+            max_turns: 8,
+            consignes: DEFAULT_CONSIGNES.into(),
+            python: r"C:\Program Files\Freefall\brain\python\python.exe".into(),
+            command: Vec::new(),
+            magnitude: "127.0.0.1:10100".into(),
+            check_model: true,
+            model: String::new(),
+            warm_up: true,
+            magnitude_task: r"\Sooavoice\Magnitude".into(),
+            stop_grace_s: 5,
+            confirm_timeout_s: 55,
+            task_timeout_s: 300,
+            ajanony_variants: Vec::new(),
+            eny_variants: Vec::new(),
+            tsia_variants: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -996,5 +1306,26 @@ impl Default for CommandSettings {
 impl Default for LogSettings {
     fn default() -> Self {
         Self { level: "info".into(), log_text: false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trois états exclusifs : la bascule de l'écoute fait Coupé ↔ Dictée (Pilote → Coupé) ; le
+    /// raccourci du pilote entre en Pilote et revient à l'état d'avant.
+    #[test]
+    fn transitions_des_etats() {
+        assert_eq!(Mode::Coupe.after_toggle(), Mode::Dictee);
+        assert_eq!(Mode::Dictee.after_toggle(), Mode::Coupe);
+        assert_eq!(Mode::Pilote.after_toggle(), Mode::Coupe);
+        assert_eq!(Mode::Coupe.after_pilot_toggle(Mode::Coupe), Mode::Pilote);
+        assert_eq!(Mode::Dictee.after_pilot_toggle(Mode::Coupe), Mode::Pilote);
+        assert_eq!(Mode::Pilote.after_pilot_toggle(Mode::Dictee), Mode::Dictee);
+        assert_eq!(Mode::Pilote.after_pilot_toggle(Mode::Coupe), Mode::Coupe);
+        assert_eq!(Mode::Pilote.after_pilot_toggle(Mode::Pilote), Mode::Coupe);
+        assert!(!Mode::Coupe.listening() && Mode::Dictee.listening() && Mode::Pilote.listening());
+        assert_eq!(Mode::default(), Mode::Coupe);
     }
 }

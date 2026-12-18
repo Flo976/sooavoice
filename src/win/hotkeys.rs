@@ -23,6 +23,9 @@ pub enum HotkeyError {
     AltGrConflict(String),
     #[error("raccourci déjà utilisé par une autre application : {0}")]
     AlreadyRegistered(String),
+    /// Déjà pris par un autre raccourci de Sooavoice (un repli peut être essayé).
+    #[error("raccourci déjà utilisé par Sooavoice : {0}")]
+    UsedBySooavoice(String),
 }
 
 // ------------------------------------------------------------------ analyse (pure)
@@ -333,9 +336,18 @@ fn with_dispatch<R>(f: impl FnOnce(&mut Dispatch) -> R) -> R {
     f(g.get_or_insert_with(|| Dispatch { sink: None, actions: HashMap::new() }))
 }
 
-/// Actions de la dictée (gérées par `apply`), par opposition à celles de la réunion.
+/// Actions de la dictée (gérées par `apply`), par opposition aux autres (réunion, pilote).
 fn is_dictation(a: HotkeyAction) -> bool {
     matches!(a, HotkeyAction::ToggleListening | HotkeyAction::AddSelectionToVocab)
+}
+
+/// À quoi sert un raccourci (messages d'erreur).
+pub fn owner_label(a: HotkeyAction) -> &'static str {
+    match a {
+        HotkeyAction::ToggleListening | HotkeyAction::AddSelectionToVocab => "à la dictée",
+        HotkeyAction::TogglePilot => "au mode pilote",
+        HotkeyAction::MeetingToggle | HotkeyAction::MeetingPause => "à la réunion",
+    }
 }
 
 /// À créer et utiliser sur le thread principal uniquement (celui qui fait tourner la boucle
@@ -387,7 +399,7 @@ impl Hotkeys {
         // Un raccourci de la réunion ne peut pas servir aussi à la dictée.
         for (_, p) in &wanted {
             if let Some((a, _)) = self.active.iter().find(|(a, h)| !is_dictation(**a) && **h == p.hotkey()) {
-                return Err(HotkeyError::Parse(format!("{} sert déjà à la réunion ({a:?})", p.display())));
+                return Err(HotkeyError::UsedBySooavoice(format!("{} sert déjà {} ({a:?})", p.display(), owner_label(*a))));
             }
         }
         // Retrait des anciens (dictée seulement), puis enregistrement des nouveaux.
@@ -458,7 +470,7 @@ impl Hotkeys {
         check_altgr(&p)?;
         if let Some((a, _)) = self.active.iter().find(|(_, h)| **h == p.hotkey()) {
             self.publish();
-            return Err(HotkeyError::Parse(format!("{} est déjà utilisé ({a:?})", p.display())));
+            return Err(HotkeyError::UsedBySooavoice(format!("{} sert déjà {} ({a:?})", p.display(), owner_label(*a))));
         }
         let hk = p.hotkey();
         let r = self.manager.register(hk).map_err(|e| HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));
@@ -621,5 +633,16 @@ mod tests {
         assert!(matches!(b.apply(&same), Err(HotkeyError::Parse(_))));
         drop(b);
         drop(a);
+    }
+
+    /// Un conflit avec le raccourci du pilote nomme le pilote, pas la réunion.
+    #[test]
+    fn proprietaire_du_raccourci() {
+        assert_eq!(owner_label(HotkeyAction::TogglePilot), "au mode pilote");
+        assert_eq!(owner_label(HotkeyAction::MeetingToggle), "à la réunion");
+        assert_eq!(owner_label(HotkeyAction::MeetingPause), "à la réunion");
+        assert_eq!(owner_label(HotkeyAction::ToggleListening), "à la dictée");
+        let e = HotkeyError::UsedBySooavoice("Ctrl+Alt+Shift+O sert déjà au mode pilote (TogglePilot)".into());
+        assert!(e.to_string().contains("Sooavoice") && !e.to_string().contains("autre application"));
     }
 }

@@ -10,6 +10,7 @@ use crate::audio::{self, AudioHandle};
 use crate::config::{self, Config};
 use crate::engine::EngineHandle;
 use crate::history::History;
+use crate::pilot::{PilotEnv, PilotHandle, RealDesktop, Recorder, Utterance};
 use crate::relay::{self, RelayHub, SendResult};
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
@@ -33,8 +34,7 @@ use tracing::{debug, error, info, warn};
 /// Vocabulaire courant partagé avec le thread de sortie (mots pour la casse « smart »).
 pub type SharedVocab = Arc<Mutex<Arc<VocabSnapshot>>>;
 
-/// Une seule frappe simulée à la fois (sortie de la dictée et Ctrl+C de la capture de sélection).
-static INPUT_LOCK: Mutex<()> = Mutex::new(());
+use crate::win::inject::INPUT_LOCK;
 
 /// Purge de l'historique : au démarrage puis toutes les 60 ticks (une heure).
 const PURGE_EVERY_TICKS: u32 = 60;
@@ -58,6 +58,8 @@ pub struct OutputCtx {
     pub remote_copy: Mutex<Option<RemoteCopy>>,
     /// Commandes « Sooaclean » / « Sooaclean full » (None = jamais reconnues).
     pub clean: Option<Arc<CleanCtx>>,
+    /// Mode pilote : reçoit les phrases marquées pilote ; rien n'est tapé pendant une tâche.
+    pub pilot: Option<PilotHandle>,
 }
 
 /// Phrases dictées pour un écran distant sans relais, cumulées dans le presse-papiers.
@@ -294,6 +296,61 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // Session verrouillée pendant la transcription : rien n'est tapé ni gardé.
     if crate::vad::is_discarded(t.segment_id) {
         debug!(segment = t.segment_id, "phrase annulée (session verrouillée)");
+        return String::new();
+    }
+    // Mode pilote (marqué au début de la parole) : un ordre, JAMAIS tapé.
+    if t.pilot {
+        match ctx.pilot.as_ref() {
+            Some(p) => p.utterance(Utterance {
+                segment_id: t.segment_id,
+                text: t.text.clone(),
+                detected_at: t.detected_at,
+                backend: t.backend,
+                forced_cut: t.forced_cut,
+            }),
+            None => debug!(segment = t.segment_id, "ordre du pilote ignoré (pilote indisponible)"),
+        }
+        return String::new();
+    }
+    // Tâche du pilote en cours hors du mode pilote (sortie pendant la tâche) : « Ajanony »,
+    // « Eny », « Tsia » dits seuls vont au pilote, jamais tapés.
+    if let Some(p) = ctx.pilot.as_ref().filter(|p| p.task_active())
+        && !t.forced_cut
+        && p.is_control_word(&t.text)
+    {
+        info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
+        p.utterance(Utterance {
+            segment_id: t.segment_id,
+            text: t.text.clone(),
+            detected_at: t.detected_at,
+            backend: t.backend,
+            forced_cut: false,
+        });
+        return String::new();
+    }
+    // Tâche du pilote en cours (Freefall agit sur l'écran) : rien n'est tapé, Freefall prendrait
+    // ces frappes pour l'utilisateur et s'interromprait. La phrase reste dans l'historique.
+    if ctx.pilot.as_ref().is_some_and(|p| p.task_active()) {
+        info!(segment = t.segment_id, "phrase non tapée : tâche du pilote en cours");
+        if let Some(h) = &ctx.history {
+            let entry = HistoryEntry {
+                at: chrono::Local::now(),
+                app: String::new(),
+                text: t.text.clone(),
+                delivered: false,
+                in_clipboard: false,
+                latency_ms: ms_between(t.detected_at, Instant::now()),
+                backend: t.backend,
+                dest: Some("→ non tapée (tâche du pilote en cours)".into()),
+            };
+            if let Err(e) = h.append(&entry) {
+                warn!("historique : {e:#}");
+            }
+        }
+        ctx.events.send(AppEvent::Notify {
+            text: "Tâche du pilote en cours : phrase non tapée (retrouvez-la dans l'historique).".into(),
+            kind: ToastKind::Warning,
+        });
         return String::new();
     }
     // Les deux reconnaisseurs voient chaque segment (suivi des coupes forcées).
@@ -901,7 +958,16 @@ struct App {
     active_hotkeys: HotkeySettings,
     tray: Option<Tray>,
     float: Option<FloatButton>,
-    listening: bool,
+    /// Coupé, dictée ou pilote (l'écoute du micro est active en dictée et en pilote).
+    mode: Mode,
+    /// État d'avant l'entrée en mode pilote (retour par le raccourci du pilote).
+    pilot_before: Mode,
+    /// Thread du pilote (None : création impossible, mode pilote indisponible).
+    pilot: Option<PilotHandle>,
+    /// Phase du pilote (icône).
+    pilot_phase: PilotPhase,
+    /// Raccourci actif du mode pilote (affichage ; vide = aucun).
+    pilot_hotkey: String,
     busy: bool,
     backend: BackendState,
     error: Option<String>,
@@ -948,6 +1014,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         warn!("configuration : {w}");
     }
     if cfg.migrated {
+        match Config::backup(&cfg_path) {
+            Ok(Some(b)) => info!("configuration : copie de sauvegarde {}", b.display()),
+            Ok(None) => {}
+            Err(e) => warn!("copie de sauvegarde de la configuration : {e:#}"),
+        }
         match cfg.save(&cfg_path) {
             Ok(()) => info!("configuration mise à jour (version {})", config::CONFIG_VERSION),
             Err(e) => warn!("écriture de la configuration mise à jour : {e:#}"),
@@ -1044,7 +1115,38 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     if !cfg.relays.is_empty() {
         info!(relais = %cfg.relays.iter().map(|r| format!("{} ({}:{})", r.screen, r.host, r.port)).collect::<Vec<_>>().join(", "), "relais appairés");
     }
+    // Mode pilote : thread `sv-pilote` (ordres simples, tâches Freefall).
+    let pilot_dir = config::local_data_dir()?.join("pilote");
+    // Traces des tâches de Freefall (texte des ordres, écran) : même rétention que l'historique.
+    let purged = crate::pilot::purge_runs(&pilot_dir.join("runs"), cfg.history.retention_days);
+    if purged > 0 {
+        info!(traces = purged, "pilote : traces de Freefall de plus de {} jours supprimées", cfg.history.retention_days);
+    }
+    let record: Option<Recorder> = cfg.history.enabled.then(|| {
+        let h = history.clone();
+        Box::new(move |e: HistoryEntry| {
+            if let Err(err) = h.append(&e) {
+                warn!("historique : {err:#}");
+            }
+        }) as Recorder
+    });
+    let pilot_env = PilotEnv {
+        desktop: Box::new(RealDesktop),
+        record,
+        status_file: Some(pilot_dir.join("status.json")),
+        freefall_config: config::freefall_config_path(),
+        work_dir: pilot_dir,
+        log_text: cfg.log.log_text,
+    };
+    let pilot = match PilotHandle::spawn(cfg.pilot.clone(), pilot_env, sink.clone()) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            error!("mode pilote indisponible : {e:#}");
+            None
+        }
+    };
     let ctx = OutputCtx {
+        pilot: pilot.clone(),
         injection: cfg.injection.clone(),
         history: cfg.history.enabled.then(|| history.clone()),
         vocab: shared_vocab.clone(),
@@ -1091,7 +1193,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         active_hotkeys: HotkeySettings::default(),
         tray: None,
         float: None,
-        listening: false,
+        mode: Mode::Coupe,
+        pilot_before: Mode::Coupe,
+        pilot,
+        pilot_phase: PilotPhase::Ready,
+        pilot_hotkey: String::new(),
         busy: false,
         backend: BackendState::Loading,
         error: audio_unavailable,
@@ -1215,6 +1321,8 @@ fn model_path(models_dir: &std::path::Path, p: &std::path::Path) -> PathBuf {
 /// Raccourcis de repli si un défaut est déjà pris par une autre application (ex. Ctrl+Alt+M).
 const TOGGLE_FALLBACKS: &[&str] = &["Ctrl+Alt+Shift+Space", "Ctrl+Alt+Shift+F9"];
 const ADD_FALLBACKS: &[&str] = &["Ctrl+Alt+Shift+M", "Ctrl+Alt+Shift+F10"];
+/// Replis du raccourci du mode pilote (« O » comme ordre ; M, R, P déjà pris).
+const PILOT_FALLBACKS: &[&str] = &["Ctrl+Alt+Shift+O", "Ctrl+Alt+Shift+F8"];
 
 /// Erreur qui justifie d'essayer un raccourci de repli (pris ailleurs, ou caractère AltGr sur
 /// cette disposition de clavier).
@@ -1292,6 +1400,7 @@ impl App {
                     }
                 }
                 self.apply_meeting_hotkeys(&mut hk);
+                self.apply_pilot_hotkey(&mut hk);
                 self.hotkeys = Some(hk);
             }
             Err(e) => warn!("raccourcis globaux indisponibles : {e:#}"),
@@ -1362,17 +1471,21 @@ impl App {
     fn ui_status(&self) -> UiStatus {
         let listen = if self.busy {
             ListenState::Transcribing
-        } else if self.listening {
+        } else if self.mode.listening() {
             ListenState::Listening
         } else {
             ListenState::Off
         };
-        UiStatus { listen, backend: self.backend.clone(), error: self.error.clone() }
+        // Une tâche du pilote se voit (point ambre) même hors du mode pilote.
+        let task = matches!(self.pilot_phase, PilotPhase::Task | PilotPhase::Confirm);
+        let pilot = (self.mode == Mode::Pilote || task).then_some(self.pilot_phase);
+        UiStatus { listen, backend: self.backend.clone(), error: self.error.clone(), pilot }
     }
 
     fn menu_state(&self) -> MenuState {
         MenuState {
-            listening: self.listening,
+            mode: self.mode,
+            hotkey_pilot: self.pilot_hotkey.clone(),
             float_visible: self.cfg.ui.float_visible,
             autostart: self.autostart,
             devices: self.devices.clone(),
@@ -1423,9 +1536,13 @@ impl App {
     fn handle(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::TrayClick if self.meeting.live.is_some() => self.dictation_blocked(),
-            AppEvent::Hotkey(HotkeyAction::ToggleListening) | AppEvent::Float(FloatEvent::Clicked) if self.meeting.live.is_some() => {
+            AppEvent::Hotkey(HotkeyAction::ToggleListening | HotkeyAction::TogglePilot) | AppEvent::Float(FloatEvent::Clicked)
+                if self.meeting.live.is_some() =>
+            {
                 self.dictation_blocked()
             }
+            AppEvent::Hotkey(HotkeyAction::TogglePilot) => self.toggle_pilot(),
+            AppEvent::Pilot(ev) => self.on_pilot(ev),
             AppEvent::Hotkey(HotkeyAction::MeetingToggle) => self.meeting_toggle(),
             AppEvent::Hotkey(HotkeyAction::MeetingPause) => self.meeting_pause_toggle(),
             AppEvent::MeetingLive(t) => self.on_meeting_live(t),
@@ -1446,10 +1563,10 @@ impl App {
                     return;
                 }
                 self.last_tray_click = Some(Instant::now());
-                self.set_listening(!self.listening);
+                self.set_mode(self.mode.after_toggle());
             }
             AppEvent::Hotkey(HotkeyAction::ToggleListening) | AppEvent::Float(FloatEvent::Clicked) => {
-                self.set_listening(!self.listening)
+                self.set_mode(self.mode.after_toggle())
             }
             AppEvent::SelectionCaptured(t) => {
                 // Ajout à confirmer : une sélection prise par erreur n'entre pas dans le prompt.
@@ -1486,40 +1603,115 @@ impl App {
         }
     }
 
-    fn set_listening(&mut self, on: bool) {
-        if on == self.listening {
+    /// Passe dans l'état demandé : micro coupé, dictée ou pilote (trois états exclusifs). Sortir
+    /// du mode pilote arrête sa tâche en cours.
+    fn set_mode(&mut self, m: Mode) {
+        if m == self.mode {
             return;
         }
-        if on && self.audio.is_none() {
+        if m == Mode::Pilote && self.pilot.is_none() {
+            toast::show("Mode pilote indisponible (voir le journal).", ToastKind::Error);
+            return;
+        }
+        if m.listening() && !self.mode.listening() {
+            if !self.start_listening() {
+                return;
+            }
+        } else if !m.listening() && self.mode.listening() {
+            self.stop_listening();
+        }
+        let was = self.mode;
+        self.mode = m;
+        crate::vad::set_pilot_capture(m == Mode::Pilote);
+        if let Some(p) = self.pilot.as_ref() {
+            // Avant toute phrase encore en cours de transcription : celle-ci n'agira pas, même si
+            // le mode pilote est rouvert avant la fin de sa transcription (segments d'avant).
+            p.set_active_since(m == Mode::Pilote, crate::vad::next_segment_id());
+        }
+        if was == Mode::Pilote {
+            self.pilot_stop("sortie du mode pilote");
+        }
+        if m == Mode::Pilote {
+            self.pilot_before = was;
+            if let Some(p) = self.pilot.as_ref() {
+                p.check_model();
+            }
+        }
+        info!(etat = m.label(), "état d'écoute");
+    }
+
+    /// Raccourci du mode pilote : entre en pilote, ou revient à l'état d'avant.
+    fn toggle_pilot(&mut self) {
+        self.set_mode(self.mode.after_pilot_toggle(self.pilot_before));
+    }
+
+    /// Arrête la tâche du pilote en cours, s'il y en a une.
+    fn pilot_stop(&self, why: &'static str) {
+        if let Some(p) = self.pilot.as_ref() {
+            p.stop_task(why);
+        }
+    }
+
+    /// Coupe tout (verrouillage, erreur audio) sans passer par l'audio : état coupé, pilote arrêté.
+    fn force_off(&mut self, why: &'static str) {
+        self.mode = Mode::Coupe;
+        crate::vad::set_pilot_capture(false);
+        if let Some(p) = self.pilot.as_ref() {
+            p.set_active(false);
+        }
+        self.pilot_stop(why);
+    }
+
+    fn on_pilot(&mut self, ev: PilotEvent) {
+        match ev {
+            PilotEvent::Phase(p) => {
+                self.pilot_phase = p;
+                // Pendant une tâche, les bulles laissent passer les clics de Freefall.
+                toast::set_click_through(matches!(p, PilotPhase::Task | PilotPhase::Confirm));
+            }
+            // Question gardée à l'écran jusqu'à la réponse, réaffichée après une autre bulle.
+            PilotEvent::Question(q) => toast::set_sticky(q.as_deref().map(|t| (t, ToastKind::Warning))),
+            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) => {}
+        }
+    }
+
+    /// Met le micro en route (dictée ou pilote). Faux si impossible (audio, moteur).
+    fn start_listening(&mut self) -> bool {
+        if self.audio.is_none() {
             self.retry_audio();
         }
         let Some(audio) = self.audio.as_ref() else {
             let why = self.audio_unavailable.clone().unwrap_or_else(|| "audio indisponible".into());
             toast::show(&format!("Écoute impossible : {why}"), ToastKind::Error);
-            return;
+            return false;
         };
-        if on {
-            if let BackendState::Unavailable { reason } = &self.backend {
-                toast::show(
-                    &format!("Transcription indisponible : {reason}. Menu > Réessayer le GPU."),
-                    ToastKind::Error,
-                );
-                return;
-            }
-            // Ce qui a été tapé avant cette mise en route n'est plus effaçable par « Sooaclean ».
-            self.listen_epoch.fetch_add(1, Ordering::Relaxed);
-            audio.start(CaptureSource::Microphone(self.cfg.audio.device.clone()));
-            info!("écoute activée");
-        } else {
-            // La phrase en cours est vidée, transcrite puis tapée (audio.rs).
-            audio.stop();
-            self.error = self.audio_unavailable.clone();
-            info!("écoute coupée");
+        if let BackendState::Unavailable { reason } = &self.backend {
+            toast::show(
+                &format!("Transcription indisponible : {reason}. Menu > Réessayer le GPU."),
+                ToastKind::Error,
+            );
+            return false;
         }
+        // Ce qui a été tapé avant cette mise en route n'est plus effaçable par « Sooaclean ».
+        self.listen_epoch.fetch_add(1, Ordering::Relaxed);
+        audio.start(CaptureSource::Microphone(self.cfg.audio.device.clone()));
+        info!("écoute activée");
         if let Some(e) = self.engine.as_ref() {
-            e.set_listening(on);
+            e.set_listening(true);
         }
-        self.listening = on;
+        true
+    }
+
+    /// Coupe le micro : la phrase en cours est vidée, transcrite puis livrée (audio.rs).
+    fn stop_listening(&mut self) {
+        if let Some(audio) = self.audio.as_ref() {
+            audio.stop();
+        }
+        self.error = self.audio_unavailable.clone();
+        info!("écoute coupée");
+        if let Some(e) = self.engine.as_ref() {
+            e.set_listening(false);
+        }
     }
 
     /// Le modèle VAD manquait au lancement : nouvel essai (après scripts\fetch-models.ps1).
@@ -1547,7 +1739,9 @@ impl App {
     /// dans l'historique). Au retour, l'écoute reste coupée et une bulle le dit.
     fn on_session_lock(&mut self, locked: bool) {
         if locked {
-            if self.listening {
+            // Une tâche du pilote s'arrête aussi (rien ne doit agir sur une session verrouillée).
+            self.pilot_stop("session verrouillée");
+            if self.mode.listening() {
                 if let Some(a) = self.audio.as_ref() {
                     a.stop_discard();
                 } else {
@@ -1556,7 +1750,7 @@ impl App {
                 if let Some(e) = self.engine.as_ref() {
                     e.set_listening(false);
                 }
-                self.listening = false;
+                self.force_off("session verrouillée");
                 self.busy = false;
                 self.stopped_by_lock = true;
                 info!("session verrouillée : écoute coupée, phrases en cours jetées");
@@ -1596,7 +1790,7 @@ impl App {
 
     fn on_menu(&mut self, m: MenuAction) {
         match m {
-            MenuAction::ToggleListening if self.meeting.live.is_some() => {
+            MenuAction::SetMode(_) if self.meeting.live.is_some() => {
                 self.dictation_blocked();
                 userinput::restore_foreground_after_menu();
             }
@@ -1617,8 +1811,8 @@ impl App {
                 }
             }
             MenuAction::Quit if !self.confirm_quit_meeting() => {}
-            MenuAction::ToggleListening => {
-                self.set_listening(!self.listening);
+            MenuAction::SetMode(m) => {
+                self.set_mode(m);
                 // Le menu a pris le premier plan : on le rend à la fenêtre de travail.
                 userinput::restore_foreground_after_menu();
             }
@@ -1655,7 +1849,7 @@ impl App {
             MenuAction::SelectDevice(d) => {
                 self.cfg.audio.device = d.clone();
                 self.save_config();
-                if self.listening
+                if self.mode.listening()
                     && let Some(a) = self.audio.as_ref()
                 {
                     a.start(CaptureSource::Microphone(d));
@@ -1760,7 +1954,7 @@ impl App {
                 error!("audio : {e}");
                 toast::show(&e, ToastKind::Error);
                 self.error = Some(e);
-                self.listening = false;
+                self.force_off("erreur audio");
                 if let Some(eng) = self.engine.as_ref() {
                     eng.set_listening(false);
                 }
@@ -1791,10 +1985,10 @@ impl App {
                     }
                     BackendState::Unavailable { reason } => {
                         error!("transcription indisponible : {reason}");
-                        let stopped = self.listening;
+                        let stopped = self.mode.listening();
                         if stopped {
                             // Sinon chaque phrase finirait en erreur, avec une bulle à chaque fois.
-                            self.set_listening(false);
+                            self.set_mode(Mode::Coupe);
                         }
                         toast::show(
                             &format!(
@@ -2000,6 +2194,12 @@ impl App {
                 Ok(_) => {}
                 Err(e) => warn!("purge de l'historique : {e:#}"),
             }
+            if let Ok(dir) = config::local_data_dir() {
+                let n = crate::pilot::purge_runs(&dir.join("pilote").join("runs"), self.cfg.history.retention_days);
+                if n > 0 {
+                    info!(traces = n, "pilote : traces de Freefall purgées");
+                }
+            }
         }
     }
 
@@ -2029,6 +2229,10 @@ impl App {
         if let Some(a) = self.audio.take() {
             a.stop();
             a.shutdown();
+        }
+        // Tâche du pilote arrêtée (Échap Échap, puis fin forcée) avant la fin de la sortie.
+        if let Some(p) = self.pilot.take() {
+            p.shutdown();
         }
         // Dernier émetteur de segments : le moteur voit la fin du flux et s'arrête dès la file vide.
         self.seg_tx = None;
@@ -2079,6 +2283,50 @@ impl MeetingState {
 }
 
 impl App {
+    /// Raccourci du mode pilote (`[pilot] hotkey`), avec replis s'il est déjà pris. Un repli du
+    /// raccourci PAR DÉFAUT est enregistré dans la configuration (comme pour la bascule).
+    fn apply_pilot_hotkey(&mut self, hk: &mut hotkeys::Hotkeys) {
+        let wanted = self.cfg.pilot.hotkey.clone();
+        let mut res = hk.set_extra(HotkeyAction::TogglePilot, &wanted).map(|()| wanted.clone());
+        // Pris aussi par un autre raccourci de Sooavoice (réunion, dictée) : replis essayés.
+        if let Err(e) = &res
+            && (fallback_worthy(e) || matches!(e, hotkeys::HotkeyError::UsedBySooavoice(_)))
+        {
+            for fb in PILOT_FALLBACKS.iter().filter(|f| !f.eq_ignore_ascii_case(&wanted)) {
+                if hk.set_extra(HotkeyAction::TogglePilot, fb).is_ok() {
+                    res = Ok((*fb).to_string());
+                    break;
+                }
+            }
+        }
+        match res {
+            Ok(used) => {
+                self.pilot_hotkey = hotkeys::display_hotkey(&used);
+                info!(pilote = %self.pilot_hotkey, "raccourci du mode pilote enregistré");
+                if used != wanted {
+                    let msg = if wanted == PilotSettings::default().hotkey {
+                        self.cfg.pilot.hotkey = used.clone();
+                        self.save_config();
+                        format!("Raccourci du mode pilote déjà pris sur ce PC : {} enregistré à la place.", self.pilot_hotkey)
+                    } else {
+                        format!("Raccourci du mode pilote déjà pris : {} utilisé pour cette session.", self.pilot_hotkey)
+                    };
+                    warn!("{msg}");
+                    toast::show(&msg, ToastKind::Warning);
+                }
+            }
+            Err(e) => {
+                self.pilot_hotkey = String::new();
+                let msg = format!(
+                    "Raccourci du mode pilote indisponible ({}, {e}). Le menu de l'icône reste utilisable ; changez-le dans config.toml ([pilot] hotkey).",
+                    hotkey_label(&wanted)
+                );
+                warn!("{msg}");
+                toast::show(&msg, ToastKind::Warning);
+            }
+        }
+    }
+
     fn apply_meeting_hotkeys(&mut self, hk: &mut hotkeys::Hotkeys) {
         let m = self.cfg.meeting.clone();
         let mut fails = Vec::new();
@@ -2165,9 +2413,10 @@ impl App {
         };
         let title = meeting::title::detect_meeting_title();
         // La dictée est suspendue (la phrase en cours est tapée) et reprendra à l'arrêt.
-        self.meeting.dictation_before = self.listening;
-        if self.listening {
-            self.set_listening(false);
+        // Le mode pilote ne reprend pas après la réunion (sa tâche éventuelle est arrêtée).
+        self.meeting.dictation_before = self.mode == Mode::Dictee;
+        if self.mode.listening() {
+            self.set_mode(Mode::Coupe);
         }
         let prints = meeting::voiceprint::default_dir()
             .and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d))
@@ -2224,7 +2473,7 @@ impl App {
 
     fn restore_dictation(&mut self) {
         if std::mem::take(&mut self.meeting.dictation_before) {
-            self.set_listening(true);
+            self.set_mode(Mode::Dictee);
         } else if let Some(e) = self.engine.as_ref() {
             e.set_listening(false);
         }
@@ -2678,7 +2927,7 @@ mod tests {
             return;
         }
         let (tx, _rx) = unbounded();
-        let status = UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None };
+        let status = UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None };
         let f = create_float_shown(Some((40, 40)), 48, &status, EventSink::detached(tx)).unwrap();
         let hwnd = windows::Win32::Foundation::HWND(f.hwnd() as *mut core::ffi::c_void);
         let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool();
@@ -2723,6 +2972,7 @@ mod tests {
             backend: BackendKind::Gpu,
             forced_cut,
             meeting: false,
+            pilot: false,
         }
     }
 
@@ -2872,6 +3122,7 @@ mod tests {
         let history = Arc::new(History::open(&dir, 30).unwrap());
         let (tx, rx) = unbounded();
         let ctx = OutputCtx {
+            pilot: None,
             injection: InjectionSettings::default(),
             history: Some(history.clone()),
             vocab: SharedVocab::default(),
@@ -2893,6 +3144,87 @@ mod tests {
         let h = history.recent(10).unwrap();
         assert_eq!(h.len(), 2);
         assert!(h.iter().all(|e| e.delivered && e.dest.as_deref() == Some("→ écran ubuntu-2823a28e : envoyé au relais (tapé)")), "{h:?}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Mode pilote : une phrase marquée pilote n'est JAMAIS tapée (même sans pilote) ; pendant une
+    /// tâche du pilote, une phrase de dictée n'est pas tapée non plus (historique « non tapée »).
+    #[test]
+    fn phrase_pilote_jamais_tapee() {
+        use crate::pilot::{Desktop, PilotEnv, PilotHandle, fake_command};
+        use crate::pilot::quick::QuickCommand;
+        struct NoDesk(Arc<Mutex<Vec<String>>>);
+        impl Desktop for NoDesk {
+            fn quick(&mut self, c: &QuickCommand) -> Result<(), String> {
+                self.0.lock().unwrap().push(c.describe());
+                Ok(())
+            }
+            fn escape_twice(&mut self) {}
+        }
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-pilote-{}", std::process::id()));
+        let history = Arc::new(History::open(&dir, 30).unwrap());
+        let (tx, rx) = unbounded();
+        let mk = |pilot: Option<PilotHandle>, tx: Sender<AppEvent>| OutputCtx {
+            pilot,
+            injection: InjectionSettings::default(),
+            history: Some(history.clone()),
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            // Garde-fou du test : aucune fenêtre ne correspond, rien ne peut être tapé.
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+        };
+        // Identifiants hors de portée de `discard_all_pending` (appelé par d'autres tests en parallèle).
+        let seg = |text: &str, id: u64, pilot: bool| Transcript { segment_id: u64::MAX / 2 + id, pilot, ..transcript(text, false) };
+        let t = seg("Onglet suivant.", 1, true);
+        let mut last = None;
+        // Sans pilote : ignorée, rien dans l'historique, aucune bulle.
+        assert_eq!(deliver(&t, &mk(None, tx.clone()), &mut last), "");
+        assert!(rx.try_iter().next().is_none());
+        assert!(history.recent(10).unwrap().is_empty());
+        // Avec le pilote : ordre simple exécuté par lui.
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let (ptx, prx) = unbounded();
+        let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, ..Default::default() };
+        let env = PilotEnv { desktop: Box::new(NoDesk(done.clone())), record: None, work_dir: dir.join("pilote"), status_file: None, freefall_config: None, log_text: false };
+        let pilot = PilotHandle::spawn(s, env, EventSink::detached(ptx)).unwrap();
+        pilot.set_active(true);
+        let ctx = mk(Some(pilot.clone()), tx.clone());
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        let wait = |f: &dyn Fn(&AppEvent) -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < end {
+                if let Ok(e) = prx.recv_timeout(Duration::from_millis(100))
+                    && f(&e)
+                {
+                    return;
+                }
+            }
+            panic!("événement du pilote attendu");
+        };
+        wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::Handled { .. })));
+        assert_eq!(*done.lock().unwrap(), vec!["Ctrl+Tab".to_string()]);
+        // Tâche lente en cours : la dictée n'est pas tapée.
+        deliver(&seg("Fais une tâche lente", 2, true), &ctx, &mut last);
+        wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::Phase(PilotPhase::Task))));
+        assert!(pilot.task_active());
+        assert_eq!(deliver(&seg("Bonjour à tous.", 3, false), &ctx, &mut last), "");
+        let h = history.recent(10).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].dest.as_deref(), Some("→ non tapée (tâche du pilote en cours)"));
+        assert!(!h[0].delivered);
+        assert!(rx.try_iter().any(|e| matches!(e, AppEvent::Notify { .. })));
+        // « Ajanony » dit en dictée pendant la tâche : transmis au pilote (arrêt), pas tapé.
+        assert_eq!(deliver(&seg("Ajanony !", 4, false), &ctx, &mut last), "");
+        wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::TaskEnded { .. })));
+        assert!(!pilot.task_active());
+        assert_eq!(history.recent(10).unwrap().len(), 1, "le mot de contrôle n'est pas « non tapé »");
+        pilot.shutdown();
+        assert!(!pilot.task_active());
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -3062,6 +3394,7 @@ mod tests {
             };
             let (tx, rx) = unbounded();
             let ctx = OutputCtx {
+                pilot: None,
                 injection: InjectionSettings::default(),
                 history: None,
                 vocab: SharedVocab::default(),
@@ -3089,6 +3422,7 @@ mod tests {
                 backend: BackendKind::Gpu,
                 forced_cut: false,
                 meeting: false,
+                pilot: false,
             };
             let mut last = None;
             let sent = deliver(&tr("Apetaho.", 1), &ctx, &mut last);
@@ -3169,6 +3503,7 @@ mod tests {
             let (tx, rx) = unbounded();
             let s = CommandSettings::default();
             let ctx = OutputCtx {
+                pilot: None,
                 injection: InjectionSettings::default(),
                 history: None,
                 vocab: SharedVocab::default(),
@@ -3196,6 +3531,7 @@ mod tests {
                 backend: BackendKind::Gpu,
                 forced_cut: false,
                 meeting: false,
+                pilot: false,
             };
             let mut last = None;
             let mut sent = Vec::new();
@@ -3362,6 +3698,7 @@ mod tests {
             injection.mode = InjectMode::Auto;
             injection.paste_threshold_chars = 60;
             let ctx = OutputCtx {
+                pilot: None,
                 injection,
                 history: None,
                 vocab: SharedVocab::default(),
@@ -3389,6 +3726,7 @@ mod tests {
                 backend: BackendKind::Gpu,
                 forced_cut: false,
                 meeting: false,
+                pilot: false,
             };
             // Livraison sur un autre thread pendant que celui-ci pompe les messages (le collage attend
             // que la zone de texte lise le presse-papiers).

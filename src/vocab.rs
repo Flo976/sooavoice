@@ -31,7 +31,21 @@ pub const PROMPT_FILE: &str = "vocabulaire-prompt.txt";
 /// (Whisper est forcé en français : sans eux il écrit « À pétaou », « Fafaou », « Alpha »…).
 /// Court (60 caractères) : le reste du vocabulaire garde sa place.
 pub const COMMAND_PROMPT: &[&str] = &["Apetaho", "Fafao", "Fafao daholo", "Alefa", "Sooavoice", "Sooatek"];
+/// Mots de contrôle du mode pilote, ajoutés en tête du prompt pour les seuls segments du pilote
+/// (banc TTS : « Ajanony » reconnu 3 fois plus souvent ; la dictée ne change pas). Jamais « Eny » :
+/// Whisper recopie volontiers un mot du prompt sur un bruit ou un quasi-silence, et une recopie
+/// d'un seul mot passe le filtre des recopies ; « Eny. » inventé approuverait un envoi ou un
+/// paiement. Une recopie de « Ajanony » (arrêt) ou « Tsia » (refus) est sans danger.
+pub const PILOT_PROMPT: &[&str] = &["Ajanony", "Tsia"];
 pub const REPLACEMENTS_FILE: &str = "remplacements.tsv";
+
+/// Prompt d'un segment du mode pilote : mots de contrôle puis le prompt habituel (vide reste vide).
+pub fn pilot_prompt(prompt: &str) -> String {
+    if prompt.trim().is_empty() {
+        return String::new();
+    }
+    format!("{}, {prompt}", PILOT_PROMPT.join(", "))
+}
 
 /// Longueur maximale d'un terme ajouté (la sélection peut être un paragraphe entier).
 const MAX_WORD_CHARS: usize = 64;
@@ -911,6 +925,14 @@ fn lower_first(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn prompt_du_pilote() {
+        assert_eq!(pilot_prompt("Apetaho, Fafao, Sooatek."), "Ajanony, Tsia, Apetaho, Fafao, Sooatek.");
+        // Jamais « Eny » : une recopie du prompt sur un bruit vaudrait un oui.
+        assert!(!PILOT_PROMPT.iter().any(|w| crate::voicecmd::normalize(w) == "eny"));
+        assert_eq!(pilot_prompt(""), "");
+    }
     use super::*;
 
     fn r(from: &str, to: &str) -> Replacement {

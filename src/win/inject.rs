@@ -16,6 +16,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use super::{clipboard, foreground};
 use crate::types::{ActiveScreen, InjectMode, InjectOutcome, InjectionSettings, NotTyped, NotTypedReason, WindowInfo};
 
+/// Une seule frappe simulée à la fois (sortie de la dictée, Ctrl+C de la capture de sélection,
+/// ordres simples du mode pilote).
+pub static INPUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Délai maximal d'attente de la lecture du presse-papiers par la cible après Ctrl+V.
 const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
 

@@ -1011,6 +1011,7 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, colla
     // Thread de sortie de l'appli, limité à la fenêtre d'essai.
     let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let ctx = OutputCtx {
+        pilot: None,
         injection: cfg.injection.clone(),
         history: None,
         vocab: SharedVocab::new(Mutex::new(p.snapshot.clone())),
@@ -1131,6 +1132,7 @@ mod tests {
             backend: BackendKind::Gpu,
             forced_cut: false,
             meeting: false,
+            pilot: false,
         };
         let c = Collected { transcripts: vec![t(1, "Bonjour à tous."), t(2, "On commence ?")], ..Default::default() };
         let r = item_report(1, "Bonjour à tous, on commence ?", &c, true, &[]);

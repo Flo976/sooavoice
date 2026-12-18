@@ -15,7 +15,7 @@ use crate::types::{AudioOrigin, SAMPLE_RATE, SpeechSegment, VadSettings};
 use anyhow::{Context, Result, anyhow};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
@@ -43,6 +43,21 @@ pub fn discard_all_pending() {
 /// Vrai si ce segment a été annulé par `discard_all_pending`.
 pub fn is_discarded(segment_id: u64) -> bool {
     segment_id < DISCARD_BEFORE.load(Ordering::SeqCst)
+}
+
+/// Mode pilote actif (posé par l'App) : lu au DÉBUT de chaque parole de la dictée, pour qu'une
+/// phrase commencée avant une bascule parte au bon endroit (ordre ou texte tapé).
+static PILOT_CAPTURE: AtomicBool = AtomicBool::new(false);
+
+/// Identifiant du prochain segment clos : les segments déjà clos ont un identifiant inférieur
+/// (session du mode pilote : voir `PilotHandle::set_active_since`).
+pub fn next_segment_id() -> u64 {
+    NEXT_SEGMENT_ID.load(Ordering::SeqCst)
+}
+
+/// L'App passe en mode pilote (true) ou en sort (false).
+pub fn set_pilot_capture(on: bool) {
+    PILOT_CAPTURE.store(on, Ordering::SeqCst);
 }
 
 /// Début de la dernière parole détectée par un découpeur de dictée (hors réunion) : mesure du
@@ -198,6 +213,10 @@ pub struct Segmenter {
     origin: AudioOrigin,
     /// Segments du mode réunion.
     meeting: bool,
+    /// Drapeau « mode pilote » lu au début de chaque parole (`PILOT_CAPTURE`, remplaçable en test).
+    pilot_source: &'static AtomicBool,
+    /// La parole en cours a commencé en mode pilote.
+    pilot: bool,
     /// Échantillons en attente d'une trame complète.
     pending: Vec<f32>,
     /// Au repos : dernières trames (marge avant).
@@ -229,6 +248,8 @@ impl Segmenter {
             prob,
             origin,
             meeting: false,
+            pilot_source: &PILOT_CAPTURE,
+            pilot: false,
             pending: Vec::with_capacity(FRAME_SAMPLES),
             pre: VecDeque::new(),
             seg: Vec::new(),
@@ -348,6 +369,8 @@ impl Segmenter {
                 if !self.meeting {
                     note_dictation_onset(frame_start);
                 }
+                // Marqué à la capture : une coupe forcée garde le marqueur pour la suite.
+                self.pilot = !self.meeting && self.pilot_source.load(Ordering::SeqCst);
                 self.triggered = true;
                 self.seg = self.pre.drain(..).collect();
                 self.speech_start = self.seg.len();
@@ -462,6 +485,12 @@ impl Segmenter {
         self.meeting = on;
     }
 
+    /// Source du drapeau « mode pilote » (tests : un drapeau propre au test).
+    #[cfg(test)]
+    pub fn set_pilot_source(&mut self, src: &'static AtomicBool) {
+        self.pilot_source = src;
+    }
+
     fn make_segment(
         &self,
         samples: Vec<f32>,
@@ -479,6 +508,7 @@ impl Segmenter {
             detected_at,
             forced_cut,
             meeting: self.meeting,
+            pilot: self.pilot,
         }
     }
 }
@@ -639,6 +669,37 @@ pub(crate) mod tests {
         let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
         let segs = feed(&mut s, 0, 60, t0);
         assert_eq!(segs[0].pause_before_ms, 10 * 32);
+    }
+
+    /// Le marqueur « pilote » est lu au début de la parole : une bascule pendant la phrase ne
+    /// change pas sa destination ; la réunion n'est jamais marquée pilote.
+    #[test]
+    fn marque_pilote_au_debut_de_la_parole() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let (p, _) = Scripted::new(script(&[(10, 0.0), (30, 0.9), (20, 0.0), (30, 0.9), (20, 0.0)]));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        s.set_pilot_source(&FLAG);
+        let t0 = Instant::now();
+        // Première phrase commencée en dictée, bascule en pilote au milieu.
+        let mut segs = feed(&mut s, 0, 25, t0);
+        FLAG.store(true, Ordering::SeqCst);
+        segs.extend(feed(&mut s, 25, 35, t0));
+        assert_eq!(segs.len(), 1);
+        assert!(!segs[0].pilot);
+        // Deuxième phrase commencée en pilote, retour en dictée avant la fin.
+        segs.extend(feed(&mut s, 60, 15, t0));
+        FLAG.store(false, Ordering::SeqCst);
+        segs.extend(feed(&mut s, 75, 35, t0));
+        assert_eq!(segs.len(), 2);
+        assert!(segs[1].pilot);
+        // Réunion : jamais pilote.
+        FLAG.store(true, Ordering::SeqCst);
+        let (p, _) = Scripted::new(script(&[(10, 0.0), (30, 0.9), (20, 0.0)]));
+        let mut r = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        r.set_pilot_source(&FLAG);
+        r.set_meeting(true);
+        let segs = feed(&mut r, 0, 60, t0);
+        assert!(segs[0].meeting && !segs[0].pilot);
     }
 
     #[test]

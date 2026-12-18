@@ -4,9 +4,12 @@
 //!
 //! Couleurs : nuit Sooatek (dégradé) = coupé, ardoise = chargement, vert = écoute,
 //! bleu marque = transcription, rouge = erreur (`theme`).
+//! Mode pilote : violet (#7c3aed, palette `SPEAKERS`), violet clair pendant la transcription ;
+//! point ambre = tâche Freefall en cours, cadre ambre + point = confirmation demandée,
+//! point ardoise = modèle non prêt.
 //! Priorité : erreur > transcription > écoute > coupé (cf. `types::UiStatus`).
 
-use crate::types::{BackendState, ListenState, UiStatus};
+use crate::types::{BackendState, ListenState, PilotPhase, UiStatus};
 use crate::ui::theme;
 
 /// Couleur RGB.
@@ -29,6 +32,14 @@ pub const COLOR_ERROR: Rgb = rgb(theme::LIGHT.danger);
 pub const COLOR_CPU_RING: Rgb = (0xF5, 0x9E, 0x0B);
 /// Chargement du modèle : ardoise (`line_strong` du thème clair).
 pub const COLOR_LOADING: Rgb = rgb(theme::LIGHT.line_strong);
+/// Mode pilote : violet de la palette des intervenants (`theme::SPEAKERS`).
+pub const COLOR_PILOT: Rgb = rgb(theme::SPEAKERS[1].0);
+/// Mode pilote, transcription en cours : violet clair.
+pub const COLOR_PILOT_TRANSCRIBING: Rgb = rgb(theme::SPEAKERS[1].1);
+/// Point « tâche en cours » / « confirmation » du pilote : ambre.
+pub const COLOR_PILOT_TASK: Rgb = COLOR_CPU_RING;
+/// Point « modèle non prêt » du pilote : ardoise claire.
+pub const COLOR_PILOT_NOT_READY: Rgb = (0xCB, 0xD5, 0xE1);
 
 /// Ce qui est réellement affiché, déduit de `UiStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +48,10 @@ pub enum Visual {
     Listening,
     Transcribing,
     Error,
+    /// Mode pilote, à l'écoute.
+    Pilot,
+    /// Mode pilote, transcription en cours.
+    PilotTranscribing,
 }
 
 /// Résout la priorité d'affichage.
@@ -44,10 +59,25 @@ pub fn visual(status: &UiStatus) -> Visual {
     if status.error.is_some() || matches!(status.backend, BackendState::Unavailable { .. }) {
         return Visual::Error;
     }
-    match status.listen {
-        ListenState::Transcribing => Visual::Transcribing,
-        ListenState::Listening => Visual::Listening,
-        ListenState::Off => Visual::Off,
+    match (status.listen, status.pilot.is_some()) {
+        (ListenState::Transcribing, true) => Visual::PilotTranscribing,
+        (_, true) => Visual::Pilot,
+        (ListenState::Transcribing, false) => Visual::Transcribing,
+        (ListenState::Listening, false) => Visual::Listening,
+        (ListenState::Off, false) => Visual::Off,
+    }
+}
+
+/// Repère du mode pilote dessiné sur la tuile : (couleur du point, cadre ambre).
+pub fn pilot_mark(status: &UiStatus) -> (Option<Rgb>, bool) {
+    if visual(status) == Visual::Error {
+        return (None, false);
+    }
+    match status.pilot {
+        Some(PilotPhase::Task) => (Some(COLOR_PILOT_TASK), false),
+        Some(PilotPhase::Confirm) => (Some(COLOR_PILOT_TASK), true),
+        Some(PilotPhase::NotReady) => (Some(COLOR_PILOT_NOT_READY), false),
+        Some(PilotPhase::Ready) | None => (None, false),
     }
 }
 
@@ -81,6 +111,8 @@ fn base_fill(status: &UiStatus) -> Fill {
         Visual::Error => Fill::Solid(COLOR_ERROR),
         Visual::Transcribing => Fill::Solid(COLOR_TRANSCRIBING),
         Visual::Listening => Fill::Solid(COLOR_LISTENING),
+        Visual::Pilot => Fill::Solid(COLOR_PILOT),
+        Visual::PilotTranscribing => Fill::Solid(COLOR_PILOT_TRANSCRIBING),
         Visual::Off if matches!(status.backend, BackendState::Loading) => Fill::Solid(COLOR_LOADING),
         Visual::Off => Fill::Vertical(COLOR_OFF, COLOR_OFF_BOTTOM),
     }
@@ -125,20 +157,27 @@ pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8> {
 
 /// Icône d'application (exe / fenêtres) : tuile nuit et « s » du logo, sans barre ni cadre.
 pub fn app_rgba(size: u32) -> Vec<u8> {
-    let status = UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: String::new() }, error: None };
+    let status =
+        UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: String::new() }, error: None, pilot: None };
     render(&status, size.max(1), Style::App)
         .into_iter()
         .flat_map(|p| [p.r, p.g, p.b, p.a])
         .collect()
 }
 
-/// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »…
-/// Tronquée à 120 caractères (limite Windows : 127).
+/// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »,
+/// « Sooavoice — pilote : tâche en cours (GPU) »… Tronquée à 120 caractères (limite Windows : 127).
 pub fn tooltip(status: &UiStatus) -> String {
-    let listen = match status.listen {
-        ListenState::Off => "coupé",
-        ListenState::Listening => "écoute",
-        ListenState::Transcribing => "transcription",
+    let pilot;
+    let listen = match (status.pilot, status.listen) {
+        (Some(p), ListenState::Transcribing) if p == PilotPhase::Ready => "pilote : transcription",
+        (Some(p), _) => {
+            pilot = format!("pilote : {}", p.label());
+            pilot.as_str()
+        }
+        (None, ListenState::Off) => "coupé",
+        (None, ListenState::Listening) => "écoute",
+        (None, ListenState::Transcribing) => "transcription",
     };
     let backend = match &status.backend {
         BackendState::Loading => "chargement du modèle".to_string(),
@@ -343,7 +382,8 @@ fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
             Fill::Vertical(a, b) => Fill::Vertical(darken(a, 0.8), darken(b, 0.8)),
         };
     }
-    let ring = style != Style::App && cpu_fallback(status);
+    let (dot, confirm_ring) = if style == Style::App { (None, false) } else { pilot_mark(status) };
+    let ring = style != Style::App && (cpu_fallback(status) || confirm_ring);
     let slash = style != Style::App && visual(status) == Visual::Off;
     let s = size as f32;
     // Demi-côté de la tuile : pleine taille (moins ½ px) pour l'icône ; en retrait pour le bouton
@@ -398,6 +438,15 @@ fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
             }
             let glyph = move |x: f32, y: f32| in_glyph((x - gx0) / gw * S_W as f32, (y - gy0) / gh * S_H as f32);
             acc.over(WHITE, coverage(size, px, py, &glyph));
+            if let Some(dc) = dot {
+                // Point du pilote, coin haut-droit de la tuile, cerné de blanc (lisible sur le violet).
+                let (dx, dy) = (cx + tile * 0.58, cy - tile * 0.58);
+                let r = (tile * 0.36).max(2.2 / s);
+                let rim = (0.9 / s).max(0.035);
+                let disc = move |rr: f32| move |x: f32, y: f32| ((x - dx).powi(2) + (y - dy).powi(2)).sqrt() <= rr;
+                acc.over(WHITE, coverage(size, px, py, &disc(r + rim)));
+                acc.over(dc, coverage(size, px, py, &disc(r)));
+            }
             if slash {
                 // Barre blanche bordée de la couleur de la tuile, pour rester lisible sur le « s ».
                 let edge = move |x: f32, y: f32| sd_segment(x, y, ax, ay, bx, by, edge_r) <= 0.0;
@@ -482,7 +531,10 @@ mod tests {
     use super::*;
 
     fn st(listen: ListenState, backend: BackendState, error: Option<&str>) -> UiStatus {
-        UiStatus { listen, backend, error: error.map(String::from) }
+        UiStatus { listen, backend, error: error.map(String::from), pilot: None }
+    }
+    fn pilote(listen: ListenState, phase: PilotPhase) -> UiStatus {
+        UiStatus { pilot: Some(phase), ..st(listen, gpu(), None) }
     }
     fn gpu() -> BackendState {
         BackendState::Gpu { device_name: "RTX 5070 Ti".into() }
@@ -503,6 +555,17 @@ mod tests {
             tooltip(&st(ListenState::Listening, gpu(), Some("micro débranché"))),
             "Sooavoice — erreur : micro débranché (écoute, GPU)"
         );
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Ready)), "Sooavoice — pilote : prêt (GPU)");
+        assert_eq!(
+            tooltip(&pilote(ListenState::Transcribing, PilotPhase::Ready)),
+            "Sooavoice — pilote : transcription (GPU)"
+        );
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Task)), "Sooavoice — pilote : tâche en cours (GPU)");
+        assert_eq!(
+            tooltip(&pilote(ListenState::Listening, PilotPhase::Confirm)),
+            "Sooavoice — pilote : confirmation demandée, Eny / Tsia (GPU)"
+        );
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::NotReady)), "Sooavoice — pilote : modèle non prêt (GPU)");
         let long = tooltip(&st(ListenState::Off, BackendState::CpuFallback { reason: "é".repeat(300) }, None));
         assert_eq!(long.chars().count(), 120);
         assert!(long.ends_with('…'));
@@ -519,6 +582,14 @@ mod tests {
         assert_eq!(visual(&st(ListenState::Listening, gpu(), None)), Visual::Listening);
         assert_eq!(visual(&st(ListenState::Off, gpu(), None)), Visual::Off);
         assert!(cpu_fallback(&st(ListenState::Off, BackendState::CpuFallback { reason: String::new() }, None)));
+        assert_eq!(visual(&pilote(ListenState::Listening, PilotPhase::Ready)), Visual::Pilot);
+        assert_eq!(visual(&pilote(ListenState::Transcribing, PilotPhase::Task)), Visual::PilotTranscribing);
+        let mut e = pilote(ListenState::Listening, PilotPhase::Task);
+        e.error = Some("micro".into());
+        assert_eq!(visual(&e), Visual::Error);
+        assert_eq!(pilot_mark(&e), (None, false));
+        assert_eq!(pilot_mark(&pilote(ListenState::Listening, PilotPhase::Task)), (Some(COLOR_PILOT_TASK), false));
+        assert_eq!(pilot_mark(&pilote(ListenState::Listening, PilotPhase::Confirm)), (Some(COLOR_PILOT_TASK), true));
         assert!(!cpu_fallback(&st(ListenState::Off, gpu(), None)));
     }
 
@@ -558,13 +629,37 @@ mod tests {
             st(ListenState::Transcribing, gpu(), None),
             st(ListenState::Listening, gpu(), Some("x")),
             st(ListenState::Listening, BackendState::CpuFallback { reason: String::new() }, None),
+            pilote(ListenState::Listening, PilotPhase::Ready),
+            pilote(ListenState::Transcribing, PilotPhase::Ready),
+            pilote(ListenState::Listening, PilotPhase::Task),
+            pilote(ListenState::Listening, PilotPhase::Confirm),
+            pilote(ListenState::Listening, PilotPhase::NotReady),
+            UiStatus { backend: BackendState::CpuFallback { reason: String::new() }, ..pilote(ListenState::Listening, PilotPhase::Ready) },
         ];
-        let imgs: Vec<Vec<u8>> = states.iter().map(|s| tray_rgba_sized(s, 16).0).collect();
-        for i in 0..imgs.len() {
-            for j in i + 1..imgs.len() {
-                assert_ne!(imgs[i], imgs[j], "états {i} et {j} identiques");
+        for size in [16, 32] {
+            let imgs: Vec<Vec<u8>> = states.iter().map(|s| tray_rgba_sized(s, size).0).collect();
+            for i in 0..imgs.len() {
+                for j in i + 1..imgs.len() {
+                    assert_ne!(imgs[i], imgs[j], "états {i} et {j} identiques ({size} px)");
+                }
             }
         }
+    }
+
+    /// Mode pilote : tuile violette ; point ambre dans le coin haut-droit pendant une tâche.
+    #[test]
+    fn couleurs_du_pilote() {
+        let (buf, _, _) = tray_rgba_sized(&pilote(ListenState::Listening, PilotPhase::Ready), 32);
+        assert_eq!(px(&buf, 32, 2, 16), [COLOR_PILOT.0, COLOR_PILOT.1, COLOR_PILOT.2, 255]);
+        let (buf, _, _) = tray_rgba_sized(&pilote(ListenState::Transcribing, PilotPhase::Ready), 32);
+        assert_eq!(&px(&buf, 32, 2, 16)[..3], &[COLOR_PILOT_TRANSCRIBING.0, COLOR_PILOT_TRANSCRIBING.1, COLOR_PILOT_TRANSCRIBING.2]);
+        let (buf, _, _) = tray_rgba_sized(&pilote(ListenState::Listening, PilotPhase::Task), 32);
+        let amber = (20..32).flat_map(|x| (0..12).map(move |y| (x, y))).filter(|&(x, y)| px(&buf, 32, x, y)[..3] == [COLOR_PILOT_TASK.0, COLOR_PILOT_TASK.1, COLOR_PILOT_TASK.2]).count();
+        assert!(amber >= 10, "point ambre : {amber} px");
+        // Le bouton flottant suit.
+        let f = float_bgra(&pilote(ListenState::Listening, PilotPhase::Ready), 48, false);
+        let i = ((22 * 48 + 6) * 4) as usize;
+        assert_eq!(&f[i..i + 4], &[COLOR_PILOT.2, COLOR_PILOT.1, COLOR_PILOT.0, 255]);
     }
 
     #[test]
@@ -600,6 +695,11 @@ mod tests {
             st(ListenState::Listening, gpu(), Some("micro")),
             st(ListenState::Listening, BackendState::CpuFallback { reason: String::new() }, None),
             st(ListenState::Off, BackendState::CpuFallback { reason: String::new() }, None),
+            pilote(ListenState::Listening, PilotPhase::Ready),
+            pilote(ListenState::Transcribing, PilotPhase::Ready),
+            pilote(ListenState::Listening, PilotPhase::Task),
+            pilote(ListenState::Listening, PilotPhase::Confirm),
+            pilote(ListenState::Listening, PilotPhase::NotReady),
         ];
         struct Sheet {
             w: i32,

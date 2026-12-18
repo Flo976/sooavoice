@@ -83,13 +83,20 @@ le surveillant.
 | rouge | erreur (micro absent, modèle introuvable…) : l'infobulle et la 1re ligne du menu disent pourquoi |
 | ardoise barrée | chargement du modèle |
 | cadre ambre autour | **mode CPU de secours** (GPU indisponible ou trop occupé) : plus lent, un peu moins précis |
+| violet | **mode pilote** : chaque phrase est un ordre (voir § 7 bis) |
+| violet clair | mode pilote, transcription d'un ordre |
+| violet + point ambre (coin haut-droit) | mode pilote, **tâche en cours** : Freefall agit sur l'écran |
+| violet + cadre ambre + point ambre | mode pilote, **confirmation demandée** : dites « Eny » (oui) ou « Tsia » (non) |
+| violet + point gris | mode pilote, **modèle non prêt** (Magnitude ne répond pas) |
+
+L'infobulle de l'icône dit l'état en toutes lettres (« Sooavoice — pilote : tâche en cours (GPU) »…).
 
 ### Dicter
 
 1. Cliquez là où le texte doit aller (Word, Gmail, Teams, VS Code…).
 2. Activez l'écoute : **Ctrl+Alt+Espace** ou clic sur le bouton flottant (les deux gestes les plus
-   sûrs : le curseur ne bouge pas). Le menu « Écoute active » et le clic gauche sur l'icône
-   marchent aussi, voir plus bas.
+   sûrs : le curseur ne bouge pas). Le menu « Dictée » et le clic gauche sur l'icône marchent
+   aussi, voir plus bas.
 3. Parlez normalement. À chaque pause d'environ une demi-seconde, la phrase est tapée.
 4. Coupez l'écoute de la même façon. La phrase en cours n'est pas perdue : elle est tapée.
 
@@ -108,7 +115,7 @@ Bon à savoir :
   premier plan. Sooavoice ne tape jamais dans la barre des tâches ni dans ses propres fenêtres :
   la phrase est mise dans le presse-papiers avec une bulle. Cliquez dans votre fenêtre avant de
   parler. Un double-clic sur l'icône ne bascule qu'une fois.
-- **Menu** (« Écoute active », « Bouton flottant »…) : après le choix, Sooavoice rend le premier
+- **Menu** (« Dictée », « Bouton flottant »…) : après le choix, Sooavoice rend le premier
   plan à la fenêtre où vous travailliez. Si vous fermez le menu sans rien choisir (Échap, clic
   ailleurs), recliquez dans votre fenêtre.
 - Sooavoice ne tape **jamais** pendant qu'un menu est ouvert (les lettres choisiraient des
@@ -400,7 +407,9 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
 
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
-- **Écoute active** : marche / arrêt (le raccourci actif est affiché à droite).
+- **Micro coupé** / **Dictée** / **Mode pilote (ordres vocaux)** : trois choix exclusifs (le
+  raccourci actif est affiché à droite). La ligne grisée « Pilote : Ajanony = arrêter, Eny = oui,
+  Tsia = non » rappelle les mots de contrôle du pilote.
 - **Démarrer une réunion** / **Arrêter la réunion**, **Mettre la réunion en pause**,
   **Empreintes vocales…**, **Ouvrir le dossier des réunions** : voir § 7.
 - **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
@@ -635,8 +644,13 @@ l'appairage (`sooavoice-relais oublier`) en cas de doute.
 
 | Action | Défaut |
 |---|---|
-| Activer / couper l'écoute | **Ctrl+Alt+Espace** |
+| Activer / couper l'écoute (dictée) ; depuis le mode pilote : couper | **Ctrl+Alt+Espace** |
+| Entrer dans le mode pilote ; depuis le pilote : revenir à l'état d'avant | **Ctrl+Alt+Maj+O** (`[pilot] hotkey`) |
 | Ajouter le texte sélectionné au vocabulaire | **Ctrl+Alt+M** |
+
+Le raccourci du mode pilote se change dans `config.toml` (`[pilot] hotkey`). S'il est déjà pris,
+Sooavoice prend **Ctrl+Alt+Maj+F8** (bulle ; enregistré dans la configuration si c'était le
+défaut).
 
 Pour les changer : menu **Raccourcis…**. Format : `Ctrl+Alt+Space`, `Ctrl+Shift+F9`, `Win+Alt+D`…
 (les noms français « Espace », « Maj », « Entrée » sont acceptés).
@@ -950,6 +964,264 @@ Même chaîne que la passe finale de l'appli ; affiche la durée de chaque étap
 une ligne par réglage. Réunions synthétiques : `scripts\make-reunion-tts.ps1` (voix propres),
 `scripts\make-reunion-degradee.ps1` (voix colorées, codec Opus, bruit : voir docs/MESURES.md).
 
+## 7 bis. Mode pilote : piloter le PC à la voix
+
+Troisième état à côté de « micro coupé » et « dictée » : en **mode pilote** (icône **violette**),
+chaque phrase est un **ordre exécuté sur l'écran** au lieu d'être tapée. Tout reste local :
+Whisper pour la voix, les ordres complexes par **Freefall** avec le modèle local servi par
+**Magnitude** (Qwen4 ou Holo4).
+
+### Entrer et sortir
+
+- **Ctrl+Alt+Maj+O** : entre en mode pilote (depuis coupé ou dictée) ; refait, revient à l'état
+  d'avant.
+- **Ctrl+Alt+Espace** (ou clic sur le bouton flottant / l'icône) depuis le pilote : coupe le micro.
+- Menu de l'icône : **Micro coupé**, **Dictée**, **Mode pilote** (un seul coché).
+- Une phrase commencée en mode pilote n'est jamais tapée, même si vous changez d'état pendant
+  qu'elle se transcrit ; mais si vous avez **quitté** le mode pilote entre-temps, elle n'exécute
+  rien (bulle « Mode pilote quitté : ordre ignoré », historique « → pilote (mode quitté) »).
+  Inversement, une phrase de dictée commencée avant reste tapée.
+- Une parole trop longue, **coupée** automatiquement (environ 18 s), n'exécute rien : l'ordre
+  serait tronqué (bulle « Ordre trop long (coupé) »). Redites-le plus brièvement.
+- Sortir du mode pilote **arrête la tâche en cours**. Le verrouillage de la session, une erreur
+  du micro, un moteur indisponible ou le démarrage d'une réunion coupent aussi le pilote et
+  arrêtent sa tâche ; après une réunion, Sooavoice ne revient pas en mode pilote tout seul.
+  Tant que la tâche n'est pas finie, son point ambre reste affiché et « Ajanony », « Eny »,
+  « Tsia » dits seuls lui sont transmis (jamais tapés), même en dictée.
+
+### Ordres simples (immédiats, sans modèle)
+
+Reconnus seulement si la **phrase entière** est l'ordre (« Défile. » oui ; « Défile jusqu'aux
+commentaires » part à Freefall) :
+
+| Dites | Action |
+|---|---|
+| « Défile », « Descends », « Défile vers le bas » / « Monte », « Remonte » | molette (5 crans) là où est la souris |
+| « Page suivante » / « Page précédente » | Page suivante / Page précédente |
+| « Onglet suivant » / « Onglet précédent » / « Nouvel onglet » / « Ferme l'onglet » | Ctrl+Tab / Ctrl+Maj+Tab / Ctrl+T / Ctrl+W |
+| « Retour » / « Avance » / « Actualise » | Alt+Gauche / Alt+Droite / F5 |
+| « Copie » / « Colle » / « Coupe » / « Annule » / « Rétablis » / « Tout sélectionner » | Ctrl+C / V / X / Z / Y / A |
+| « Zoom avant » / « Zoom arrière » | Ctrl+Plus / Ctrl+Moins |
+| « Fenêtre suivante » / « Affiche le bureau » | Alt+Tab / Win+D |
+| « Agrandis la fenêtre » / « Réduis la fenêtre » | Win+Haut / Win+Bas |
+| « Entrée », « Valide » / « Échap » | Entrée / Échap |
+| « Ouvre … » / « Lance … » | voir ci-dessous |
+
+**« Ouvre X »** : Bloc-notes, Calculatrice, Explorateur, Téléchargements, Documents, Images,
+Paramètres, Chrome, Edge, Firefox, Word, Excel, PowerPoint, Outlook, Teams, VS Code, Terminal,
+Gestionnaire des tâches, Paint, Corbeille ; sites : Gmail, YouTube, Google, Agenda, Drive, Maps,
+Wikipédia, LinkedIn, Facebook, WhatsApp. Un autre nom court (3 mots au plus, sans « et »,
+« pour », « dans »…) est cherché dans le menu Démarrer (Win, le nom, Entrée) : « Ouvre Spotify ».
+Le nom n'est tapé, et Entrée appuyée, que si le menu Démarrer est réellement ouvert au premier
+plan (attente de 2 s au plus) ; sinon rien n'est tapé (bulle « menu Démarrer non ouvert »).
+Une phrase plus riche (« Ouvre Gmail et écris un brouillon à Paul ») part à Freefall.
+
+**« Ouvre X et / puis … »** avec X de la liste ci-dessus (« Ouvre la calculatrice et calcule 12
+fois 7 ») : Sooavoice ouvre X lui-même d'abord (sans passer par le menu Démarrer, donc sans
+« Eny » à dire pour Entrée dans la recherche Windows), attend sa fenêtre (5 s au plus), puis
+passe la phrase entière à Freefall avec la note « X vient d'être ouvert, ne l'ouvre pas une
+deuxième fois ». X absent de la liste (« Ouvre Spotify et… ») : Freefall l'ouvre lui-même par le
+menu Démarrer, et Entrée y est demandée à la voix. `quick_commands = false` désactive aussi ceci.
+
+### Ordres complexes : Freefall
+
+Tout le reste est une **tâche** pour Freefall (`freefall run --live`), qui regarde l'écran et
+clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s par étape.
+
+- **Une seule tâche à la fois.** Pendant une tâche (point ambre), Sooavoice **ne tape rien** et
+  n'exécute aucun ordre simple : Freefall prendrait ces frappes pour vous et s'interromprait. Une
+  phrase dite alors est ignorée (bulle « Tâche en cours : dites « Ajanony » pour l'arrêter ») ;
+  une phrase de dictée n'est pas tapée (elle reste dans l'historique).
+- Ne touchez ni souris ni clavier pendant la tâche : Freefall attend alors 1,5 s sans action de
+  votre part avant de reprendre.
+- Fin : bulle « Fait : … », « Pas fini après N tours : … », « Échec : … » ou « Freefall a refusé
+  la tâche : … » (par exemple un autre agent agit déjà sur l'écran).
+- Le modèle est vérifié avant chaque tâche (Magnitude sur 127.0.0.1:10100). S'il ne répond pas :
+  bulle « Modèle pas prêt », point gris, l'ordre est **ignoré** (redites-le) et la tâche planifiée
+  `\Sooavoice\Magnitude` est relancée si elle existe. En mode pilote, sans tâche, le modèle est
+  revérifié toutes les 20 s : le point gris disparaît de lui-même quand le modèle a fini de
+  charger (et revient s'il s'arrête).
+- Pendant une tâche, les bulles laissent passer les clics (Freefall clique d'après des captures
+  d'écran où elles figurent), et les confirmations accordées d'office n'en affichent plus.
+- Freefall tourne dans un « job » Windows : si Sooavoice s'arrête brutalement (plantage,
+  Gestionnaire des tâches), Windows arrête aussi Freefall, qui ne continue jamais seul. Après une
+  fin forcée de Freefall, Sooavoice relâche Ctrl, Alt, Maj, Windows et les boutons de la souris
+  restés enfoncés (au déverrouillage si la session était verrouillée).
+- Une phrase commencée dans une session du mode pilote que vous avez quittée ne lance rien, même
+  si vous y êtes revenu avant la fin de sa transcription.
+- Les fenêtres lancées **en administrateur** ne peuvent pas être pilotées (sécurité de Windows).
+
+### Mots de contrôle (malgache, seuls entre deux pauses)
+
+| Dites | Effet |
+|---|---|
+| **« Ajanony »** (« arrête », ~ « adjanouni ») | arrête la tâche : Échap deux fois (Freefall relâche les touches tenues), puis fin forcée après 5 s |
+| **« Eny »** (« oui », ~ « éni ») | approuve la confirmation demandée |
+| **« Tsia »** (« non », ~ « tsi-a ») | refuse la confirmation demandée |
+
+**Confirmations** : avant un geste sensible (envoyer, supprimer, payer, Entrée dans un champ
+inconnu…), Freefall demande la permission : cadre ambre, bulle « Confirmer : … ? Dites « Eny »
+(oui) ou « Tsia » (non) ». Cette bulle reste affichée jusqu'à la réponse (et revient si une autre
+bulle l'a remplacée). Sans réponse en 55 s, c'est **non**. Un « Eny » dont la parole s'est
+terminée avant l'affichage de la question (dit deux fois, transcrit en retard) n'y répond pas :
+bulle « « Eny » ignoré : dit avant cette question », redites-le.
+
+Sous Windows, Freefall n'a pas l'arbre d'accessibilité : il ne voit pas l'élément qui a le focus
+et demande une confirmation pour presque chaque Entrée ou frappe (« the focused element is
+unknown »), et pour Win+R (« opens Run or locks the PC »). Répondre à chaque fois à la voix
+rendrait le pilote très lent. Sooavoice applique donc une **politique** (`[pilot] confirmations =
+"voix"`, le défaut) :
+
+- **accordé d'office** (« y » tout de suite, noté au journal, sans bulle) : un motif
+  de `motifs_benins` (par défaut ces deux-là), si la fenêtre au premier plan n'est **pas** une
+  messagerie ;
+- **demandé à la voix** :
+  - tout autre motif : envoi, suppression, paiement, mot de passe, quitter ou fermer une
+    application, champ « où Entrée peut envoyer », motif inconnu ;
+  - « opens Run or locks the PC » pour autre chose que Win+R seul : Win+L (verrouille le PC),
+    ou une combinaison avec une touche de plus (Win+Maj+L…) ;
+  - fenêtre au premier plan d'un programme de `toujours_demander_apps` : messageries et courrier
+    (WhatsApp, Signal, Telegram, Teams, Slack, Discord, Outlook classique et nouveau, Courrier,
+    Thunderbird, Messenger, Skype, Viber, Zoom…), SMS (Lien avec Windows), éditeurs à terminal
+    intégré (VS Code, Cursor, Windsurf), Bureau à distance (les touches partent vers une autre
+    machine) ;
+  - fenêtre dont le titre contient un mot de `titres_messagerie` : messagerie, courrier, réseau
+    social, paiement, connexion (Gmail, Mail, Messages, Chat, LinkedIn, Facebook, Paiement,
+    Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… ; ex. « Boîte de
+    réception - Gmail » dans Chrome) ;
+  - terminal au premier plan (Entrée y exécute une commande), y compris une console classique
+    reconnue par sa classe de fenêtre quel que soit le programme (python, node, diskpart…) ;
+  - Entrée dans le menu Démarrer ou la recherche Windows (elle exécute une ligne de commande
+    tapée, sans que Sooavoice puisse lire le texte), même si ces programmes sont dans
+    `auto_confirm_apps` ; la frappe seule y est accordée ;
+  - Entrée dans l'Explorateur ou sur le bureau (elle ouvrirait ou **exécuterait** le fichier
+    sélectionné, un `setup.exe` téléchargé par exemple) ;
+  - éditeur de documents (`editeurs_documents` : Bloc-notes, WordPad, Word, Excel, PowerPoint,
+    LibreOffice, Notepad++, Sublime Text, Obsidian, Notion, OneNote) sur un document **existant** :
+    seule la frappe dans un nouveau document (nom « Sans titre », « Untitled », « Document1 »,
+    « Classeur1 », « new 1 »… : un mot de `titres_nouveau_document` seul ou suivi d'un numéro)
+    est accordée d'office ; « Document 2024 contrat.docx » est un document enregistré. Au banc
+    d'essai, Freefall avait tapé dans un document déjà ouvert avant d'ouvrir un nouvel onglet ;
+  - Entrée dans la boîte **Exécuter** (Win+R) si son texte n'est pas `shell:<dossier>` : elle
+    lancerait n'importe quelle commande ;
+  - fenêtre au premier plan inconnue, ou qui change entre deux lectures à 150 ms d'écart (une
+    application qui s'ouvre : la touche irait peut-être ailleurs).
+
+Une ligne **complète** du journal de Freefall qui imite une question (texte du modèle recopié)
+est ignorée : seule la vraie question, en attente de réponse sans fin de ligne, reçoit une
+réponse (un « y » de trop resterait dans le tube et répondrait à la question suivante). Pour la
+même raison, l'attente d'une réponse à la voix est plafonnée à 55 s (Freefall abandonne à 60 s).
+
+Les listes sont des listes **d'exclusion** : un site de messagerie ou de paiement absent de
+`titres_messagerie` reçoit le « y » d'office pour Entrée si le modèle de risque de Freefall l'a
+jugée sans danger. Ajoutez-y les sites que vous utilisez, ou `confirmations = "toujours"`.
+
+Le journal (`sooavoice.log`) indique pour chaque demande le geste, le motif et la raison de la
+décision (« pilote : confirmation accordée d'office » / « … demandée à la voix »). Comme le
+reste du texte dicté, le texte tapé par Freefall n'y figure pas sauf `[log] log_text = true` :
+seuls le verbe (`type`, `click`…) et la longueur du texte, ou les touches d'un `press`.
+
+| `confirmations` | Effet |
+|---|---|
+| `"voix"` (défaut) | politique ci-dessus |
+| `"toujours"` | tout est demandé à la voix, même les motifs bénins |
+| `"jamais"` | `--no-confirm` : Freefall ne demande plus rien, sauf quitter ou fermer une application (demandé à la voix). Déconseillé |
+
+L'ancien `confirmations = true` vaut `"voix"`, `false` vaut `"jamais"`.
+
+Vous pouvez aussi arrêter une tâche avec **Échap deux fois** au clavier, ou en sortant du mode
+pilote. Si Whisper transcrit vos mots autrement, ajoutez les transcriptions dans `config.toml`
+(`[pilot] ajanony_variants`, `eny_variants`, `tsia_variants`).
+
+En mode pilote, le prompt de Whisper commence par « Ajanony, Tsia » (la dictée garde son prompt
+habituel) : au banc TTS (3 voix françaises de Windows, 2 débits), Ajanony passe de 7 à 16 reconnus
+sur 18, Tsia de 1 à 9 sur 12 (variantes comprises). « Eny » n'y est **pas** : Whisper recopie
+parfois un mot du prompt sur un bruit ou un quasi-silence, et un « Eny » inventé approuverait un
+envoi ou un paiement. Pour la même raison, « Any » et « Annie » (transcriptions anglaises) ne
+valent pas « Eny » ; ajoutez-les à `eny_variants` si vous y tenez.
+
+**Ordres trop courts.** Une phrase de moins de 3 mots qui n'est ni un mot de contrôle ni un ordre
+simple n'est jamais envoyée à Freefall (bulle « Ordre non compris ») : un mot de contrôle mal
+transcrit (« Annie ? », « Ciao. ») lancerait sinon une tâche absurde. Dites l'ordre en entier.
+Les ordres simples courts (« Ferme Chrome », « Défile », « Copie ») ne sont pas concernés.
+
+### Fermer une fenêtre
+
+| Dites | Effet |
+|---|---|
+| « Ferme la fenêtre », « Ferme cette fenêtre », « Ferme la fenêtre active » | Alt+F4 sur la fenêtre au premier plan |
+| « Ferme Chrome », « Ferme le bloc-notes », « Ferme la fenêtre de Word » | Alt+F4 **seulement si** le programme ou le titre de la fenêtre au premier plan contient ce nom (sans casse ni accents ; « explorateur » = explorer.exe, « bloc-notes » = notepad.exe…) ; sinon bulle « Fenêtre Chrome pas au premier plan » et rien n'est envoyé |
+
+Alt+F4 laisse l'application proposer d'enregistrer : aucun processus n'est jamais tué. Refusé sur
+le bureau ou la barre des tâches (Alt+F4 y ouvrirait « Arrêter Windows »). Sur un **terminal**,
+« Ferme la fenêtre » sans nom est refusé (Alt+F4 y arrête ce qui tourne, et le focus peut y sauter
+sans qu'on le voie) : dites « Ferme le terminal ». « Ferme l'onglet »
+reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus longue partent à Freefall.
+
+### Essai sans micro
+
+```
+sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action   # dit ce qui serait fait
+sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall
+sooavoice.exe pilote-essai "Ouvre Gmail et écris un brouillon à Paul"         # pour de vrai
+```
+
+Même chemin qu'en mode pilote ; les lignes tapées ensuite sont dites comme des phrases
+(« Eny », « Ajanony »). `--faux` utilise `testdata\faux-freefall.ps1` (aucune action de Freefall,
+pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sans les exécuter.
+
+### Réglages (`[pilot]` de `config.toml`)
+
+| Clé | Défaut | Rôle |
+|---|---|---|
+| `hotkey` | `Ctrl+Alt+Shift+O` | raccourci du mode pilote |
+| `quick_commands` | true | ordres simples exécutés directement, et X de « ouvre X et … » ouvert avant Freefall (false = tout part à Freefall) |
+| `confirmations` | `"voix"` | `"voix"` : motifs bénins accordés d'office hors messageries, le reste à la voix ; `"toujours"` : tout à la voix ; `"jamais"` : `--no-confirm` (ancien `true` = `"voix"`, `false` = `"jamais"`) |
+| `motifs_benins` | `["the focused element is unknown", "opens Run or locks the PC"]` | motifs de Freefall accordés d'office (texte entre parenthèses de la demande, sans casse ; « motif » couvre « motif: détail ») ; `[]` = tout à la voix |
+| `toujours_demander_apps` | messageries, courrier, SMS, VS Code / Cursor / Windsurf, Bureau à distance | programmes (nom de l'exe) au premier plan où toute confirmation est demandée à la voix |
+| `titres_messagerie` | Gmail, Outlook, WhatsApp, Mail, Messages, Chat, LinkedIn, Facebook, Paiement, Checkout, PayPal, Panier, Banque, Connexion, Sign in, Mot de passe… | mots (entiers) du titre de la fenêtre au premier plan qui la font traiter comme une messagerie (Entrée peut envoyer, payer, se connecter) |
+| `editeurs_documents` | Bloc-notes, WordPad, Word, Excel, PowerPoint, LibreOffice, Notepad++, Sublime Text, Obsidian, Notion, OneNote | éditeurs où un motif bénin n'est accordé d'office que sur un nouveau document ; `[]` = sans distinction |
+| `titres_nouveau_document` | Sans titre, Untitled, Document, Classeur, Book, Présentation, new | débuts de titre d'un nouveau document jamais enregistré |
+| `auto_confirm_apps` | Calculatrice | programmes sûrs : un motif bénin y est accordé sans regarder le titre (sauf Entrée dans le menu Démarrer ou la recherche Windows, toujours demandée) |
+| `max_turns` | 8 | étapes de planification au plus par tâche (1 à 30 ; 8 suffit au banc d'essai) |
+| `consignes` | voir ci-dessous | texte ajouté après chaque ordre envoyé à Freefall ; `""` = aucun |
+| `python` | `C:\Program Files\Freefall\brain\python\python.exe` | Python embarqué de Freefall |
+| `command` | `[]` | commande de remplacement de Freefall (essais) |
+| `magnitude` | `127.0.0.1:10100` | adresse de Magnitude |
+| `check_model` | true | vérifier le modèle avant chaque tâche (et à l'entrée dans le mode pilote) |
+| `model` | `""` | modèle attendu dans Magnitude ; vide = celui de Freefall (voir ci-dessous) |
+| `warm_up` | true | préchauffer le modèle à l'entrée dans le mode pilote |
+| `magnitude_task` | `\Sooavoice\Magnitude` | tâche planifiée relancée si le modèle ne répond pas |
+| `stop_grace_s` | 5 | délai avant la fin forcée d'une tâche arrêtée |
+| `confirm_timeout_s` | 55 | délai de réponse à une confirmation (Freefall : 60 s) |
+| `task_timeout_s` | 300 | durée maximale d'une tâche |
+| `ajanony_variants`, `eny_variants`, `tsia_variants` | `[]` | transcriptions supplémentaires des mots de contrôle |
+
+**Consignes.** `freefall run` ignore les notes par application (`freefall notes`) : Sooavoice
+ajoute donc lui-même des astuces après l'ordre dit (« ouvre Téléchargements. Consignes : … »),
+dans le même texte passé à Freefall. Par défaut, celles validées au banc d'essai Qwen4 : nouvel
+onglet (Ctrl+N) avant d'écrire dans un éditeur déjà ouvert, Win+R puis `shell:Downloads` /
+`shell:Personal` / `shell:Desktop` pour les dossiers spéciaux, Ctrl+L dans un navigateur, et
+vérifier à l'écran avant de répondre « done ». Restez bref : chaque mot est relu par le modèle à
+chaque étape.
+
+**Modèle attendu.** La vérification et le préchauffage visent le modèle que Freefall demandera :
+`[pilot] model` s'il est rempli, sinon le `provider` de `%USERPROFILE%\.config\freefall\config.toml`
+(sans le préfixe `openai-compatible:`), sinon la première ligne utile de
+`%LOCALAPPDATA%\Sooavoice\pilote\modele.txt`. S'il n'est pas dans la liste servie par Magnitude,
+le pilote est « modèle non prêt ».
+
+**Préchauffage.** À l'entrée dans le mode pilote, une fois le modèle vérifié, une requête d'un
+jeton (sans réflexion) part en arrière-plan, au plus une fois toutes les 5 minutes : le premier
+ordre ne paie pas le démarrage à froid (près de 2 minutes mesurées, contre 2 secondes ensuite).
+Le journal indique « modèle préchauffé » et sa durée.
+
+Les phrases du pilote vont dans l'historique avec la destination « → pilote » (ordre simple,
+mot de contrôle) ou « → Freefall » (tâche). Les traces des tâches de Freefall sont dans
+`%LOCALAPPDATA%\Sooavoice\pilote\runs\` ; elles contiennent le texte des ordres et ce que
+Freefall a vu à l'écran, et sont supprimées après `[history] retention_days` jours (30 au plus),
+comme l'historique.
+
 ## 8. Réglages (`%APPDATA%\Sooavoice\config.toml`)
 
 Modifiable au Bloc-notes, appli fermée. Un réglage absent reprend sa valeur par défaut ; un
@@ -983,6 +1255,7 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[commands]` | `legacy_sooa` | false | true = réactive les anciennes commandes « Sooa colle », « Sooaclean », « Sooaclean full », « Sooa valide », « Soit … » (en plus des mots malgaches) |
 | `[commands]` | `paste_variants`, `clean_variants`, `clean_all_variants`, `enter_variants` | `[]` | variantes des anciennes commandes, actives seulement si `legacy_sooa = true` |
 | `[commands]` | `enter_accept_soit` | true | anciennes commandes : false = jamais « Soit valide » |
+| `[pilot]` | voir § 7 bis | | mode pilote (raccourci, confirmations, Freefall, Magnitude, mots de contrôle) |
 | `[log]` | `level`, `log_text` | `info`, false | journaux ; le texte dicté n'y est jamais écrit sauf `log_text = true` |
 | `[[relays]]` | `screen`, `host`, `port`, `key` | — | relais appairés (écrit par l'appairage ; `host` mis à jour seul si l'adresse change ; `key` chiffrée par DPAPI) |
 
@@ -1003,6 +1276,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 |---|---|
 | Réglages, vocabulaire, remplacements | `%APPDATA%\Sooavoice\` |
 | Historique (un fichier par jour, purgé après 30 jours) | `%LOCALAPPDATA%\Sooavoice\historique\` |
+| Traces des tâches du pilote (Freefall, purgées comme l'historique) | `%LOCALAPPDATA%\Sooavoice\pilote\runs\` |
 | Textes de test personnels (`banc-perso.txt`) | `%LOCALAPPDATA%\Sooavoice\` |
 | Modèles | `%LOCALAPPDATA%\Sooavoice\models\` |
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |
@@ -1011,6 +1285,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Transcriptions de réunion | `Documents\Sooavoice\Réunions\` |
 | Empreintes vocales (chiffrées) | `%LOCALAPPDATA%\Sooavoice\voix\` |
 | Audio temporaire d'une réunion (supprimé après le nommage) | `%LOCALAPPDATA%\Sooavoice\reunion-temp\` |
+| Mode pilote : traces des tâches Freefall, état du modèle (`status.json`) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
 
 L'historique et les textes personnels sont dans `%LOCALAPPDATA%` (« Local ») : ils ne suivent pas
 un profil itinérant ni une synchronisation du profil. Ils ne sont pas chiffrés. L'ancien
@@ -1046,6 +1321,10 @@ Rien de personnel n'est écrit dans le dépôt.
 | Réunion : bulle « les autres intervenants ne seront pas distingués » | `sherpa-onnx-c-api.dll` / `onnxruntime.dll` absents à côté de l'exe : relancer `scripts\install.ps1`. Modèles absents : `scripts\fetch-models.ps1`. |
 | Réunion : une même personne apparaît en deux intervenants (ou deux en un) | À l'écran de nommage : **Ils étaient N** ; ou donner le même nom aux deux (fusion). Pour la suite : annoncer le nombre dans la fenêtre réunion, ou baisser (monter) `merge_similarity` par pas de 0,05. |
 | Réunion : une voix mémorisée n'est pas reconnue | Score affiché à l'écran de nommage ; cocher la case à chaque réunion affine l'empreinte. Baisser `voiceprint_threshold` avec prudence (risque de confondre deux personnes). |
+| Pilote : bulle « Modèle pas prêt » | Magnitude n'est pas lancé ou le modèle se charge (3 min à froid) : attendre, ou `magnitude status`. |
+| Pilote : « Freefall a refusé la tâche : … another agent is acting » | Une autre tâche Freefall tourne déjà (autre programme) : attendre sa fin. |
+| Pilote : un ordre simple part à Freefall | Seule la phrase exacte compte (« Défile. », pas « Défile un peu plus bas s'il te plaît ») : redire l'ordre seul. |
+| Pilote : « Ajanony », « Eny » ou « Tsia » mal compris | Les dire seuls, après une pause ; ajouter la transcription vue dans l'historique à `[pilot] …_variants`. |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 
 Lancé depuis WSL, l'exe tourne dans la session 0 de Windows (sans bureau) : ni icône, ni frappe,

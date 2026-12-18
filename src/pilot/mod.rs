@@ -1,0 +1,1785 @@
+//! Mode pilote : chaque phrase est un ORDRE exécuté sur l'écran au lieu d'être tapée
+//! (docs/superpowers/specs/2026-12-17-mode-pilote-design.md).
+//!
+//! Le thread `sv-pilote` reçoit les phrases marquées « pilote » à la capture (`Transcript::pilot`)
+//! et, dans l'ordre :
+//! 1. mots de contrôle malgaches prononcés seuls (`voicecmd::PilotWords`) : « Ajanony » arrête la
+//!    tâche en cours, « Eny » / « Tsia » répondent oui / non à la confirmation demandée ;
+//! 2. une tâche Freefall tourne : toute autre phrase est ignorée, avec une bulle (Sooavoice
+//!    n'injecte RIEN pendant une tâche : Freefall prendrait ces frappes pour l'utilisateur) ;
+//! 3. ordre simple (`quick`) : exécuté tout de suite, sans modèle ;
+//! 4. sinon : tâche Freefall (`freefall`), après vérification du modèle local (`magnitude`).
+//!
+//! Hors du mode pilote (`Msg::SetActive`, envoyé dans l'ordre des phrases), une phrase arrivée en
+//! retard (la dernière, transcrite après la sortie) ne lance rien : seuls les mots de contrôle
+//! restent acceptés. Une phrase coupée de force (trop longue) ne lance rien non plus : l'ordre
+//! serait tronqué.
+//!
+//! Une seule tâche à la fois. Arrêt : Échap deux fois (le « kill switch » de Freefall, qui relâche
+//! les touches tenues), puis fin forcée du processus après `stop_grace_s` ; après une fin forcée,
+//! Sooavoice relâche lui-même Ctrl, Alt, Maj, Windows et les boutons de la souris restés enfoncés
+//! (Freefall n'a pas pu le faire). Freefall tourne dans un job Windows : il meurt avec Sooavoice.
+//! Une panique du thread ne laisse ni Freefall seul ni la dictée bloquée (`task_active`).
+
+pub mod confirm;
+pub mod freefall;
+pub mod magnitude;
+pub mod quick;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use tracing::{debug, error, info, warn};
+
+use crate::types::{AppEvent, BackendKind, EventSink, HistoryEntry, PilotEvent, PilotPhase, PilotSettings, ToastKind};
+use crate::voicecmd::{PilotControl, PilotWords};
+use confirm::{Foreground, Policy};
+
+/// Attente maximale d'une réponse à la voix (Freefall abandonne la question au bout de 60 s).
+const MAX_CONFIRM_WAIT_S: u32 = 55;
+/// Délai avant la seconde lecture de la fenêtre au premier plan (confirmation d'office).
+const FOREGROUND_SETTLE: Duration = Duration::from_millis(150);
+use freefall::{FfLine, FfResult, RunMsg, Running};
+use quick::QuickCommand;
+
+/// Pas de la boucle du thread pendant une tâche (délais de confirmation, d'arrêt, fin du
+/// processus). Sans tâche, le thread dort jusqu'au prochain message ou à la prochaine
+/// vérification du modèle.
+const TICK: Duration = Duration::from_millis(100);
+/// Attente sans rien à surveiller (ni tâche, ni vérification prévue).
+const IDLE_WAIT: Duration = Duration::from_secs(3600);
+/// En mode pilote, sans tâche : nouvelle vérification du modèle (l'icône suit Magnitude).
+const RECHECK_EVERY: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(20) };
+/// Un « Eny » dont la parole s'est terminée avant la question (plus cette marge) répondait à une
+/// question précédente (dit deux fois, transcrit en retard) : ignoré.
+pub const YES_AFTER_QUESTION: Duration = Duration::from_millis(250);
+/// Paniques du thread rattrapées au plus (au-delà, le thread s'arrête).
+const MAX_PANICS: u32 = 5;
+/// Relance de la tâche planifiée du modèle : au plus une fois par période.
+const RESTART_EVERY: Duration = Duration::from_secs(120);
+/// Préchauffage du modèle au plus une fois par intervalle (entrées répétées dans le mode pilote).
+const WARM_UP_EVERY: Duration = Duration::from_secs(300);
+/// Sortie fermée mais processus encore vivant (ou l'inverse) : fin forcée après ce délai.
+const EXIT_WAIT: Duration = Duration::from_secs(3);
+/// Fin de tâche : attente de la fin de la sortie d'erreur (motif d'un refus).
+const STDERR_WAIT: Duration = Duration::from_millis(500);
+
+/// Ce que devient une phrase dite en mode pilote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Control(PilotControl),
+    Quick(QuickCommand),
+    Task(String),
+    /// Moins de `MIN_TASK_WORDS` mots, ni mot de contrôle ni ordre simple : jamais envoyé à
+    /// Freefall (un mot de contrôle mal transcrit, « Annie ? », « Ciao. », lancerait une tâche).
+    TooShort(String),
+    Empty,
+}
+
+/// « Ouvre X et … » : attente de la fenêtre de X ouverte par Sooavoice avant Freefall.
+const OPEN_FIRST_WAIT: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(5) };
+const OPEN_FIRST_POLL: Duration = Duration::from_millis(150);
+const OPEN_FIRST_SETTLE: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_millis(800) };
+
+/// Phrase passée à Freefall quand Sooavoice a déjà ouvert `name` (« ouvre X et … »).
+pub fn open_first_text(text: &str, name: &str) -> String {
+    let t = text.trim();
+    let sep = if t.ends_with(['.', '!', '?', '…']) { " " } else { ". " };
+    format!("{t}{sep}Déjà fait : {name} vient d'être ouvert et est au premier plan, ne l'ouvre pas une deuxième fois.")
+}
+
+/// Mots au moins d'un ordre envoyé à Freefall (« Ouvre X », « Défile »… sont des ordres simples).
+pub const MIN_TASK_WORDS: usize = 3;
+
+/// Classement d'une phrase (pur, sans état).
+pub fn classify(text: &str, words: &PilotWords, quick_enabled: bool) -> Decision {
+    let t = text.trim();
+    if crate::voicecmd::normalize(t).is_empty() {
+        return Decision::Empty;
+    }
+    if let Some(c) = words.matches(t) {
+        return Decision::Control(c);
+    }
+    if quick_enabled && let Some(q) = quick::match_quick(t) {
+        return Decision::Quick(q);
+    }
+    if crate::voicecmd::normalize(t).split(' ').filter(|w| !w.is_empty()).count() < MIN_TASK_WORDS {
+        return Decision::TooShort(t.to_string());
+    }
+    Decision::Task(t.to_string())
+}
+
+/// Actions sur le bureau (enregistreur dans les tests, description seule dans l'essai `--sans-action`).
+pub trait Desktop: Send {
+    fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String>;
+    /// Échap deux fois : arrêt propre d'une tâche Freefall.
+    fn escape_twice(&mut self);
+    /// Fenêtre visible au premier plan (programme et titre), si elle est connue.
+    fn foreground(&mut self) -> Option<Foreground> {
+        None
+    }
+    /// Faux si le bureau de saisie n'est pas celui de l'utilisateur (session verrouillée, UAC) :
+    /// aucune touche ne l'atteindrait.
+    fn input_ready(&mut self) -> bool {
+        true
+    }
+    /// Relâche les modificateurs et boutons de la souris restés enfoncés (après une fin forcée de
+    /// Freefall). Faux si ce n'est pas encore possible (bureau verrouillé) : réessayé plus tard.
+    fn release_held(&mut self) -> bool {
+        true
+    }
+}
+
+/// Le vrai bureau : SendInput, ShellExecute.
+pub struct RealDesktop;
+
+impl Desktop for RealDesktop {
+    fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String> {
+        quick::execute(cmd)
+    }
+    fn escape_twice(&mut self) {
+        quick::escape_twice();
+    }
+    fn foreground(&mut self) -> Option<Foreground> {
+        quick::visible_foreground()
+    }
+    fn input_ready(&mut self) -> bool {
+        crate::win::foreground::input_desktop_is_default()
+    }
+    fn release_held(&mut self) -> bool {
+        quick::release_held()
+    }
+}
+
+/// Phrase transcrite en mode pilote.
+#[derive(Debug, Clone)]
+pub struct Utterance {
+    pub segment_id: u64,
+    pub text: String,
+    /// Fin de la parole détectée (latence de l'historique).
+    pub detected_at: Instant,
+    pub backend: BackendKind,
+    /// Segment coupé de force (parole trop longue) : un morceau d'ordre, jamais exécuté.
+    pub forced_cut: bool,
+}
+
+/// Inscription dans l'historique (fournie par l'App : le pilote ne dépend pas de `history`).
+pub type Recorder = Box<dyn Fn(HistoryEntry) + Send>;
+
+/// Environnement du thread du pilote.
+pub struct PilotEnv {
+    pub desktop: Box<dyn Desktop>,
+    pub record: Option<Recorder>,
+    /// Dossier de travail des tâches (%LOCALAPPDATA%\Sooavoice\pilote) ; `runs` dedans.
+    pub work_dir: PathBuf,
+    /// État écrit par le superviseur du modèle (status.json), s'il existe.
+    pub status_file: Option<PathBuf>,
+    /// Configuration de Freefall (~/.config/freefall/config.toml) : modèle attendu.
+    pub freefall_config: Option<PathBuf>,
+    /// Texte des phrases dans le journal (`[log] log_text`).
+    pub log_text: bool,
+}
+
+enum Msg {
+    Utterance(Utterance),
+    Stop(&'static str),
+    /// Entrée (vrai) ou sortie (faux) du mode pilote, dans l'ordre des phrases ; à l'entrée, premier
+    /// segment de cette session du mode pilote (les précédents viennent d'une session quittée).
+    SetActive(bool, u64),
+    /// Vérifier le modèle (entrée dans le mode pilote) : met à jour la phase.
+    Check,
+    Shutdown,
+}
+
+/// Poignée du thread `sv-pilote` (clonable : thread de sortie et App).
+#[derive(Clone)]
+pub struct PilotHandle {
+    tx: Sender<Msg>,
+    task_active: Arc<AtomicBool>,
+    words: Arc<PilotWords>,
+    thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl PilotHandle {
+    pub fn spawn(settings: PilotSettings, env: PilotEnv, sink: EventSink) -> Result<Self> {
+        let (tx, rx) = unbounded();
+        let task_active = Arc::new(AtomicBool::new(false));
+        let (run_tx, run_rx) = unbounded();
+        let words = PilotWords::from_settings(&settings);
+        let mut w = Worker {
+            words: words.clone(),
+            s: settings,
+            env,
+            sink,
+            task_active: task_active.clone(),
+            rx,
+            run_tx,
+            run_rx,
+            next_id: 0,
+            task: None,
+            phase: PilotPhase::Ready,
+            last_restart: None,
+            last_warm_up: None,
+            active: false,
+            first_segment: 0,
+            next_check: None,
+            release_pending: false,
+            prev_forced_cut: false,
+        };
+        let thread = std::thread::Builder::new()
+            .name("sv-pilote".into())
+            .spawn(move || w.run_guarded())
+            .context("création du thread sv-pilote")?;
+        Ok(Self { tx, task_active, words: Arc::new(words), thread: Arc::new(Mutex::new(Some(thread))) })
+    }
+
+    /// Phrase dite en mode pilote (non bloquant).
+    pub fn utterance(&self, u: Utterance) {
+        let _ = self.tx.send(Msg::Utterance(u));
+    }
+
+    /// Entrée dans le mode pilote (vrai) ou sortie (faux). Hors du mode pilote, aucune tâche ni
+    /// aucun ordre simple n'est lancé (phrase arrivée après la sortie) ; les mots de contrôle
+    /// restent acceptés. Message ordonné avec les phrases déjà envoyées.
+    pub fn set_active(&self, on: bool) {
+        self.set_active_since(on, 0);
+    }
+
+    /// Comme `set_active`, avec le premier identifiant de segment de cette entrée dans le mode
+    /// pilote (`vad::next_segment_id`) : une phrase plus ancienne, commencée dans une session
+    /// quittée puis rouverte (Pilote → Dictée → Pilote pendant sa transcription), ne lance rien.
+    pub fn set_active_since(&self, on: bool, first_segment: u64) {
+        let _ = self.tx.send(Msg::SetActive(on, first_segment));
+    }
+
+    /// Vrai si la phrase entière est un mot de contrôle (« Ajanony », « Eny », « Tsia »).
+    pub fn is_control_word(&self, text: &str) -> bool {
+        self.words.matches(text).is_some()
+    }
+
+    /// Arrête la tâche en cours, s'il y en a une (sortie du mode pilote, verrouillage…).
+    pub fn stop_task(&self, why: &'static str) {
+        let _ = self.tx.send(Msg::Stop(why));
+    }
+
+    /// Vérifie le modèle en arrière-plan (phase « prêt » ou « modèle non prêt »).
+    pub fn check_model(&self) {
+        let _ = self.tx.send(Msg::Check);
+    }
+
+    /// Vrai pendant une tâche Freefall : rien ne doit être tapé.
+    pub fn task_active(&self) -> bool {
+        self.task_active.load(Ordering::SeqCst)
+    }
+
+    /// Arrête la tâche éventuelle et le thread (attend sa fin).
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(Msg::Shutdown);
+        let t = self.thread.lock().ok().and_then(|mut g| g.take());
+        if let Some(t) = t {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Tâche Freefall en cours.
+struct Task {
+    id: u64,
+    run: Running,
+    text: String,
+    started: Instant,
+    /// Confirmation en attente : (question, échéance du refus automatique, instant de la question).
+    confirm: Option<(String, Instant, Instant)>,
+    /// Arrêt demandé : (instant, motif).
+    stopping: Option<(Instant, &'static str)>,
+    killed: bool,
+    /// Sortie standard fermée.
+    eof: Option<Instant>,
+    /// Processus terminé : (instant, code).
+    exited: Option<(Instant, Option<i32>)>,
+    result: Option<FfResult>,
+    last_line: String,
+}
+
+struct Worker {
+    s: PilotSettings,
+    words: PilotWords,
+    env: PilotEnv,
+    sink: EventSink,
+    task_active: Arc<AtomicBool>,
+    rx: Receiver<Msg>,
+    run_tx: Sender<(u64, RunMsg)>,
+    run_rx: Receiver<(u64, RunMsg)>,
+    next_id: u64,
+    task: Option<Task>,
+    phase: PilotPhase,
+    last_restart: Option<Instant>,
+    /// Dernier préchauffage du modèle lancé.
+    last_warm_up: Option<Instant>,
+    /// Mode pilote actif (sinon : ni tâche ni ordre simple).
+    active: bool,
+    /// Premier segment de la session du mode pilote en cours (voir `set_active_since`).
+    first_segment: u64,
+    /// Prochaine vérification du modèle (en mode pilote, sans tâche).
+    next_check: Option<Instant>,
+    /// Touches ou boutons peut-être restés enfoncés (fin forcée de Freefall) : à relâcher dès que
+    /// le bureau de l'utilisateur est de nouveau au premier plan.
+    release_pending: bool,
+    /// Le segment précédent a été coupé de force (le suivant est la fin d'un ordre tronqué).
+    prev_forced_cut: bool,
+}
+
+impl Worker {
+    /// Boucle du thread, protégée : une panique (bogue) ne tue pas le thread en pleine tâche, ce
+    /// qui laisserait Freefall agir sans surveillance et `task_active` vrai pour toujours (toute
+    /// dictée refusée jusqu'au redémarrage). La tâche est arrêtée, l'état remis à zéro, puis la
+    /// boucle reprend.
+    fn run_guarded(&mut self) {
+        let mut panics = 0;
+        loop {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())) {
+                Ok(()) => break,
+                Err(e) => {
+                    panics += 1;
+                    let what = e
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| e.downcast_ref::<String>().cloned())
+                        .unwrap_or_default();
+                    error!(paniques = panics, "sv-pilote : panique rattrapée ({what}) : tâche arrêtée");
+                    self.recover_from_panic();
+                    if panics >= MAX_PANICS {
+                        error!("sv-pilote : trop de paniques, thread arrêté");
+                        self.notify("Mode pilote arrêté (erreur interne répétée, voir le journal). Redémarrez Sooavoice.", ToastKind::Error);
+                        break;
+                    }
+                }
+            }
+        }
+        debug!("sv-pilote terminé");
+    }
+
+    /// Après une panique : Freefall tué (job entier), touches relâchées, dictée débloquée.
+    fn recover_from_panic(&mut self) {
+        self.task_active.store(false, Ordering::SeqCst);
+        let had_task = if let Some(mut t) = self.task.take() {
+            t.run.kill();
+            let _ = t.run.child.wait();
+            self.release_pending = true;
+            true
+        } else {
+            false
+        };
+        self.release_input();
+        if had_task {
+            self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
+            self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary: "Tâche arrêtée : erreur interne du pilote.".into() }));
+        }
+        self.phase = PilotPhase::NotReady;
+        self.set_phase(PilotPhase::Ready);
+        self.notify("Erreur interne du pilote : tâche arrêtée (voir le journal).", ToastKind::Error);
+    }
+
+    fn run(&mut self) {
+        // ShellExecute (dossiers « shell: », réglages) demande COM sur ce thread.
+        // SAFETY : initialisation COM du thread courant, sans pointeur.
+        unsafe {
+            use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+        loop {
+            let wait = self.wait_time();
+            crossbeam_channel::select! {
+                recv(self.rx) -> m => match m {
+                    Ok(Msg::Utterance(u)) => self.on_utterance(u),
+                    Ok(Msg::Stop(why)) => self.stop(why),
+                    Ok(Msg::SetActive(on, first)) => {
+                        debug!(actif = on, premier_segment = first, "pilote : mode pilote");
+                        self.active = on;
+                        if on {
+                            self.first_segment = first;
+                        } else {
+                            self.prev_forced_cut = false;
+                            self.next_check = None;
+                        }
+                    }
+                    Ok(Msg::Check) => self.check(),
+                    Ok(Msg::Shutdown) | Err(_) => {
+                        self.shutdown();
+                        break;
+                    }
+                },
+                recv(self.run_rx) -> r => if let Ok((id, m)) = r { self.on_run(id, m) },
+                default(wait) => {}
+            }
+            self.tick();
+            self.release_input();
+            self.recheck();
+        }
+    }
+
+    /// Attente du prochain tour de boucle : pas court pendant une tâche (ou des touches à
+    /// relâcher), sinon jusqu'à la prochaine vérification du modèle, sinon un long sommeil.
+    fn wait_time(&self) -> Duration {
+        if self.task.is_some() || self.release_pending {
+            return TICK;
+        }
+        match self.next_check {
+            Some(at) if self.active => at.saturating_duration_since(Instant::now()).max(Duration::from_millis(10)),
+            _ => IDLE_WAIT,
+        }
+    }
+
+    /// En mode pilote, sans tâche : vérifie le modèle de nouveau à l'échéance (l'icône passe à
+    /// « prêt » quand le modèle a fini de charger, à « modèle non prêt » s'il s'arrête).
+    fn recheck(&mut self) {
+        if self.active
+            && self.task.is_none()
+            && self.s.check_model
+            && self.next_check.is_some_and(|at| Instant::now() >= at)
+        {
+            self.check();
+        }
+    }
+
+    /// Relâche les touches restées enfoncées après une fin forcée, dès que c'est possible.
+    fn release_input(&mut self) {
+        if self.release_pending && self.env.desktop.release_held() {
+            self.release_pending = false;
+            info!("pilote : modificateurs et boutons de la souris relâchés après la fin forcée de Freefall");
+        }
+    }
+
+    fn notify(&self, text: impl Into<String>, kind: ToastKind) {
+        self.sink.send(AppEvent::Notify { text: text.into(), kind });
+    }
+
+    fn set_phase(&mut self, p: PilotPhase) {
+        if p != self.phase {
+            self.phase = p;
+            self.sink.send(AppEvent::Pilot(PilotEvent::Phase(p)));
+        }
+    }
+
+    fn record(&self, u: &Utterance, delivered: bool, dest: &str) {
+        if let Some(r) = &self.env.record {
+            r(HistoryEntry {
+                at: chrono::Local::now(),
+                app: "pilote".into(),
+                text: u.text.clone(),
+                delivered,
+                in_clipboard: false,
+                latency_ms: Instant::now().saturating_duration_since(u.detected_at).as_millis().min(u32::MAX as u128) as u32,
+                backend: u.backend,
+                dest: Some(dest.into()),
+            });
+        }
+    }
+
+    fn on_utterance(&mut self, u: Utterance) {
+        let decision = classify(&u.text, &self.words, self.s.quick_commands);
+        if self.env.log_text {
+            info!(segment = u.segment_id, "pilote, phrase : {}", u.text);
+        }
+        // Morceau d'une parole coupée de force : le segment coupé, ou celui qui le suit.
+        let after_cut = std::mem::replace(&mut self.prev_forced_cut, u.forced_cut);
+        let fragment = u.forced_cut || after_cut;
+        let mut task_started = false;
+        let outcome: String = match decision {
+            Decision::Empty => return,
+            Decision::Control(PilotControl::Stop) => {
+                self.record(&u, self.task.is_some(), "→ pilote");
+                if self.task.is_some() {
+                    self.stop("Ajanony");
+                    "arrêt de la tâche demandé (Ajanony)".into()
+                } else {
+                    self.notify("Aucune tâche en cours.", ToastKind::Info);
+                    "Ajanony : aucune tâche".into()
+                }
+            }
+            Decision::Control(c) if fragment => {
+                // Oui / non dans un morceau de phrase : jamais pris pour une réponse.
+                self.record(&u, false, "→ pilote (phrase coupée)");
+                let w = if c == PilotControl::Yes { "Eny" } else { "Tsia" };
+                info!(segment = u.segment_id, "pilote : « {w} » ignoré (phrase coupée)");
+                format!("{w} ignoré : phrase coupée")
+            }
+            Decision::Control(PilotControl::Yes)
+                if self
+                    .task
+                    .as_ref()
+                    .and_then(|t| t.confirm.as_ref())
+                    .is_some_and(|(_, _, asked)| u.detected_at < *asked + YES_AFTER_QUESTION) =>
+            {
+                // Parole finie avant la question : un « Eny » pour la question précédente (dit deux
+                // fois, transcrit en retard). Jamais pris pour un oui à celle-ci.
+                info!(segment = u.segment_id, "pilote : « Eny » ignoré (dit avant la question en attente)");
+                self.record(&u, false, "→ pilote (Eny d'avant la question)");
+                self.notify("« Eny » ignoré : dit avant cette question. Écoutez-la, puis redites « Eny ».", ToastKind::Warning);
+                "Eny ignoré : dit avant la question".into()
+            }
+            Decision::Control(c) => {
+                let yes = c == PilotControl::Yes;
+                let pending = self.task.as_ref().is_some_and(|t| t.confirm.is_some());
+                self.record(&u, pending, "→ pilote");
+                if pending {
+                    self.answer(yes, if yes { "Eny" } else { "Tsia" });
+                    format!("confirmation : {}", if yes { "oui (Eny)" } else { "non (Tsia)" })
+                } else {
+                    self.notify("Rien à confirmer.", ToastKind::Info);
+                    format!("{} : rien à confirmer", if yes { "Eny" } else { "Tsia" })
+                }
+            }
+            _ if self.task.is_some() => {
+                self.record(&u, false, "→ pilote (tâche en cours)");
+                self.notify("Tâche en cours : dites « Ajanony » pour l'arrêter.", ToastKind::Info);
+                "ignorée : tâche en cours".into()
+            }
+            _ if !self.active || u.segment_id < self.first_segment => {
+                // Phrase transcrite après la sortie du mode pilote : rien ne doit agir.
+                info!(segment = u.segment_id, "pilote : ordre ignoré (mode pilote quitté)");
+                self.record(&u, false, "→ pilote (mode quitté)");
+                self.notify("Mode pilote quitté : ordre ignoré.", ToastKind::Info);
+                "ignorée : mode pilote quitté".into()
+            }
+            _ if fragment => {
+                // Ordre tronqué (parole trop longue, coupée) : ni tâche ni ordre simple.
+                info!(segment = u.segment_id, coupe = u.forced_cut, "pilote : ordre ignoré (phrase coupée)");
+                self.record(&u, false, "→ pilote (phrase coupée)");
+                if !after_cut {
+                    self.notify("Ordre trop long (coupé) : ignoré. Redites-le plus brièvement.", ToastKind::Warning);
+                }
+                "ignorée : phrase coupée".into()
+            }
+            Decision::TooShort(t) => {
+                info!(segment = u.segment_id, "pilote : ordre ignoré (trop court)");
+                self.record(&u, false, "→ pilote (trop court)");
+                self.notify(
+                    format!("Ordre non compris : « {t} ». Dites un ordre complet, ou « Ajanony », « Eny », « Tsia » seuls."),
+                    ToastKind::Info,
+                );
+                "ignorée : trop courte pour une tâche".into()
+            }
+            Decision::Quick(q) => {
+                let d = q.describe();
+                // « ferme X » : seulement si X est au premier plan (vérifié encore à l'exécution).
+                let r = match &q {
+                    QuickCommand::CloseWindow { name: Some(n) }
+                        if !self.env.desktop.foreground().is_some_and(|f| quick::close_matches(n, &f.exe, &f.title)) =>
+                    {
+                        Err(quick::not_in_front(n))
+                    }
+                    _ => self.env.desktop.quick(&q),
+                };
+                self.record(&u, r.is_ok(), "→ pilote");
+                match r {
+                    Ok(()) => {
+                        info!(segment = u.segment_id, ordre = %d, "pilote : ordre simple exécuté");
+                        format!("ordre simple : {d}")
+                    }
+                    Err(e) => {
+                        warn!(segment = u.segment_id, ordre = %d, "pilote : ordre simple refusé : {e}");
+                        let msg = if matches!(q, QuickCommand::CloseWindow { .. }) {
+                            e.clone()
+                        } else {
+                            format!("Ordre non exécuté ({d}) : {e}")
+                        };
+                        self.notify(msg, ToastKind::Warning);
+                        format!("ordre simple refusé : {d} ({e})")
+                    }
+                }
+            }
+            Decision::Task(text) => {
+                let r = self.launch(&text);
+                self.record(&u, r.is_ok(), "→ Freefall");
+                match r {
+                    Ok(()) => {
+                        task_started = true;
+                        "tâche Freefall lancée".into()
+                    }
+                    Err(e) => format!("tâche non lancée : {e}"),
+                }
+            }
+        };
+        debug!(segment = u.segment_id, resultat = %outcome, "pilote : phrase traitée");
+        self.sink.send(AppEvent::Pilot(PilotEvent::Handled { segment_id: u.segment_id, outcome, task_started }));
+    }
+
+    /// Modèle attendu dans Magnitude : celui que Freefall demandera (voir `magnitude::model_id`).
+    fn model(&self) -> Option<String> {
+        let modele_txt = self.env.work_dir.join("modele.txt");
+        magnitude::model_id(&self.s.model, self.env.freefall_config.as_deref(), Some(&modele_txt))
+    }
+
+    /// Entrée dans le mode pilote : l'icône dit tout de suite si le modèle répond, puis le
+    /// modèle est préchauffé.
+    fn check(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let model = self.model();
+        if self.s.check_model {
+            self.next_check = Some(Instant::now() + RECHECK_EVERY);
+            match magnitude::check(&self.s.magnitude, self.env.status_file.as_deref(), model.as_deref()) {
+                Ok(()) => self.set_phase(PilotPhase::Ready),
+                Err(why) => {
+                    debug!("pilote : modèle pas prêt : {why}");
+                    self.set_phase(PilotPhase::NotReady);
+                    return;
+                }
+            }
+        }
+        self.warm_up(model);
+    }
+
+    /// Préchauffe le modèle dans un thread à part (non bloquant), au plus une fois toutes les
+    /// 5 min : le premier ordre ne paie pas le démarrage à froid.
+    fn warm_up(&mut self, model: Option<String>) {
+        if !self.s.warm_up || self.last_warm_up.is_some_and(|t| t.elapsed() < WARM_UP_EVERY) {
+            return;
+        }
+        let Some(model) = model else {
+            debug!("pilote : préchauffage impossible, modèle inconnu (ni réglage, ni Freefall, ni modele.txt)");
+            return;
+        };
+        self.last_warm_up = Some(Instant::now());
+        let addr = self.s.magnitude.clone();
+        let r = std::thread::Builder::new().name("sv-pilote-prechauffage".into()).spawn(move || {
+            match magnitude::warm_up(&addr, &model) {
+                Ok(d) => info!(ms = d.as_millis() as u64, "pilote : modèle préchauffé"),
+                Err(e) => warn!("pilote : préchauffage du modèle échoué : {e}"),
+            }
+        });
+        if let Err(e) = r {
+            warn!("pilote : thread de préchauffage impossible : {e}");
+        }
+    }
+
+    /// « Ouvre X et … » avec X connu (`quick::open_prefix`) : X ouvert ici d'abord, sans menu
+    /// Démarrer (sinon Entrée dans la recherche Windows est demandée à la voix à chaque fois), puis
+    /// la phrase entière part à Freefall avec une note pour qu'il ne rouvre pas X. Attend que la
+    /// fenêtre au premier plan change (au plus `OPEN_FIRST_WAIT`, le pilote ne fait rien d'autre
+    /// pendant ce temps : aucune tâche n'est en cours). Ouverture refusée : phrase telle quelle.
+    fn open_first(&mut self, text: &str) -> String {
+        if !self.s.quick_commands {
+            return text.to_string();
+        }
+        let Some(q) = quick::open_prefix(text) else {
+            return text.to_string();
+        };
+        let name = match &q {
+            QuickCommand::Open { name, .. } | QuickCommand::Url { name, .. } => name.clone(),
+            _ => return text.to_string(),
+        };
+        let before = self.env.desktop.foreground();
+        if let Err(e) = self.env.desktop.quick(&q) {
+            warn!(ordre = %q.describe(), "pilote : ouverture avant la tâche refusée, Freefall ouvrira : {e}");
+            return text.to_string();
+        }
+        let deadline = Instant::now() + OPEN_FIRST_WAIT;
+        let mut appeared = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(OPEN_FIRST_POLL);
+            let now = self.env.desktop.foreground();
+            if now.is_some() && now != before {
+                appeared = true;
+                // Fenêtre tout juste au premier plan : son contenu se dessine encore.
+                std::thread::sleep(OPEN_FIRST_SETTLE);
+                break;
+            }
+        }
+        info!(ordre = %q.describe(), fenetre = appeared, "pilote : ouvert avant la tâche Freefall");
+        open_first_text(text, &name)
+    }
+
+    /// Lance une tâche Freefall (modèle vérifié d'abord).
+    fn launch(&mut self, text: &str) -> Result<(), String> {
+        if self.s.check_model
+            && let Err(why) = magnitude::check(&self.s.magnitude, self.env.status_file.as_deref(), self.model().as_deref())
+        {
+            warn!("pilote : modèle pas prêt : {why}");
+            self.set_phase(PilotPhase::NotReady);
+            // L'icône repassera à « prêt » d'elle-même quand le modèle répondra.
+            self.next_check = Some(Instant::now() + RECHECK_EVERY);
+            self.notify(
+                format!("Modèle pas prêt ({why}) : ordre ignoré. Redites-le dans un moment."),
+                ToastKind::Warning,
+            );
+            if self.last_restart.is_none_or(|t| t.elapsed() >= RESTART_EVERY) {
+                self.last_restart = Some(Instant::now());
+                magnitude::restart_supervisor(&self.s.magnitude_task);
+            }
+            return Err(format!("modèle pas prêt : {why}"));
+        }
+        // Après la vérification du modèle : rien n'est ouvert pour une tâche qui ne partira pas.
+        let opened = self.open_first(text);
+        let text = opened.as_str();
+        let runs = self.env.work_dir.join("runs");
+        let _ = std::fs::create_dir_all(&runs);
+        let (program, args) = freefall::command_line(&self.s, text, &runs);
+        self.next_id += 1;
+        let id = self.next_id;
+        let run = match Running::spawn(&program, &args, &self.env.work_dir, id, self.run_tx.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("Freefall n'a pas pu être lancé ({}) : {e}", program.display());
+                warn!("pilote : {msg}");
+                self.notify(msg.clone(), ToastKind::Error);
+                self.set_phase(PilotPhase::Ready);
+                return Err(msg);
+            }
+        };
+        self.set_phase(PilotPhase::Ready);
+        info!(tache = id, pid = run.child.id(), caracteres = text.chars().count(), "pilote : tâche Freefall lancée");
+        self.task = Some(Task {
+            id,
+            run,
+            text: text.to_string(),
+            started: Instant::now(),
+            confirm: None,
+            stopping: None,
+            killed: false,
+            eof: None,
+            exited: None,
+            result: None,
+            last_line: String::new(),
+        });
+        self.task_active.store(true, Ordering::SeqCst);
+        self.set_phase(PilotPhase::Task);
+        Ok(())
+    }
+
+    fn on_run(&mut self, id: u64, m: RunMsg) {
+        // Freefall abandonne la question au bout de 60 s ; une réponse plus tardive resterait dans
+        // le tube et répondrait à la question SUIVANTE : délai plafonné.
+        let timeout = Duration::from_secs(self.s.confirm_timeout_s.min(MAX_CONFIRM_WAIT_S) as u64);
+        let Some(t) = self.task.as_mut().filter(|t| t.id == id) else { return };
+        match m {
+            RunMsg::Eof => {
+                t.eof = Some(Instant::now());
+            }
+            RunMsg::Line(l) | RunMsg::Prompt(l) if l.trim().is_empty() => {}
+            m @ (RunMsg::Line(_) | RunMsg::Prompt(_)) => {
+                let (l, pending) = match m {
+                    RunMsg::Prompt(l) => (l, true),
+                    RunMsg::Line(l) => (l, false),
+                    RunMsg::Eof => return,
+                };
+                let parsed = freefall::parse_line(&l);
+                let log_text = self.env.log_text;
+                debug!(tache = id, "freefall : {}", line_for_log(&parsed, &l, log_text));
+                self.sink.send(AppEvent::Pilot(PilotEvent::Progress(l.trim().to_string())));
+                match parsed {
+                    FfLine::Confirm(_) if !pending => {
+                        // Ligne complète : pas une question en attente (texte recopié dans le
+                        // journal). Y répondre laisserait un « y » pour la question suivante.
+                        warn!(tache = id, ligne = %line_for_log(&parsed, &l, log_text), "pilote : fausse question de confirmation ignorée");
+                    }
+                    FfLine::Confirm(what) => {
+                        if t.stopping.is_some() {
+                            t.run.answer(false);
+                            return;
+                        }
+                        let prompt = freefall::parse_confirm(&what);
+                        let fg = self.env.desktop.foreground();
+                        let mut policy = confirm::decide(&prompt, &self.s, fg.as_ref());
+                        if let (Policy::Accorde(_), Some(first)) = (&policy, &fg) {
+                            // Fenêtre en train de changer (clic sur une autre application juste
+                            // avant) : la touche irait peut-être ailleurs. Relue après un court délai.
+                            std::thread::sleep(FOREGROUND_SETTLE);
+                            if let Some(p) = confirm::recheck(first, self.env.desktop.foreground().as_ref()) {
+                                policy = p;
+                            }
+                        }
+                        // Texte tapé (issu de l'ordre dicté) jamais dans le journal sans `log_text`.
+                        let geste = gesture_for_log(&prompt.command, log_text);
+                        match policy {
+                            Policy::Accorde(why) => {
+                                let ok = t.run.answer(true);
+                                info!(
+                                    tache = id,
+                                    geste = %geste,
+                                    motif = %prompt.reason,
+                                    pourquoi = %why,
+                                    transmis = ok,
+                                    "pilote : confirmation accordée d'office"
+                                );
+                                // Pas de bulle : pendant une tâche, une bulle par Entrée couvrirait
+                                // ce que Freefall veut cliquer. Événement seul (essai, journal).
+                                self.sink.send(AppEvent::Pilot(PilotEvent::AutoConfirmed(what)));
+                                return;
+                            }
+                            Policy::Demande(why) => {
+                                info!(tache = id, geste = %geste, motif = %prompt.reason, pourquoi = %why, "pilote : confirmation demandée à la voix");
+                            }
+                        }
+                        let now = Instant::now();
+                        t.confirm = Some((what.clone(), now + timeout, now));
+                        self.set_phase(PilotPhase::Confirm);
+                        // Question affichée jusqu'à la réponse (ou au délai), réaffichée après une
+                        // autre bulle : l'utilisateur doit savoir à quoi « Eny » dira oui.
+                        self.sink.send(AppEvent::Pilot(PilotEvent::Question(Some(format!(
+                            "Confirmer : {what} ? Dites « Eny » (oui) ou « Tsia » (non)."
+                        )))));
+                    }
+                    FfLine::Result(r) => t.result = Some(r),
+                    FfLine::Say(s) => self.notify(format!("Freefall : {s}"), ToastKind::Info),
+                    FfLine::Other(o) => t.last_line = o,
+                    FfLine::Turn(_) | FfLine::Cmd { .. } | FfLine::Interrupted => {}
+                }
+            }
+        }
+    }
+
+    /// Répond à la confirmation en attente.
+    fn answer(&mut self, yes: bool, how: &str) {
+        let Some(t) = self.task.as_mut() else { return };
+        let Some((what, _, _)) = t.confirm.take() else { return };
+        let ok = t.run.answer(yes);
+        info!(oui = yes, transmis = ok, "pilote : réponse à la confirmation ({how})");
+        self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
+        let msg = if yes { format!("Confirmé : {what}.") } else { format!("Refusé : {what}.") };
+        self.set_phase(PilotPhase::Task);
+        self.notify(msg, ToastKind::Info);
+    }
+
+    /// Arrêt de la tâche : refus de la confirmation en attente, Échap deux fois, puis fin forcée
+    /// après `stop_grace_s`.
+    fn stop(&mut self, why: &'static str) {
+        let Some(t) = self.task.as_mut() else { return };
+        if t.stopping.is_some() {
+            return;
+        }
+        info!(motif = why, "pilote : arrêt de la tâche");
+        t.stopping = Some((Instant::now(), why));
+        if t.confirm.take().is_some() {
+            t.run.answer(false);
+            self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
+        }
+        if t.exited.is_none() {
+            if self.env.desktop.input_ready() {
+                self.env.desktop.escape_twice();
+            } else {
+                // Session verrouillée (UAC…) : Échap n'atteindrait pas le bureau. Fin forcée au
+                // délai de grâce, touches relâchées au retour de l'utilisateur.
+                info!("pilote : bureau verrouillé, pas d'Échap Échap ; fin forcée au délai de grâce");
+            }
+        }
+        self.set_phase(PilotPhase::Task);
+    }
+
+    fn tick(&mut self) {
+        let grace = Duration::from_secs(self.s.stop_grace_s as u64);
+        let task_timeout = Duration::from_secs(self.s.task_timeout_s as u64);
+        let Some(t) = self.task.as_mut() else { return };
+        let now = Instant::now();
+        if t.exited.is_none()
+            && let Ok(Some(st)) = t.run.child.try_wait()
+        {
+            t.exited = Some((now, st.code()));
+        }
+        // Fin : processus terminé et sortie lue jusqu'au bout (ou plus rien depuis EXIT_WAIT).
+        if let Some((at, code)) = t.exited
+            && (t.eof.is_some() || now.saturating_duration_since(at) > EXIT_WAIT)
+        {
+            self.finish(code);
+            return;
+        }
+        if t.eof.is_some_and(|e| now.saturating_duration_since(e) > EXIT_WAIT) && t.exited.is_none() && !t.killed {
+            warn!("pilote : sortie fermée mais processus vivant, fin forcée");
+            t.run.kill();
+            t.killed = true;
+            self.release_pending = true;
+        }
+        if let Some((_, deadline, _)) = &t.confirm
+            && now >= *deadline
+        {
+            self.notify("Pas de réponse à la confirmation : refusée.", ToastKind::Info);
+            self.answer(false, "délai");
+            return;
+        }
+        if t.stopping.is_none() && now.saturating_duration_since(t.started) > task_timeout {
+            self.notify("Tâche trop longue : arrêtée.", ToastKind::Warning);
+            self.stop("délai de la tâche dépassé");
+            return;
+        }
+        if let Some((at, _)) = t.stopping
+            && !t.killed
+            && t.exited.is_none()
+            && now.saturating_duration_since(at) >= grace
+        {
+            warn!("pilote : la tâche ne s'est pas arrêtée après Échap Échap, fin forcée du processus");
+            t.run.kill();
+            t.killed = true;
+            self.release_pending = true;
+        }
+    }
+
+    /// Fin de la tâche : bulle, événement, état prêt.
+    fn finish(&mut self, code: Option<i32>) {
+        let Some(t) = self.task.take() else { return };
+        self.task_active.store(false, Ordering::SeqCst);
+        // (Fin forcée : `release_pending` posé au moment du kill.)
+        if t.confirm.is_some() {
+            self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
+        }
+        // Le motif d'un refus (sortie d'erreur) arrive parfois après la fin de la sortie standard.
+        t.run.wait_stderr(STDERR_WAIT);
+        let (ok, kind, msg) = outcome_message(&t.result, code, t.stopping.map(|s| s.1), t.killed, t.run.last_error(), &t.last_line, &t.text);
+        info!(
+            code = ?code,
+            statut = t.result.as_ref().map_or("aucun", |r| r.status.as_str()),
+            tours = t.result.as_ref().map_or(0, |r| r.turns),
+            duree_ms = t.started.elapsed().as_millis() as u64,
+            "pilote : tâche terminée"
+        );
+        self.set_phase(PilotPhase::Ready);
+        self.notify(msg.clone(), kind);
+        self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary: msg }));
+        if self.active && self.s.check_model {
+            self.next_check = Some(Instant::now() + RECHECK_EVERY);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if self.task.is_none() {
+            return;
+        }
+        self.stop("arrêt de Sooavoice");
+        let deadline = Instant::now() + Duration::from_secs(self.s.stop_grace_s as u64);
+        while self.task.is_some() && Instant::now() < deadline {
+            if let Ok((id, m)) = self.run_rx.recv_timeout(TICK) {
+                self.on_run(id, m);
+            }
+            self.tick();
+        }
+        if let Some(mut t) = self.task.take() {
+            t.run.kill();
+            self.task_active.store(false, Ordering::SeqCst);
+            self.release_pending = true;
+        }
+        self.release_input();
+    }
+}
+
+/// Geste d'une demande de confirmation pour le journal : sans `log_text`, jamais le texte tapé ni
+/// ce qui est cliqué (issus de l'ordre dicté ou de l'écran) : le verbe seul, plus les touches d'un
+/// `press` / `key` (pas du texte dicté) et la longueur du reste.
+pub fn gesture_for_log(command: &str, log_text: bool) -> String {
+    let c = command.trim();
+    if log_text {
+        return c.to_string();
+    }
+    let (verb, rest) = c.split_once(char::is_whitespace).unwrap_or((c, ""));
+    let rest = rest.trim();
+    let keys = ["press", "key", "keydown", "keyup", "hotkey"].contains(&verb.to_ascii_lowercase().as_str())
+        && !rest.is_empty()
+        && rest.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '_' | '-' | ' '))
+        && rest.len() <= 40;
+    if keys || rest.is_empty() {
+        c.to_string()
+    } else {
+        format!("{verb} (… {} caractères masqués, [log] log_text)", rest.chars().count())
+    }
+}
+
+/// Ligne de Freefall pour le journal : sans `log_text`, rien du texte de l'ordre, des gestes, de ce
+/// que dit le modèle ni du résumé ; seulement le type de ligne.
+fn line_for_log(parsed: &FfLine, raw: &str, log_text: bool) -> String {
+    if log_text {
+        return raw.trim().to_string();
+    }
+    match parsed {
+        FfLine::Turn(n) => format!("tour {n}"),
+        FfLine::Cmd { turn, n, line } => format!("geste {turn}.{n} : {}", gesture_for_log(line, false)),
+        FfLine::Say(s) => format!("say ({} caractères masqués)", s.chars().count()),
+        FfLine::Confirm(what) => format!("question : {}", gesture_for_log(&freefall::parse_confirm(what).command, false)),
+        FfLine::Result(r) => format!("résultat {} ({} tours, {} gestes)", r.status, r.turns, r.commands),
+        FfLine::Interrupted => "interrompu (l'utilisateur bouge la souris ou tape)".into(),
+        FfLine::Other(o) => format!("journal ({} caractères masqués)", o.chars().count()),
+    }
+}
+
+/// Supprime les traces de Freefall (`runs\`) plus vieilles que `days` jours, comme l'historique :
+/// elles contiennent le texte des ordres dictés et ce que Freefall a vu à l'écran. Rend le nombre
+/// d'entrées supprimées.
+pub fn purge_runs(dir: &std::path::Path, days: u32) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let max_age = Duration::from_secs(u64::from(days.max(1)) * 86_400);
+    let now = std::time::SystemTime::now();
+    let mut n = 0;
+    for e in entries.flatten() {
+        let Ok(meta) = e.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if now.duration_since(modified).unwrap_or_default() <= max_age {
+            continue;
+        }
+        let r = if meta.is_dir() { std::fs::remove_dir_all(e.path()) } else { std::fs::remove_file(e.path()) };
+        match r {
+            Ok(()) => n += 1,
+            Err(err) => warn!("pilote : trace de Freefall non supprimée ({}) : {err}", e.file_name().to_string_lossy()),
+        }
+    }
+    n
+}
+
+/// Message de fin de tâche : (réussie, type de bulle, texte).
+fn outcome_message(
+    result: &Option<FfResult>,
+    code: Option<i32>,
+    stopped: Option<&str>,
+    killed: bool,
+    stderr: Option<String>,
+    last_line: &str,
+    text: &str,
+) -> (bool, ToastKind, String) {
+    let short = |s: &str| crate::ui::icons::truncate_chars(s.trim(), 160);
+    if let Some(why) = stopped {
+        let how = if killed { " (processus terminé)" } else { "" };
+        return (false, ToastKind::Info, format!("Tâche arrêtée{how} : {why}."));
+    }
+    let Some(r) = result else {
+        let detail = stderr.filter(|e| !e.is_empty()).unwrap_or_else(|| last_line.to_string());
+        let msg = match code {
+            Some(2) => format!("Freefall a refusé la tâche : {}", short(&detail)),
+            Some(c) => format!("Freefall s'est arrêté (code {c}) : {}", short(&detail)),
+            None => "Freefall s'est arrêté brutalement.".to_string(),
+        };
+        return (false, ToastKind::Error, msg);
+    };
+    let summary = if r.summary.trim().is_empty() { short(text) } else { short(&r.summary) };
+    match r.status.as_str() {
+        "done" => (true, ToastKind::Info, format!("Fait : {summary}")),
+        "asked" => (true, ToastKind::Info, format!("Freefall demande : {summary}")),
+        "max_turns" => (false, ToastKind::Warning, format!("Pas fini après {} tours : {summary}", r.turns)),
+        "unverified" => (false, ToastKind::Warning, format!("Fait sans vérification possible : {summary}")),
+        "stopped" => (false, ToastKind::Info, "Tâche arrêtée.".to_string()),
+        status => {
+            let detail = r.error.as_deref().map(short).unwrap_or(summary);
+            (false, ToastKind::Error, format!("Échec ({status}) : {detail}"))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ essai sans micro
+
+/// Faux Freefall des essais (`testdata\faux-freefall.ps1`) : programme et arguments.
+pub fn fake_command() -> Vec<String> {
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("faux-freefall.ps1");
+    ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(std::iter::once(script.display().to_string()))
+        .collect()
+}
+
+/// Bureau de l'essai `--sans-action` : décrit sans agir.
+struct DryDesktop;
+
+impl Desktop for DryDesktop {
+    fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String> {
+        println!("[action] {} (non exécutée : --sans-action)", cmd.describe());
+        Ok(())
+    }
+    fn escape_twice(&mut self) {
+        println!("[action] Échap Échap (non envoyé : --sans-action)");
+    }
+    fn release_held(&mut self) -> bool {
+        println!("[action] touches tenues relâchées (non envoyé : --sans-action)");
+        true
+    }
+    fn foreground(&mut self) -> Option<Foreground> {
+        quick::visible_foreground()
+    }
+}
+
+/// `sooavoice pilote-essai "<phrase>"` : même chemin que le mode pilote, sans micro. Les lignes
+/// tapées ensuite sur l'entrée standard sont dites comme des phrases (« Eny », « Ajanony »…).
+/// `faux` : faux Freefall, sans vérification du modèle ; `sans_action` : ordres simples décrits.
+pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
+    let (cfg, warnings) = crate::config::Config::load_or_default(&crate::config::config_path()?);
+    for w in warnings {
+        eprintln!("configuration : {w}");
+    }
+    let mut s = cfg.pilot.clone();
+    if faux {
+        s.command = fake_command();
+        s.check_model = false;
+        s.warm_up = false;
+    }
+    let work_dir = crate::config::local_data_dir()?.join("pilote");
+    let (tx, rx) = unbounded();
+    let sink = EventSink::detached(tx);
+    let desktop: Box<dyn Desktop> = if sans_action { Box::new(DryDesktop) } else { Box::new(RealDesktop) };
+    let env = PilotEnv {
+        desktop,
+        record: None,
+        status_file: Some(work_dir.join("status.json")),
+        freefall_config: crate::config::freefall_config_path(),
+        work_dir,
+        log_text: false,
+    };
+    let pilot = PilotHandle::spawn(s, env, sink)?;
+    pilot.set_active(true);
+    let say = |id: u64, text: &str| {
+        pilot.utterance(Utterance { segment_id: id, text: text.to_string(), detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false })
+    };
+    println!("[phrase] {phrase}");
+    say(1, phrase);
+    {
+        let p = pilot.clone();
+        std::thread::spawn(move || {
+            let mut id = 1;
+            for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
+                id += 1;
+                println!("[phrase] {line}");
+                p.utterance(Utterance { segment_id: id, text: line, detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false });
+            }
+        });
+    }
+    let mut code = 0;
+    let mut waiting_task = false;
+    for ev in rx.iter() {
+        match ev {
+            AppEvent::Notify { text, kind } => println!("[bulle {kind:?}] {text}"),
+            AppEvent::Pilot(PilotEvent::Phase(p)) => println!("[état] pilote : {}", p.label()),
+            AppEvent::Pilot(PilotEvent::Progress(l)) => println!("  {l}"),
+            AppEvent::Pilot(PilotEvent::Question(Some(q))) => println!("[question] {q}"),
+            AppEvent::Pilot(PilotEvent::Question(None)) => {}
+            AppEvent::Pilot(PilotEvent::AutoConfirmed(what)) => println!("[confirmé d'office] {what}"),
+            AppEvent::Pilot(PilotEvent::Handled { segment_id, outcome, task_started }) => {
+                println!("[traité] {outcome}");
+                if task_started {
+                    waiting_task = true;
+                } else if segment_id == 1 && !waiting_task {
+                    code = i32::from(outcome.contains("refusé") || outcome.contains("non lancée"));
+                    break;
+                }
+            }
+            AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary }) => {
+                println!("[fin] {summary}");
+                code = if ok { 0 } else { 1 };
+                break;
+            }
+            _ => {}
+        }
+    }
+    pilot.shutdown();
+    Ok(code)
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classement_des_phrases() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        assert_eq!(classify("Ajanony.", &w, true), Decision::Control(PilotControl::Stop));
+        assert_eq!(classify("Eny", &w, true), Decision::Control(PilotControl::Yes));
+        assert_eq!(classify("Tsia !", &w, true), Decision::Control(PilotControl::No));
+        assert_eq!(classify("Défile.", &w, true), Decision::Quick(QuickCommand::Scroll { notches: -5 }));
+        assert_eq!(classify("Défile.", &w, false), Decision::TooShort("Défile.".into()));
+        assert_eq!(classify("Défile vers le bas.", &w, false), Decision::Task("Défile vers le bas.".into()));
+        // Mot de contrôle mal transcrit : ni tâche, ni réponse.
+        for t in ["Annie ?", "Ciao.", "Kenny.", "Die Saya ?", "et 2.", "絵2"] {
+            assert!(matches!(classify(t, &w, true), Decision::TooShort(_) | Decision::Control(_)), "{t}");
+        }
+        assert_eq!(
+            classify(" Ouvre Gmail et écris un brouillon à Paul. ", &w, true),
+            Decision::Task("Ouvre Gmail et écris un brouillon à Paul.".into())
+        );
+        assert_eq!(classify(" … ", &w, true), Decision::Empty);
+    }
+
+    #[test]
+    fn messages_de_fin() {
+        let r = |status: &str, summary: &str, error: Option<&str>| {
+            Some(FfResult { status: status.into(), turns: 3, commands: 4, summary: summary.into(), error: error.map(String::from) })
+        };
+        let m = |res: Option<FfResult>, code: Option<i32>| outcome_message(&res, code, None, false, None, "", "ouvre x");
+        assert_eq!(m(r("done", "Ouvert ✓", None), Some(0)), (true, ToastKind::Info, "Fait : Ouvert ✓".into()));
+        assert_eq!(m(r("done", "", None), Some(0)).2, "Fait : ouvre x");
+        assert_eq!(m(r("max_turns", "presque", None), Some(0)).2, "Pas fini après 3 tours : presque");
+        assert_eq!(m(r("error", "", Some("provider error")), Some(1)), (false, ToastKind::Error, "Échec (error) : provider error".into()));
+        let refus = outcome_message(&None, Some(2), None, false, Some("refusing --live: another agent is acting".into()), "", "x");
+        assert_eq!(refus.2, "Freefall a refusé la tâche : refusing --live: another agent is acting");
+        let arret = outcome_message(&None, None, Some("Ajanony"), true, None, "", "x");
+        assert_eq!(arret, (false, ToastKind::Info, "Tâche arrêtée (processus terminé) : Ajanony.".into()));
+    }
+
+    /// Bureau des tests : enregistre sans agir.
+    #[derive(Clone, Default)]
+    struct Rec(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<String>>>);
+
+    impl Desktop for Rec {
+        fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String> {
+            self.0.lock().unwrap().push(cmd.describe());
+            Ok(())
+        }
+        fn escape_twice(&mut self) {
+            self.0.lock().unwrap().push("esc esc".into());
+        }
+        fn foreground(&mut self) -> Option<Foreground> {
+            // Verrou relâché avant la panique de test (sinon empoisonné pour la suite du test).
+            let f = self.1.lock().unwrap().clone();
+            f.map(|f| {
+                assert!(f != "PANIQUE", "panique de test");
+                let (exe, title) = f.split_once('|').unwrap_or((f.as_str(), ""));
+                Foreground { exe: exe.into(), title: title.into(), ..Default::default() }
+            })
+        }
+        fn release_held(&mut self) -> bool {
+            self.0.lock().unwrap().push("relâche".into());
+            true
+        }
+    }
+
+    fn auto_confirmed(evs: &[AppEvent]) -> bool {
+        evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::AutoConfirmed(_))))
+    }
+
+    fn question(evs: &[AppEvent]) -> Option<String> {
+        evs.iter().find_map(|e| match e {
+            AppEvent::Pilot(PilotEvent::Question(Some(q))) => Some(q.clone()),
+            _ => None,
+        })
+    }
+
+    /// Entrée sur un élément inconnu (motif bénin) : réponse « y » sans question, sauf dans une
+    /// messagerie (programme ou titre de fenêtre) : la question est posée à la voix.
+    #[test]
+    fn confirmation_d_office_avec_freefall() {
+        let mut h = Harness::new("office", |_| {});
+        *h.desk.1.lock().unwrap() = Some("Notepad.exe|Sans titre - Bloc-notes".into());
+        h.say("Valide avec entree");
+        let evs = h.until(ended);
+        assert!(!evs.iter().any(|e| is_phase(e, PilotPhase::Confirm)), "{evs:?}");
+        assert!(auto_confirmed(&evs), "{evs:?}");
+        // Pas de bulle pendant la tâche (elle couvrirait ce que Freefall veut cliquer).
+        assert!(!Harness::notes(&evs).iter().any(|n| n.starts_with("Confirmé d'office")), "{evs:?}");
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, .. }))), "{evs:?}");
+
+        *h.desk.1.lock().unwrap() = Some("chrome.exe|Boîte de réception - Gmail".into());
+        h.say("Valide avec entree");
+        h.until(|e| is_phase(e, PilotPhase::Confirm));
+        std::thread::sleep(YES_AFTER_QUESTION);
+        h.say("Eny");
+        let evs = h.until(ended);
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, .. }))), "{evs:?}");
+
+        *h.desk.1.lock().unwrap() = Some("Slack.exe".into());
+        h.say("Valide avec entree");
+        h.until(|e| is_phase(e, PilotPhase::Confirm));
+        h.say("Tsia");
+        let evs = h.until(ended);
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, .. }))), "{evs:?}");
+    }
+
+    struct Harness {
+        pilot: PilotHandle,
+        rx: Receiver<AppEvent>,
+        desk: Rec,
+        history: Arc<Mutex<Vec<HistoryEntry>>>,
+        dir: PathBuf,
+        id: u64,
+    }
+
+    impl Harness {
+        fn new(tag: &str, adjust: impl FnOnce(&mut PilotSettings)) -> Self {
+            let dir = std::env::temp_dir().join(format!("sooavoice-pilote-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut s = PilotSettings { command: fake_command(), check_model: false, warm_up: false, stop_grace_s: 1, ..Default::default() };
+            adjust(&mut s);
+            let (tx, rx) = unbounded();
+            let desk = Rec::default();
+            let history: Arc<Mutex<Vec<HistoryEntry>>> = Arc::default();
+            let h2 = history.clone();
+            let env = PilotEnv {
+                desktop: Box::new(desk.clone()),
+                record: Some(Box::new(move |e| h2.lock().unwrap().push(e))),
+                work_dir: dir.clone(),
+                status_file: None,
+                freefall_config: None,
+                log_text: false,
+            };
+            let pilot = PilotHandle::spawn(s, env, EventSink::detached(tx)).unwrap();
+            pilot.set_active(true);
+            Self { pilot, rx, desk, history, dir, id: 0 }
+        }
+
+        fn say(&mut self, text: &str) {
+            self.say_cut(text, false);
+        }
+
+        fn say_cut(&mut self, text: &str, forced_cut: bool) {
+            self.say_ex(text, forced_cut, Instant::now());
+        }
+
+        fn say_ex(&mut self, text: &str, forced_cut: bool, detected_at: Instant) {
+            self.id += 1;
+            self.pilot.utterance(Utterance { segment_id: self.id, text: text.into(), detected_at, backend: BackendKind::Gpu, forced_cut });
+        }
+
+        /// Événements jusqu'à celui qui satisfait `f` (20 s au plus).
+        fn until(&self, f: impl Fn(&AppEvent) -> bool) -> Vec<AppEvent> {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut seen = Vec::new();
+            while Instant::now() < deadline {
+                if let Ok(ev) = self.rx.recv_timeout(Duration::from_millis(100)) {
+                    let stop = f(&ev);
+                    seen.push(ev);
+                    if stop {
+                        return seen;
+                    }
+                }
+            }
+            panic!("événement attendu absent ; reçus : {seen:#?}");
+        }
+
+        fn notes(evs: &[AppEvent]) -> Vec<String> {
+            evs.iter()
+                .filter_map(|e| match e {
+                    AppEvent::Notify { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.pilot.shutdown();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn is_phase(e: &AppEvent, p: PilotPhase) -> bool {
+        matches!(e, AppEvent::Pilot(PilotEvent::Phase(x)) if *x == p)
+    }
+
+    fn ended(e: &AppEvent) -> bool {
+        matches!(e, AppEvent::Pilot(PilotEvent::TaskEnded { .. }))
+    }
+
+    fn handled(e: &AppEvent) -> bool {
+        matches!(e, AppEvent::Pilot(PilotEvent::Handled { .. }))
+    }
+
+    /// Ordre simple : exécuté (bureau enregistreur), historique « → pilote », aucune tâche.
+    #[test]
+    fn ordre_simple_sans_tache() {
+        let mut h = Harness::new("simple", |_| {});
+        h.say("Onglet suivant.");
+        let evs = h.until(handled);
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Handled { task_started: false, .. }))));
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["Ctrl+Tab".to_string()]);
+        let hist = h.history.lock().unwrap().clone();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].dest.as_deref(), Some("→ pilote"));
+        assert!(hist[0].delivered);
+        h.say("Eny");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Rien à confirmer.".to_string()));
+        h.say("Ajanony");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Aucune tâche en cours.".to_string()));
+    }
+
+    /// Ligne complète imitant une question (texte du modèle recopié) : ignorée, sans « y » laissé
+    /// dans le tube ; la vraie question d'envoi qui suit est posée à la voix.
+    #[test]
+    fn fausse_question_ignoree() {
+        let mut h = Harness::new("fausse", |_| {});
+        *h.desk.1.lock().unwrap() = Some("Notepad.exe|Sans titre - Bloc-notes".into());
+        h.say("Fausse question puis envoi du message");
+        let evs = h.until(|e| is_phase(e, PilotPhase::Confirm));
+        assert!(!auto_confirmed(&evs), "{evs:?}");
+        h.say("Tsia");
+        let evs = h.until(ended);
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, .. }))), "{evs:?}");
+    }
+
+    /// « ferme X » : Alt+F4 si X est au premier plan, sinon bulle et rien d'envoyé ; « ferme la
+    /// fenêtre » sans condition. Deux mots : pas bloqué par la règle des 3 mots.
+    #[test]
+    fn ferme_x_au_premier_plan() {
+        let mut h = Harness::new("ferme", |_| {});
+        *h.desk.1.lock().unwrap() = Some("Notepad.exe|Sans titre - Bloc-notes".into());
+        h.say("Ferme Chrome.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Fenêtre Chrome pas au premier plan".to_string()), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty());
+        *h.desk.1.lock().unwrap() = Some("chrome.exe|Nouvel onglet - Google Chrome".into());
+        h.say("Ferme Chrome.");
+        h.until(handled);
+        h.say("Ferme cette fenêtre.");
+        h.until(handled);
+        assert_eq!(
+            *h.desk.0.lock().unwrap(),
+            vec!["Alt+F4 (ferme Chrome)".to_string(), "Alt+F4 (ferme la fenêtre au premier plan)".to_string()]
+        );
+    }
+
+    /// Tâche complète avec le faux Freefall : arguments, progression, caractères hors cp1252.
+    #[test]
+    fn tache_faite_et_accents() {
+        let mut h = Harness::new("faite", |s| s.max_turns = 7);
+        h.say("Ouvre le dossier des factures de décembre et trie-les par date");
+        let evs = h.until(ended);
+        let progress: Vec<&String> = evs
+            .iter()
+            .filter_map(|e| match e {
+                AppEvent::Pilot(PilotEvent::Progress(l)) => Some(l),
+                _ => None,
+            })
+            .collect();
+        let args = progress.iter().find(|l| l.starts_with("faux-freefall:")).expect("ligne des arguments");
+        assert!(args.contains("|--live|") && args.contains("|--max-turns|7|"), "{args}");
+        assert!(args.contains("--text=Ouvre le dossier des factures de décembre et trie-les par date"), "{args}");
+        assert!(!args.contains("--no-confirm"), "{args}");
+        assert!(evs.iter().any(|e| is_phase(e, PilotPhase::Task)));
+        match evs.last() {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary })) => {
+                assert!(ok);
+                assert_eq!(summary, "Fait : Factures triées → décembre ✓ « 12 fichiers »");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!h.pilot.task_active());
+        assert_eq!(h.history.lock().unwrap()[0].dest.as_deref(), Some("→ Freefall"));
+    }
+
+    /// Confirmation demandée (question sans fin de ligne), réponse « Eny » transmise sur l'entrée ;
+    /// une autre phrase pendant la tâche est ignorée.
+    #[test]
+    fn confirmation_eny() {
+        let mut h = Harness::new("eny", |_| {});
+        h.say("Envoie le message à Paul, confirme");
+        h.until(|e| is_phase(e, PilotPhase::Confirm));
+        h.say("Défile.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("Ajanony")), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty(), "aucune injection pendant une tâche");
+        std::thread::sleep(YES_AFTER_QUESTION);
+        h.say("Éni.");
+        let evs = h.until(ended);
+        assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Confirmé")), "{evs:?}");
+        match evs.last() {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, summary })) => assert_eq!(summary, "Fait : Message envoyé (confirmé)"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn confirmation_tsia() {
+        let mut h = Harness::new("tsia", |_| {});
+        h.say("Supprime le fichier, confirme");
+        h.until(|e| is_phase(e, PilotPhase::Confirm));
+        h.say("Tsia");
+        let evs = h.until(ended);
+        match evs.last() {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => assert_eq!(summary, "Tâche arrêtée."),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Sans réponse : refus automatique au délai.
+    #[test]
+    fn confirmation_sans_reponse() {
+        let mut h = Harness::new("delai", |s| s.confirm_timeout_s = 1);
+        h.say("Paie la facture, confirme");
+        let evs = h.until(ended);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("refusée")), "{evs:?}");
+    }
+
+    /// « Ajanony » : Échap Échap, puis fin forcée après le délai de grâce (le faux ne s'arrête pas).
+    #[test]
+    fn arret_ajanony() {
+        let mut h = Harness::new("arret", |_| {});
+        h.say("Fais une tâche lente");
+        h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("turn 2")));
+        let t0 = Instant::now();
+        h.say("Ajanony !");
+        let evs = h.until(ended);
+        // Fin forcée : Freefall n'a pas relâché ses touches, Sooavoice le fait.
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["esc esc".to_string(), "relâche".to_string()]);
+        match evs.last() {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => {
+                assert_eq!(summary, "Tâche arrêtée (processus terminé) : Ajanony.")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert!(!h.pilot.task_active());
+    }
+
+    /// Refus de Freefall (code 2, motif sur la sortie d'erreur) et échec du modèle.
+    #[test]
+    fn refus_et_echec() {
+        let mut h = Harness::new("refus", |_| {});
+        h.say("Fais ça, refus");
+        let evs = h.until(ended);
+        match evs.last() {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => {
+                assert_eq!(summary, "Freefall a refusé la tâche : refusing --live: another agent is acting (pid 123)")
+            }
+            other => panic!("{other:?}"),
+        }
+        h.say("Fais ça, echec");
+        let evs = h.until(ended);
+        match evs.last() {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => {
+                assert_eq!(summary, "Échec (error) : provider error: connection refused")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn started(evs: &[AppEvent]) -> bool {
+        evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::Handled { task_started: true, .. })))
+    }
+
+    /// Phrase arrivée après la sortie du mode pilote : ni ordre simple ni tâche ; « Ajanony »
+    /// reste compris. De retour dans le mode pilote, tout refonctionne.
+    #[test]
+    fn hors_du_mode_pilote() {
+        let mut h = Harness::new("hors", |_| {});
+        h.pilot.set_active(false);
+        h.say("Défile.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("Mode pilote quitté")), "{evs:?}");
+        h.say("Ouvre Gmail et écris un brouillon à Paul");
+        let evs = h.until(handled);
+        assert!(!started(&evs), "{evs:?}");
+        assert!(!h.pilot.task_active());
+        h.say("Ajanony");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Aucune tâche en cours.".to_string()), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty(), "rien d'exécuté hors du mode pilote");
+        let hist = h.history.lock().unwrap().clone();
+        assert_eq!(hist[0].dest.as_deref(), Some("→ pilote (mode quitté)"));
+        assert!(!hist[0].delivered);
+        h.pilot.set_active(true);
+        h.say("Onglet suivant.");
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["Ctrl+Tab".to_string()]);
+    }
+
+    /// Parole coupée de force : ni le morceau coupé ni le suivant ne lancent quoi que ce soit
+    /// (une seule bulle) ; la phrase d'après refonctionne.
+    #[test]
+    fn phrase_coupee_ignoree() {
+        let mut h = Harness::new("coupee", |_| {});
+        h.say_cut("Ouvre Gmail et écris un long brouillon à Paul pour lui dire que", true);
+        let evs = h.until(handled);
+        assert!(!started(&evs), "{evs:?}");
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("trop long")), "{evs:?}");
+        h.say("Défile.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).is_empty(), "{evs:?}");
+        h.say_cut("Onglet suivant.", true);
+        h.until(handled);
+        h.say("Eny");
+        let evs = h.until(handled);
+        assert!(!Harness::notes(&evs).contains(&"Rien à confirmer.".to_string()), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty(), "rien d'exécuté depuis un morceau de phrase");
+        h.say("Défile.");
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["molette vers le bas (5 crans)".to_string()]);
+    }
+
+    /// Modèle pas prêt : rien n'est lancé, état « modèle non prêt ».
+    #[test]
+    fn modele_pas_pret() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut h = Harness::new("pasprêt", |s| {
+            s.check_model = true;
+            s.magnitude = free;
+            s.magnitude_task = String::new();
+        });
+        h.say("Ouvre Gmail et écris un brouillon");
+        let evs = h.until(handled);
+        assert!(evs.iter().any(|e| is_phase(e, PilotPhase::NotReady)));
+        assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Modèle pas prêt")), "{evs:?}");
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Handled { task_started: false, .. }))));
+        assert!(!h.history.lock().unwrap()[0].delivered);
+        // Gmail n'est pas ouvert d'avance pour une tâche qui ne part pas.
+        assert!(h.desk.0.lock().unwrap().is_empty(), "{:?}", h.desk.0.lock().unwrap());
+    }
+
+    /// « Ouvre la calculatrice et calcule… » : la calculatrice est ouverte par Sooavoice (pas de
+    /// menu Démarrer, donc pas d'Entrée à confirmer à la voix), puis la phrase part à Freefall
+    /// avec la note « déjà ouvert ». X inconnu : rien d'ouvert d'avance.
+    #[test]
+    fn ouvre_x_avant_freefall() {
+        let mut h = Harness::new("ouvreavant", |_| {});
+        h.say("Ouvre la calculatrice et calcule 12 fois 7.");
+        let evs = h.until(ended);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["ouvre calculatrice (calc.exe)".to_string()]);
+        let task = evs.iter().find_map(|e| match e {
+            AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("task: ") => Some(l.clone()),
+            _ => None,
+        });
+        assert!(task.as_deref().is_some_and(|l| l.contains("calcule 12 fois 7. Déjà fait : calculatrice vient d'être ouvert")), "{evs:?}");
+        h.desk.0.lock().unwrap().clear();
+        h.say("Ouvre Spotify et mets de la musique.");
+        h.until(ended);
+        assert!(h.desk.0.lock().unwrap().is_empty());
+        assert_eq!(
+            open_first_text("Ouvre Gmail et écris à Paul", "gmail"),
+            "Ouvre Gmail et écris à Paul. Déjà fait : gmail vient d'être ouvert et est au premier plan, ne l'ouvre pas une deuxième fois."
+        );
+    }
+
+    /// Entrée dans le mode pilote : modèle de Freefall vérifié puis préchauffé une seule fois
+    /// (au plus une fois toutes les 5 min), dans un thread à part.
+    #[test]
+    fn prechauffage_a_l_entree() {
+        const H: &str = r#"{"state":{"_tag":"Ready"}}"#;
+        const M: &str = r#"{"object":"list","data":[{"id":"hf:qwen4"}]}"#;
+        let (addr, req) = magnitude::tests::serve_rec(vec![(200, H, false), (200, M, false), (200, "{}", false), (200, H, false), (200, M, false)]);
+        let h = Harness::new("prechauffage", |s| {
+            s.check_model = true;
+            s.warm_up = true;
+            s.magnitude = addr;
+            s.model = "hf:qwen4".into();
+        });
+        h.pilot.check_model();
+        let wait = || req.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(wait().starts_with("GET /health"));
+        assert!(wait().starts_with("GET /inference/v1/models"));
+        let post = wait();
+        assert!(post.starts_with("POST /inference/v1/chat/completions"), "{post}");
+        assert!(post.contains(r#""model":"hf:qwen4""#) && post.contains(r#""max_tokens":1"#), "{post}");
+        // Seconde entrée : vérifiée, pas préchauffée de nouveau.
+        h.pilot.check_model();
+        assert!(wait().starts_with("GET /health"));
+        assert!(wait().starts_with("GET /inference/v1/models"));
+        assert!(req.recv_timeout(Duration::from_millis(600)).is_err());
+    }
+
+    /// Un « Eny » dont la parole s'est terminée avant la question (second « Eny » transcrit en
+    /// retard) n'y répond pas ; la question reste affichée et un vrai « Eny » y répond.
+    #[test]
+    fn eny_dit_avant_la_question_ignore() {
+        let mut h = Harness::new("enytot", |_| {});
+        h.say("Envoie le message à Paul, confirme");
+        let evs = h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Question(Some(_)))));
+        assert!(question(&evs).is_some_and(|q| q.starts_with("Confirmer : ")), "{evs:?}");
+        h.say_ex("Eny", false, Instant::now() - Duration::from_secs(2));
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("dit avant cette question")), "{evs:?}");
+        assert!(h.pilot.task_active());
+        std::thread::sleep(YES_AFTER_QUESTION);
+        h.say("Eny");
+        let evs = h.until(ended);
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::Question(None)))), "{evs:?}");
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, .. }))), "{evs:?}");
+    }
+
+    /// Phrase commencée dans une session du mode pilote quittée puis rouverte pendant sa
+    /// transcription : ne lance rien ; une phrase de la nouvelle session, si.
+    #[test]
+    fn phrase_d_une_session_quittee() {
+        let mut h = Harness::new("session", |_| {});
+        h.pilot.set_active(false);
+        h.pilot.set_active_since(true, 10);
+        h.say("Ferme la fenêtre."); // segment 1 < 10 : session précédente
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("Mode pilote quitté")), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty());
+        h.id = 10;
+        h.say("Onglet suivant.");
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["Ctrl+Tab".to_string()]);
+    }
+
+    /// Panique dans le thread du pilote en pleine tâche : Freefall tué, dictée débloquée, et le
+    /// pilote répond encore aux ordres suivants.
+    #[test]
+    fn panique_rattrapee_en_pleine_tache() {
+        let mut h = Harness::new("panique", |_| {});
+        *h.desk.1.lock().unwrap() = Some("PANIQUE".into());
+        h.say("Valide avec entree");
+        let evs = h.until(ended);
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, .. }))), "{evs:?}");
+        assert!(!h.pilot.task_active());
+        assert!(h.desk.0.lock().unwrap().contains(&"relâche".to_string()));
+        *h.desk.1.lock().unwrap() = None;
+        h.say("Onglet suivant.");
+        h.until(handled);
+        assert!(h.desk.0.lock().unwrap().contains(&"Ctrl+Tab".to_string()));
+    }
+
+    /// Modèle encore en chargement à l'entrée : l'icône passe d'elle-même à « prêt » (nouvelle
+    /// vérification périodique) et le préchauffage est alors lancé.
+    #[test]
+    fn modele_pret_plus_tard() {
+        const H0: &str = r#"{"state":{"_tag":"Starting"}}"#;
+        const H: &str = r#"{"state":{"_tag":"Ready"}}"#;
+        const M: &str = r#"{"object":"list","data":[{"id":"hf:qwen4"}]}"#;
+        let (addr, req) = magnitude::tests::serve_rec(vec![(200, H0, false), (200, H, false), (200, M, false), (200, "{}", false)]);
+        let h = Harness::new("plustard", |s| {
+            s.check_model = true;
+            s.warm_up = true;
+            s.magnitude = addr;
+            s.model = "hf:qwen4".into();
+        });
+        h.pilot.check_model();
+        h.until(|e| is_phase(e, PilotPhase::NotReady));
+        let evs = h.until(|e| is_phase(e, PilotPhase::Ready));
+        assert!(!evs.is_empty());
+        let wait = || req.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(wait().starts_with("GET /health"));
+        assert!(wait().starts_with("GET /health"));
+        assert!(wait().starts_with("GET /inference/v1/models"));
+        assert!(wait().starts_with("POST /inference/v1/chat/completions"));
+    }
+
+    #[test]
+    fn journal_sans_texte_dicte() {
+        assert_eq!(gesture_for_log("type \"mon code d'accès est 4512\"", false), "type (… 27 caractères masqués, [log] log_text)");
+        assert_eq!(gesture_for_log("type \"x\"", true), "type \"x\"");
+        assert_eq!(gesture_for_log("press return", false), "press return");
+        assert_eq!(gesture_for_log("press ctrl+shift+t", false), "press ctrl+shift+t");
+        assert!(!gesture_for_log("click 812 640 « Envoyer » → Paul", false).contains("Paul"));
+        assert!(!gesture_for_log("press \"Paul 4512\"", false).contains("4512"));
+        let l = "[confirm] type \"code 4512\"  (the focused element is unknown). Run it? [y/N]";
+        let logged = line_for_log(&freefall::parse_line(l), l, false);
+        assert!(!logged.contains("4512"), "{logged}");
+        let l = "say: \"Paul habite 12 rue X\"";
+        assert!(!line_for_log(&freefall::parse_line(l), l, false).contains("Paul"));
+        let l = "cmd 1.2  type \"secret\"";
+        assert!(!line_for_log(&freefall::parse_line(l), l, false).contains("secret"));
+        let l = "task: écris à Paul";
+        assert!(!line_for_log(&freefall::parse_line(l), l, false).contains("Paul"));
+        assert!(line_for_log(&freefall::parse_line(l), l, true).contains("Paul"));
+    }
+
+    /// Traces de Freefall plus vieilles que la rétention de l'historique : supprimées.
+    #[test]
+    fn purge_des_traces() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-pilote-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("ancien.jsonl");
+        let new = dir.join("recent.jsonl");
+        std::fs::write(&old, "x").unwrap();
+        std::fs::write(&new, "y").unwrap();
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(40 * 86_400)).unwrap();
+        drop(f);
+        assert_eq!(purge_runs(&dir, 30), 1);
+        assert!(!old.exists() && new.exists());
+        assert_eq!(purge_runs(&dir.join("absent"), 30), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
