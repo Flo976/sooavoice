@@ -1,12 +1,14 @@
 //! Canal local du pilote : un tube nommé servi par l'application, pour les processus courts du
 //! même utilisateur (sous-commande `pilote-essai`, hooks de la conversation Claude).
 //!
-//! - Tube `\\.\pipe\sooavoice-pilote-<SID>` : clients distants refusés, accès réservé à
-//!   l'utilisateur courant. Un fil par connexion ; une ligne JSON (UTF-8) par message.
+//! - Tube `\\.\pipe\sooavoice-pilote-<SID>-s<session Windows>` : clients distants refusés, accès
+//!   réservé à l'utilisateur courant, un tube par session Windows (comme l'instance unique). Un fil par connexion ; une ligne JSON (UTF-8) par message.
 //! - Requêtes (champ `type`) : `essai` (phrase injectée dans le VRAI pilote, événements renvoyés au
 //!   fil de l'eau), `accord` (oui ou non demandé à la voix), `connu` (destinataires déjà confirmés
 //!   à la voix), `memoire_ecrire` / `memoire_lire` (petite mémoire en RAM), `outil` (premier outil
-//!   appelé par Claude après une demande), `reponse` (réponse de Claude remise par son hook).
+//!   appelé par Claude après une demande), `reponse` (réponse de Claude remise par son hook ; champ
+//!   facultatif `session` : identifiant de la conversation qui répond, comparé à celui de la
+//!   conversation du pilote, une réponse d'une autre conversation est acquittée puis jetée).
 //! - Fin d'un essai (`evt: fin`), pour une machine, sans lire aucun texte :
 //!   - `ok` : le chemin de la phrase est allé à son terme (ordre fait, réponse de Claude reçue,
 //!     tâche Freefall finie, réponse de ChatGPT dite en entier). Ce n'est PAS « la demande est
@@ -302,6 +304,22 @@ pub struct Etat {
     essais: AtomicU64,
     /// Où en est un texte confié à la voix de l'application (voix simulée dans les tests).
     suivi: Box<dyn Fn(u64) -> Suivi + Send + Sync>,
+    /// Identifiant de la conversation Claude du pilote (None : inconnu, rien n'est filtré).
+    session: Box<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+/// Identifiant de session écrit par `claude::Session` au lancement de la conversation du pilote.
+fn session_ecrite(fichier: &Path) -> Option<String> {
+    std::fs::read_to_string(fichier).ok().map(|s| s.trim().to_string()).filter(|s| s.len() == 36)
+}
+
+/// Vrai si une réponse annoncée par la conversation `annoncee` n'est pas celle du pilote
+/// (`courante`). Champ absent ou conversation du pilote inconnue : rien ne permet de l'écarter.
+fn autre_conversation(annoncee: Option<&str>, courante: Option<&str>) -> bool {
+    match (annoncee.map(str::trim).filter(|a| !a.is_empty()), courante) {
+        (Some(a), Some(c)) => !a.eq_ignore_ascii_case(c.trim()),
+        _ => false,
+    }
 }
 
 fn erreur(texte: &str) -> Value {
@@ -442,7 +460,21 @@ fn verdict_json(v: Verdict) -> Value {
 
 impl Etat {
     pub fn new(pilot: PilotHandle, destinataires: Option<PathBuf>) -> Self {
-        Self { pilot, memoire: Mutex::default(), destinataires, essais: AtomicU64::new(0), suivi: Box::new(|n| crate::voix::poignee().suivi(n)) }
+        Self {
+            pilot,
+            memoire: Mutex::default(),
+            destinataires,
+            essais: AtomicU64::new(0),
+            suivi: Box::new(|n| crate::voix::poignee().suivi(n)),
+            session: Box::new(|| None),
+        }
+    }
+
+    /// La conversation du pilote se reconnaît à l'identifiant écrit dans ce fichier (relu à chaque
+    /// réponse : il change quand une conversation neuve est lancée).
+    pub fn avec_session(mut self, fichier: Option<PathBuf>) -> Self {
+        self.session = Box::new(move || fichier.as_deref().and_then(session_ecrite));
+        self
     }
 
     /// Traite une requête : écrit sa réponse (ou ses événements) sur `s`.
@@ -513,6 +545,13 @@ impl Etat {
         };
         if texte.trim().is_empty() {
             return json!({});
+        }
+        // Réponse d'une autre conversation (ancienne, encore ouverte après une relance) : jamais
+        // affichée ni dite comme celle du pilote. Acquittée sans erreur, pour que le hook ne la
+        // dépose pas non plus dans un fichier relevé plus tard.
+        if autre_conversation(req.get("session").and_then(Value::as_str), (self.session)().as_deref()) {
+            info!("canal : réponse d'une autre conversation Claude ignorée");
+            return json!({ "ignoree": true });
         }
         let id = req.get("id").and_then(Value::as_str).unwrap_or_default();
         if claude::remettre(id, texte.to_string()) { json!({}) } else { erreur("conversation Claude du pilote absente") }
@@ -891,13 +930,30 @@ fn sid_courant() -> Option<String> {
     }
 }
 
-/// Nom du tube de l'utilisateur courant.
+/// Session Windows de ce processus (None : illisible).
+fn session_windows() -> Option<u32> {
+    let mut session = 0u32;
+    // SAFETY : écrit un u32 local.
+    unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) }.ok().map(|()| session)
+}
+
+/// Nom du tube pour cet utilisateur et cette session Windows.
+fn nom_pour(qui: &str, session: Option<u32>) -> String {
+    match session {
+        Some(n) => format!(r"\\.\pipe\sooavoice-pilote-{qui}-s{n}"),
+        None => format!(r"\\.\pipe\sooavoice-pilote-{qui}"),
+    }
+}
+
+/// Nom du tube de l'utilisateur courant, dans sa session Windows : l'instance unique de
+/// l'application est par session, son tube aussi (un hook ne parle jamais à l'application d'une
+/// autre session). Le serveur et les clients (même programme) passent tous par ici.
 pub fn nom_du_tube() -> String {
     let qui = sid_courant().unwrap_or_else(|| {
         let u: String = std::env::var("USERNAME").unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect();
         if u.is_empty() { "inconnu".into() } else { u }
     });
-    format!(r"\\.\pipe\sooavoice-pilote-{qui}")
+    nom_pour(&qui, session_windows())
 }
 
 /// Poignée d'une instance du tube, fermée à la destruction.
@@ -1101,7 +1157,13 @@ fn panique(e: &(dyn std::any::Any + Send)) -> String {
 
 /// Sert le tube `nom` : la première instance est créée ici (erreur rendue), puis le fil
 /// `sv-canal` accueille les clients, un fil par connexion.
+#[cfg(test)]
 pub fn servir(nom: String, etat: Arc<Etat>) -> Result<(), String> {
+    servir_jusqu_a(nom, etat, None)
+}
+
+/// `servir` ; `fin` est lâché quand le fil `sv-canal` s'arrête (tube perdu, paniques répétées).
+fn servir_jusqu_a(nom: String, etat: Arc<Etat>, fin: Option<Sender<()>>) -> Result<(), String> {
     let premiere = creer_instance(&nom, true)?;
     std::thread::Builder::new()
         .name("sv-canal".into())
@@ -1128,7 +1190,8 @@ pub fn servir(nom: String, etat: Arc<Etat>) -> Result<(), String> {
                     }
                 }
             }
-            error!("sv-canal : canal du pilote arrêté (essais et accords indisponibles jusqu'au redémarrage)");
+            error!("sv-canal : canal du pilote arrêté (essais et accords indisponibles tant qu'il n'est pas rouvert)");
+            drop(fin);
         })
         .map(|_| ())
         .map_err(|e| format!("fil sv-canal impossible : {e}"))
@@ -1175,9 +1238,61 @@ fn accueillir(nom: &str, etat: &Arc<Etat>, suivante: &mut Option<Instance>, ouve
     true
 }
 
+/// Bulle : le canal n'a pas pu être ouvert (ou a été perdu) malgré les nouveaux essais.
+pub const CANAL_INDISPONIBLE: &str = "Canal du pilote indisponible : tout paiement, suppression ou envoi demandé à Claude sera refusé \
+                                      (l'accord vocal ne peut pas lui être demandé). Si cela dure, redémarrez Sooavoice.";
+/// Bulle : le canal est de nouveau ouvert après un avertissement.
+pub const CANAL_RETABLI: &str = "Canal du pilote rétabli : les accords vocaux fonctionnent de nouveau.";
+
+/// Rythme des nouveaux essais d'ouverture du tube.
+#[derive(Clone, Copy)]
+struct Reprise {
+    /// Essais rapprochés avant d'avertir l'utilisateur, et leur écart.
+    essais: u32,
+    pas: Duration,
+    /// Écart des essais suivants, sans fin (le canal revient dès que le nom est libre).
+    pas_long: Duration,
+}
+
+const REPRISE: Reprise = Reprise { essais: 20, pas: Duration::from_millis(500), pas_long: Duration::from_secs(30) };
+
+/// Garde le tube ouvert : création réessayée (nom encore tenu par un processus qui s'arrête),
+/// `avertir` appelé si le canal reste indisponible puis quand il revient, tube rouvert s'il est
+/// perdu. Ne rend jamais la main (fil dédié) ; un échec n'est jamais silencieux.
+fn tenir_ouvert(nom: &str, etat: &Arc<Etat>, r: Reprise, avertir: &dyn Fn(&'static str, ToastKind)) {
+    loop {
+        let mut essai = 0u32;
+        let rx = loop {
+            let (tx, rx) = bounded::<()>(0);
+            match servir_jusqu_a(nom.to_string(), etat.clone(), Some(tx)) {
+                Ok(()) => break rx,
+                Err(e) => {
+                    essai += 1;
+                    if essai == 1 {
+                        warn!("canal du pilote indisponible, nouveaux essais : {e}");
+                    }
+                    if essai == r.essais {
+                        error!("canal du pilote toujours indisponible après {essai} essais : {e}");
+                        avertir(CANAL_INDISPONIBLE, ToastKind::Warning);
+                    }
+                    std::thread::sleep(if essai < r.essais { r.pas } else { r.pas_long });
+                }
+            }
+        };
+        info!(essais = essai + 1, "canal du pilote ouvert (tube nommé de l'utilisateur)");
+        if essai >= r.essais {
+            avertir(CANAL_RETABLI, ToastKind::Info);
+        }
+        // Rend la main quand le fil `sv-canal` s'arrête : le tube est alors rouvert.
+        let _ = rx.recv();
+        std::thread::sleep(r.pas);
+    }
+}
+
 /// Démarre le canal dans l'application (jamais dans une sous-commande) : tube de l'utilisateur,
-/// et relais des réponses de la conversation Claude vers les essais en cours.
-pub fn demarrer(pilot: PilotHandle) {
+/// et relais des réponses de la conversation Claude vers les essais en cours. `session` : fichier
+/// de l'identifiant de la conversation Claude du pilote ; `sink` : bulles si le canal manque.
+pub fn demarrer(pilot: PilotHandle, session: Option<PathBuf>, sink: crate::types::EventSink) {
     let diffusion = pilot.diffusion().clone();
     let (tx, rx) = unbounded();
     claude::abonner(tx);
@@ -1198,9 +1313,14 @@ pub fn demarrer(pilot: PilotHandle) {
         warn!("canal du pilote : relais des réponses de Claude impossible : {e}");
     }
     let nom = nom_du_tube();
-    match servir(nom, Arc::new(Etat::new(pilot, fichier_destinataires()))) {
-        Ok(()) => info!("canal du pilote ouvert (tube nommé de l'utilisateur)"),
-        Err(e) => warn!("canal du pilote indisponible : {e}"),
+    let etat = Arc::new(Etat::new(pilot, fichier_destinataires()).avec_session(session));
+    let bulles = sink.clone();
+    let r = std::thread::Builder::new().name("sv-canal-veille".into()).spawn(move || {
+        tenir_ouvert(&nom, &etat, REPRISE, &|texte, kind| bulles.send(AppEvent::Notify { text: texte.into(), kind }));
+    });
+    if let Err(e) = r {
+        error!("canal du pilote indisponible : fil de veille impossible : {e}");
+        sink.send(AppEvent::Notify { text: CANAL_INDISPONIBLE.into(), kind: ToastKind::Warning });
     }
 }
 
@@ -2302,6 +2422,81 @@ mod tests {
         assert_eq!(w, b"{\"t\":\"a\\nb\"}\n");
     }
 
+    /// Nom du tube encore tenu au démarrage : la création est réessayée, sans bulle si elle finit
+    /// par réussir ; s'il reste pris, une bulle le dit, puis une autre quand le canal revient.
+    #[test]
+    fn tube_reessaye_puis_annonce() {
+        let b = Banc::new("reprise", PilotBrain::Freefall);
+        let d = Duration::from_secs(10);
+        let lire = json!({"type": "memoire_lire", "cle": "a"});
+        let r = Reprise { essais: 4, pas: Duration::from_millis(50), pas_long: Duration::from_millis(100) };
+        let lancer = |nom: &str| {
+            let (tx, rx) = unbounded::<&'static str>();
+            let (nom, etat) = (nom.to_string(), b.etat.clone());
+            std::thread::spawn(move || tenir_ouvert(&nom, &etat, r, &|t, _| { let _ = tx.send(t); }));
+            rx
+        };
+        // Nom libéré avant la fin des essais rapprochés : canal ouvert, aucune bulle.
+        let nom = format!(r"\\.\pipe\sooavoice-pilote-test-reprise-a-{}", std::process::id());
+        let tenu = creer_instance(&nom, true).unwrap();
+        let rx = lancer(&nom);
+        std::thread::sleep(Duration::from_millis(80));
+        drop(tenu);
+        let limite = Instant::now() + d;
+        while demander_sur(&nom, &lire, d).is_err() {
+            assert!(Instant::now() < limite, "le canal n'a jamais été ouvert");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rx.try_recv().is_err(), "aucune bulle quand un nouvel essai réussit");
+        // Nom tenu plus longtemps : bulle d'avertissement, une seule ; puis le canal revient.
+        let nom = format!(r"\\.\pipe\sooavoice-pilote-test-reprise-b-{}", std::process::id());
+        let tenu = creer_instance(&nom, true).unwrap();
+        let rx = lancer(&nom);
+        assert_eq!(rx.recv_timeout(d), Ok(CANAL_INDISPONIBLE));
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(rx.try_recv().is_err(), "l'avertissement n'est pas répété");
+        drop(tenu);
+        assert_eq!(rx.recv_timeout(d), Ok(CANAL_RETABLI));
+        assert_eq!(demander_sur(&nom, &lire, d).unwrap(), json!({"valeur": null}));
+    }
+
+    /// Réponse du hook `Stop` : celle d'une autre conversation que celle du pilote est acquittée
+    /// et jetée ; sans champ `session`, ou sans identifiant connu ici, rien n'est filtré.
+    #[test]
+    fn reponse_d_une_autre_conversation_ignoree() {
+        let courante = "11111111-2222-3333-4444-555555555555";
+        let autre = "99999999-2222-3333-4444-555555555555";
+        assert!(autre_conversation(Some(autre), Some(courante)));
+        assert!(!autre_conversation(Some(courante), Some(courante)));
+        assert!(!autre_conversation(Some(&courante.to_uppercase()), Some(courante)));
+        assert!(!autre_conversation(None, Some(courante)), "champ absent : accepté");
+        assert!(!autre_conversation(Some(""), Some(courante)), "champ vide : accepté");
+        assert!(!autre_conversation(Some(autre), None), "conversation du pilote inconnue : accepté");
+        let b = Banc::new("session", PilotBrain::Claude);
+        let fichier = b.dir.join("session.id");
+        std::fs::write(&fichier, format!("{courante}\n")).unwrap();
+        let etat = Etat::new(b.pilot.clone(), None).avec_session(Some(fichier.clone()));
+        let req = |session: Option<&str>| {
+            let mut r = json!({"type": "reponse", "id": "1", "texte": "C'est fait."});
+            if let Some(s) = session {
+                r["session"] = json!(s);
+            }
+            une(&etat, r)
+        };
+        // Autre conversation : acquittée sans erreur (le hook ne la garde pas en fichier), jetée.
+        assert_eq!(req(Some(autre)), json!({"ignoree": true}));
+        // Conversation du pilote, ou champ absent : remise au fil de la conversation (absent dans
+        // ce test, d'où l'erreur : la réponse a bien suivi son chemin ordinaire).
+        for s in [Some(courante), None] {
+            let r = req(s);
+            assert!(r.get("ignoree").is_none() && r["erreur"].as_str().is_some_and(|e| e.contains("absente")), "{s:?} : {r}");
+        }
+        // Identifiant illisible ici (fichier absent ou abîmé) : rien n'est filtré.
+        std::fs::write(&fichier, "pas un identifiant").unwrap();
+        assert!(req(Some(autre)).get("ignoree").is_none());
+        assert_eq!(session_ecrite(&fichier), None);
+    }
+
     /// Le vrai tube, sous un nom de test : requêtes simultanées, plusieurs requêtes par connexion,
     /// tube absent signalé clairement, nom déjà pris refusé.
     #[test]
@@ -2345,6 +2540,12 @@ mod tests {
         let fin = suivre_sur(&nom, &json!({"type": "essai", "texte": "Onglet suivant.", "attendre_s": 10}), d, |v| vus.push(v["evt"].as_str().unwrap().to_string())).unwrap();
         assert_eq!((vus, code_essai(&fin)), (vec!["resultat".to_string(), "traite".to_string(), "fin".to_string()], 0));
         assert!(nom_du_tube().starts_with(r"\\.\pipe\sooavoice-pilote-S-1-"), "tube nommé d'après le SID");
+        // … et d'après la session Windows : deux sessions du même utilisateur ne partagent pas le tube.
+        assert_eq!(nom_pour("S-1-5-21-1", Some(3)), r"\\.\pipe\sooavoice-pilote-S-1-5-21-1-s3");
+        assert_ne!(nom_pour("S-1-5-21-1", Some(1)), nom_pour("S-1-5-21-1", Some(2)));
+        assert_eq!(nom_pour("S-1-5-21-1", None), r"\\.\pipe\sooavoice-pilote-S-1-5-21-1");
+        let attendu = session_windows().expect("session Windows lisible");
+        assert!(nom_du_tube().ends_with(&format!("-s{attendu}")), "serveur et clients prennent le même nom");
         // Client inerte (connecté, sans requête) : sa connexion est fermée par la garde.
         let f = ouvrir(&nom).unwrap();
         let t = Instant::now();
