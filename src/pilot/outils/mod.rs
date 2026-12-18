@@ -3,7 +3,8 @@
 //!
 //! - `pilote-ecran` (`ecran`) : état des fenêtres en texte, puis capture PNG ;
 //! - `pilote-ui` (`ui`) : UI Automation sur une fenêtre (lire, cliquer, écrire, attendre), sans
-//!   souris ni clavier simulés et sans prendre le premier plan ;
+//!   souris ni clavier simulés et sans prendre le premier plan (sauf `pointer` : vrai clic dans
+//!   un champ de saisie) ;
 //! - `pilote-fichier` (`fichier`) : recherche d'un fichier par son nom, ouverture constatée.
 //!
 //! Codes de sortie communs : 0 fait et constaté ; 1 échec (motif sur la sortie) ; 2 ambigu ou
@@ -85,6 +86,16 @@ pub enum UiAction {
         #[arg(long)]
         role: Option<String>,
         /// Repère #n donné par « lire » ou par la liste des candidats (le nom doit correspondre aussi)
+        #[arg(long)]
+        n: Option<usize>,
+    },
+    /// Place le curseur dans un champ de saisie par un vrai clic au centre de son rectangle (seul geste à la souris de Sooavoice) ; jamais dans un champ mot de passe
+    Pointer {
+        /// Fenêtre : « active », un programme (chrome, terminal…) ou des mots du titre
+        fenetre: String,
+        /// Nom du champ (« » avec --n pour un champ sans nom)
+        champ: String,
+        /// Repère #n donné par « lire »
         #[arg(long)]
         n: Option<usize>,
     },

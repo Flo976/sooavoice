@@ -1429,6 +1429,7 @@ sortie ce qui a été **constaté**. Vous pouvez les lancer à la main pour voir
 | `pilote-ui lire <fenêtre>` | éléments de la fenêtre par UI Automation (rôle, nom, valeur, repère #n) ; pour Chrome et Edge, la page de l'onglet actif si le navigateur l'expose |
 | `pilote-ui cliquer <fenêtre> "<nom>"` | actionne un élément sans souris ni clavier simulés, sans prendre le premier plan, puis dit ce qui a changé ; un candidat unique est exigé, dans une fenêtre désignée sans égalité |
 | `pilote-ui ecrire <fenêtre> "<champ>" "<texte>"` | remplace le contenu d'un champ et le relit ; jamais un champ mot de passe |
+| `pilote-ui pointer <fenêtre> "<champ>"` | vrai clic au centre d'un champ de saisie, pour y placer le curseur (remplissage automatique du navigateur) ; prend le premier plan ; rien n'est cliqué si autre chose que ce champ se trouve à son emplacement ; jamais un champ mot de passe |
 | `pilote-ui attendre <fenêtre> "<texte>" [--delai <s>]` | attend qu'un élément de ce nom apparaisse (15 s par défaut, 600 s au plus) |
 | `pilote-fichier chercher <mots> [--type pdf,docx] [--dans <dossier>]` | cherche par le nom dans vos dossiers (Documents, Bureau, Téléchargements…, `dev`, dossiers synchronisés), en lecture seule ; dit si un candidat est net |
 | `pilote-fichier ouvrir "<chemin>"` | ouvre avec l'application par défaut et constate la fenêtre ; refuse programmes, scripts et raccourcis |

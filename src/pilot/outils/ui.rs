@@ -1,5 +1,6 @@
 //! `pilote-ui` : UI Automation sur n'importe quelle fenêtre, sans souris ni clavier simulés et
-//! sans prendre le premier plan.
+//! sans prendre le premier plan. Seule exception : `pointer`, vrai clic dans un champ de saisie
+//! (fenêtre mise au premier plan), pour le remplissage automatique d'un navigateur.
 //!
 //! - `lire` : l'arbre utile de la fenêtre, une ligne par élément (rôle, nom, valeur, états,
 //!   repère #n). Pour Chrome et Edge, le contenu de la page de l'onglet actif en fait partie.
@@ -835,6 +836,62 @@ mod uia {
         }
     }
 
+    /// Centre du rectangle de l'élément à l'écran ; `None` s'il est hors écran ou sans surface.
+    pub fn centre(el: &IUIAutomationElement) -> Option<(i32, i32)> {
+        // SAFETY : lectures COM sur un élément valide.
+        unsafe {
+            if el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(true) {
+                return None;
+            }
+            let r = el.CurrentBoundingRectangle().ok()?;
+            (r.right - r.left >= 4 && r.bottom - r.top >= 4).then(|| (r.left + (r.right - r.left) / 2, r.top + (r.bottom - r.top) / 2))
+        }
+    }
+
+    /// L'élément a le focus du clavier (lu en direct).
+    pub fn a_le_focus(el: &IUIAutomationElement) -> bool {
+        // SAFETY : lecture COM sur un élément valide.
+        unsafe { el.CurrentHasKeyboardFocus() }.is_ok_and(|b| b.as_bool())
+    }
+
+    /// Champ mot de passe, lu en direct ; illisible : traité comme tel.
+    pub fn est_un_mot_de_passe(el: &IUIAutomationElement) -> bool {
+        // SAFETY : lecture COM sur un élément valide.
+        unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(true)
+    }
+
+    impl Session {
+        /// L'élément que Windows voit au point (x, y) est `el`, ou un descendant proche et inerte
+        /// (texte d'invite, groupe sans action : jamais un bouton, un lien ni un mot de passe).
+        /// Faux dès qu'une lecture échoue.
+        pub fn est_sous_le_point(&self, el: &IUIAutomationElement, x: i32, y: i32) -> bool {
+            // SAFETY : appels COM sur des éléments valides.
+            unsafe {
+                let Ok(mut vu) = self.auto.ElementFromPoint(windows::Win32::Foundation::POINT { x, y }) else {
+                    return false;
+                };
+                for _ in 0..4 {
+                    if self.auto.CompareElements(el, &vu).is_ok_and(|b| b.as_bool()) {
+                        return true;
+                    }
+                    let inerte = vu.CurrentControlType().is_ok_and(|t| super::descendant_inerte(t.0))
+                        && !vu.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true)
+                        && vu.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_err()
+                        && vu.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).is_err()
+                        && vu.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_err();
+                    if !inerte {
+                        return false;
+                    }
+                    match self.walker.GetParentElement(&vu) {
+                        Ok(parent) => vu = parent,
+                        Err(_) => return false,
+                    }
+                }
+                false
+            }
+        }
+    }
+
     /// Champ prêt à être écrit.
     pub struct Champ(IUIAutomationValuePattern);
 
@@ -1172,6 +1229,164 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
     CODE_FAIT
 }
 
+/// Types de contrôle qu'un champ peut porter au-dessus de lui sans que le clic change de sens :
+/// texte (50020), groupe (50026), volet (50033).
+fn descendant_inerte(type_de_controle: i32) -> bool {
+    matches!(type_de_controle, 50020 | 50026 | 50033)
+}
+
+/// Coordonnée absolue de SendInput (0 à 65535 sur le bureau virtuel) du pixel `v`, pour un bureau
+/// qui commence à `origine` et mesure `taille` pixels.
+fn absolu(v: i32, origine: i32, taille: i32) -> i32 {
+    let taille = i64::from(taille.max(2));
+    ((i64::from(v) - i64::from(origine)) * 65535 / (taille - 1)).clamp(0, 65535) as i32
+}
+
+/// Drapeaux (appui, relâchement) du bouton PRINCIPAL : Windows échange aussi les boutons des clics
+/// injectés quand la souris est réglée pour un gaucher.
+fn bouton_principal(inverse: bool) -> (u32, u32) {
+    // MOUSEEVENTF_RIGHTDOWN/UP = 0x8/0x10 ; MOUSEEVENTF_LEFTDOWN/UP = 0x2/0x4.
+    if inverse { (0x0008, 0x0010) } else { (0x0002, 0x0004) }
+}
+
+/// Clic principal au pixel (x, y) : déplacement absolu, appui et relâchement d'un seul bloc, puis
+/// curseur remis où il était. `Ok(true)` : le curseur était bien sur (x, y) juste après le clic.
+fn clic_souris(x: i32, y: i32) -> Result<bool, String> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
+    };
+    let souris = |dx: i32, dy: i32, f: MOUSE_EVENT_FLAGS| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 } },
+    };
+    // SAFETY : appels Win32 sans pointeur gardé ; tableaux valides, taille de structure exacte.
+    unsafe {
+        // Boutons gauche, droit et milieu (1, 2, 4) : un glisser en cours serait déposé ici.
+        if [1, 2, 4].iter().any(|b| GetAsyncKeyState(*b) as u16 & 0x8000 != 0) {
+            return Err("un bouton de la souris est enfoncé (geste de l'utilisateur en cours)".into());
+        }
+        let mut avant = POINT::default();
+        let connu = GetCursorPos(&mut avant).is_ok();
+        let (appui, relache) = bouton_principal(GetSystemMetrics(SM_SWAPBUTTON) != 0);
+        let ax = absolu(x, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        let ay = absolu(y, GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        let bloc = [
+            souris(ax, ay, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
+            souris(0, 0, MOUSE_EVENT_FLAGS(appui)),
+            souris(0, 0, MOUSE_EVENT_FLAGS(relache)),
+        ];
+        let envoyes = SendInput(&bloc, size_of::<INPUT>() as i32);
+        if envoyes == 2 {
+            // Appui parti sans son relâchement : ne pas laisser le bouton enfoncé.
+            let _ = SendInput(&bloc[2..], size_of::<INPUT>() as i32);
+        }
+        let mut ici = POINT::default();
+        let sur_le_point = GetCursorPos(&mut ici).is_ok() && (ici.x - x).abs() <= 2 && (ici.y - y).abs() <= 2;
+        std::thread::sleep(Duration::from_millis(60));
+        if connu {
+            let _ = SetCursorPos(avant.x, avant.y);
+        }
+        if envoyes != 3 {
+            return Err("Windows a refusé le clic (fenêtre protégée ou saisie bloquée)".into());
+        }
+        Ok(sur_le_point)
+    }
+}
+
+/// `pilote-ui pointer` : vrai clic au centre d'un champ de saisie, pour y placer le curseur (et
+/// laisser le navigateur proposer son remplissage automatique). Réservé aux champs, jamais un mot
+/// de passe ; rien n'est cliqué si l'élément sous le point n'est pas ce champ. Ce geste ne passe
+/// pas par le verrou : ses garde-fous (rôle, mot de passe, élément sous le point) le remplacent.
+fn pointer(sel: &str, champ: &str, n: Option<usize>) -> i32 {
+    let w = match fenetre(sel, true) {
+        Ok(w) => w,
+        Err(c) => return c,
+    };
+    let s = match session() {
+        Ok(s) => s,
+        Err(c) => return c,
+    };
+    let (a, i) = match trouver(&s, &w, champ, Some("Champ"), n, true) {
+        Ok(x) => x,
+        Err(c) => return c,
+    };
+    let cible = a.noeuds[i].clone();
+    let el = &a.elements[i];
+    dire!("champ : {}", cible.ligne(true));
+    if cible.role != Role::Champ {
+        dire!("refusé : « pointer » ne clique que dans un champ de saisie ; rien n'a été fait");
+        return CODE_REFUSE;
+    }
+    if cible.mot_de_passe || uia::est_un_mot_de_passe(el) {
+        dire!("refusé : Sooavoice ne clique pas dans un champ mot de passe ; rien n'a été fait");
+        return CODE_REFUSE;
+    }
+    if cible.desactive {
+        dire!("échec : le champ est désactivé ; rien n'a été fait");
+        return CODE_ECHEC;
+    }
+    // Souris partie sur une autre machine (Synergy) : le clic n'arriverait pas ici.
+    if crate::win::synergy::active_screen().screen != crate::types::ActiveScreen::Local {
+        dire!("échec : la souris est sur un autre ordinateur (Synergy) ; rien n'a été fait");
+        return CODE_ECHEC;
+    }
+    if !arrange::win::activate(w.hwnd) {
+        dire!("échec : la fenêtre n'a pas pu être mise au premier plan ; rien n'a été cliqué");
+        return CODE_ECHEC;
+    }
+    std::thread::sleep(ATTENTE_RELECTURE);
+    // Deux lectures concordantes du centre et de ce qui s'y trouve, la seconde juste avant le
+    // clic : une page qui finit de se charger ou un bandeau qui s'insère fait abandonner.
+    let vise = |s: &uia::Session| uia::centre(el).filter(|(x, y)| arrange::win::foreground_hwnd() == Some(w.hwnd) && s.est_sous_le_point(el, *x, *y));
+    let Some((x, y)) = vise(&s) else {
+        dire!("échec : le champ n'est pas visible à son emplacement (hors de la vue, fenêtre recouverte, page déplacée) ; rien n'a été cliqué");
+        return CODE_ECHEC;
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    if vise(&s) != Some((x, y)) {
+        dire!("échec : la page bouge encore à l'emplacement du champ ; rien n'a été cliqué. Relire la fenêtre puis recommencer.");
+        return CODE_ECHEC;
+    }
+    let focus_avant = uia::a_le_focus(el);
+    let valeur_avant = cible.valeur.clone().unwrap_or_default();
+    let sur_le_point = match clic_souris(x, y) {
+        Ok(v) => v,
+        Err(e) => {
+            dire!("échec : {e} ; rien n'a été cliqué");
+            return CODE_ECHEC;
+        }
+    };
+    std::thread::sleep(ATTENTE_EFFET);
+    let focus = uia::a_le_focus(el);
+    let valeur_apres = uia::Champ::de(el).ok().and_then(|c| c.lire()).unwrap_or_default();
+    if valeur_apres != valeur_avant {
+        dire!("le contenu du champ a changé ({} caractères maintenant)", valeur_apres.chars().count());
+    }
+    // Preuve : le curseur était sur le champ au moment du clic, et le champ a le focus.
+    match (sur_le_point, focus, focus_avant) {
+        (true, true, false) => {
+            dire!("constaté : clic fait au centre du champ, qui a pris le focus du clavier. Relire la fenêtre pour voir ce que l'application propose.");
+            CODE_FAIT
+        }
+        (true, true, true) => {
+            dire!("constaté : clic fait au centre du champ (il avait déjà le focus du clavier, et le garde). Relire la fenêtre pour voir ce que l'application propose.");
+            CODE_FAIT
+        }
+        (false, _, _) => {
+            dire!("effet non constaté : le curseur n'était pas sur le champ au moment du clic (souris déplacée ou retenue). Le clic a pu partir ailleurs : relire la fenêtre avant toute autre action.");
+            CODE_ECHEC
+        }
+        (true, false, _) => {
+            dire!("effet non constaté : clic fait au centre du champ, mais il n'a pas le focus. Relire la fenêtre avant de recommencer.");
+            CODE_ECHEC
+        }
+    }
+}
+
 fn ecrire(sel: &str, champ: &str, texte: &str, role: Option<&str>, n: Option<usize>) -> i32 {
     let w = match fenetre(sel, true) {
         Ok(w) => w,
@@ -1270,6 +1485,7 @@ pub fn executer(a: &UiAction) -> i32 {
         UiAction::Lire { fenetre, filtre, max, profondeur, roles } => lire(fenetre, filtre.as_deref(), *max, *profondeur, roles.as_deref()),
         UiAction::Cliquer { fenetre, nom, role, n } => cliquer(fenetre, nom, role.as_deref(), *n),
         UiAction::Ecrire { fenetre, champ, texte, role, n } => ecrire(fenetre, champ, texte, role.as_deref(), *n),
+        UiAction::Pointer { fenetre, champ, n } => pointer(fenetre, champ, *n),
         UiAction::Attendre { fenetre, texte, delai } => attendre(fenetre, texte, *delai),
     }
 }
@@ -1472,6 +1688,40 @@ mod tests {
             elements: a.len(),
             tronque: false,
         }
+    }
+
+    #[test]
+    fn pointer_calculs() {
+        // Bureau virtuel de deux écrans, le premier à gauche de l'origine.
+        assert_eq!(absolu(-2560, -2560, 5120), 0);
+        assert_eq!(absolu(2559, -2560, 5120), 65535);
+        assert!((32760..=32775).contains(&absolu(0, -2560, 5120)));
+        assert_eq!(absolu(99999, 0, 1920), 65535);
+        assert_eq!(absolu(5, 0, 0), 65535);
+        // Souris de gaucher : le bouton principal est le droit.
+        assert_eq!(bouton_principal(false), (0x0002, 0x0004));
+        assert_eq!(bouton_principal(true), (0x0008, 0x0010));
+        // Seuls un texte, un groupe ou un volet peuvent recouvrir le champ visé.
+        assert!(descendant_inerte(50020) && descendant_inerte(50026) && descendant_inerte(50033));
+        for t in [50000, 50004, 50005, 50002, 50011, 50025] {
+            assert!(!descendant_inerte(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn pointer_dans_la_ligne_de_commande() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct C {
+            #[command(subcommand)]
+            a: UiAction,
+        }
+        let c = C::try_parse_from(["x", "pointer", "chrome", "Identifiant", "--n", "13"]).unwrap();
+        assert!(matches!(c.a, UiAction::Pointer { ref fenetre, ref champ, n: Some(13) } if fenetre == "chrome" && champ == "Identifiant"));
+        // Pas de rôle à choisir : toujours un champ.
+        assert!(C::try_parse_from(["x", "pointer", "chrome", "Payer", "--role", "Bouton"]).is_err());
+        let consigne = include_str!("../consigne_claude.md");
+        assert!(consigne.contains("pilote-ui pointer") && consigne.contains("jamais pour un paiement, une suppression ou un envoi"));
     }
 
     #[test]

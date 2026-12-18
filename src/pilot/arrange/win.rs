@@ -2,8 +2,8 @@
 //! travail, placement exact (bordures DWM), activation, mémoire de l'état pour l'annulation.
 //!
 //! Tout est en pixels physiques : le fil travaille « per-monitor DPI aware » (`DpiGuard`).
-//! Aucune frappe ni clic : uniquement ShowWindow, SetWindowPos, SetWindowPlacement et
-//! SetForegroundWindow. Une fenêtre placée est aussi remontée en haut de la pile (sans être
+//! Aucun clic, et une seule frappe (touche sans affectation, dernier recours d'`activate`) :
+//! sinon ShowWindow, SetWindowPos, SetWindowPlacement et SetForegroundWindow. Une fenêtre placée est aussi remontée en haut de la pile (sans être
 //! activée) : une colonne ne reste pas sous une autre fenêtre.
 
 use std::collections::HashMap;
@@ -318,6 +318,24 @@ pub fn activate(hwnd_i: isize) -> bool {
         if attached {
             let _ = AttachThreadInput(me, fg_tid, false);
         }
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        // Dernier recours (aperçu de la barre des tâches, menu Démarrer : pas de fil auquel
+        // s'attacher) : Windows laisse prendre le premier plan au processus qui vient d'émettre
+        // une frappe. Touche sans affectation (0xE8) : aucune application n'y réagit.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY};
+        let touche = |flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        };
+        let _ = SendInput(&[touche(KEYBD_EVENT_FLAGS(0)), touche(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(50));
         GetForegroundWindow() == hwnd
     }
 }

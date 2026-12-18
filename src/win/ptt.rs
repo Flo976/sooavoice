@@ -96,7 +96,8 @@ fn is_down(vk: u16) -> bool {
 /// Une autre touche du clavier est enfoncée (boutons de la souris exclus ; Ctrl, Maj et Alt
 /// génériques aussi : ils répètent la touche de droite).
 fn other_down(vk: u16) -> bool {
-    (0x08..=0xFEu16).filter(|k| *k != vk && !(0x10..=0x12).contains(k)).any(is_down)
+    // 0xE8 : touche sans affectation que Sooavoice émet lui-même (prise du premier plan).
+    (0x08..=0xFEu16).filter(|k| *k != vk && *k != 0xE8 && !(0x10..=0x12).contains(k)).any(is_down)
 }
 
 /// Fil `sv-touche`, arrêté quand la valeur est détruite.
