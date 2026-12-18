@@ -491,31 +491,46 @@ sous-commandes et jusqu'à la consigne de Claude.
   Les demandes sont écrites dans sa console par un processus auxiliaire (`claude-ecrire`) ; un hook
   `Stop` (`claude-reponse`) dépose chaque réponse pour la bulle et la voix. Une conversation ouverte
   avant une mise à jour garde son ancienne consigne (`Session::perimee`, bulle). Le `CLAUDE.md` du
-  dossier (`delegate::claude_md`) reprend l'essentiel de la consigne ; il n'est jamais réécrit s'il
-  existe (un ancien texte reste donc en place après une mise à jour). Il est aussi le seul
-  garde-fou des onglets « Claude, … » (`delegate::wt_args` : ni réglages ni hook) : il y fait
-  demander l'accord avant paiement, suppression définitive et envoi incertain.
+  dossier (`delegate::claude_md`) reprend l'essentiel de la consigne, qui l'emporte sur lui ; sa
+  première ligne est un marqueur (version, empreinte FNV-1a du reste). `ensure_default_dir` le
+  remplace tant qu'il est resté tel que Sooavoice l'a écrit (`md_a_remplacer` : marqueur dont
+  l'empreinte est celle du texte, ou copie exacte d'un ancien texte généré, `MD_ANCIENNES_REGLES`) ;
+  un fichier modifié par l'utilisateur n'est jamais réécrit. Les onglets « Claude, … » partent
+  avec `reglages-verrou.json` (`delegate::wt_args`, `--settings`) : même hook `claude-verrou`,
+  sans la consigne ni le hook `Stop` ; le `CLAUDE.md` n'y est qu'un rappel, et seulement dans le
+  dossier par défaut.
 - **Ouvertures constatées** (`pilot/quick.rs`) : après le lancement, `constate` compare les
   fenêtres d'avant et d'après (`Attendu::Programme` ou `Navigateur`), 5 s au plus. Fenêtre venue
-  devant sans être reconnue : `Ok` non vérifié avec une note. Le profil Chrome d'une fenêtre ne se
+  devant sans être reconnue : `Ok` non vérifié avec une note (`WINDOW_UNRECOGNISED`). Fenêtre déjà
+  devant avant l'ordre, inchangée, reconnue par son titre seul et non par son exécutable : pas
+  une preuve, `Ok` non vérifié après `UNRECOGNISED_WAIT` (`WINDOW_ALREADY_NAMED`). Le profil Chrome d'une fenêtre ne se
   lit pas (`PROFILE_UNVERIFIABLE`). « Ouvre X et … » : X est ouvert d'abord, puis Claude reçoit la
   phrase précédée d'une note entre crochets (`note_prefixe`, `note_prefixe_echec`).
 - **Rangement constaté** (`pilot/arrange/`) : `plan_effect` relit chaque fenêtre après le placement
-  (`SlotState`, tolérance `PLACE_TOLERANCE` = 8 px) ; l'annulation est relue aussi. La fenêtre de
+  (`SlotState`, tolérance `PLACE_TOLERANCE` = 8 px) ; l'annulation est relue aussi, et son message
+  dit ce qu'elle ne défait pas (`win::Ajouts` : onglets détachés, programmes lancés). La fenêtre de
   la conversation du pilote est marquée (`mark_pilot_session`, sous-commande cachée
   `console-fenetre`) pour départager « le terminal ».
 - **ChatGPT** (`pilot/chatgpt.rs`, `pilot/delegate.rs`) : écriture dans l'application par UI
   Automation, envoi prouvé deux fois (zone vidée, puis demande visible ou réponse commencée),
-  lecture de la réponse (`read_reply_until`, 120 s au plus, fil `sv-lecture`). « … et lis-moi la
+  lecture de la réponse (`read_reply_until`, 120 s au plus, fil `sv-lecture`) ; une fenêtre lue en
+  partie (`MAX_NOEUDS`, `MAX_PROFONDEUR`) donne l'erreur `TROP_LONGUE`, jamais un texte. Nouvelle
+  conversation : le vide après Ctrl+Maj+O n'est une preuve que si des messages étaient reconnus
+  avant (`messages_visibles`, `new_conversation`) ; sinon la demande part et la bulle porte la
+  réserve (`delegate::reserve_chatgpt`). « … et lis-moi la
   réponse » (`delegate::read_aloud`) la fait lire en entier ; `pilote-ordre --lire` l'imprime pour
   Claude.
 - **Voix** (`voix.rs`, `pilot/parole.rs`) : première ligne de la réponse (300 caractères) et
   question finale ; bloc `[lire]` … `[/lire]` dit en entier (`parole::dits`, `LECTURE_MAX` = 4000),
-  comme la réponse de ChatGPT (`PilotEvent::Lire`).
+  comme la réponse de ChatGPT (`PilotEvent::Lire`). `parole::lecture` dit en dernière phrase que
+  du code, un tableau ou une adresse web a été retiré (`PARTIE_A_L_ECRAN`).
 - **Outils pour Claude** (`pilot/outils/`) : `pilote-ecran` (état en texte, capture PNG),
   `pilote-ui` (UI Automation : lire, cliquer, écrire, attendre ; ni souris ni clavier simulés),
-  `pilote-fichier` (recherche par le nom, ouverture constatée). Codes communs : 0 fait et constaté,
-  1 échec ou effet non constaté, 2 ambigu ou introuvable, 3 refusé. `pilote-ordre` : 0 parti (ligne
+  `pilote-fichier` (recherche par le nom, ouverture constatée, terminaux écartés de la preuve).
+  `pilote-ui cliquer` : témoin de 1,5 s avant le geste (`ATTENTE_TEMOIN`), et `constat` ne compte
+  le contenu changé de la fenêtre que pour appuyer une autre preuve ; `cliquer` et `ecrire`
+  refusent une fenêtre désignée à égalité (`Choisie::rivales`, code 2). Codes communs : 0 fait et
+  constaté, 1 échec ou effet non constaté, 2 ambigu ou introuvable, 3 refusé. `pilote-ordre` : 0 parti (ligne
   « vérifié : oui|non »), 1 échec, 2 non reconnu ou nom inconnu ; le code vient de
   `PilotEvent::Resultat`, jamais du texte d'une bulle.
 - **Canal local** (`pilot/canal.rs`) : tube nommé `\\.\pipe\sooavoice-pilote-<SID>` servi par
@@ -525,7 +540,7 @@ sous-commandes et jusqu'à la consigne de Claude.
   voie réelle (codes 0, 1, 3 délai, 4 application absente) ; `--local`, `--faux` et `--sans-action`
   gardent un pilote propre à la commande (`Origine::Local`).
 - **Accord vocal** (`Worker::accord_demande`, `accord_tick`, `accord_phrase`) : la voix est tue, la
-  question est dite mot pour mot (`PilotEvent::SilenceAccord`, `QuestionAccord`), et un oui ne
+  question est dite mot pour mot (`PilotEvent::QuestionAccord`), et un oui ne
   compte que venu du micro, touche maintenue ou phrase entière du mode pilote, parole commencée
   après le début réel de la question. Refus sans question possible (`muet` : réunion, session
   verrouillée, voix coupée, aucune touche), pilote pris (`occupe`), sans réponse (`delai`), autre

@@ -1046,8 +1046,11 @@ défaut de Windows). La voix est fabriquée sur le PC.
   réponse de ChatGPT, la description de l'écran), Claude le met dans un bloc `[lire]` … `[/lire]`.
   Le bloc est dit en entier après la première ligne, jusqu'à 4000 caractères (quatre à cinq
   minutes) ; au-delà, la voix s'arrête en fin de phrase et dit « La suite est à l'écran. ». Le
-  code, les tableaux, les adresses web et les chemins ne sont pas dits. Les balises ne sont ni
-  dites ni affichées.
+  code, les tableaux, les adresses web et les chemins ne sont pas dits ; quand des lignes de code
+  ou de tableau, ou une adresse web, ont été retirées d'un texte lu jusqu'au bout, la voix finit
+  par « Une partie du texte ne se lit pas à voix haute : elle est à l'écran. » (vous savez ainsi
+  qu'un brouillon n'a pas été entendu en entier). Un bloc de code ouvert et jamais refermé ne
+  fait pas taire la suite du texte. Les balises ne sont ni dites ni affichées.
 - **Répondre** : maintenez Ctrl droit et parlez. L'appui fait **taire la voix tout de suite**, et ce
   qu'elle avait encore à dire est abandonné. « Ajanony » la fait taire aussi.
 - **Pendant que la voix parle, le micro est sourd** (dictée et mains libres), sinon elle serait prise
@@ -1119,7 +1122,9 @@ commentaires » part à Freefall) :
 **Ouverture vérifiée.** Après le lancement, Sooavoice attend la fenêtre (5 s au plus) et la
 reconnaît : fenêtre du programme, ou fenêtre du navigateur qui porte le nom du site. Le résultat a
 trois degrés : fait et constaté ; lancé mais non constaté (bulle « Ouverture non vérifiée : … »,
-par exemple quand une fenêtre est passée devant sans être reconnue) ; échec (rien ne s'est ouvert).
+par exemple quand une fenêtre est passée devant sans être reconnue, ou quand rien de nouveau
+n'est apparu et que la fenêtre déjà devant porte seulement le nom dans son titre : un document ou
+un dossier de ce nom n'est pas le programme) ; échec (rien ne s'est ouvert).
 Le profil Chrome d'une fenêtre ne se lit pas : une ouverture dans un profil est notée « profil non
 vérifiable ». Une application qui met plus de 5 s à démarrer est comptée en échec, et reprise par
 Claude. « Tu peux annuler », « peux-tu fermer la fenêtre ? » ne sont jamais pris pour un raccourci :
@@ -1276,7 +1281,7 @@ reste de cette section décrit les onglets séparés.
 |---|---|
 | « Claude, corrige le test qui échoue » / « Demande à Claude de … » / « Dis à Claude … » | Claude Code dans un **nouvel onglet Windows Terminal**, visible, dossier `ClaudePilote` |
 | « Claude, dans Sooavoice, lance les tests » / « Claude, dans le dossier Factures, renomme les PDF » | même chose, dans ce dossier (base de connaissance : projets `dev\*`, accès rapide, alias) |
-| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande écrite, relue, envoyée ; l'envoi est vérifié |
+| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande écrite, relue, envoyée ; l'envoi est vérifié. Si aucun message n'était reconnu avant le raccourci, rien ne prouve que la conversation est neuve : la bulle dit « ChatGPT : demande envoyée (nouvelle conversation non vérifiée) » |
 
 - **« … et lis-moi la réponse »** (aussi « et lis-la-moi », « et réponds-moi à voix haute », « et
   dis-moi ce qu'il répond ») : la suite est retirée de la demande, Sooavoice envoie le reste à
@@ -1299,10 +1304,14 @@ reste de cette section décrit les onglets séparés.
   devient “ ”, `%` devient `％` ; `&`, `|`, `<`, `>` restent tels quels (aucun shell).
 - **Dossier par défaut** : `%USERPROFILE%\ClaudePilote`, créé au premier usage avec un `CLAUDE.md`
   (lancé à la voix depuis Sooavoice, tout autorisé, réponses courtes en français, description du PC
-  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md`, accord demandé avant un paiement, une
-  suppression définitive ou un envoi à un destinataire incertain). Ce `CLAUDE.md` n'est jamais
-  réécrit : modifiez-le à votre goût. Conséquence : après une mise à jour de Sooavoice, un
-  `CLAUDE.md` déjà présent garde son ancien texte ; supprimez-le pour recevoir le nouveau. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
+  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md` ; l'accord pour un paiement, une
+  suppression définitive ou un envoi à un destinataire incertain est demandé à la voix par
+  Sooavoice, pas par Claude). Sa première ligne est un marqueur de Sooavoice (version et
+  empreinte du texte). Tant que le fichier est resté tel que Sooavoice l'a écrit (marqueur et
+  texte intacts, ou copie exacte d'un ancien texte généré sans marqueur), une mise à jour le
+  remplace au prochain lancement de la conversation du pilote, ou d'un « Claude, … » dans ce
+  dossier. Dès que vous le modifiez, il est à
+  vous et n'est plus jamais réécrit ; supprimez-le pour recevoir le nouveau. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
   signalé dans la bulle, la demande entière est passée à Claude.
 - **Dossiers acceptés** (Claude y travaille « tout autorisé ») : projets `%USERPROFILE%\dev\*`,
   accès rapide de l'Explorateur, et dossiers appris par alias (« Retiens : compta, c'est le
@@ -1318,6 +1327,8 @@ reste de cette section décrit les onglets séparés.
   Freefall y demande toujours confirmation, « ferme la fenêtre » y reste refusé).
 - Bulles : « Claude : demande envoyée (dossier X) », « Claude : demande envoyée (conversation en
   cours) », « ChatGPT : demande envoyée » ; en cas d'échec « … : demande non envoyée (motif) ».
+  Pour Claude, « envoyée » veut dire onglet lancé, ou demande tapée dans la fenêtre revérifiée :
+  rien ne relit que Claude Code a démarré ni qu'il a reçu la demande.
   Historique : « → Claude », « → ChatGPT ». Le journal ne contient jamais le texte de la demande,
   ni le nom d'un dossier dit à la voix.
 - **Pendant une tâche Freefall**, une demande déléguée **arrête d'abord la tâche** (comme
@@ -1409,21 +1420,34 @@ sortie ce qui a été **constaté**. Vous pouvez les lancer à la main pour voir
 | `pilote-ordre --freefall "<étape>"` | une étape par Freefall, dernier recours ; refusé pour envoyer, payer ou supprimer |
 | `pilote-ecran [--sans-image] [--fenetre <fenêtre>] [--ecran <n>]` | fenêtre au premier plan, fenêtres ouvertes, écrans, session verrouillée ou non, en texte ; puis une capture PNG dans `%TEMP%\sooavoice-pilote-ecran` (supprimée après 10 minutes) |
 | `pilote-ui lire <fenêtre>` | éléments de la fenêtre par UI Automation (rôle, nom, valeur, repère #n) ; pour Chrome et Edge, la page de l'onglet actif si le navigateur l'expose |
-| `pilote-ui cliquer <fenêtre> "<nom>"` | actionne un élément sans souris ni clavier simulés, sans prendre le premier plan, puis dit ce qui a changé ; un candidat unique est exigé |
+| `pilote-ui cliquer <fenêtre> "<nom>"` | actionne un élément sans souris ni clavier simulés, sans prendre le premier plan, puis dit ce qui a changé ; un candidat unique est exigé, dans une fenêtre désignée sans égalité |
 | `pilote-ui ecrire <fenêtre> "<champ>" "<texte>"` | remplace le contenu d'un champ et le relit ; jamais un champ mot de passe |
 | `pilote-ui attendre <fenêtre> "<texte>" [--delai <s>]` | attend qu'un élément de ce nom apparaisse (15 s par défaut, 600 s au plus) |
 | `pilote-fichier chercher <mots> [--type pdf,docx] [--dans <dossier>]` | cherche par le nom dans vos dossiers (Documents, Bureau, Téléchargements…, `dev`, dossiers synchronisés), en lecture seule ; dit si un candidat est net |
 | `pilote-fichier ouvrir "<chemin>"` | ouvre avec l'application par défaut et constate la fenêtre ; refuse programmes, scripts et raccourcis |
 
 - `<fenêtre>` : « active », un programme (chrome, terminal, excel…) ou des mots du titre. Les
-  fenêtres de Sooavoice ne se pilotent pas.
+  fenêtres de Sooavoice ne se pilotent pas. Plusieurs fenêtres à égalité (deux fenêtres du même
+  programme) : `lire` et `attendre` prennent la plus haute et le disent ; `cliquer` et `ecrire`
+  ne font rien (code 2, fenêtres listées), il faut préciser par des mots du titre ou « active ».
+- `pilote-ui cliquer` lit la fenêtre deux fois avant le geste, à 1,5 s d'écart, pour savoir ce
+  qui y change tout seul, puis jusqu'à deux fois après. Valent « constaté » : l'état de
+  l'élément (coché, sélectionné, désactivé, valeur), sa disparition, la fermeture de la fenêtre,
+  son titre s'il était stable, une fenêtre du même programme ouverte ou fermée. Le contenu de la
+  fenêtre qui change, seul, ne prouve pas le geste (un message entrant fait de même) : « effet
+  non constaté », code 1.
+- `pilote-fichier ouvrir` ne tient pas un terminal pour la preuve de l'ouverture (le titre de
+  celui où tourne Claude reprend souvent le nom du fichier demandé).
 - Codes de `pilote-ecran`, `pilote-ui` et `pilote-fichier` : **0** le geste a agi, constat à
   l'appui (pour un clic : ce qui a changé, pas la preuve que le but est atteint) ; **1** échec
   ou effet non constaté ; **2** ambigu ou introuvable (candidats listés, rien n'est fait) ; **3**
-  refusé, rien n'est fait : geste verrouillé ou mot de passe (`pilote-ui`), fenêtre de Sooavoice,
-  programme, script, raccourci ou fichier sans extension (`pilote-fichier ouvrir`).
+  refusé, rien n'est fait : accord vocal non donné ou impossible à demander pour un geste
+  verrouillé, ou mot de passe (`pilote-ui`), fenêtre de Sooavoice, programme, script, raccourci
+  ou fichier sans extension (`pilote-fichier ouvrir`).
 - Codes de `pilote-ordre` : **0** l'ordre est parti, et la ligne « vérifié » dit si l'effet est
-  constaté ; **1** échec (ou tâche Freefall non finie, ou réponse de ChatGPT non lue) ; **2** rien
+  constaté ; **1** échec (ou tâche Freefall non finie, ou réponse de ChatGPT non lue, par exemple
+  « conversation trop longue pour être lue en entier » quand la fenêtre dépasse ce que Sooavoice
+  lit : un début de réponse n'est jamais rendu comme la réponse) ; **2** rien
   n'a été fait : ordre non reconnu, ou « nom inconnu » pour « ouvre <nom> » (jamais de recherche
   Google à la place).
 - Ces outils n'écrivent rien au journal de ce qu'ils lisent : titres et noms ne vont que sur leur
@@ -1489,6 +1513,9 @@ entière** comme les ordres simples, après le mot-clé de délégation et avant
   minimale, plus grande que sa case, est signalée sans être un échec. « Va sur l'onglet X » dit
   « Onglet affiché » si la sélection est relue, « sélection non vérifiée » sinon. « Annule le
   rangement » relit aussi : « annulation incomplète : 2 fenêtres sur 3 remises comme avant ».
+  L'annulation remet les fenêtres à leur place, sans rattacher un onglet que le rangement avait
+  détaché ni refermer un programme qu'il avait lancé : la bulle le dit (« … ; 1 onglet détaché
+  par le rangement n'est pas rattaché »).
 - « Le terminal » : entre deux fenêtres de terminal qui correspondent aussi bien, celle de la
   conversation du pilote passe après l'autre.
 - Le journal note le type de l'ordre, le temps et les nombres de fenêtres ; jamais les noms dits
@@ -1640,8 +1667,8 @@ délai écoulé sans réponse ; **4** application absente (rien n'a été fait :
 
 - Un essai **ne peut pas dire oui** : un « Eny » ou un « oui » injecté ne confirme ni un geste de
   Freefall ni un accord de verrou (il est ignoré, code 1). Un « Tsia » injecté refuse.
-- Une ligne `[voix] … (voix coupée, en réunion ou session verrouillée : non dit)` signale un texte
-  qui aurait été dit.
+- Une ligne `[voix] … (non dit : voix coupée, réunion, session verrouillée ou accord vocal en
+  cours)` signale un texte qui aurait été dit.
 - Avec `--local`, `--sans-action` ou `--faux`, les lignes tapées ensuite sont dites comme des
   phrases (« Eny », « Tsia », « Ajanony ») et, là, comptent.
 - `--sans-action` affiche, pour une délégation, le dossier et la ligne de commande échappée sans
