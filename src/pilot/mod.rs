@@ -92,6 +92,14 @@ const NOT_GRANTED: &str = "non accordé";
 const STEPS_KEPT: usize = 8;
 /// Fin de tâche : attente de la fin de la sortie d'erreur (motif d'un refus).
 const STDERR_WAIT: Duration = Duration::from_millis(500);
+/// Bulle pendant l'attente de la réponse de ChatGPT, si rien n'arrive après quelques secondes.
+const CHATGPT_THINKING: &str = "ChatGPT réfléchit…";
+/// Dit avant la lecture de la réponse de ChatGPT.
+const CHATGPT_REPLIES_SAID: &str = "ChatGPT répond :";
+/// Bulle d'une demande envoyée dont la réponse sera lue (l'essai en ligne de commande l'attend).
+const REPLY_AWAITED: &str = "réponse attendue";
+/// Début de la réponse de ChatGPT montré en bulle.
+const CHATGPT_BUBBLE_CHARS: usize = 400;
 
 /// Ce que devient une phrase dite en mode pilote.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,14 +193,16 @@ fn freefall_request(text: &str) -> Option<String> {
     (!rest.is_empty() && !t[n..].starts_with(char::is_alphanumeric)).then(|| rest.to_string())
 }
 
-/// « Demande à ChatGPT … et copie / envoie … » : la suite demande de lire la réponse, ce que
-/// l'ouverture de l'application ChatGPT ne fait pas.
+/// « Demande à ChatGPT … et copie / envoie … » : la suite demande d'agir sur la réponse, ce que
+/// l'ouverture de l'application ChatGPT ne fait pas. La seule suite « et lis-moi la réponse »
+/// (`delegate::read_aloud`) n'en est pas une : Sooavoice lit lui-même la réponse.
 fn chained(text: &str) -> bool {
     const AFTER: &[&str] = &[
         "copie", "copies", "colle", "envoie", "envoies", "mets", "met", "ecris", "enregistre", "sauvegarde", "ajoute", "transmets", "dis",
-        "donne", "reponds", "ouvre", "cree",
+        "donne", "reponds", "ouvre", "cree", "resume", "traduis", "explique", "compare", "corrige", "range", "classe",
     ];
-    let n = crate::voicecmd::normalize(text);
+    let text = delegate::read_aloud(text).unwrap_or_else(|| text.to_string());
+    let n = crate::voicecmd::normalize(&text);
     let w: Vec<&str> = n.split(' ').collect();
     w.windows(2).any(|p| matches!(p[0], "et" | "puis" | "ensuite") && AFTER.contains(&p[1]))
 }
@@ -259,6 +269,11 @@ pub trait Desktop: Send {
     fn delegate(&mut self, _plan: &delegate::Plan) -> Result<(), String> {
         Err("délégation impossible ici".into())
     }
+    /// Lecteur de la réponse à la demande que `delegate` vient d'envoyer à ChatGPT, à lancer dans
+    /// un fil à part (`delegate::chatgpt_reader` sur le vrai bureau).
+    fn chatgpt_reader(&mut self) -> Result<delegate::Lecteur, String> {
+        Err("lecture de la réponse impossible ici".into())
+    }
     /// Conversation Claude permanente ; None : la bulle suivra (fil `sv-claude`).
     fn session(&mut self, _cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
         Err("conversation Claude impossible ici".into())
@@ -293,6 +308,9 @@ impl Desktop for RealDesktop {
     }
     fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
         delegate::execute(plan)
+    }
+    fn chatgpt_reader(&mut self) -> Result<delegate::Lecteur, String> {
+        delegate::chatgpt_reader()
     }
     fn session(&mut self, cmd: &claude::Cmd, dir: PathBuf, pc_md: PathBuf) -> Result<Option<String>, String> {
         claude::post(cmd.clone(), dir, pc_md)
@@ -360,6 +378,7 @@ impl PilotHandle {
         let (tx, rx) = unbounded();
         let task_active = Arc::new(AtomicBool::new(false));
         let (run_tx, run_rx) = unbounded();
+        let (read_tx, read_rx) = unbounded();
         let words = PilotWords::from_settings(&settings);
         let mut w = Worker {
             words: words.clone(),
@@ -381,6 +400,10 @@ impl PilotHandle {
             release_pending: false,
             prev_forced_cut: false,
             pending_delegation: None,
+            reading: None,
+            reading_id: 0,
+            read_tx,
+            read_rx,
         };
         let thread = std::thread::Builder::new()
             .name("sv-pilote".into())
@@ -493,6 +516,20 @@ struct Worker {
     prev_forced_cut: bool,
     /// Demande déléguée pendant une tâche Freefall : envoyée à la fin de la tâche (arrêtée).
     pending_delegation: Option<delegate::Delegation>,
+    /// Réponse de ChatGPT attendue par le fil `sv-lecture` (une seule à la fois).
+    reading: Option<Reading>,
+    reading_id: u64,
+    read_tx: Sender<(u64, Result<String, String>)>,
+    read_rx: Receiver<(u64, Result<String, String>)>,
+}
+
+/// Attente de la réponse de ChatGPT, pour la lire à voix haute.
+struct Reading {
+    id: u64,
+    /// Mis à vrai : le fil de lecture abandonne (« Ajanony », nouvelle demande, arrêt).
+    abandon: Arc<AtomicBool>,
+    /// Demande envoyée, pour Claude si la lecture échoue.
+    request: String,
 }
 
 impl Worker {
@@ -529,6 +566,7 @@ impl Worker {
     fn recover_from_panic(&mut self) {
         self.task_active.store(false, Ordering::SeqCst);
         self.pending_delegation = None;
+        self.drop_reading();
         let had_task = if let Some(mut t) = self.task.take() {
             t.run.kill();
             let _ = t.run.child.wait();
@@ -582,6 +620,7 @@ impl Worker {
                     }
                 },
                 recv(self.run_rx) -> r => if let Ok((id, m)) = r { self.on_run(id, m) },
+                recv(self.read_rx) -> r => if let Ok((id, r)) = r { self.on_reply(id, r) },
                 default(wait) => {}
             }
             self.tick();
@@ -682,11 +721,19 @@ impl Worker {
         let after_cut = std::mem::replace(&mut self.prev_forced_cut, u.forced_cut);
         let fragment = !u.ptt && (u.forced_cut || after_cut);
         let mut task_started = false;
+        // « Ajanony » abandonne aussi l'attente de la réponse de ChatGPT.
+        let mut reading_dropped = false;
         if matches!(decision, Decision::Control(PilotControl::Stop) | Decision::Session(claude::Cmd::Interrupt)) {
             self.sink.send(AppEvent::Pilot(PilotEvent::Taire));
+            reading_dropped = self.drop_reading();
         }
         let outcome: String = match decision {
             Decision::Empty => return,
+            Decision::Control(PilotControl::Stop) if reading_dropped && self.task.is_none() => {
+                self.record(&u, true, "→ pilote");
+                self.notify("ChatGPT : réponse non lue (arrêt demandé).", ToastKind::Info);
+                "attente de la réponse de ChatGPT abandonnée (Ajanony)".into()
+            }
             Decision::Control(PilotControl::Stop) => {
                 self.record(&u, self.task.is_some(), "→ pilote");
                 if self.task.is_some() {
@@ -942,8 +989,11 @@ impl Worker {
     /// Demande déléguée à Claude Code ou ChatGPT : conversation en cours si la fenêtre au premier
     /// plan est la leur (et aucun dossier n'est nommé), sinon nouvelle. Rend la bulle de succès.
     /// Journal sans le texte de la demande.
-    fn delegate(&mut self, d: delegate::Delegation) -> Result<String, String> {
+    fn delegate(&mut self, mut d: delegate::Delegation) -> Result<String, String> {
         use delegate::{Agent, Mode};
+        // « … et lis-moi la réponse » : la suite n'est pas écrite dans ChatGPT, la réponse est lue.
+        let read = d.agent == Agent::ChatGpt && delegate::read_aloud(&d.text).map(|t| d.text = t).is_some();
+        let request = if read { format!("ChatGPT, {} (puis lire sa réponse à voix haute)", d.text) } else { String::new() };
         let fg = if d.folder.is_none() { self.env.desktop.foreground() } else { None };
         let here = d.agent == Agent::Claude
             && fg.as_ref().is_some_and(|f| crate::win::foreground::is_terminal(&f.exe, &f.class))
@@ -991,11 +1041,83 @@ impl Worker {
             "pilote : délégation"
         );
         match self.env.desktop.delegate(&plan) {
+            Ok(()) if read => Ok(match self.await_reply(request) {
+                Ok(()) => format!("{}, {REPLY_AWAITED}", plan.sent_message()),
+                // La demande est partie : jamais un échec qui la ferait renvoyer.
+                Err(e) => {
+                    warn!("pilote : réponse de ChatGPT non attendue : {e}");
+                    self.dire("La demande est partie dans ChatGPT, mais je ne peux pas lire sa réponse.");
+                    format!("{}, mais sa réponse ne sera pas lue ({e})", plan.sent_message())
+                }
+            }),
             Ok(()) => Ok(plan.sent_message()),
             Err(e) => {
                 // Jamais le nom d'un dossier dit à la voix dans le journal.
                 warn!(agent = d.agent.name(), action = %plan.describe_redacted(), "pilote : délégation refusée : {e}");
                 Err(e)
+            }
+        }
+    }
+
+    /// Lance le fil `sv-lecture`, qui attend la réponse de ChatGPT sans bloquer ce fil ; son
+    /// résultat revient par `read_rx` (`on_reply`). Une attente plus ancienne est abandonnée.
+    fn await_reply(&mut self, request: String) -> Result<(), String> {
+        let reader = self.env.desktop.chatgpt_reader()?;
+        self.drop_reading();
+        self.reading_id += 1;
+        let id = self.reading_id;
+        let abandon = Arc::new(AtomicBool::new(false));
+        let (stop, tx, sink) = (abandon.clone(), self.read_tx.clone(), self.sink.clone());
+        std::thread::Builder::new()
+            .name("sv-lecture".into())
+            .spawn(move || {
+                let patience = || {
+                    if !stop.load(Ordering::SeqCst) {
+                        sink.send(AppEvent::Notify { text: CHATGPT_THINKING.into(), kind: ToastKind::Info });
+                    }
+                };
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader(&stop, &patience)))
+                    .unwrap_or_else(|_| Err("erreur interne pendant la lecture".into()));
+                let _ = tx.send((id, r));
+            })
+            .map_err(|e| format!("fil de lecture non créé : {e}"))?;
+        info!("pilote : réponse de ChatGPT attendue");
+        self.reading = Some(Reading { id, abandon, request });
+        Ok(())
+    }
+
+    /// Abandonne l'attente de la réponse de ChatGPT, s'il y en a une. Vrai si c'était le cas.
+    fn drop_reading(&mut self) -> bool {
+        let Some(r) = self.reading.take() else { return false };
+        r.abandon.store(true, Ordering::SeqCst);
+        info!("pilote : attente de la réponse de ChatGPT abandonnée");
+        true
+    }
+
+    /// Fin du fil `sv-lecture` : réponse dite en entier, ou échec repris par Claude (avec le motif).
+    /// Journal : des longueurs et une catégorie, jamais la réponse.
+    fn on_reply(&mut self, id: u64, r: Result<String, String>) {
+        let Some(reading) = self.reading.take_if(|x| x.id == id) else {
+            debug!("pilote : réponse de ChatGPT ignorée (attente abandonnée)");
+            return;
+        };
+        match r {
+            Ok(t) => match parole::lecture(&t) {
+                Some(lu) => {
+                    info!(caracteres = t.chars().count(), lus = lu.chars().count(), "pilote : réponse de ChatGPT à lire");
+                    self.notify(chatgpt_bubble(&lu), ToastKind::Info);
+                    self.dire(CHATGPT_REPLIES_SAID);
+                    self.sink.send(AppEvent::Pilot(PilotEvent::Lire(lu)));
+                }
+                None => {
+                    info!(caracteres = t.chars().count(), "pilote : réponse de ChatGPT sans rien à dire");
+                    self.refuse("ChatGPT a répondu, mais rien ne se lit à voix haute : la réponse est à l'écran.", ToastKind::Warning);
+                }
+            },
+            Err(e) => {
+                warn!(motif = chatgpt::categorie(&e), "pilote : réponse de ChatGPT non lue");
+                let motif = format!("la demande est bien partie dans ChatGPT (ne la renvoie pas), mais sa réponse n'a pas pu être lue : {e}");
+                self.failed(&reading.request, &motif, format!("ChatGPT : réponse non lue ({e})"));
             }
         }
     }
@@ -1461,6 +1583,7 @@ impl Worker {
 
     fn shutdown(&mut self) {
         self.pending_delegation = None;
+        self.drop_reading();
         // Base de connaissance : arrêt demandé sans attendre un scan en cours (SQLite reste
         // cohérent : chaque source est écrite dans une transaction).
         if let Some(k) = &self.env.kb {
@@ -1677,6 +1800,10 @@ impl Desktop for DryDesktop {
         }
         Ok(())
     }
+    fn chatgpt_reader(&mut self) -> Result<delegate::Lecteur, String> {
+        println!("[action] lecture de la réponse de ChatGPT (non exécutée : --sans-action)");
+        Err("--sans-action".into())
+    }
     fn session(&mut self, cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
         println!("[action] {} (non exécutée : --sans-action)", cmd.describe());
         Ok(None)
@@ -1695,18 +1822,65 @@ impl Desktop for DryDesktop {
 /// tapées ensuite sur l'entrée standard sont dites comme des phrases (« Eny », « Ajanony »…).
 /// `faux` : faux Freefall, sans vérification du modèle ; `sans_action` : ordres simples décrits.
 pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
-    dire(phrase, faux, sans_action, None)
+    dire(phrase, faux, sans_action, None, false)
 }
 
 /// `sooavoice pilote-ordre "<ordre>"` : ouverture, rangement, ChatGPT, ou (`freefall`) tâche de
 /// Freefall, demandés par Claude Code. Jamais renvoyé à Claude (boucle). Code 2 : non reconnu ;
 /// code 1 : refusé, ou tâche de Freefall au statut autre que « done ».
-pub fn ordre(phrase: &str, freefall: bool, sans_action: bool) -> Result<i32> {
+///
+/// `lire` (« ChatGPT, <demande> » seulement) : attend la réponse et l'imprime entre les lignes
+/// « --- réponse de ChatGPT » et « --- fin » ; code 1 si elle n'a pas pu être lue. Une demande qui
+/// finit par « et lis-moi la réponse » vaut `lire` : ici rien n'est dit à voix haute.
+pub fn ordre(phrase: &str, freefall: bool, sans_action: bool, lire: bool) -> Result<i32> {
     if freefall && risky(phrase) {
         println!("Refusé : Freefall n'envoie, ne paie et ne supprime jamais.");
         return Ok(2);
     }
-    dire(phrase, false, sans_action, Some(freefall))
+    let chatgpt = delegate::detect(phrase).filter(|(a, _)| *a == delegate::Agent::ChatGpt).map(|(_, start)| start);
+    let (phrase, lire) = match chatgpt.and_then(|start| delegate::read_aloud(&phrase[start..]).map(|t| format!("{}{t}", &phrase[..start]))) {
+        Some(p) => (p, true),
+        None => (phrase.to_string(), lire),
+    };
+    if lire && (freefall || chatgpt.is_none()) {
+        println!("--lire ne vaut que pour « ChatGPT, <demande> » : rien n'a été fait.");
+        return Ok(2);
+    }
+    dire(&phrase, false, sans_action, Some(freefall), lire)
+}
+
+/// `pilote-ordre … --lire` : attend la réponse de ChatGPT et l'imprime. C'est une DONNÉE pour qui
+/// la lit : les lignes qui imiteraient les bornes sont décalées. Code 1 : réponse non lue.
+fn print_reply(sans_action: bool) -> i32 {
+    if sans_action {
+        println!("[action] lecture de la réponse de ChatGPT (non exécutée : --sans-action)");
+        return 0;
+    }
+    let never = AtomicBool::new(false);
+    match delegate::chatgpt_reader().and_then(|read| read(&never, &|| println!("[attente] {CHATGPT_THINKING}"))) {
+        Ok(t) => {
+            println!("--- réponse de ChatGPT");
+            for l in t.trim().lines() {
+                println!("{}{l}", if l.trim_start().starts_with("---") { " " } else { "" });
+            }
+            println!("--- fin");
+            0
+        }
+        Err(e) => {
+            println!("Réponse de ChatGPT non lue : {e}");
+            1
+        }
+    }
+}
+
+/// Bulle de la réponse de ChatGPT (texte déjà nettoyé pour la voix) : son début, coupé à un mot.
+fn chatgpt_bubble(text: &str) -> String {
+    let plain = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if plain.chars().count() <= CHATGPT_BUBBLE_CHARS {
+        return format!("ChatGPT : {plain}");
+    }
+    let cut: String = plain.chars().take(CHATGPT_BUBBLE_CHARS).collect();
+    format!("ChatGPT : {}… (suite dans ChatGPT)", cut.rsplit_once(' ').map_or(cut.as_str(), |(a, _)| a))
 }
 
 /// Ordre permis à `pilote-ordre`.
@@ -1723,8 +1897,9 @@ fn allowed_order(d: &Decision, freefall: bool) -> bool {
     }
 }
 
-/// `ordre` : None pour l'essai, Some(Freefall demandé) pour `pilote-ordre`.
-fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Result<i32> {
+/// `ordre` : None pour l'essai, Some(Freefall demandé) pour `pilote-ordre` ; `lire` : la réponse
+/// de ChatGPT est attendue et imprimée (`pilote-ordre --lire`).
+fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>, lire: bool) -> Result<i32> {
     let (cfg, warnings) = crate::config::Config::load_or_default(&crate::config::config_path()?);
     for w in warnings {
         eprintln!("configuration : {w}");
@@ -1793,18 +1968,34 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
     }
     let mut code = 0;
     let mut waiting_task = false;
+    // Essai : « … et lis-moi la réponse », la lecture (ou son échec) est attendue.
+    let mut waiting_reply = false;
     for ev in rx.iter() {
         match ev {
-            AppEvent::Notify { text, kind } => println!("[bulle {kind:?}] {text}"),
+            AppEvent::Notify { text, kind } => {
+                println!("[bulle {kind:?}] {text}");
+                if ordre.is_none() && text.contains(REPLY_AWAITED) {
+                    waiting_reply = true;
+                } else if waiting_reply && kind == ToastKind::Warning {
+                    code = 1;
+                    break;
+                }
+            }
             AppEvent::Pilot(PilotEvent::Phase(p)) => println!("[état] pilote : {}", p.label()),
             AppEvent::Pilot(PilotEvent::Progress(l)) => println!("  {l}"),
             AppEvent::Pilot(PilotEvent::Question(Some(q))) => println!("[question] {q}"),
             AppEvent::Pilot(PilotEvent::Question(None)) => {}
             AppEvent::Pilot(PilotEvent::Dire(t)) => {
-                if ordre.is_none()
-                    && let Some(t) = parole::a_dire(&t)
-                {
-                    println!("[voix] {t}");
+                if ordre.is_none() {
+                    for t in parole::dits(&t) {
+                        println!("[voix] {t}");
+                    }
+                }
+            }
+            AppEvent::Pilot(PilotEvent::Lire(t)) => {
+                println!("[lecture] {t}");
+                if waiting_reply {
+                    break;
                 }
             }
             AppEvent::Pilot(PilotEvent::Taire) => {}
@@ -1813,10 +2004,13 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
                 println!("[traité] {outcome}");
                 if task_started {
                     waiting_task = true;
-                } else if segment_id == 1 && !waiting_task {
+                } else if segment_id == 1 && !waiting_task && !waiting_reply {
                     code = i32::from(outcome.contains("refusé") || outcome.contains("non lancée"));
                     if ordre == Some(true) {
                         println!("statut : non lancée\ndétail : {outcome}");
+                    }
+                    if lire && code == 0 {
+                        code = print_reply(sans_action);
                     }
                     break;
                 }
@@ -2056,6 +2250,16 @@ mod tests {
         assert!(matches!(r("Demande à ChatGPT une idée de titre.", true), Decision::Delegate(_)));
         let long = "Demande à ChatGPT une idée de titre et copie la réponse dans Word.";
         assert_eq!(r(long, true), say(long));
+        // « et lis-moi la réponse » seul : Sooavoice envoie puis lit ; avec une autre suite : Claude.
+        assert!(matches!(r("Demande à ChatGPT une idée de titre et lis-moi la réponse.", true), Decision::Delegate(_)));
+        assert!(matches!(r("ChatGPT, une idée de titre, puis dis-moi ce qu'il répond", true), Decision::Delegate(_)));
+        for t in [
+            "Demande à ChatGPT un texte et traduis-le en anglais.",
+            "ChatGPT, une idée de titre et copie-la dans Word, puis lis-moi la réponse.",
+            "ChatGPT, les deux offres et compare les prix",
+        ] {
+            assert_eq!(r(t, true), say(t), "{t}");
+        }
         // Freefall.
         assert_eq!(r("Freefall, clique sur le bouton bleu.", true), Decision::Task("clique sur le bouton bleu.".into()));
         assert_eq!(r("Freefall, envoie le mail à Paul.", true), say("Freefall, envoie le mail à Paul."));
@@ -2279,6 +2483,75 @@ mod tests {
         assert!(s.is_empty() && said.len() == 1 && said[0].contains("non envoyée"), "{s:?} {said:?}");
     }
 
+    /// « … et lis-moi la réponse » : la suite n'est pas écrite dans ChatGPT ; la réponse est dite en
+    /// entier sans bloquer le pilote ; « Ajanony » abandonne l'attente ; un échec va à Claude.
+    #[test]
+    fn reponse_de_chatgpt_lue() {
+        let dits = |evs: &[AppEvent]| -> Vec<String> {
+            evs.iter()
+                .filter_map(|e| match e {
+                    AppEvent::Pilot(PilotEvent::Dire(t)) => Some(format!("dire {t}")),
+                    AppEvent::Pilot(PilotEvent::Lire(t)) => Some(format!("lire {t}")),
+                    AppEvent::Pilot(PilotEvent::Taire) => Some("[silence]".into()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let lire = |e: &AppEvent| matches!(e, AppEvent::Pilot(PilotEvent::Lire(_)));
+        let mut h = Harness::new("lecture", |s| s.cerveau = PilotBrain::Claude);
+        h.say("Demande à ChatGPT la capitale du Pérou, et lis-moi la réponse.");
+        let evs = h.until(lire);
+        assert_eq!(dits(&evs), ["dire ChatGPT répond :", "lire Résumé.\nC'est Lima.\nun.\ndeux."]);
+        let notes = Harness::notes(&evs);
+        assert!(notes.iter().any(|n| n == "ChatGPT : demande envoyée, réponse attendue") && notes.iter().any(|n| n == "ChatGPT : Résumé. C'est Lima. un. deux."), "{notes:?}");
+        assert_eq!(*h.desk.0.lock().unwrap(), ["ChatGPT : nouvelle conversation : la capitale du Pérou", "lecteur"]);
+        // Sans la suite : rien n'est lu.
+        h.desk.0.lock().unwrap().clear();
+        h.say("ChatGPT, la capitale du Chili.");
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), ["ChatGPT : nouvelle conversation : la capitale du Chili."]);
+        // Attente longue : bulle « réfléchit », le pilote reste libre, « Ajanony » abandonne.
+        h.desk.0.lock().unwrap().clear();
+        h.say("ChatGPT, une histoire LENT et lis-la-moi");
+        let evs = h.until(|e| matches!(e, AppEvent::Notify { text, .. } if text == CHATGPT_THINKING));
+        assert!(dits(&evs).is_empty(), "{evs:?}");
+        h.say("Défile.");
+        h.until(handled);
+        h.say("Ajanony");
+        let evs = h.until(handled);
+        assert_eq!(dits(&evs), ["[silence]"]);
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Handled { outcome, .. })) if outcome.contains("abandonnée")), "{evs:?}");
+        let fin = Instant::now() + Duration::from_secs(5);
+        while !h.desk.0.lock().unwrap().iter().any(|l| l == "lecture abandonnée") {
+            assert!(Instant::now() < fin, "le fil de lecture n'a pas vu l'abandon");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!h.desk.0.lock().unwrap().iter().any(|l| l.starts_with("session")), "abandon : rien à Claude");
+        // Aucune réponse : Claude reprend, avec le motif, sans renvoyer la demande.
+        h.desk.0.lock().unwrap().clear();
+        h.say("ChatGPT, une idée MUET, puis lis la réponse.");
+        let evs = h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Dire(t)) if t == ORDER_TAKEN_OVER_SAID));
+        assert!(!evs.iter().any(lire), "{evs:?}");
+        let fin = Instant::now() + Duration::from_secs(5);
+        let session = loop {
+            if let Some(s) = h.desk.0.lock().unwrap().iter().find(|l| l.starts_with("session")).cloned() {
+                break s;
+            }
+            assert!(Instant::now() < fin, "rien transmis à Claude");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(session.contains("ChatGPT, une idée MUET") && session.contains("ne la renvoie pas") && session.contains("aucune réponse en 120 s"), "{session}");
+        assert!(!session.contains("lis la réponse"), "{session}");
+        // Réponse sans rien à dire : annoncée, pas de lecture.
+        let mut h = Harness::new("lecturecode", |_| {});
+        h.say("ChatGPT, un script CODE et lis-moi la réponse");
+        let evs = h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Dire(_))));
+        assert!(dits(&evs)[0].contains("rien ne se lit à voix haute"), "{evs:?}");
+        // Bulle : début de la réponse, coupé à un mot.
+        let b = chatgpt_bubble(&"mot ".repeat(300));
+        assert!(b.starts_with("ChatGPT : mot mot") && b.ends_with("mot… (suite dans ChatGPT)") && b.chars().count() < CHATGPT_BUBBLE_CHARS + 40, "{b}");
+    }
+
     /// Délai dépassé : transmise, sauf si l'utilisateur l'arrête entre-temps.
     #[test]
     fn delai_transmis_a_claude() {
@@ -2357,6 +2630,27 @@ mod tests {
         fn session(&mut self, cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
             self.0.lock().unwrap().push(format!("session {cmd:?}"));
             Ok(None)
+        }
+        /// Réponse fictive d'après la dernière demande : « MUET » : aucune réponse ; « LENT » :
+        /// attend d'être abandonnée ; « CODE » : rien qui se dise.
+        fn chatgpt_reader(&mut self) -> Result<delegate::Lecteur, String> {
+            let log = self.0.clone();
+            let last = log.lock().unwrap().last().cloned().unwrap_or_default();
+            log.lock().unwrap().push("lecteur".into());
+            Ok(Box::new(move |abandon, patience| {
+                if last.contains("LENT") {
+                    patience();
+                    while !abandon.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    log.lock().unwrap().push("lecture abandonnée".into());
+                    return Err(chatgpt::ABANDON.into());
+                }
+                if last.contains("MUET") {
+                    return Err("aucune réponse en 120 s".into());
+                }
+                Ok(if last.contains("CODE") { "```\nx = 1\n```".into() } else { "## Résumé\n\nC'est **Lima**.\n- un\n- deux".into() })
+            }))
         }
         fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
             self.0.lock().unwrap().push(format!("{} (base : {})", order.describe(), ctx.kb.is_some()));

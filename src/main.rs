@@ -87,6 +87,10 @@ enum Cmd {
         /// Décrit l'ordre sans l'exécuter
         #[arg(long)]
         sans_action: bool,
+        /// Avec « ChatGPT, <demande> » : attend la réponse et l'imprime entre « --- réponse de
+        /// ChatGPT » et « --- fin ». Code 1 si elle n'a pas pu être lue
+        #[arg(long)]
+        lire: bool,
     },
     /// Écrit dans la console de la conversation Claude du pilote (texte sur l'entrée standard)
     #[command(hide = true)]
@@ -453,7 +457,7 @@ fn real_main() -> Result<i32> {
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
         Some(Cmd::PiloteEssai { phrase, faux, sans_action }) => return pilot::essai(&phrase, faux, sans_action),
-        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action }) => return pilot::ordre(&ordre, freefall, sans_action),
+        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) => return pilot::ordre(&ordre, freefall, sans_action, lire),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
         Some(Cmd::Connaissance) => return pilot::connaissance(),
