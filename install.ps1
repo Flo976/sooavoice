@@ -1,0 +1,84 @@
+# Installe Sooavoice sans clic, depuis la derniere version publiee sur GitHub :
+#
+#   irm https://raw.githubusercontent.com/Flo976/sooavoice/main/install.ps1 | iex
+#
+# Etapes : telecharge Sooavoice-Setup-<version>.exe, verifie son SHA-256 (fichier .sha256 de la
+# meme version), l'installe en silence dans %LOCALAPPDATA%\Programs\Sooavoice (sans droits
+# administrateur), telecharge et verifie les modeles (1,9 Go), puis lance l'application.
+#
+# Reglages, a poser avant la commande :
+#   $env:SOOAVOICE_VERSION = 'v0.1.0'     version precise (defaut : la derniere)
+#   $env:SOOAVOICE_SANS_MODELES = '1'     ne telecharge pas les modeles
+#   $env:SOOAVOICE_SANS_LANCEMENT = '1'   ne lance pas l'application a la fin
+#   $env:SOOAVOICE_SANS_DEMARRAGE = '1'   ne lance pas Sooavoice au demarrage de Windows
+#   $env:SOOAVOICE_DOSSIER = 'D:\Sooavoice'  autre dossier d'installation
+#
+# Ce fichier reste en ASCII : Windows PowerShell 5.1 lit en Latin-1 un script recu par irm.
+
+function Install-Sooavoice {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $repo = 'Flo976/sooavoice'
+
+    if (-not [Environment]::Is64BitOperatingSystem) { throw 'Sooavoice demande un Windows 64 bits.' }
+    $api = if ($env:SOOAVOICE_VERSION) { "https://api.github.com/repos/$repo/releases/tags/$($env:SOOAVOICE_VERSION)" }
+           else { "https://api.github.com/repos/$repo/releases/latest" }
+    Write-Host "[1/5] Recherche de la version ($api)"
+    $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'sooavoice-install' }
+    $setup = $rel.assets | Where-Object { $_.name -like 'Sooavoice-Setup-*.exe' } | Select-Object -First 1
+    $sum = $rel.assets | Where-Object { $_.name -eq "$($setup.name).sha256" } | Select-Object -First 1
+    if (-not $setup -or -not $sum) { throw "La version $($rel.tag_name) n'a pas d'installateur ou pas de fichier .sha256." }
+
+    $dir = Join-Path $env:TEMP 'sooavoice-install'
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $exe = Join-Path $dir $setup.name
+    Write-Host "[2/5] Telechargement de $($setup.name) ($([math]::Round($setup.size / 1MB)) Mo)"
+    & curl.exe -L --fail --retry 3 -C - -o $exe $setup.browser_download_url
+    if ($LASTEXITCODE -ne 0) { throw 'Telechargement en echec. Relancez la commande : il reprend ou il s''est arrete.' }
+    $expected = ((Invoke-RestMethod -Uri $sum.browser_download_url -Headers @{ 'User-Agent' = 'sooavoice-install' }) -split '\s+')[0].ToLower()
+    $actual = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+    if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {
+        Remove-Item -Force $exe
+        throw "SHA-256 incorrect (attendu $expected, obtenu $actual). Fichier supprime : relancez la commande."
+    }
+    Write-Host "      SHA-256 verifie : $actual"
+
+    Write-Host '[3/5] Installation (silencieuse, sans droits administrateur)'
+    $app = if ($env:SOOAVOICE_DOSSIER) { $env:SOOAVOICE_DOSSIER } else { Join-Path $env:LOCALAPPDATA 'Programs\Sooavoice' }
+    $tasks = if ($env:SOOAVOICE_SANS_DEMARRAGE) { '!modeles,!demarrage' } else { '!modeles' }
+    $p = Start-Process -FilePath $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/MERGETASKS=`"$tasks`"", "/DIR=`"$app`"" -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "L'installateur a rendu le code $($p.ExitCode)." }
+    $bin = Join-Path $app 'sooavoice.exe'
+    if (-not (Test-Path $bin)) { throw "Installation incomplete : $bin est absent." }
+    Remove-Item -Force $exe
+
+    $models = $true
+    if ($env:SOOAVOICE_SANS_MODELES) {
+        Write-Host '[4/5] Modeles : ignores (SOOAVOICE_SANS_MODELES)'
+        $models = $false
+    } else {
+        Write-Host '[4/5] Modeles (1,9 Go, taille et SHA-256 verifies)'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $app 'scripts\fetch-models.ps1')
+        if ($LASTEXITCODE -ne 0) {
+            $models = $false
+            Write-Warning "Modeles incomplets. Relancez : powershell -ExecutionPolicy Bypass -File `"$app\scripts\fetch-models.ps1`""
+        }
+    }
+
+    if ($env:SOOAVOICE_SANS_LANCEMENT) {
+        Write-Host '[5/5] Lancement : ignore (SOOAVOICE_SANS_LANCEMENT)'
+    } else {
+        Write-Host '[5/5] Lancement'
+        Start-Process -FilePath $bin
+    }
+
+    Write-Host ''
+    Write-Host "Sooavoice $($rel.tag_name) est installe."
+    Write-Host "  Programme : $bin"
+    Write-Host "  Modeles   : $(Join-Path $env:LOCALAPPDATA 'Sooavoice\models')$(if (-not $models) { ' (INCOMPLETS)' })"
+    Write-Host "  Reglages  : $(Join-Path $env:APPDATA 'Sooavoice\config.toml')"
+    Write-Host "  Journaux  : $(Join-Path $env:LOCALAPPDATA 'Sooavoice\logs')"
+    Write-Host '  Usage     : Ctrl+Alt+Espace active ou coupe l''ecoute. Icone "s" pres de l''horloge.'
+}
+Install-Sooavoice

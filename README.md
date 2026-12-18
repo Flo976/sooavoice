@@ -4,21 +4,82 @@
 
 <br>
 
-**Dictée vocale locale pour Windows, écrite en Rust.**<br>
-Whisper sur GPU NVIDIA, texte tapé au curseur, mode réunion avec séparation des voix.<br>
-*Pas de cloud, pas d'abonnement, pas d'audio conservé.*
+**Parlez, c'est tapé. Demandez, c'est fait.**<br>
+Dictée vocale locale pour Windows : Whisper sur votre carte graphique, texte tapé au curseur,<br>
+réunions transcrites avec les voix séparées, et un mode pilote qui commande le PC à la voix.<br>
+*La dictée n'envoie rien sur Internet et ne garde aucun son.*
 
 <br>
 
-![Rust](https://img.shields.io/badge/Rust-2024-0a1b3d?style=for-the-badge&logo=rust&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-11-2a5fcc?style=for-the-badge&logo=windows11&logoColor=white)
-![CUDA](https://img.shields.io/badge/CUDA-13.1-14774f?style=for-the-badge&logo=nvidia&logoColor=white)
-![Whisper](https://img.shields.io/badge/whisper.cpp-1.8.3-3b82f6?style=for-the-badge)
-![Local](https://img.shields.io/badge/100%25-local-13316e?style=for-the-badge&logo=shield&logoColor=white)
+[![Télécharger pour Windows](https://img.shields.io/badge/T%C3%A9l%C3%A9charger-Sooavoice%20pour%20Windows-2a5fcc?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/Flo976/sooavoice/releases/latest)
 
-[**Guide d'utilisation**](docs/UTILISATION.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**Mesures**](docs/MESURES.md) · [**Notes modules**](docs/NOTES-MODULES.md)
+![Version](https://img.shields.io/github/v/release/Flo976/sooavoice?style=for-the-badge&label=version&color=14774f)
+![Rust](https://img.shields.io/badge/Rust-2024-0a1b3d?style=for-the-badge&logo=rust&logoColor=white)
+![CUDA](https://img.shields.io/badge/NVIDIA-RTX%2020%20%C3%A0%2050-14774f?style=for-the-badge&logo=nvidia&logoColor=white)
+![Local](https://img.shields.io/badge/dict%C3%A9e-100%25%20locale-13316e?style=for-the-badge&logo=shield&logoColor=white)
+
+[**Installer**](#-installation) · [**Pour Claude**](#-pour-claude-et-les-autres-agents) · [**Guide d'utilisation**](docs/UTILISATION.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**Mesures**](docs/MESURES.md)
 
 </div>
+
+---
+
+## 🚀 Installation
+
+Trois façons d'arriver au même résultat. Aucune ne demande de droits administrateur.
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+### 🖱️ En deux clics
+1. Téléchargez **`Sooavoice-Setup-0.1.0.exe`** sur la [page des versions](https://github.com/Flo976/sooavoice/releases/latest) (528 Mo).
+2. Lancez-le et suivez l'assistant.
+
+</td>
+<td width="33%" valign="top">
+
+### ⌨️ En une ligne
+Dans **PowerShell** :
+
+```powershell
+irm https://raw.githubusercontent.com/Flo976/sooavoice/main/install.ps1 | iex
+```
+
+</td>
+<td width="33%" valign="top">
+
+### 🤖 Par Claude
+Dites à Claude Code :
+
+> Installe Sooavoice en suivant le README de github.com/Flo976/sooavoice
+
+</td>
+</tr>
+</table>
+
+L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque.
+
+> [!NOTE]
+> **Windows affiche « Windows a protégé votre ordinateur » ?** L'installateur n'est pas signé. Cliquez sur **Informations complémentaires**, puis **Exécuter quand même**. Vous pouvez vérifier le fichier avec le `.sha256` publié à côté.
+
+| Il vous faut | |
+|:--|:--|
+| 🪟 **Windows 10 ou 11**, 64 bits | processeur avec AVX2 (tous depuis 2014 environ) |
+| 🎙️ **Un microphone** | celui du casque ou de la webcam convient |
+| ⚡ **Une carte NVIDIA** *(conseillée)* | RTX 20, 30, 40 ou 50, pilote récent. Sans elle : processeur, plus lent |
+
+**Ensuite :** l'icône **« s »** apparaît près de l'horloge. Appuyez sur <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Espace</kbd>, parlez, et la phrase s'écrit là où se trouve votre curseur.
+
+<details>
+<summary><b>Mettre à jour, désinstaller</b></summary>
+
+<br>
+
+- **Mettre à jour :** relancez l'installateur ou la ligne PowerShell. Réglages, vocabulaire et modèles sont gardés.
+- **Désinstaller :** *Paramètres › Applications › Sooavoice › Désinstaller*. L'assistant demande s'il faut aussi supprimer les modèles et vos réglages (non par défaut).
+
+</details>
 
 ---
 
@@ -35,15 +96,15 @@ Activez l'écoute avec **Ctrl+Alt+Espace** et parlez. À chaque pause, la phrase
 <td width="50%" valign="top">
 
 ### ⚡ Rapide sur GPU
-`large-v3-turbo` sur CUDA avec flash attention : **68 ms** de médiane par phrase, **1,05 %** de WER. Repli **automatique** sur CPU si le GPU est indisponible.
+`large-v3-turbo` sur CUDA avec flash attention : **68 ms** de médiane par phrase, **1,05 %** de WER. Repli **automatique** sur le processeur si la carte graphique est indisponible.
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-### 🗣️ Commandes vocales en malgache
-**Apetaho** colle, **Fafao** efface, **Alefa** envoie Entrée. Ce sont des mots qu'aucune phrase française ne contient, donc ils ne se déclenchent pas par erreur.
+### 🟣 Mode pilote
+Maintenez **Ctrl droit** et demandez : « ouvre Gmail », « mets Chrome et le terminal côte à côte », « regarde où en sont mes colis ». Sooavoice exécute les ordres simples ; **Claude** fait le reste et **répond à voix haute**.
 
 </td>
 <td valign="top">
@@ -56,8 +117,8 @@ Enregistre deux pistes (micro + son du PC), transcrit en direct, puis sépare le
 <tr>
 <td valign="top">
 
-### 🖧 Relais Synergy
-Si le curseur Synergy est sur le portable Linux, la phrase part au **relais Linux** de cette machine, sur un canal chiffré et authentifié, et y est tapée.
+### 🗣️ Commandes vocales en malgache
+**Apetaho** colle, **Fafao** efface, **Alefa** envoie Entrée. Ce sont des mots qu'aucune phrase française ne contient, donc ils ne se déclenchent pas par erreur.
 
 </td>
 <td valign="top">
@@ -68,6 +129,75 @@ Les terminaux sont protégés par défaut. Rien n'est tapé pendant qu'un menu e
 </td>
 </tr>
 </table>
+
+---
+
+## 🤖 Pour Claude et les autres agents
+
+Cette section est écrite pour un agent qui installe ou dépanne Sooavoice à la place de l'utilisateur. Tout y est vérifiable par une commande.
+
+### Installer
+
+Dans **PowerShell** (pas en administrateur) :
+
+```powershell
+irm https://raw.githubusercontent.com/Flo976/sooavoice/main/install.ps1 | iex
+```
+
+Le script affiche cinq étapes, `[1/5]` à `[5/5]` : recherche de la version, téléchargement de l'installateur, vérification du SHA-256, installation silencieuse, modèles, lancement. Il dure de 3 à 15 minutes selon la connexion : donnez à la commande un délai de **30 minutes**. Il réussit s'il se termine par la ligne `Sooavoice vX.Y.Z est installe.` En cas d'erreur, il s'arrête avec un message qui dit quoi faire. Le relancer est sans danger : les téléchargements reprennent.
+
+| Variable à poser avant | Effet |
+|:--|:--|
+| `$env:SOOAVOICE_VERSION = 'v0.1.0'` | installe cette version au lieu de la dernière |
+| `$env:SOOAVOICE_SANS_MODELES = '1'` | ne télécharge pas les modèles (1,9 Go) |
+| `$env:SOOAVOICE_SANS_LANCEMENT = '1'` | ne lance pas l'application à la fin |
+| `$env:SOOAVOICE_SANS_DEMARRAGE = '1'` | ne lance pas Sooavoice au démarrage de Windows |
+| `$env:SOOAVOICE_DOSSIER = 'D:\Sooavoice'` | autre dossier d'installation |
+
+Avec l'installateur déjà téléchargé : `Sooavoice-Setup-X.Y.Z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. Ajoutez `/MERGETASKS="!modeles"` pour ne pas télécharger les modèles, `"!demarrage"` pour ne pas lancer Sooavoice avec Windows.
+
+### Vérifier
+
+```powershell
+$app = "$env:LOCALAPPDATA\Programs\Sooavoice"
+Test-Path "$app\sooavoice.exe"                                   # True : programme installé
+powershell -ExecutionPolicy Bypass -File "$app\scripts\fetch-models.ps1"; $LASTEXITCODE   # 0 : modèles complets et intacts
+(Get-Process sooavoice -ErrorAction SilentlyContinue).Count      # 2 : l'application et son surveillant
+Get-ChildItem "$env:LOCALAPPDATA\Sooavoice\logs" | Sort-Object LastWriteTime | Select-Object -Last 1 |
+  Get-Content -Tail 40 -Encoding UTF8 | Select-String 'modèle chargé|prêt|ERROR'
+```
+
+Le journal doit contenir `prêt (écoute coupée)` puis `modèle chargé sur GPU` (ou `sur CPU` sans carte NVIDIA compatible).
+
+### Où sont les choses
+
+| Quoi | Où |
+|:--|:--|
+| Programme et DLL | `%LOCALAPPDATA%\Programs\Sooavoice\` |
+| Modèles | `%LOCALAPPDATA%\Sooavoice\models\` |
+| Réglages | `%APPDATA%\Sooavoice\config.toml` (créé au premier lancement) |
+| Journaux | `%LOCALAPPDATA%\Sooavoice\logs\` |
+| Désinstallateur | `%LOCALAPPDATA%\Programs\Sooavoice\unins000.exe` (`/VERYSILENT` : garde modèles et réglages) |
+| Arrêt propre | `sooavoice.exe quitter` |
+| Aide des commandes | `sooavoice.exe --help \| Out-String` |
+
+### Règles pour l'agent
+
+- **N'activez pas l'écoute à la place de l'utilisateur.** Après l'installation, le micro est coupé. C'est à lui d'appuyer sur <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Espace</kbd>.
+- **N'installez pas en administrateur**, et ne déplacez pas le dossier du programme : le démarrage avec Windows désigne ce chemin.
+- **Le mode pilote est facultatif.** Il demande [Claude Code](https://claude.com/claude-code) installé et connecté, il lance Claude avec toutes les permissions, et le texte des demandes part chez Anthropic. Ne l'activez que si l'utilisateur le demande. Détails : [guide, § 7 bis](docs/UTILISATION.md).
+- **Dites à l'utilisateur ce que vous avez constaté**, pas ce que vous supposez : GPU ou processeur, modèles complets ou non.
+
+### Dépanner
+
+| Constat | Cause probable | Remède |
+|:--|:--|:--|
+| `SHA-256 incorrect` | téléchargement abîmé | relancer la commande |
+| `Modeles incomplets` | connexion coupée | relancer `scripts\fetch-models.ps1` (reprise automatique) |
+| Journal : `modèle chargé sur CPU`, icône au cadre ambre | pas de carte NVIDIA, pilote trop ancien, ou carte antérieure aux RTX 20 | mettre à jour le pilote NVIDIA ; sinon le processeur suffit, en plus lent |
+| Journal : `modèle introuvable` | modèles absents | `scripts\fetch-models.ps1` |
+| Rien n'est tapé dans un terminal | protection par défaut | `allow_terminals` dans `config.toml`, voir le guide |
+| Aucune icône près de l'horloge | elle est dans la zone masquée | flèche `^` de la barre des tâches |
 
 ---
 
@@ -94,6 +224,27 @@ flowchart LR
 
 ---
 
+## 🟣 Mode pilote
+
+Maintenez **Ctrl droit**, parlez, relâchez. Trois exécutants, du plus rapide au plus capable :
+
+| Qui | Quoi | Exemples |
+|:--|:--|:--|
+| ⚡ **Sooavoice** | ordres simples, immédiats | « ouvre Gmail », « range l'écran », « va sur l'onglet Supabase » |
+| 🧠 **Claude** | tout le reste, dans une conversation Claude Code visible | « regarde où en sont mes colis », « prépare une réponse à ce mail » |
+| 🖱️ **Freefall** | modèle local qui regarde l'écran et clique, en dernier recours | « Freefall, clique sur Exporter » |
+
+- **Il répond à voix haute**, avec une voix fabriquée sur le PC (dix voix au choix). Une question ? Maintenez Ctrl droit et répondez.
+- **Un ordre qui échoue n'est pas abandonné :** Claude regarde l'écran, trouve ce qui bloque, adapte et vérifie.
+- **Il apprend votre PC :** applications, dossiers, profils Chrome et sites fréquents sont indexés sur place.
+
+> [!IMPORTANT]
+> Le mode pilote demande [Claude Code](https://claude.com/claude-code). La voix est transcrite sur le PC, mais le texte des demandes confiées à Claude part chez Anthropic, et Claude y agit **sans demander de permission**. La dictée et les réunions, elles, restent entièrement locales.
+
+Tout le détail : [guide d'utilisation, § 7 bis](docs/UTILISATION.md).
+
+---
+
 ## 🗣️ Commandes vocales
 
 Dites le mot **seul, entre deux pauses**. Dans une phrase, il est tapé normalement.
@@ -115,15 +266,19 @@ Dites le mot **seul, entre deux pauses**. Dans une phrase, il est tapé normalem
 | Couleur de la tuile « s » | État |
 |:--|:--|
 | 🔵 bleu nuit barré | écoute coupée |
-| 🟢 vert | écoute en cours |
+| 🟢 vert | dictée en cours |
 | 🔷 bleu clair | transcription d'une phrase |
+| 🟣 violet | **mode pilote** : la phrase est un ordre |
 | 🔴 rouge | erreur : l'infobulle dit pourquoi |
 | ⚪ ardoise barrée | chargement du modèle |
-| 🟧 cadre ambre | **CPU de secours** : plus lent, un peu moins précis |
+| 🟧 cadre ambre | **processeur de secours** : plus lent, un peu moins précis |
 
 | Raccourci | Action |
 |:--|:--|
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Espace</kbd> | activer / couper l'écoute |
+| <kbd>Ctrl droit</kbd> maintenu | donner un ordre au pilote |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Maj</kbd> + <kbd>O</kbd> | entrer en mode pilote, ou en sortir |
+| <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Maj</kbd> + <kbd>R</kbd> | démarrer / arrêter une réunion |
 | <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>M</kbd> | ajouter la sélection au vocabulaire |
 
 ---
@@ -174,10 +329,10 @@ Chargement du modèle : 0,95 s (turbo f16, GPU), 0,14 s (small-q5_1, CPU).
 
 ---
 
-## 🚀 Démarrage rapide
+## 🛠️ Compiler depuis les sources
 
-<details open>
-<summary><b>1 · Prérequis</b></summary>
+<details>
+<summary><b>Prérequis, compilation, fabrication de l'installateur</b></summary>
 
 <br>
 
@@ -186,16 +341,13 @@ Chargement du modèle : 0,95 s (turbo f16, GPU), 0,14 s (small-q5_1, CPU).
 | Rust stable `x86_64-pc-windows-msvc` | rustc 1.89 |
 | Visual Studio 2022 Build Tools | MSVC 14.44 (CMake + Ninja inclus) |
 | LLVM (libclang, pour bindgen) | `C:\Program Files\LLVM` |
-| CUDA + carte NVIDIA | CUDA 13.1 · RTX 5070 Ti (`sm_120`) |
+| CUDA + carte NVIDIA | CUDA 13.1 |
+| Inno Setup 6 *(installateur seulement)* | `winget install JRSoftware.InnoSetup` |
 
 Les chemins sont tous posés dans `scripts\env.ps1` : si une version change, c'est le seul fichier à modifier.
 
-</details>
-
-**2 · Compiler, installer, télécharger les modèles**
-
 ```powershell
-# Compiler (release + CUDA). Variantes : -Cpu (sans CUDA), -Test (tests unitaires)
+# Compiler (release + CUDA, pour la carte de cette machine). Variantes : -Cpu, -Test
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build.ps1
 
 # Copier dans %LOCALAPPDATA%\Programs\Sooavoice (dossier stable, à l'abri des cargo clean)
@@ -203,19 +355,39 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 
 # Modèles dans %LOCALAPPDATA%\Sooavoice\models (taille et SHA-256 vérifiés)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
-```
 
-**3 · Lancer** `%LOCALAPPDATA%\Programs\Sooavoice\sooavoice.exe`. L'icône apparaît près de l'horloge, et le bouton flottant en bas à droite. C'est prêt.
+# Fabriquer l'installateur (compile pour les RTX 20 à 50) : target\installateur\
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+```
 
 ### 📦 Modèles
 
 | Rôle | Fichier | Taille |
 |:--|:--|--:|
 | 🚀 Dictée GPU | `ggml-large-v3-turbo.bin` (f16) | 1,5 Go |
-| 🐢 CPU de secours | `ggml-small-q5_1.bin` | 181 Mo |
+| 🐢 Processeur de secours | `ggml-small-q5_1.bin` | 181 Mo |
 | 🔇 Détection de voix | `ggml-silero-v6.2.0.bin` | 0,9 Mo |
 | 👥 Réunion : segmentation | `pyannote-segmentation-3-0.onnx` | 6 Mo |
 | 👥 Réunion : empreinte de locuteur | `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` | 27 Mo |
+| 🟣 Pilote : voix | `sherpa-onnx-supertonic-3-tts-int8` | 123 Mo |
+
+</details>
+
+<details>
+<summary><b>🔧 Problèmes de compilation connus (résolus)</b></summary>
+
+<br>
+
+- **nvcc échoue en silence (code 2)** quand `TEMP` contient un espace (`C:\Users\Florent Didelot\...`), parce que nvcc passe ce chemin sans guillemets à `cl.exe`. `env.ps1` impose donc `TEMP=C:\ProgramData\sooavoice-build\tmp`, un dossier réservé à l'utilisateur courant, à SYSTEM et aux Administrateurs.
+- Les Build Tools n'ont pas l'intégration CUDA de MSBuild : le générateur **Ninja** est imposé (`CMAKE_GENERATOR=Ninja`).
+- Avec `CMAKE_CUDA_ARCHITECTURES=120`, ggml compile pour `sm_120a`.
+- `build.ps1` copie `cublas64_13.dll` et `cublasLt64_13.dll` (~500 Mo) à côté de l'exe. cudart est lié statiquement et cuBLAS est chargé en différé : sans ces DLL, l'appli démarre en CPU.
+- Le crate `sherpa-onnx` télécharge ses DLL à la première compilation. Elles sont chargées par chemin complet, parce que Windows a un autre `onnxruntime.dll` dans System32.
+- Les fichiers PowerShell sont enregistrés en UTF-8 avec BOM, sinon PowerShell 5.1 abîme les accents.
+
+</details>
+
+---
 
 ---
 
@@ -265,34 +437,22 @@ sooavoice/
 │   ├── voicecmd.rs · apprendre.rs commandes vocales malgaches + apprentissage
 │   ├── erase.rs · relay.rs        « Fafao » et envoi vers le relais Synergy
 │   ├── meeting/                   mode réunion : enregistrement, diarisation, empreintes, sorties
+│   ├── pilot/ · voix.rs           mode pilote : ordres, Claude, Freefall, réponses à voix haute
 │   ├── ui/                        icône, bouton flottant, bulles, dialogues (Win32 natif)
 │   └── supervisor.rs              surveillant qui relance l'appli après un crash
 ├── crates/
 │   ├── sooavoice-proto/           protocole chiffré partagé
 │   └── sooavoice-relais/          relais Linux (X11, Wayland/GNOME)
-├── scripts/                       build, install, modèles, bancs de test
+├── installer/ · install.ps1       installateur Windows (Inno Setup) et installation en une ligne
+├── scripts/                       build, package, modèles, bancs de test
 └── docs/                          utilisation, architecture, mesures
 ```
-
-<details>
-<summary><b>🔧 Problèmes de compilation connus (résolus)</b></summary>
-
-<br>
-
-- **nvcc échoue en silence (code 2)** quand `TEMP` contient un espace (`C:\Users\Florent Didelot\...`), parce que nvcc passe ce chemin sans guillemets à `cl.exe`. `env.ps1` impose donc `TEMP=C:\ProgramData\sooavoice-build\tmp`, un dossier réservé à l'utilisateur courant, à SYSTEM et aux Administrateurs.
-- Les Build Tools n'ont pas l'intégration CUDA de MSBuild : le générateur **Ninja** est imposé (`CMAKE_GENERATOR=Ninja`).
-- Avec `CMAKE_CUDA_ARCHITECTURES=120`, ggml compile pour `sm_120a`.
-- `build.ps1` copie `cublas64_13.dll` et `cublasLt64_13.dll` (~500 Mo) à côté de l'exe. cudart est lié statiquement et cuBLAS est chargé en différé : sans ces DLL, l'appli démarre en CPU.
-- Le crate `sherpa-onnx` télécharge ses DLL à la première compilation. Elles sont chargées par chemin complet, parce que Windows a un autre `onnxruntime.dll` dans System32.
-- Les fichiers PowerShell sont enregistrés en UTF-8 avec BOM, sinon PowerShell 5.1 abîme les accents.
-
-</details>
 
 ---
 
 <div align="center">
 
-**Sooavoice** est un outil interne de **Sooatek**.
+**Sooavoice** est un outil de **Sooatek**. Composants tiers et leurs licences : [`installer/LICENCES-TIERS.txt`](installer/LICENCES-TIERS.txt).
 
 <sub>Fait avec 🦀 Rust, ☕ et beaucoup de « Fafao ».</sub>
 

@@ -1,0 +1,72 @@
+﻿<#
+.SYNOPSIS
+  Fabrique l'installateur Windows : target\installateur\Sooavoice-Setup-<version>.exe et son .sha256.
+
+.DESCRIPTION
+  1. Compile en release pour toutes les cartes NVIDIA que CUDA 13 connaît (RTX 20 à 50), et non
+     pour la seule carte de cette machine comme scripts\build.ps1.
+  2. Rassemble l'exe, ses DLL (cuBLAS, sherpa-onnx, ONNX Runtime, exécution Visual C++), le script
+     des modèles et les licences dans target\paquet.
+  3. Lance Inno Setup (installer\sooavoice.iss). L'installer : winget install JRSoftware.InnoSetup
+
+.EXAMPLE
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -SansCompilation
+#>
+param([switch]$SansCompilation)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+Set-Location $repo
+
+$env:SOOAVOICE_CUDA_ARCH = '75;80;86;89;120'
+. (Join-Path $PSScriptRoot 'env.ps1')
+
+$version = (Select-String -Path (Join-Path $repo 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if (-not $version) { throw 'version introuvable dans Cargo.toml' }
+
+if (-not $SansCompilation) {
+    & "$cargoBin\cargo.exe" build --release
+    if ($LASTEXITCODE -ne 0) { throw 'compilation en échec' }
+}
+
+$rel = Join-Path $repo 'target\release'
+$stage = Join-Path $repo 'target\paquet'
+if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts') | Out-Null
+
+# cuBLAS vient du CUDA Toolkit, le reste est posé par cargo à côté de l'exe.
+$crt = Get-ChildItem 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT' |
+    Sort-Object FullName | Select-Object -Last 1
+if (-not $crt) { throw 'bibliothèques Visual C++ redistribuables introuvables' }
+$files = @(
+    (Join-Path $rel 'sooavoice.exe'),
+    (Join-Path $rel 'sherpa-onnx-c-api.dll'),
+    (Join-Path $rel 'onnxruntime.dll'),
+    (Join-Path $rel 'onnxruntime_providers_shared.dll'),
+    (Join-Path $cudaPath 'bin\x64\cublas64_13.dll'),
+    (Join-Path $cudaPath 'bin\x64\cublasLt64_13.dll'),
+    (Join-Path $crt.FullName 'msvcp140.dll'),
+    (Join-Path $crt.FullName 'vcruntime140.dll'),
+    (Join-Path $crt.FullName 'vcruntime140_1.dll'),
+    (Join-Path $repo 'installer\LICENCES-TIERS.txt')
+)
+foreach ($f in $files) {
+    if (-not (Test-Path $f)) { throw "fichier manquant : $f" }
+    Copy-Item -Force $f $stage
+}
+Copy-Item -Force (Join-Path $PSScriptRoot 'fetch-models.ps1') (Join-Path $stage 'scripts')
+
+$iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) { throw 'Inno Setup introuvable : winget install JRSoftware.InnoSetup' }
+$out = Join-Path $repo 'target\installateur'
+& $iscc /Qp "/DAppVersion=$version" "/DStage=$stage" "/O$out" (Join-Path $repo 'installer\sooavoice.iss')
+if ($LASTEXITCODE -ne 0) { throw 'Inno Setup en échec' }
+
+$setup = Join-Path $out "Sooavoice-Setup-$version.exe"
+$hash = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLower()
+# ASCII sans BOM : lu tel quel par install.ps1 et par sha256sum.
+[IO.File]::WriteAllText("$setup.sha256", "$hash  Sooavoice-Setup-$version.exe`n", (New-Object Text.ASCIIEncoding))
+Write-Host ''
+Write-Host "Installateur : $setup ($([math]::Round((Get-Item $setup).Length / 1MB)) Mo)"
+Write-Host "SHA-256      : $hash"

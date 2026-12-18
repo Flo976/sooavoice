@@ -37,7 +37,8 @@ if (-not $Cpu) {
     $env:CUDA_TOOLKIT_ROOT_DIR = $cudaPath
     $env:CudaToolkitDir = $cudaPath
     # RTX 5070 Ti = Blackwell grand public, sm_120
-    $env:CMAKE_CUDA_ARCHITECTURES = '120'
+    # Architectures CUDA : celle de cette machine par défaut ; scripts\package.ps1 en demande plusieurs.
+    $env:CMAKE_CUDA_ARCHITECTURES = if ($env:SOOAVOICE_CUDA_ARCH) { $env:SOOAVOICE_CUDA_ARCH } else { '120' }
     $prepend += @("$cudaPath\bin", "$cudaPath\bin\x64")
 }
 $env:PATH = (($prepend + @($env:PATH)) -join ';')
