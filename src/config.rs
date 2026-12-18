@@ -368,6 +368,10 @@ impl Config {
             p.hotkey = d.pilot.hotkey.clone();
             w.push(fix("pilot.hotkey", "vide", &p.hotkey));
         }
+        if !p.touche.trim().is_empty() && crate::win::ptt::parse_key(&p.touche).is_none() {
+            let old = std::mem::replace(&mut p.touche, d.pilot.touche.clone());
+            w.push(fix("pilot.touche", &format!("« {old} » inconnue"), &p.touche));
+        }
         clamp_u32(&mut p.max_turns, 1, 30, "pilot.max_turns", &mut w);
         clamp_u32(&mut p.stop_grace_s, 1, 30, "pilot.stop_grace_s", &mut w);
         clamp_u32(&mut p.confirm_timeout_s, 5, 58, "pilot.confirm_timeout_s", &mut w);

@@ -33,6 +33,11 @@ use windows::core::{PCWSTR, w};
 const TOAST_CLASS: PCWSTR = w!("SooavoiceToast");
 /// Durée d'affichage.
 pub const TOAST_MS: u32 = 2_500;
+
+/// Durée d'affichage : le temps de lire (réponses de Claude, plusieurs lignes), 15 s au plus.
+fn duration_ms(text: &str) -> u32 {
+    (1_000 + 45 * text.chars().count().min(1_000) as u32).clamp(TOAST_MS, 15_000)
+}
 /// Durée maximale d'une bulle persistante (filet de sécurité : elle est retirée avant).
 pub const STICKY_MS: u32 = 60_000;
 const TIMER_ID: usize = 1;
@@ -204,7 +209,7 @@ fn show_window(text: &str, kind: ToastKind, sticky: bool) {
         CURRENT.with(|c| c.set(hwnd.0 as isize));
         CURRENT_STICKY.with(|c| c.set(sticky));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), TIMER_ID, if sticky { STICKY_MS } else { TOAST_MS }, None);
+        SetTimer(Some(hwnd), TIMER_ID, if sticky { STICKY_MS } else { duration_ms(text) }, None);
     }
 }
 

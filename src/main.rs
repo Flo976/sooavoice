@@ -76,6 +76,23 @@ enum Cmd {
         #[arg(long)]
         sans_action: bool,
     },
+    /// Ordre simple exécuté par Sooavoice (fenêtres, applications, sites, ChatGPT), pour Claude
+    /// Code : rien n'est jamais renvoyé à Claude. Code 2 : ordre non reconnu
+    PiloteOrdre {
+        ordre: String,
+        /// Confie la tâche à Freefall (modèle local qui regarde l'écran) : dernier recours
+        #[arg(long)]
+        freefall: bool,
+        /// Décrit l'ordre sans l'exécuter
+        #[arg(long)]
+        sans_action: bool,
+    },
+    /// Écrit dans la console de la conversation Claude du pilote (texte sur l'entrée standard)
+    #[command(hide = true)]
+    ClaudeEcrire { session: String, quoi: String },
+    /// Hook « Stop » de cette conversation : dépose la réponse pour la bulle
+    #[command(hide = true)]
+    ClaudeReponse { dossier: PathBuf },
     /// Base de connaissance du mode pilote : scan complet maintenant (applications, sites
     /// fréquents, profils Chrome, dossiers), puis %LOCALAPPDATA%\Sooavoice\connaissance\PC.md
     Connaissance,
@@ -423,6 +440,9 @@ fn real_main() -> Result<i32> {
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
         Some(Cmd::PiloteEssai { phrase, faux, sans_action }) => return pilot::essai(&phrase, faux, sans_action),
+        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action }) => return pilot::ordre(&ordre, freefall, sans_action),
+        Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
+        Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
         Some(Cmd::Connaissance) => return pilot::connaissance(),
         Some(Cmd::ApprendreCommandes { depuis_menu }) => apprendre::run(depuis_menu)?,
         Some(Cmd::EssaiSaisie { wav, reference, cpu, collage }) => {

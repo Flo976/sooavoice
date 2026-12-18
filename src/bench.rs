@@ -1133,6 +1133,7 @@ mod tests {
             forced_cut: false,
             meeting: false,
             pilot: false,
+            ptt: false,
         };
         let c = Collected { transcripts: vec![t(1, "Bonjour à tous."), t(2, "On commence ?")], ..Default::default() };
         let r = item_report(1, "Bonjour à tous, on commence ?", &c, true, &[]);

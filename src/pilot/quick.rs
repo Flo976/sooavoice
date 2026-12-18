@@ -186,6 +186,9 @@ const SCROLL_UP: &[&str] = &["monte", "remonte", "defile vers le haut", "defile 
 /// Verbes d'ouverture (premier mot de la phrase).
 const OPEN_VERBS: &[&str] = &["ouvre", "ouvrez", "ouvrir", "lance", "lancez", "lancer", "demarre", "demarrer"];
 
+/// Verbes admis seulement devant un nom connu.
+const SHOW_VERBS: &[&str] = &["affiche", "affichez", "montre", "montrez"];
+
 /// Articles et mots de remplissage retirés après le verbe (« ouvre le dossier Téléchargements »).
 const OPEN_FILLERS: &[&str] =
     &["moi", "le", "la", "les", "l", "mes", "mon", "ma", "un", "une", "dossier", "application", "appli", "logiciel", "site", "programme"];
@@ -572,6 +575,10 @@ fn split_profile<'w>(words: &'w [&'w str]) -> Option<(&'w [&'w str], &'w [&'w st
             continue;
         }
         j += 1;
+        // « avec le profil de Florent » (« sur le profil de Paul » : une page LinkedIn).
+        if words[i] == "avec" && words.len() > j + 1 && matches!(words[j], "de" | "d") {
+            j += 1;
+        }
         let end = words[j..].iter().position(|w| CHAIN_WORDS.contains(w)).map_or(words.len(), |p| j + p);
         let name = &words[j..end];
         if name.is_empty() || name.len() > 4 || name.iter().any(|w| LINK_WORDS.contains(w)) {
@@ -659,7 +666,9 @@ pub fn open_prefix_with(text: &str, r: &Resolver) -> Option<Prefix> {
 /// nommé, ou court et sans mot de liaison (recherche Google ou menu Démarrer).
 fn match_open(norm: &str, original: &str, r: &Resolver) -> Option<QuickCommand> {
     let mut words: Vec<&str> = norm.split(' ').collect();
-    if !OPEN_VERBS.contains(&words[0]) {
+    // « Affiche ChatGPT » : seulement si X est connu (« affiche les mails de Paul » est une tâche).
+    let known_only = SHOW_VERBS.contains(&words[0]);
+    if !known_only && !OPEN_VERBS.contains(&words[0]) {
         return None;
     }
     words.remove(0);
@@ -691,6 +700,9 @@ fn match_open(norm: &str, original: &str, r: &Resolver) -> Option<QuickCommand> 
     let name = words.join(" ");
     if let Some(c) = resolve_named(&words, original, said_site, r) {
         return Some(c);
+    }
+    if known_only {
+        return None;
     }
     let short = words.len() <= 3 && name.chars().count() <= 30 && !words.iter().any(|w| LINK_WORDS.contains(w));
     if said_site {
@@ -1542,6 +1554,7 @@ mod tests {
         assert_eq!(c.describe(), "ouvre Chrome, profil Travail");
         assert!(chrome("Profile 5", None)(&q("Lance Google Chrome dans le profil Travail")));
         assert!(chrome("Profile 5", None)(&q("Ouvre Chrome avec le profil développeur")));
+        assert!(chrome("Profile 5", None)(&q("Ouvre Chrome, avec le profil de Travail.")));
         // Doublon de nom : le profil le plus utilisé.
         assert!(chrome("Profile 8", Some("https://www.malt.fr/"))(&q("Ouvre Malt avec le profil Sooatek")));
         // Site inconnu : recherche Google dans ce profil.

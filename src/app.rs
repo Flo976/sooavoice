@@ -307,6 +307,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
                 detected_at: t.detected_at,
                 backend: t.backend,
                 forced_cut: t.forced_cut,
+                ptt: t.ptt,
             }),
             None => debug!(segment = t.segment_id, "ordre du pilote ignoré (pilote indisponible)"),
         }
@@ -325,6 +326,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
             detected_at: t.detected_at,
             backend: t.backend,
             forced_cut: false,
+            ptt: false,
         });
         return String::new();
     }
@@ -968,6 +970,12 @@ struct App {
     pilot_phase: PilotPhase,
     /// Raccourci actif du mode pilote (affichage ; vide = aucun).
     pilot_hotkey: String,
+    /// Touche à maintenir pour parler au pilote (None : aucune, ou inconnue).
+    ptt_key: Option<crate::win::ptt::PttKey>,
+    /// Cette touche est maintenue (icône du pilote dans tous les états).
+    ptt_held: bool,
+    /// Micro ouvert seulement pour la phrase dite touche maintenue.
+    ptt_mic: bool,
     busy: bool,
     backend: BackendState,
     error: Option<String>,
@@ -1162,6 +1170,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         log_text: cfg.log.log_text,
         kb,
     };
+    if cfg.pilot.cerveau == PilotBrain::Claude {
+        let (dir, pc_md) = crate::pilot::claude_paths(&pilot_env);
+        crate::pilot::claude::start(crate::pilot::claude::Session::new(dir, pc_md), sink.clone());
+    }
     let pilot = match PilotHandle::spawn(cfg.pilot.clone(), pilot_env, sink.clone()) {
         Ok(p) => Some(p),
         Err(e) => {
@@ -1222,6 +1234,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         pilot,
         pilot_phase: PilotPhase::Ready,
         pilot_hotkey: String::new(),
+        ptt_key: None,
+        ptt_held: false,
+        ptt_mic: false,
         busy: false,
         backend: BackendState::Loading,
         error: audio_unavailable,
@@ -1429,6 +1444,7 @@ impl App {
             }
             Err(e) => warn!("raccourcis globaux indisponibles : {e:#}"),
         }
+        self.apply_pilot_key();
         let status = self.ui_status();
         match Tray::new(&status, &self.menu_state(), self.sink.clone()) {
             Ok(t) => {
@@ -1495,14 +1511,14 @@ impl App {
     fn ui_status(&self) -> UiStatus {
         let listen = if self.busy {
             ListenState::Transcribing
-        } else if self.mode.listening() {
+        } else if self.mode.listening() || self.ptt_held {
             ListenState::Listening
         } else {
             ListenState::Off
         };
         // Une tâche du pilote se voit (point ambre) même hors du mode pilote.
         let task = matches!(self.pilot_phase, PilotPhase::Task | PilotPhase::Confirm);
-        let pilot = (self.mode == Mode::Pilote || task).then_some(self.pilot_phase);
+        let pilot = (self.mode == Mode::Pilote || self.ptt_held || task).then_some(self.pilot_phase);
         UiStatus { listen, backend: self.backend.clone(), error: self.error.clone(), pilot }
     }
 
@@ -1510,6 +1526,8 @@ impl App {
         MenuState {
             mode: self.mode,
             hotkey_pilot: self.pilot_hotkey.clone(),
+            pilot_hands_free: self.cfg.pilot.ecoute == PilotListen::MainsLibres,
+            pilot_key: self.ptt_key.as_ref().map(|k| k.label.clone()).unwrap_or_default(),
             float_visible: self.cfg.ui.float_visible,
             autostart: self.autostart,
             devices: self.devices.clone(),
@@ -1567,6 +1585,7 @@ impl App {
             }
             AppEvent::Hotkey(HotkeyAction::TogglePilot) => self.toggle_pilot(),
             AppEvent::Pilot(ev) => self.on_pilot(ev),
+            AppEvent::PilotKey(down) => self.on_pilot_key(down),
             AppEvent::Hotkey(HotkeyAction::MeetingToggle) => self.meeting_toggle(),
             AppEvent::Hotkey(HotkeyAction::MeetingPause) => self.meeting_pause_toggle(),
             AppEvent::MeetingLive(t) => self.on_meeting_live(t),
@@ -1646,6 +1665,8 @@ impl App {
         }
         let was = self.mode;
         self.mode = m;
+        // Le micro suit maintenant l'état, plus la touche du pilote.
+        self.ptt_mic = false;
         crate::vad::set_pilot_capture(m == Mode::Pilote);
         if let Some(p) = self.pilot.as_ref() {
             // Avant toute phrase encore en cours de transcription : celle-ci n'agira pas, même si
@@ -1669,6 +1690,52 @@ impl App {
         self.set_mode(self.mode.after_pilot_toggle(self.pilot_before));
     }
 
+    /// Touche du pilote (`[pilot] touche`) : fil de surveillance, et pilote sourd hors de la touche
+    /// si c'est l'écoute choisie. Sans touche utilisable, il reste mains libres.
+    fn apply_pilot_key(&mut self) {
+        let name = self.cfg.pilot.touche.trim().to_string();
+        self.ptt_key = None;
+        if self.pilot.is_some() && !name.is_empty() {
+            match crate::win::ptt::PttKey::spawn(&name, self.sink.clone()) {
+                Ok(k) => {
+                    info!(touche = %k.label, "touche du pilote surveillée");
+                    self.ptt_key = Some(k);
+                }
+                Err(e) => warn!("touche du pilote : {e:#}"),
+            }
+        }
+        self.apply_pilot_listen();
+    }
+
+    fn apply_pilot_listen(&self) {
+        crate::vad::set_pilot_key_only(self.cfg.pilot.ecoute == PilotListen::Touche && self.ptt_key.is_some());
+    }
+
+    /// Touche du pilote enfoncée ou relâchée : le découpage suit la touche de lui-même
+    /// (`vad::set_ptt`) ; ici, le micro est ouvert le temps de la phrase s'il était coupé.
+    fn on_pilot_key(&mut self, down: bool) {
+        if self.meeting.live.is_some() {
+            if down {
+                self.dictation_blocked();
+            }
+            return;
+        }
+        if down {
+            if !self.mode.listening() && !self.ptt_mic {
+                if !self.start_listening() {
+                    return;
+                }
+                self.ptt_mic = true;
+            }
+            self.ptt_held = true;
+        } else {
+            self.ptt_held = false;
+            if std::mem::take(&mut self.ptt_mic) {
+                self.stop_listening();
+            }
+        }
+    }
+
     /// Arrête la tâche du pilote en cours, s'il y en a une.
     fn pilot_stop(&self, why: &'static str) {
         if let Some(p) = self.pilot.as_ref() {
@@ -1679,6 +1746,8 @@ impl App {
     /// Coupe tout (verrouillage, erreur audio) sans passer par l'audio : état coupé, pilote arrêté.
     fn force_off(&mut self, why: &'static str) {
         self.mode = Mode::Coupe;
+        self.ptt_mic = false;
+        self.ptt_held = false;
         crate::vad::set_pilot_capture(false);
         if let Some(p) = self.pilot.as_ref() {
             p.set_active(false);
@@ -1765,7 +1834,7 @@ impl App {
         if locked {
             // Une tâche du pilote s'arrête aussi (rien ne doit agir sur une session verrouillée).
             self.pilot_stop("session verrouillée");
-            if self.mode.listening() {
+            if self.mode.listening() || self.ptt_mic {
                 if let Some(a) = self.audio.as_ref() {
                     a.stop_discard();
                 } else {
@@ -1838,6 +1907,21 @@ impl App {
             MenuAction::SetMode(m) => {
                 self.set_mode(m);
                 // Le menu a pris le premier plan : on le rend à la fenêtre de travail.
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::TogglePilotHandsFree => {
+                let free = self.cfg.pilot.ecoute != PilotListen::MainsLibres;
+                self.cfg.pilot.ecoute = if free { PilotListen::MainsLibres } else { PilotListen::Touche };
+                self.apply_pilot_listen();
+                self.save_config();
+                info!(ecoute = self.cfg.pilot.ecoute.as_str(), "écoute du pilote");
+                let key = self.ptt_key.as_ref().map_or("la touche", |k| k.label.as_str());
+                let msg = if free {
+                    "Pilote mains libres : en mode pilote, tout ce que vous dites est un ordre.".to_string()
+                } else {
+                    format!("Pilote : maintenez {key} pour parler, relâchez pour envoyer.")
+                };
+                toast::show(&msg, ToastKind::Info);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::AddWord => {
@@ -2997,6 +3081,7 @@ mod tests {
             forced_cut,
             meeting: false,
             pilot: false,
+            ptt: false,
         }
     }
 
@@ -3213,7 +3298,7 @@ mod tests {
         // Avec le pilote : ordre simple exécuté par lui.
         let done = Arc::new(Mutex::new(Vec::new()));
         let (ptx, prx) = unbounded();
-        let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, ..Default::default() };
+        let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, cerveau: PilotBrain::Freefall, ..Default::default() };
         let env = PilotEnv { desktop: Box::new(NoDesk(done.clone())), record: None, work_dir: dir.join("pilote"), status_file: None, freefall_config: None, log_text: false, kb: None };
         let pilot = PilotHandle::spawn(s, env, EventSink::detached(ptx)).unwrap();
         pilot.set_active(true);
@@ -3447,6 +3532,7 @@ mod tests {
                 forced_cut: false,
                 meeting: false,
                 pilot: false,
+                ptt: false,
             };
             let mut last = None;
             let sent = deliver(&tr("Apetaho.", 1), &ctx, &mut last);
@@ -3556,6 +3642,7 @@ mod tests {
                 forced_cut: false,
                 meeting: false,
                 pilot: false,
+                ptt: false,
             };
             let mut last = None;
             let mut sent = Vec::new();
@@ -3751,6 +3838,7 @@ mod tests {
                 forced_cut: false,
                 meeting: false,
                 pilot: false,
+                ptt: false,
             };
             // Livraison sur un autre thread pendant que celui-ci pompe les messages (le collage attend
             // que la zone de texte lise le presse-papiers).

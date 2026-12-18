@@ -629,8 +629,9 @@ fn launch_claude(plan: &Plan) -> Result<(), String> {
         .map_err(|e| format!("Windows Terminal non lancé : {e}"))
 }
 
-/// Attente de la fenêtre de ChatGPT au premier plan après son ouverture.
-const CHATGPT_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Attente de la fenêtre de ChatGPT au premier plan après son ouverture
+/// (premier démarrage : une vingtaine de secondes).
+const CHATGPT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
 /// ChatGPT Desktop ouvert ou mis au premier plan, nouvelle conversation, demande, Entrée.
 fn open_chatgpt(plan: &Plan) -> Result<(), String> {

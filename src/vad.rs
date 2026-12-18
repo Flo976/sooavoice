@@ -15,7 +15,7 @@ use crate::types::{AudioOrigin, SAMPLE_RATE, SpeechSegment, VadSettings};
 use anyhow::{Context, Result, anyhow};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use whisper_rs::{WhisperVadContext, WhisperVadContextParams};
 
@@ -59,6 +59,34 @@ pub fn next_segment_id() -> u64 {
 pub fn set_pilot_capture(on: bool) {
     PILOT_CAPTURE.store(on, Ordering::SeqCst);
 }
+
+/// En mode pilote, seul ce qui est dit touche maintenue est écouté (`[pilot] ecoute = "touche"`).
+static PILOT_KEY_ONLY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_pilot_key_only(on: bool) {
+    PILOT_KEY_ONLY.store(on, Ordering::SeqCst);
+}
+
+/// Touche du pilote, posée par `win::ptt` : relâchée, maintenue, ou phrase abandonnée (la touche
+/// servait à un raccourci).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PttState {
+    Up = 0,
+    Held = 1,
+    Cancelled = 2,
+}
+
+static PTT: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_ptt(s: PttState) {
+    PTT.store(s as u8, Ordering::SeqCst);
+}
+
+/// Durée maximale d'une phrase dite touche maintenue.
+const PTT_MAX_MS: u32 = 90_000;
+/// Écoute prolongée après le relâchement (fin du dernier mot).
+const PTT_TAIL_MS: u32 = 200;
 
 /// Début de la dernière parole détectée par un découpeur de dictée (hors réunion) : mesure du
 /// silence APRÈS un segment (« Soit valide » doit être suivi d'une vraie pause).
@@ -217,6 +245,16 @@ pub struct Segmenter {
     pilot_source: &'static AtomicBool,
     /// La parole en cours a commencé en mode pilote.
     pilot: bool,
+    /// Touche du pilote et « touche seulement » (`PTT`, `PILOT_KEY_ONLY`, remplaçables en test).
+    ptt_source: &'static AtomicU8,
+    key_only_source: &'static AtomicBool,
+    /// Phrase en cours dite touche maintenue : aucune pause ne la ferme.
+    ptt: bool,
+    /// Trames de parole de cette phrase, et trames écoulées depuis le relâchement.
+    ptt_voiced: usize,
+    ptt_tail: usize,
+    /// Phrase fermée au bout de `PTT_MAX_MS` : attendre le relâchement avant une autre.
+    ptt_done: bool,
     /// Échantillons en attente d'une trame complète.
     pending: Vec<f32>,
     /// Au repos : dernières trames (marge avant).
@@ -250,6 +288,12 @@ impl Segmenter {
             meeting: false,
             pilot_source: &PILOT_CAPTURE,
             pilot: false,
+            ptt_source: &PTT,
+            key_only_source: &PILOT_KEY_ONLY,
+            ptt: false,
+            ptt_voiced: 0,
+            ptt_tail: 0,
+            ptt_done: false,
             pending: Vec::with_capacity(FRAME_SAMPLES),
             pre: VecDeque::new(),
             seg: Vec::new(),
@@ -302,7 +346,9 @@ impl Segmenter {
     /// Termine la parole en cours (arrêt de l'écoute) ; None si rien d'utile.
     pub fn flush(&mut self, now: Instant) -> Option<SpeechSegment> {
         let mut result = None;
-        if self.triggered {
+        if self.ptt {
+            result = self.end_ptt(now);
+        } else if self.triggered {
             let speech_frames = self.last_speech + 1 - self.speech_start;
             if speech_frames >= self.fc.min_speech {
                 let (mut samples, end) = if self.silence_run == 0 {
@@ -330,6 +376,7 @@ impl Segmenter {
         self.last_speech = 0;
         self.silence_run = 0;
         self.triggered = false;
+        self.ptt = false;
         self.speech_start_at = None;
         self.pause_before_ms = 0;
         self.last_voice_end = None;
@@ -361,8 +408,21 @@ impl Segmenter {
         let fc = self.fc;
         let frame_start = instant_minus_samples(f.end_at, FRAME_SAMPLES);
         let listen_start = *self.listen_start.get_or_insert(frame_start);
+        if !self.meeting {
+            let key = self.ptt_source.load(Ordering::SeqCst);
+            let held = key == PttState::Held as u8;
+            self.ptt_done &= held;
+            if self.ptt {
+                return self.step_ptt(f, key);
+            }
+            if held && !self.ptt_done {
+                return self.begin_ptt(f, frame_start);
+            }
+        }
+        // Mode pilote à touche : hors de la touche, rien n'est une parole.
+        let deaf = !self.meeting && self.key_only_source.load(Ordering::SeqCst) && self.pilot_source.load(Ordering::SeqCst);
         if !self.triggered {
-            if f.prob >= fc.threshold {
+            if f.prob >= fc.threshold && !deaf {
                 let since = self.last_voice_end.unwrap_or(listen_start);
                 self.speech_start_at = Some(frame_start);
                 self.pause_before_ms = ms_since(since, frame_start);
@@ -408,6 +468,78 @@ impl Segmenter {
             return Some(self.forced_cut(end_at));
         }
         None
+    }
+
+    /// Touche enfoncée : la phrase commence ici (marge avant comprise). Une dictée en cours est
+    /// fermée et rendue.
+    fn begin_ptt(&mut self, f: Frame, frame_start: Instant) -> Option<SpeechSegment> {
+        let previous = if self.triggered { self.close_on_pause(frame_start) } else { None };
+        note_dictation_onset(frame_start);
+        self.seg = self.pre.drain(..).collect();
+        self.triggered = true;
+        self.ptt = true;
+        self.ptt_voiced = 0;
+        self.ptt_tail = 0;
+        self.pilot = true;
+        self.pause_before_ms = 0;
+        self.speech_start_at = Some(frame_start);
+        self.speech_start = self.seg.len();
+        self.last_speech = self.seg.len();
+        self.silence_run = 0;
+        self.push_ptt(f);
+        previous
+    }
+
+    fn push_ptt(&mut self, f: Frame) {
+        if f.prob >= self.fc.threshold {
+            // Silence de tête (touche tenue avant de parler) : gardé hors de la phrase.
+            if self.ptt_voiced == 0 {
+                self.speech_start = self.seg.len();
+            }
+            self.ptt_voiced += 1;
+            self.last_speech = self.seg.len();
+        }
+        self.seg.push(f);
+    }
+
+    fn step_ptt(&mut self, f: Frame, key: u8) -> Option<SpeechSegment> {
+        let end_at = f.end_at;
+        self.push_ptt(f);
+        if key == PttState::Cancelled as u8 {
+            self.ptt_voiced = 0;
+            return self.end_ptt(end_at);
+        }
+        if key == PttState::Held as u8 {
+            self.ptt_tail = 0;
+            if self.seg.len() >= frames_ceil(PTT_MAX_MS) {
+                self.ptt_done = true;
+                return self.end_ptt(end_at);
+            }
+            return None;
+        }
+        self.ptt_tail += 1;
+        if self.ptt_tail >= frames_ceil(PTT_TAIL_MS) { self.end_ptt(end_at) } else { None }
+    }
+
+    /// Fin de la phrase dite touche maintenue ; None si rien n'a été dit, ou si la touche a servi à
+    /// un raccourci.
+    fn end_ptt(&mut self, detected_at: Instant) -> Option<SpeechSegment> {
+        let frames = std::mem::take(&mut self.seg);
+        let cancelled = self.ptt_source.load(Ordering::SeqCst) == PttState::Cancelled as u8;
+        let spoken = !cancelled && self.ptt_voiced >= self.fc.min_speech;
+        let from = self.speech_start.saturating_sub(self.fc.pre_pad);
+        let to = (self.last_speech + 1 + self.fc.post_pad).min(frames.len());
+        let out = spoken.then(|| {
+            let end = frames[self.last_speech.min(frames.len() - 1)].end_at;
+            self.last_voice_end = Some(end);
+            self.make_segment(concat(&frames[from..to]), end, detected_at, false)
+        });
+        self.ptt = false;
+        self.triggered = false;
+        self.silence_run = 0;
+        self.speech_start = 0;
+        self.last_speech = 0;
+        out
     }
 
     /// Pause confirmée à `detected_at` (fin de la trame courante).
@@ -491,6 +623,13 @@ impl Segmenter {
         self.pilot_source = src;
     }
 
+    /// Sources de la touche du pilote (tests : drapeaux propres au test).
+    #[cfg(test)]
+    pub fn set_ptt_source(&mut self, key: &'static AtomicU8, key_only: &'static AtomicBool) {
+        self.ptt_source = key;
+        self.key_only_source = key_only;
+    }
+
     fn make_segment(
         &self,
         samples: Vec<f32>,
@@ -509,6 +648,7 @@ impl Segmenter {
             forced_cut,
             meeting: self.meeting,
             pilot: self.pilot,
+            ptt: self.ptt,
         }
     }
 }
@@ -700,6 +840,61 @@ pub(crate) mod tests {
         r.set_meeting(true);
         let segs = feed(&mut r, 0, 60, t0);
         assert!(segs[0].meeting && !segs[0].pilot);
+    }
+
+    /// Touche maintenue : une seule phrase malgré les pauses, marquée pilote ; rien hors de la touche
+    /// en mode pilote ; phrase abandonnée si la touche servait à un raccourci ; dictée rendue.
+    #[test]
+    fn touche_maintenue() {
+        static PILOT: AtomicBool = AtomicBool::new(false);
+        static KEY_ONLY: AtomicBool = AtomicBool::new(true);
+        static KEY: AtomicU8 = AtomicU8::new(0);
+        let new = |parts: &[(usize, f32)]| {
+            PILOT.store(false, Ordering::SeqCst);
+            KEY.store(0, Ordering::SeqCst);
+            let (p, _) = Scripted::new(script(parts));
+            let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+            s.set_pilot_source(&PILOT);
+            s.set_ptt_source(&KEY, &KEY_ONLY);
+            s
+        };
+        let key = |k: PttState| KEY.store(k as u8, Ordering::SeqCst);
+        let t0 = Instant::now();
+        // Deux morceaux séparés par 1,6 s de silence : une phrase, close après le relâchement.
+        let mut s = new(&[(10, 0.0), (30, 0.9), (50, 0.0), (30, 0.9), (60, 0.0)]);
+        assert!(feed(&mut s, 0, 10, t0).is_empty());
+        key(PttState::Held);
+        assert!(feed(&mut s, 10, 115, t0).is_empty());
+        key(PttState::Up);
+        let segs = feed(&mut s, 125, 10, t0);
+        assert_eq!(segs.len(), 1);
+        assert!(segs[0].pilot && segs[0].ptt && !segs[0].forced_cut);
+        let (a, b) = frame_ids(&segs[0]);
+        assert!(a <= 10 && (119..=125).contains(&b), "{a} {b}");
+        assert!(!s.in_speech());
+        // Mode pilote sans la touche : sourd.
+        let mut s = new(&[(10, 0.0), (30, 0.9), (30, 0.0)]);
+        PILOT.store(true, Ordering::SeqCst);
+        assert!(feed(&mut s, 0, 70, t0).is_empty());
+        // Touche tenue sans parler, puis raccourci : rien.
+        let mut s = new(&[(60, 0.0), (30, 0.9), (30, 0.0)]);
+        key(PttState::Held);
+        assert!(feed(&mut s, 0, 50, t0).is_empty());
+        key(PttState::Up);
+        assert!(feed(&mut s, 50, 10, t0).is_empty());
+        key(PttState::Held);
+        assert!(feed(&mut s, 60, 30, t0).is_empty());
+        key(PttState::Cancelled);
+        assert!(feed(&mut s, 90, 30, t0).is_empty());
+        // Dictée en cours : rendue telle quelle quand la touche est enfoncée.
+        let mut s = new(&[(10, 0.0), (30, 0.9), (2, 0.0), (30, 0.9), (30, 0.0)]);
+        let mut segs = feed(&mut s, 0, 41, t0);
+        key(PttState::Held);
+        segs.extend(feed(&mut s, 41, 31, t0));
+        key(PttState::Up);
+        segs.extend(feed(&mut s, 72, 12, t0));
+        assert_eq!(segs.iter().map(|s| s.ptt).collect::<Vec<_>>(), [false, true]);
+        assert!(!segs[0].pilot);
     }
 
     #[test]

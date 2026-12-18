@@ -26,6 +26,7 @@
 //! Une panique du thread ne laisse ni Freefall seul ni la dictée bloquée (`task_active`).
 
 pub mod arrange;
+pub mod claude;
 pub mod confirm;
 pub mod delegate;
 pub mod freefall;
@@ -43,7 +44,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{debug, error, info, warn};
 
-use crate::types::{AppEvent, BackendKind, EventSink, HistoryEntry, PilotEvent, PilotPhase, PilotSettings, ToastKind};
+use crate::types::{AppEvent, BackendKind, EventSink, HistoryEntry, PilotBrain, PilotEvent, PilotPhase, PilotSettings, ToastKind};
 use crate::voicecmd::{PilotControl, PilotWords};
 use confirm::{Foreground, Policy};
 
@@ -87,6 +88,8 @@ pub enum Decision {
     Delegate(delegate::Delegation),
     /// Rangement des fenêtres et des onglets (`arrange`).
     Arrange(arrange::ArrangeOrder),
+    /// Conversation Claude permanente (`claude`), avec `[pilot] cerveau = "claude"`.
+    Session(claude::Cmd),
     Task(String),
     /// Moins de `MIN_TASK_WORDS` mots, ni mot de contrôle ni ordre simple : jamais envoyé à
     /// Freefall (un mot de contrôle mal transcrit, « Annie ? », « Ciao. », lancerait une tâche).
@@ -145,6 +148,73 @@ pub fn classify_with(text: &str, words: &PilotWords, quick_enabled: bool, r: &qu
     Decision::Task(t.to_string())
 }
 
+/// Verbes d'envoi, de paiement ou de suppression : jamais confiés à Freefall, qui clique d'après
+/// l'image de l'écran.
+const RISKY: &[&str] = &[
+    "envoie", "envoies", "envoyer", "envoyez", "envoi", "reponds", "repondre", "paie", "paye", "payer", "paiement", "achete",
+    "acheter", "commande", "commander", "supprime", "supprimer", "efface", "effacer", "publie", "publier", "transfere", "transferer",
+];
+
+pub fn risky(text: &str) -> bool {
+    crate::voicecmd::normalize(text).split(' ').any(|w| RISKY.contains(&w))
+}
+
+/// « Freefall, … » : la demande sans le mot-clé.
+fn freefall_request(text: &str) -> Option<String> {
+    let t = text.trim();
+    let n = ["freefall", "free fall"].iter().map(|k| k.len()).find(|n| {
+        t.get(..*n).is_some_and(|h| matches!(h.to_lowercase().as_str(), "freefall" | "free fall"))
+    })?;
+    let rest = t[n..].trim_start_matches([',', ':', '.', '!', ' ']);
+    (!rest.is_empty() && !t[n..].starts_with(char::is_alphanumeric)).then(|| rest.to_string())
+}
+
+/// « Demande à ChatGPT … et copie / envoie … » : la suite demande de lire la réponse, ce que
+/// l'ouverture de l'application ChatGPT ne fait pas.
+fn chained(text: &str) -> bool {
+    const AFTER: &[&str] = &[
+        "copie", "copies", "colle", "envoie", "envoies", "mets", "met", "ecris", "enregistre", "sauvegarde", "ajoute", "transmets", "dis",
+        "donne", "reponds", "ouvre", "cree",
+    ];
+    let n = crate::voicecmd::normalize(text);
+    let w: Vec<&str> = n.split(' ').collect();
+    w.windows(2).any(|p| matches!(p[0], "et" | "puis" | "ensuite") && AFTER.contains(&p[1]))
+}
+
+/// `cerveau = "claude"` : tout ce qui n'est pas un ordre simple va à la conversation Claude.
+/// `ptt` : dit touche maintenue, donc adressé au pilote, même en un ou deux mots.
+fn to_claude(d: Decision, text: &str, ptt: bool) -> Decision {
+    let t = text.trim();
+    let say = |s: &str| Decision::Session(claude::Cmd::Say(s.to_string()));
+    if matches!(d, Decision::Empty | Decision::Control(_)) {
+        return d;
+    }
+    if let Some(c) = claude::parse_order(t) {
+        return Decision::Session(c);
+    }
+    match d {
+        Decision::Delegate(g) if g.agent == delegate::Agent::ChatGpt && chained(&g.text) => say(t),
+        Decision::Quick(QuickCommand::Refused { .. }) => say(t),
+        Decision::TooShort(_) if ptt => say(t),
+        Decision::Task(_) => match freefall_request(t) {
+            Some(r) if !risky(&r) => Decision::Task(r),
+            _ => say(t),
+        },
+        d => d,
+    }
+}
+
+/// Dossier de la conversation Claude et chemin de PC.md.
+pub fn claude_paths(env: &PilotEnv) -> (PathBuf, PathBuf) {
+    let pc_md = env
+        .kb
+        .as_ref()
+        .and_then(|k| k.pc_md_path())
+        .or_else(|| crate::config::local_data_dir().ok().map(|d| d.join("connaissance").join("PC.md")))
+        .unwrap_or_else(|| PathBuf::from("PC.md"));
+    (env.work_dir.join("claude"), pc_md)
+}
+
 /// Actions sur le bureau (enregistreur dans les tests, description seule dans l'essai `--sans-action`).
 pub trait Desktop: Send {
     fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String>;
@@ -172,6 +242,10 @@ pub trait Desktop: Send {
     /// Délégation à Claude Code ou ChatGPT (`delegate::execute` sur le vrai bureau).
     fn delegate(&mut self, _plan: &delegate::Plan) -> Result<(), String> {
         Err("délégation impossible ici".into())
+    }
+    /// Conversation Claude permanente ; None : la bulle suivra (fil `sv-claude`).
+    fn session(&mut self, _cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
+        Err("conversation Claude impossible ici".into())
     }
     /// Rangement des fenêtres (`arrange::execute` sur le vrai bureau) : rend la bulle de succès.
     fn arrange(&mut self, _order: &arrange::ArrangeOrder, _ctx: &arrange::Ctx) -> Result<String, String> {
@@ -204,6 +278,9 @@ impl Desktop for RealDesktop {
     fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
         delegate::execute(plan)
     }
+    fn session(&mut self, cmd: &claude::Cmd, dir: PathBuf, pc_md: PathBuf) -> Result<Option<String>, String> {
+        claude::post(cmd.clone(), dir, pc_md)
+    }
     fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
         arrange::execute(order, ctx, arrange::Run::Apply).map(|o| o.message)
     }
@@ -219,6 +296,8 @@ pub struct Utterance {
     pub backend: BackendKind,
     /// Segment coupé de force (parole trop longue) : un morceau d'ordre, jamais exécuté.
     pub forced_cut: bool,
+    /// Dit touche maintenue : adressé au pilote dans tous les états, phrase entière.
+    pub ptt: bool,
 }
 
 /// Inscription dans l'historique (fournie par l'App : le pilote ne dépend pas de `history`).
@@ -544,14 +623,20 @@ impl Worker {
         // Index en mémoire (copie partagée) : aucune attente sur SQLite ni sur un scan.
         let index = self.env.kb.as_ref().map(|k| k.index());
         let resolver = quick::Resolver::new(index.as_deref(), &self.s);
-        let decision = classify_with(&u.text, &self.words, self.s.quick_commands, &resolver);
+        let mut decision = classify_with(&u.text, &self.words, self.s.quick_commands, &resolver);
         drop(index);
+        let claude = self.s.cerveau == PilotBrain::Claude;
+        if claude {
+            decision = to_claude(decision, &u.text, u.ptt);
+        }
+        // Hors du mode pilote, seule la touche maintenue donne des ordres.
+        let current = u.ptt || (self.active && u.segment_id >= self.first_segment);
         if self.env.log_text {
             info!(segment = u.segment_id, "pilote, phrase : {}", u.text);
         }
         // Morceau d'une parole coupée de force : le segment coupé, ou celui qui le suit.
         let after_cut = std::mem::replace(&mut self.prev_forced_cut, u.forced_cut);
-        let fragment = u.forced_cut || after_cut;
+        let fragment = !u.ptt && (u.forced_cut || after_cut);
         let mut task_started = false;
         let outcome: String = match decision {
             Decision::Empty => return,
@@ -560,6 +645,8 @@ impl Worker {
                 if self.task.is_some() {
                     self.stop("Ajanony");
                     "arrêt de la tâche demandé (Ajanony)".into()
+                } else if claude {
+                    self.session(claude::Cmd::Interrupt)
                 } else {
                     self.notify("Aucune tâche en cours.", ToastKind::Info);
                     "Ajanony : aucune tâche".into()
@@ -593,12 +680,20 @@ impl Worker {
                 if pending {
                     self.answer(yes, if yes { "Eny" } else { "Tsia" });
                     format!("confirmation : {}", if yes { "oui (Eny)" } else { "non (Tsia)" })
+                } else if claude && u.ptt {
+                    // Réponse à une question de Claude.
+                    self.session(claude::Cmd::Say(if yes { "Oui." } else { "Non." }.into()))
                 } else {
                     self.notify("Rien à confirmer.", ToastKind::Info);
                     format!("{} : rien à confirmer", if yes { "Eny" } else { "Tsia" })
                 }
             }
-            Decision::Delegate(d) if self.task.is_some() && self.active && u.segment_id >= self.first_segment && !fragment => {
+            Decision::Session(c) if current && !fragment => {
+                let r = self.session(c);
+                self.record(&u, !r.contains("refusée"), "→ Claude");
+                r
+            }
+            Decision::Delegate(d) if self.task.is_some() && current && !fragment => {
                 // Jamais de délégation pendant une tâche : elle est arrêtée d'abord, la demande
                 // part à sa fin (Freefall ne tape plus rien).
                 let agent = d.agent.name();
@@ -613,7 +708,7 @@ impl Worker {
                 self.notify("Tâche en cours : dites « Ajanony » pour l'arrêter.", ToastKind::Info);
                 "ignorée : tâche en cours".into()
             }
-            _ if !self.active || u.segment_id < self.first_segment => {
+            _ if !current => {
                 // Phrase transcrite après la sortie du mode pilote : rien ne doit agir.
                 info!(segment = u.segment_id, "pilote : ordre ignoré (mode pilote quitté)");
                 self.record(&u, false, "→ pilote (mode quitté)");
@@ -629,6 +724,8 @@ impl Worker {
                 }
                 "ignorée : phrase coupée".into()
             }
+            // Traitée plus haut (phrase courante et entière).
+            Decision::Session(_) => "ignorée".into(),
             Decision::TooShort(t) => {
                 info!(segment = u.segment_id, "pilote : ordre ignoré (trop court)");
                 self.record(&u, false, "→ pilote (trop court)");
@@ -745,6 +842,25 @@ impl Worker {
         }
     }
 
+    /// Conversation Claude permanente. Rend le résultat (journal) ; la bulle vient du fil
+    /// `sv-claude`, ou d'ici sans lui.
+    fn session(&mut self, cmd: claude::Cmd) -> String {
+        let (dir, pc_md) = claude_paths(&self.env);
+        match self.env.desktop.session(&cmd, dir, pc_md) {
+            Ok(msg) => {
+                if let Some(m) = msg {
+                    self.notify(m, ToastKind::Info);
+                }
+                cmd.describe().into()
+            }
+            Err(e) => {
+                warn!("pilote : {} refusée : {e}", cmd.describe());
+                self.notify(format!("Claude : {e}"), ToastKind::Warning);
+                format!("{} refusée : {e}", cmd.describe())
+            }
+        }
+    }
+
     /// Demande déléguée à Claude Code ou ChatGPT : conversation en cours si la fenêtre au premier
     /// plan est la leur (et aucun dossier n'est nommé), sinon nouvelle. Rend la bulle de succès.
     /// Journal sans le texte de la demande.
@@ -755,16 +871,15 @@ impl Worker {
             && fg.as_ref().is_some_and(|f| crate::win::foreground::is_terminal(&f.exe, &f.class))
             && self.env.desktop.claude_in_foreground();
         let cont = fg.as_ref().is_some_and(|f| delegate::continues(d.agent, &f.exe, &f.title, &f.class, here));
+        let (dir, pc_md) = claude_paths(&self.env);
+        // Ni dossier nommé ni terminal Claude devant l'utilisateur : la conversation permanente.
+        if self.s.cerveau == PilotBrain::Claude && d.agent == Agent::Claude && !cont && d.folder.is_none() && d.folder_missing.is_none() {
+            let r = self.env.desktop.session(&claude::Cmd::Say(d.text), dir, pc_md);
+            return r.map(|m| m.unwrap_or_else(|| "Claude : demande transmise".into()));
+        }
         let index = self.env.kb.as_ref().map(|k| k.index());
         let chatgpt_app = delegate::chatgpt_target(index.as_deref());
         drop(index);
-        let pc_md = self
-            .env
-            .kb
-            .as_ref()
-            .and_then(|k| k.pc_md_path())
-            .or_else(|| crate::config::local_data_dir().ok().map(|d| d.join("connaissance").join("PC.md")))
-            .unwrap_or_else(|| PathBuf::from("PC.md"));
         let default_dir = delegate::default_dir();
         let dir_missing = d.folder_missing.is_some() || d.folder.as_ref().is_some_and(|f| !std::path::Path::new(&f.path).is_dir());
         let mut dir_label = match &d.folder {
@@ -853,7 +968,8 @@ impl Worker {
     /// Entrée dans le mode pilote : l'icône dit tout de suite si le modèle répond, puis le
     /// modèle est préchauffé.
     fn check(&mut self) {
-        if self.task.is_some() {
+        // Claude est le cerveau : le modèle local ne sert qu'à « Freefall, … », vérifié au lancement.
+        if self.task.is_some() || self.s.cerveau == PilotBrain::Claude {
             return;
         }
         let model = self.model();
@@ -1381,6 +1497,10 @@ impl Desktop for DryDesktop {
         }
         Ok(())
     }
+    fn session(&mut self, cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
+        println!("[action] {} (non exécutée : --sans-action)", cmd.describe());
+        Ok(None)
+    }
     fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
         println!("[action] {} (non exécutée : --sans-action)", order.describe());
         let o = arrange::execute(order, ctx, arrange::Run::Dry)?;
@@ -1395,6 +1515,35 @@ impl Desktop for DryDesktop {
 /// tapées ensuite sur l'entrée standard sont dites comme des phrases (« Eny », « Ajanony »…).
 /// `faux` : faux Freefall, sans vérification du modèle ; `sans_action` : ordres simples décrits.
 pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
+    dire(phrase, faux, sans_action, None)
+}
+
+/// `sooavoice pilote-ordre "<ordre>"` : ouverture, rangement, ChatGPT, ou (`freefall`) tâche de
+/// Freefall, demandés par Claude Code. Jamais renvoyé à Claude (boucle). Code 2 : non reconnu.
+pub fn ordre(phrase: &str, freefall: bool, sans_action: bool) -> Result<i32> {
+    if freefall && risky(phrase) {
+        println!("Refusé : Freefall n'envoie, ne paie et ne supprime jamais.");
+        return Ok(2);
+    }
+    dire(phrase, false, sans_action, Some(freefall))
+}
+
+/// Ordre permis à `pilote-ordre`.
+fn allowed_order(d: &Decision, freefall: bool) -> bool {
+    use QuickCommand as Q;
+    match d {
+        Decision::Task(_) => freefall,
+        Decision::Arrange(_) => !freefall,
+        Decision::Delegate(g) => !freefall && g.agent == delegate::Agent::ChatGpt,
+        Decision::Quick(q) => {
+            !freefall && matches!(q, Q::Open { .. } | Q::Url { .. } | Q::Chrome { .. } | Q::Search { .. } | Q::StartSearch { .. } | Q::Refused { .. })
+        }
+        _ => false,
+    }
+}
+
+/// `ordre` : None pour l'essai, Some(Freefall demandé) pour `pilote-ordre`.
+fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Result<i32> {
     let (cfg, warnings) = crate::config::Config::load_or_default(&crate::config::config_path()?);
     for w in warnings {
         eprintln!("configuration : {w}");
@@ -1420,6 +1569,17 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
     } else {
         None
     };
+    if let Some(freefall) = ordre {
+        s.cerveau = PilotBrain::Freefall;
+        // Tâche : ni ordre simple ni apprentissage.
+        s.quick_commands = !freefall;
+        let index = kb.as_ref().map(|k| k.index());
+        let r = quick::Resolver::new(index.as_deref(), &s);
+        if !allowed_order(&classify_with(phrase, &PilotWords::from_settings(&s), s.quick_commands, &r), freefall) {
+            println!("Ordre non reconnu : rien n'a été fait.");
+            return Ok(2);
+        }
+    }
     let (tx, rx) = unbounded();
     let sink = EventSink::detached(tx);
     let desktop: Box<dyn Desktop> = if sans_action { Box::new(DryDesktop) } else { Box::new(RealDesktop) };
@@ -1435,18 +1595,18 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
     let pilot = PilotHandle::spawn(s, env, sink)?;
     pilot.set_active(true);
     let say = |id: u64, text: &str| {
-        pilot.utterance(Utterance { segment_id: id, text: text.to_string(), detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false })
+        pilot.utterance(Utterance { segment_id: id, text: text.to_string(), detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false, ptt: false })
     };
     println!("[phrase] {phrase}");
     say(1, phrase);
-    {
+    if ordre.is_none() {
         let p = pilot.clone();
         std::thread::spawn(move || {
             let mut id = 1;
             for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
                 id += 1;
                 println!("[phrase] {line}");
-                p.utterance(Utterance { segment_id: id, text: line, detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false });
+                p.utterance(Utterance { segment_id: id, text: line, detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false, ptt: false });
             }
         });
     }
@@ -1683,6 +1843,76 @@ mod tests {
         assert!(hist.iter().all(|e| e.delivered));
     }
 
+    /// Cerveau Claude : ordres simples faits par Sooavoice, tout le reste à la conversation
+    /// permanente, sans mot-clé ; Freefall seulement nommé, et jamais pour envoyer.
+    #[test]
+    fn cerveau_claude() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        let r = |t: &str, ptt: bool| to_claude(classify(t, &w, true), t, ptt);
+        let say = |t: &str| Decision::Session(claude::Cmd::Say(t.into()));
+        assert_eq!(r("Regarde où en sont mes colis.", false), say("Regarde où en sont mes colis."));
+        assert!(matches!(r("Ouvre Gmail.", true), Decision::Quick(_)));
+        assert!(matches!(r("Réorganise les fenêtres.", true), Decision::Arrange(_)));
+        // Phrase courte : réponse à Claude si la touche est tenue, bruit sinon.
+        assert_eq!(r("Le premier.", true), say("Le premier."));
+        assert!(matches!(r("Le premier.", false), Decision::TooShort(_)));
+        assert_eq!(r("Nouvelle conversation.", false), Decision::Session(claude::Cmd::Clear));
+        // ChatGPT seul, ou avec une suite qui demande de lire sa réponse.
+        assert!(matches!(r("Demande à ChatGPT une idée de titre.", true), Decision::Delegate(_)));
+        let long = "Demande à ChatGPT une idée de titre et copie la réponse dans Word.";
+        assert_eq!(r(long, true), say(long));
+        // Freefall.
+        assert_eq!(r("Freefall, clique sur le bouton bleu.", true), Decision::Task("clique sur le bouton bleu.".into()));
+        assert_eq!(r("Freefall, envoie le mail à Paul.", true), say("Freefall, envoie le mail à Paul."));
+        // Arrêt : toujours un mot de contrôle.
+        assert_eq!(r("Ajanony", true), Decision::Control(PilotControl::Stop));
+    }
+
+    #[test]
+    fn conversation_claude_dans_le_pilote() {
+        let mut h = Harness::new("cerveau", |s| s.cerveau = PilotBrain::Claude);
+        h.say("Regarde où en sont mes colis.");
+        h.until(handled);
+        h.say("Claude, relance le transporteur.");
+        h.until(handled);
+        h.say("Ajanony");
+        h.until(handled);
+        // Hors du mode pilote : la touche maintenue agit, la voix seule non.
+        h.pilot.set_active(false);
+        h.say("Regarde aussi les factures.");
+        h.until(handled);
+        h.id += 1;
+        h.pilot.utterance(Utterance {
+            segment_id: h.id,
+            text: "Eny".into(),
+            detected_at: Instant::now(),
+            backend: BackendKind::Gpu,
+            forced_cut: false,
+            ptt: true,
+        });
+        h.until(handled);
+        assert_eq!(
+            *h.desk.0.lock().unwrap(),
+            vec![
+                "session Say(\"Regarde où en sont mes colis.\")",
+                "session Say(\"relance le transporteur.\")",
+                "session Interrupt",
+                "session Say(\"Oui.\")",
+            ]
+        );
+    }
+
+    /// `pilote-ordre` : jamais de renvoi à Claude, Freefall seulement demandé.
+    #[test]
+    fn ordres_permis_a_claude() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        let ok = |t: &str, ff: bool| allowed_order(&classify(t, &w, !ff), ff);
+        assert!(ok("ouvre Gmail", false) && ok("range l'écran", false) && ok("ChatGPT, une idée", false));
+        assert!(!ok("Claude, une idée", false) && !ok("fais une chose précise", false) && !ok("ferme la fenêtre", false));
+        assert!(ok("clique sur le bouton bleu", true) && !ok("Claude, une idée", true));
+        assert!(risky("Envoie le mail") && risky("puis supprime-le") && !risky("clique sur le bouton bleu"));
+    }
+
     /// Délégation pendant une tâche Freefall : la tâche est arrêtée d'abord, la demande part à sa fin.
     #[test]
     fn delegation_arrete_la_tache() {
@@ -1745,6 +1975,10 @@ mod tests {
         fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("{} : {}", plan.describe(), plan.text));
             Ok(())
+        }
+        fn session(&mut self, cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
+            self.0.lock().unwrap().push(format!("session {cmd:?}"));
+            Ok(None)
         }
         fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
             self.0.lock().unwrap().push(format!("{} (base : {})", order.describe(), ctx.kb.is_some()));
@@ -1813,7 +2047,7 @@ mod tests {
         fn with_kb(tag: &str, adjust: impl FnOnce(&mut PilotSettings), kb: Option<kb::KbHandle>) -> Self {
             let dir = std::env::temp_dir().join(format!("sooavoice-pilote-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            let mut s = PilotSettings { command: fake_command(), check_model: false, warm_up: false, stop_grace_s: 1, ..Default::default() };
+            let mut s = PilotSettings { command: fake_command(), check_model: false, warm_up: false, stop_grace_s: 1, cerveau: PilotBrain::Freefall, ..Default::default() };
             adjust(&mut s);
             let (tx, rx) = unbounded();
             let desk = Rec::default();
@@ -1843,7 +2077,7 @@ mod tests {
 
         fn say_ex(&mut self, text: &str, forced_cut: bool, detected_at: Instant) {
             self.id += 1;
-            self.pilot.utterance(Utterance { segment_id: self.id, text: text.into(), detected_at, backend: BackendKind::Gpu, forced_cut });
+            self.pilot.utterance(Utterance { segment_id: self.id, text: text.into(), detected_at, backend: BackendKind::Gpu, forced_cut, ptt: false });
         }
 
         /// Événements jusqu'à celui qui satisfait `f` (20 s au plus).

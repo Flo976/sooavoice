@@ -18,6 +18,7 @@ pub const ID_MODE_OFF: &str = "mode_off";
 pub const ID_TOGGLE: &str = "toggle";
 pub const ID_PILOT: &str = "pilot";
 pub const ID_PILOT_WORDS: &str = "pilot_words";
+pub const ID_PILOT_HANDS_FREE: &str = "pilot_hands_free";
 pub const ID_ADD_WORD: &str = "add_word";
 pub const ID_REPLACEMENTS: &str = "replacements";
 pub const ID_HISTORY: &str = "history";
@@ -52,6 +53,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_MODE_OFF => MenuAction::SetMode(Mode::Coupe),
         ID_TOGGLE => MenuAction::SetMode(Mode::Dictee),
         ID_PILOT => MenuAction::SetMode(Mode::Pilote),
+        ID_PILOT_HANDS_FREE => MenuAction::TogglePilotHandsFree,
         ID_ADD_WORD => MenuAction::AddWord,
         ID_REPLACEMENTS => MenuAction::Replacements,
         ID_HISTORY => MenuAction::History,
@@ -128,6 +130,15 @@ pub fn pilot_text(menu: &MenuState) -> String {
 /// Ligne grisée des mots de contrôle du pilote.
 pub const PILOT_WORDS_TEXT: &str = "Pilote : Ajanony = arrêter, Eny = oui, Tsia = non";
 
+/// Choix de l'écoute du pilote : coché, il écoute tout ; sinon, seulement touche maintenue.
+pub fn hands_free_text(menu: &MenuState) -> String {
+    if menu.pilot_key.is_empty() {
+        "Pilote mains libres (aucune touche réglée)".into()
+    } else {
+        format!("Pilote mains libres (sinon : maintenir {} pour parler)", menu.pilot_key)
+    }
+}
+
 /// Libellé d'un micro dans le sous-menu.
 pub fn device_label(name: &str, is_default: bool) -> String {
     let name = escape_menu_text(&icons::truncate_chars(name.trim(), 60));
@@ -202,6 +213,7 @@ struct Built {
     mode_off: CheckMenuItem,
     toggle: CheckMenuItem,
     pilot: CheckMenuItem,
+    hands_free: CheckMenuItem,
     meeting: MenuItem,
     meeting_pause: MenuItem,
     float: CheckMenuItem,
@@ -315,6 +327,8 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.toggle.set_checked(menu.mode == Mode::Dictee);
     b.pilot.set_text(pilot_text(menu));
     b.pilot.set_checked(menu.mode == Mode::Pilote);
+    b.hands_free.set_text(hands_free_text(menu));
+    b.hands_free.set_checked(menu.pilot_hands_free);
     b.meeting.set_text(meeting_text(menu));
     b.meeting.set_enabled(!menu.meeting.finishing || menu.meeting.active);
     b.meeting_pause.set_text(meeting_pause_text(menu));
@@ -344,6 +358,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let mode_off = CheckMenuItem::with_id(ID_MODE_OFF, "Micro coupé", true, menu.mode == Mode::Coupe, None);
     let toggle = CheckMenuItem::with_id(ID_TOGGLE, toggle_text(menu), true, menu.mode == Mode::Dictee, None);
     let pilot = CheckMenuItem::with_id(ID_PILOT, pilot_text(menu), true, menu.mode == Mode::Pilote, None);
+    let hands_free = CheckMenuItem::with_id(ID_PILOT_HANDS_FREE, hands_free_text(menu), true, menu.pilot_hands_free, None);
     let pilot_words = MenuItem::with_id(ID_PILOT_WORDS, PILOT_WORDS_TEXT, false, None);
     let add_word = MenuItem::with_id(ID_ADD_WORD, "Ajouter un mot…", true, None);
     let repl = MenuItem::with_id(ID_REPLACEMENTS, "Remplacements…", true, None);
@@ -421,7 +436,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
 
     m.append(&info)?;
-    m.append_items(&[&mode_off, &toggle, &pilot, &pilot_words])?;
+    m.append_items(&[&mode_off, &toggle, &pilot, &hands_free, &pilot_words])?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
@@ -445,6 +460,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         mode_off,
         toggle,
         pilot,
+        hands_free,
         meeting,
         meeting_pause,
         float,
@@ -473,6 +489,8 @@ mod tests {
         MenuState {
             mode: Mode::Coupe,
             hotkey_pilot: "Ctrl+Alt+Maj+O".into(),
+            pilot_hands_free: false,
+            pilot_key: "Ctrl droit".into(),
             float_visible: true,
             autostart: false,
             devices: vec![
@@ -500,6 +518,7 @@ mod tests {
             (ID_MODE_OFF, MenuAction::SetMode(Mode::Coupe)),
             (ID_TOGGLE, MenuAction::SetMode(Mode::Dictee)),
             (ID_PILOT, MenuAction::SetMode(Mode::Pilote)),
+            (ID_PILOT_HANDS_FREE, MenuAction::TogglePilotHandsFree),
             (ID_ADD_WORD, MenuAction::AddWord),
             (ID_REPLACEMENTS, MenuAction::Replacements),
             (ID_HISTORY, MenuAction::History),

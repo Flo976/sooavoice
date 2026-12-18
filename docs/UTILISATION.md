@@ -410,6 +410,8 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
 - **Micro coupé** / **Dictée** / **Mode pilote (ordres vocaux)** : trois choix exclusifs (le
   raccourci actif est affiché à droite). La ligne grisée « Pilote : Ajanony = arrêter, Eny = oui,
   Tsia = non » rappelle les mots de contrôle du pilote.
+- **Pilote mains libres** : coché, le pilote écoute tout ce qui est dit ; décoché (défaut), il
+  n'entend que ce que vous dites en maintenant **Ctrl droit** (§ 7 bis).
 - **Démarrer une réunion** / **Arrêter la réunion**, **Mettre la réunion en pause**,
   **Empreintes vocales…**, **Ouvrir le dossier des réunions** : voir § 7.
 - **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
@@ -967,9 +969,59 @@ une ligne par réglage. Réunions synthétiques : `scripts\make-reunion-tts.ps1`
 ## 7 bis. Mode pilote : piloter le PC à la voix
 
 Troisième état à côté de « micro coupé » et « dictée » : en **mode pilote** (icône **violette**),
-chaque phrase est un **ordre exécuté sur l'écran** au lieu d'être tapée. Tout reste local :
-Whisper pour la voix, les ordres complexes par **Freefall** avec le modèle local servi par
-**Magnitude** (Qwen4 ou Holo4).
+chaque phrase est un **ordre** au lieu d'être tapée. Qui l'exécute :
+
+1. **Sooavoice**, tout de suite : ouvrir une application, un dossier ou un site, ranger les
+   fenêtres, changer d'onglet, défiler…
+2. **Claude**, pour tout le reste, sans mot-clé : une conversation Claude Code permanente et visible.
+3. **Freefall** (modèle local qui regarde l'écran), seulement si vous le nommez, ou si Claude n'a
+   pas d'autre moyen. Jamais pour envoyer, payer ou supprimer.
+
+La voix est transcrite sur le PC. Le texte des demandes confiées à Claude part chez Anthropic.
+
+### Parler au pilote : touche maintenue (défaut) ou mains libres
+
+- **Maintenez Ctrl droit, parlez, relâchez.** La phrase entière part au relâchement, pauses
+  comprises (90 s au plus). Cela marche dans **tous les états** : en dictée, en mode pilote, et
+  micro coupé (le micro s'ouvre le temps de la phrase). L'icône devient violette pendant l'appui.
+- Un appui de moins d'un quart de seconde, ou Ctrl droit utilisé pour un raccourci (Ctrl+C), ne fait
+  rien.
+- Avec ce réglage, le pilote **n'entend rien d'autre** : ni les conversations autour de vous, ni la
+  télévision.
+- **Mains libres** : clic droit sur l'icône, « Pilote mains libres ». En mode pilote, tout ce qui
+  est dit devient un ordre, découpé aux pauses ; une phrase de moins de trois mots qui n'est pas un
+  ordre connu est ignorée. La touche maintenue marche toujours.
+- Autre touche : `[pilot] touche` (`Maj droite`, `Windows droite`, `Menu`, `Pause`, `Arrêt défil`,
+  `Inser`, `F13` à `F24` ; vide = aucune, le pilote est alors mains libres).
+
+### Tout le reste : la conversation Claude
+
+« Regarde où en sont mes colis », « réponds à Paul que c'est d'accord », « le deuxième »… partent
+dans **une seule conversation** Claude Code, dans sa propre fenêtre Windows Terminal. Elle garde le
+contexte d'une demande à l'autre.
+
+- Première demande : la fenêtre s'ouvre. Les suivantes y sont écrites **sans la mettre devant** :
+  vous pouvez continuer à travailler. Une demande faite pendant qu'elle travaille attend son tour.
+- La réponse s'affiche dans une bulle (début seulement si elle est longue).
+
+| Dites | Effet |
+|---|---|
+| « Montre Claude » | la conversation au premier plan |
+| « Ajanony » (ou « Claude, arrête ») | interrompt ce que Claude fait |
+| « Nouvelle conversation » | repart de zéro dans la même fenêtre |
+| « Eny » / « Tsia » touche maintenue | répond « Oui » / « Non » à la question de Claude |
+| « Freefall, clique sur … » | confie la tâche à Freefall |
+
+- Claude agit **sans demander de permission** (`--dangerously-skip-permissions`) avec ses outils :
+  Chrome, connecteurs, fichiers. Il commande aussi les fenêtres, les applications et ChatGPT par
+  `sooavoice.exe pilote-ordre "<ordre>"`.
+- Il a pour consigne d'envoyer un mail seul si le destinataire est certain, de **demander** sinon,
+  et toujours avant un paiement ou une suppression définitive ; de ne jamais taper de mot de passe.
+  C'est une consigne donnée au modèle, pas un verrou technique.
+- Fermer la fenêtre termine la conversation ; la demande suivante en ouvre une autre. Quitter
+  Sooavoice ne la ferme pas : elle est retrouvée au lancement suivant.
+- « Claude, dans Sooavoice, … » ouvre toujours un onglet à part dans ce dossier.
+- `[pilot] cerveau = "freefall"` revient à l'ancien fonctionnement (tout en local).
 
 ### Entrer et sortir
 
@@ -981,7 +1033,7 @@ Whisper pour la voix, les ordres complexes par **Freefall** avec le modèle loca
   qu'elle se transcrit ; mais si vous avez **quitté** le mode pilote entre-temps, elle n'exécute
   rien (bulle « Mode pilote quitté : ordre ignoré », historique « → pilote (mode quitté) »).
   Inversement, une phrase de dictée commencée avant reste tapée.
-- Une parole trop longue, **coupée** automatiquement (environ 18 s), n'exécute rien : l'ordre
+- Mains libres, une parole trop longue, **coupée** automatiquement (environ 18 s), n'exécute rien : l'ordre
   serait tronqué (bulle « Ordre trop long (coupé) »). Redites-le plus brièvement.
 - Sortir du mode pilote **arrête la tâche en cours**. Le verrouillage de la session, une erreur
   du micro, un moteur indisponible ou le démarrage d'une réunion coupent aussi le pilote et
@@ -1127,7 +1179,8 @@ ajouté à la liste noire efface aussi, au scan suivant, les scores et alias qui
 
 ### Ordres complexes : Freefall
 
-Tout le reste est une **tâche** pour Freefall (`freefall run --live`), qui regarde l'écran et
+« Freefall, … » (ou toute demande avec `cerveau = "freefall"`) est une **tâche** pour Freefall
+(`freefall run --live`), qui regarde l'écran et
 clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s par étape.
 
 - **Une seule tâche à la fois.** Pendant une tâche (point ambre), Sooavoice **ne tape rien** et
@@ -1155,8 +1208,10 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
 
 ### Déléguer à Claude Code ou ChatGPT (mot-clé en tête de phrase)
 
-Ce que Freefall ne sait pas faire (une question, une tâche de fond sur des fichiers ou des
-commandes) se confie à **Claude Code** ou à **ChatGPT** en commençant la phrase par leur nom :
+Le mot-clé sert à choisir ChatGPT, ou un dossier précis pour Claude. Avec `cerveau = "claude"`,
+« Claude, … » sans dossier rejoint la conversation permanente (ou le terminal Claude Code au premier
+plan), et « demande à ChatGPT … et copie / envoie … » va à Claude, qui peut lire la réponse. Le
+reste de cette section décrit les onglets séparés.
 
 | Dites | Effet |
 |---|---|
@@ -1369,6 +1424,7 @@ reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus lo
 ### Essai sans micro
 
 ```
+sooavoice.exe pilote-ordre "mets Word et Excel côte à côte"      # ordre simple seulement (utilisé par Claude)
 sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action   # dit ce qui serait fait
 sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action        # résolu par la base enregistrée
 sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall
@@ -1388,6 +1444,9 @@ pixels physiques, réduite, agrandie, onglet qui serait détaché) sans rien dé
 
 | Clé | Défaut | Rôle |
 |---|---|---|
+| `ecoute` | `"touche"` | `"touche"` : le pilote n'entend que la touche maintenue ; `"mains_libres"` : tout ce qui est dit en mode pilote |
+| `touche` | `"Ctrl droit"` | touche à maintenir pour parler au pilote |
+| `cerveau` | `"claude"` | qui reçoit ce qui n'est pas un ordre simple : `"claude"` ou `"freefall"` |
 | `hotkey` | `Ctrl+Alt+Shift+O` | raccourci du mode pilote |
 | `quick_commands` | true | ordres simples exécutés directement, et X de « ouvre X et … » ouvert avant Freefall (false = tout part à Freefall) |
 | `confirmations` | `"voix"` | `"voix"` : motifs bénins accordés d'office hors messageries, le reste à la voix ; `"toujours"` : tout à la voix ; `"jamais"` : `--no-confirm` (ancien `true` = `"voix"`, `false` = `"jamais"`) |
@@ -1439,7 +1498,8 @@ ordre ne paie pas le démarrage à froid (près de 2 minutes mesurées, contre 2
 Le journal indique « modèle préchauffé » et sa durée.
 
 Les phrases du pilote vont dans l'historique avec la destination « → pilote » (ordre simple,
-mot de contrôle) ou « → Freefall » (tâche). Les traces des tâches de Freefall sont dans
+mot de contrôle), « → Claude » ou « → Freefall » (tâche). Les réponses de Claude passent par un
+fichier de `%LOCALAPPDATA%\Sooavoice\pilote\claude\`, supprimé dès qu'il est lu. Les traces des tâches de Freefall sont dans
 `%LOCALAPPDATA%\Sooavoice\pilote\runs\` ; elles contiennent le texte des ordres et ce que
 Freefall a vu à l'écran, et sont supprimées après `[history] retention_days` jours (30 au plus),
 comme l'historique.

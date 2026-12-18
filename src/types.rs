@@ -66,6 +66,8 @@ pub struct SpeechSegment {
     /// Segment commencé en mode pilote (marqué au début de la parole) : c'est un ordre pour le
     /// pilote, jamais tapé, même si le mode a changé avant la fin de la transcription.
     pub pilot: bool,
+    /// Dit en maintenant la touche du pilote (`[pilot] touche`) : phrase entière, pauses comprises.
+    pub ptt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +144,8 @@ pub struct Transcript {
     pub meeting: bool,
     /// Ordre du mode pilote (voir `SpeechSegment::pilot`) : envoyé au pilote, jamais tapé.
     pub pilot: bool,
+    /// Voir `SpeechSegment::ptt`.
+    pub ptt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +524,10 @@ pub struct MenuState {
     pub mode: Mode,
     /// Raccourci actif du mode pilote (affichage, vide = aucun).
     pub hotkey_pilot: String,
+    /// Mode pilote mains libres (`[pilot] ecoute`).
+    pub pilot_hands_free: bool,
+    /// Touche à maintenir pour parler au pilote (affichage, vide = aucune).
+    pub pilot_key: String,
     pub float_visible: bool,
     pub autostart: bool,
     pub devices: Vec<InputDeviceInfo>,
@@ -574,6 +582,8 @@ pub enum HotkeyAction {
 pub enum MenuAction {
     /// Un des trois choix exclusifs : micro coupé, dictée, mode pilote.
     SetMode(Mode),
+    /// Pilote : touche maintenue ↔ mains libres.
+    TogglePilotHandsFree,
     AddWord,
     Replacements,
     History,
@@ -676,6 +686,8 @@ pub enum AppEvent {
     Relay(RelayEvent),
     /// Mode pilote : phase, progression, fin de tâche.
     Pilot(PilotEvent),
+    /// Touche du pilote enfoncée (vrai) ou relâchée (faux, un peu après, voir `win::ptt`).
+    PilotKey(bool),
 }
 
 /// Valeur transportée telle quelle entre threads (les modules d'interface n'en dépendent pas).
@@ -931,6 +943,55 @@ pub const DEFAULT_TITRES_MESSAGERIE: &[&str] = &[
     "Connexion", "Se connecter", "Login", "Log in", "Sign in", "Mot de passe", "Password",
 ];
 
+/// Réglage texte à valeurs fixes : sans casse ; valeur inconnue = défaut (jamais tout le fichier
+/// rejeté pour une faute de frappe).
+macro_rules! text_setting {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident => $text:literal $(| $alias:literal)*),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub enum $name { $($(#[$vm])* $v),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$v => $text),+ }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                Ok(match String::deserialize(d)?.trim().to_lowercase().as_str() {
+                    $($text $(| $alias)* => $name::$v,)+
+                    _ => $name::default(),
+                })
+            }
+        }
+    };
+}
+
+text_setting! {
+    /// Écoute du pilote (`[pilot] ecoute`).
+    PilotListen {
+        #[default]
+        Touche => "touche",
+        MainsLibres => "mains_libres" | "mains libres" | "mains-libres",
+    }
+}
+
+text_setting! {
+    /// Destinataire des demandes du pilote (`[pilot] cerveau`).
+    PilotBrain {
+        #[default]
+        Claude => "claude",
+        Freefall => "freefall",
+    }
+}
+
 /// Politique des confirmations de Freefall (`[pilot] confirmations`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmMode {
@@ -998,6 +1059,15 @@ pub const DEFAULT_CONSIGNE_CONNEXION: &str = "Connexion : clique « Se connecter
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PilotSettings {
+    /// Écoute du pilote : « touche » (il n'entend que ce qui est dit en maintenant `touche`) ou
+    /// « mains_libres » (en mode pilote, tout ce qui est dit est un ordre).
+    pub ecoute: PilotListen,           // "touche"
+    /// Touche à maintenir pour parler au pilote, dans tous les états (micro coupé compris).
+    /// Vide = aucune. Noms : voir `win::ptt::parse_key`.
+    pub touche: String,                // "Ctrl droit"
+    /// Qui reçoit ce qui n'est pas un ordre simple : « claude » (session Claude Code permanente et
+    /// visible) ou « freefall » (modèle local).
+    pub cerveau: PilotBrain,           // "claude"
     /// Raccourci du mode pilote (repli automatique s'il est déjà pris).
     pub hotkey: String,                // "Ctrl+Alt+Shift+O"
     /// Ordres simples (défile, copie, ouvre X…) exécutés directement, sans modèle.
@@ -1081,6 +1151,9 @@ pub struct PilotSettings {
 impl Default for PilotSettings {
     fn default() -> Self {
         Self {
+            ecoute: PilotListen::Touche,
+            touche: crate::win::ptt::DEFAULT_KEY.into(),
+            cerveau: PilotBrain::Claude,
             hotkey: "Ctrl+Alt+Shift+O".into(),
             quick_commands: true,
             confirmations: ConfirmMode::Voix,
