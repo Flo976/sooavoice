@@ -1116,6 +1116,17 @@ pub fn escape_twice() {
     win::escape_twice();
 }
 
+/// Raccourci clavier (délégation à ChatGPT : nouvelle conversation). L'appelant tient
+/// `INPUT_LOCK` et a vérifié la fenêtre au premier plan.
+pub fn chord(keys: &[Key]) -> Result<(), String> {
+    win::chord(keys)
+}
+
+/// `ShellExecute(open)` d'une cible (application du Store `shell:AppsFolder\…`).
+pub fn shell_open(target: &str) -> Result<(), String> {
+    win::shell_open(target)
+}
+
 /// Fenêtre visible au premier plan, programme et titre (confirmations, « ferme X »).
 pub fn visible_foreground() -> Option<super::confirm::Foreground> {
     win::visible_foreground()

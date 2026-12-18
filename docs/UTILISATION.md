@@ -1136,6 +1136,49 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
   si vous y êtes revenu avant la fin de sa transcription.
 - Les fenêtres lancées **en administrateur** ne peuvent pas être pilotées (sécurité de Windows).
 
+### Déléguer à Claude Code ou ChatGPT (mot-clé en tête de phrase)
+
+Ce que Freefall ne sait pas faire (une question, une tâche de fond sur des fichiers ou des
+commandes) se confie à **Claude Code** ou à **ChatGPT** en commençant la phrase par leur nom :
+
+| Dites | Effet |
+|---|---|
+| « Claude, corrige le test qui échoue » / « Demande à Claude de … » / « Dis à Claude … » | Claude Code dans un **nouvel onglet Windows Terminal**, visible, dossier `ClaudePilote` |
+| « Claude, dans Sooavoice, lance les tests » / « Claude, dans le dossier Factures, renomme les PDF » | même chose, dans ce dossier (base de connaissance : projets `dev\*`, dossiers fréquents, alias) |
+| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande tapée, Entrée |
+
+- **Mot-clé en tête seulement**, et pour « Claude, … » / « ChatGPT, … » suivi d'une ponctuation
+  (virgule, deux-points, point) : « Claude est en retard » ou « écris à Claude que … » partent à
+  Freefall comme avant, « Ouvre Claude » ouvre l'application. Variantes de transcription
+  comprises : « Clode », « Claud », « Claude Code », « Chat GPT », « chatte GPT », « Chat G P T »…
+  Sans mot-clé, rien ne change.
+- **Claude** est lancé directement (`wt.exe -w 0 nt -d <dossier> claude.exe
+  --dangerously-skip-permissions "<demande>"`, sans shell), **tout autorisé** : il agit sans
+  demander de permission. `claude.exe` est cherché dans `%USERPROFILE%\.local\bin` puis dans le
+  PATH. Dans la demande, `;` devient une virgule (Windows Terminal y couperait la commande), `"`
+  devient “ ”, `%` devient `％` ; `&`, `|`, `<`, `>` restent tels quels (aucun shell).
+- **Dossier par défaut** : `%USERPROFILE%\ClaudePilote`, créé au premier usage avec un `CLAUDE.md`
+  (lancé à la voix depuis Sooavoice, tout autorisé, réponses courtes en français, description du PC
+  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md`). Ce `CLAUDE.md` n'est jamais réécrit :
+  modifiez-le à votre goût. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
+  signalé dans la bulle, la demande entière est passée à Claude.
+- **Suite d'une conversation** : si la fenêtre au premier plan est déjà un terminal où tourne Claude
+  Code (titre posé par Claude Code, « ✳ … » ou « Claude Code », et un `claude.exe` vivant), ou
+  l'application ChatGPT, la demande y est **tapée puis envoyée** (Entrée) au lieu d'ouvrir une
+  nouvelle conversation. Avec un dossier nommé, toujours un nouvel onglet. La fenêtre est
+  revérifiée juste avant la frappe : si elle a changé, rien n'est tapé. Ce cas voulu ne change rien
+  aux protections des terminaux ailleurs (la dictée n'y tape toujours rien sans `allow_terminals`,
+  Freefall y demande toujours confirmation, « ferme la fenêtre » y reste refusé).
+- Bulles : « Claude : demande envoyée (dossier X) », « Claude : demande envoyée (conversation en
+  cours) », « ChatGPT : demande envoyée » ; en cas d'échec « … : demande non envoyée (motif) ».
+  Historique : « → Claude », « → ChatGPT ». Le journal ne contient jamais le texte de la demande.
+- **Pendant une tâche Freefall**, une demande déléguée **arrête d'abord la tâche** (comme
+  « Ajanony »), puis part dès qu'elle est finie.
+- Limites : une invite PowerShell restée avec le titre de Claude Code après sa fermeture n'est pas
+  prise pour Claude tant qu'aucun `claude.exe` ne tourne ; si un autre Claude Code tourne ailleurs,
+  dites un dossier pour forcer un nouvel onglet. ChatGPT Desktop est cherché dans la base
+  (application « ChatGPT »), sinon par son identifiant du Store (`OpenAI.Codex_2p2nqsd0c76g0!App`).
+
 ### Mots de contrôle (malgache, seuls entre deux pauses)
 
 | Dites | Effet |
@@ -1250,11 +1293,13 @@ sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action   # dit ce qui se
 sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action        # résolu par la base enregistrée
 sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall
 sooavoice.exe pilote-essai "Ouvre Gmail et écris un brouillon à Paul"         # pour de vrai
+sooavoice.exe pilote-essai "Claude, dans Sooavoice, lance les tests" --sans-action  # dossier et ligne de commande
 ```
 
 Même chemin qu'en mode pilote ; les lignes tapées ensuite sont dites comme des phrases
 (« Eny », « Ajanony »). `--faux` utilise `testdata\faux-freefall.ps1` (aucune action de Freefall,
-pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sans les exécuter.
+pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sans les exécuter, et
+pour une délégation affiche le dossier et la ligne de commande échappée sans rien lancer ni créer.
 
 ### Réglages (`[pilot]` de `config.toml`)
 

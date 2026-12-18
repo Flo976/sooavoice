@@ -7,8 +7,10 @@
 //!    tâche en cours, « Eny » / « Tsia » répondent oui / non à la confirmation demandée ;
 //! 2. une tâche Freefall tourne : toute autre phrase est ignorée, avec une bulle (Sooavoice
 //!    n'injecte RIEN pendant une tâche : Freefall prendrait ces frappes pour l'utilisateur) ;
-//! 3. ordre simple (`quick`) : exécuté tout de suite, sans modèle ;
-//! 4. sinon : tâche Freefall (`freefall`), après vérification du modèle local (`magnitude`).
+//! 3. mot-clé en tête (« Claude, … », « ChatGPT, … ») : demande déléguée (`delegate`) ; pendant
+//!    une tâche Freefall, la tâche est arrêtée d'abord et la demande part à sa fin ;
+//! 4. ordre simple (`quick`) : exécuté tout de suite, sans modèle ;
+//! 5. sinon : tâche Freefall (`freefall`), après vérification du modèle local (`magnitude`).
 //!
 //! Hors du mode pilote (`Msg::SetActive`, envoyé dans l'ordre des phrases), une phrase arrivée en
 //! retard (la dernière, transcrite après la sortie) ne lance rien : seuls les mots de contrôle
@@ -22,6 +24,7 @@
 //! Une panique du thread ne laisse ni Freefall seul ni la dictée bloquée (`task_active`).
 
 pub mod confirm;
+pub mod delegate;
 pub mod freefall;
 pub mod kb;
 pub mod magnitude;
@@ -77,6 +80,8 @@ pub enum Decision {
     Quick(QuickCommand),
     /// « Retiens : X, c'est Y » / « Oublie X » (base de connaissance).
     Learn(kb::learn::LearnOrder),
+    /// « Claude, … » / « ChatGPT, … » : demande déléguée (`delegate`).
+    Delegate(delegate::Delegation),
     Task(String),
     /// Moins de `MIN_TASK_WORDS` mots, ni mot de contrôle ni ordre simple : jamais envoyé à
     /// Freefall (un mot de contrôle mal transcrit, « Annie ? », « Ciao. », lancerait une tâche).
@@ -114,6 +119,10 @@ pub fn classify_with(text: &str, words: &PilotWords, quick_enabled: bool, r: &qu
     if let Some(c) = words.matches(t) {
         return Decision::Control(c);
     }
+    // Mot-clé en tête de phrase : avant les ordres simples (« Claude, ouvre X » va à Claude).
+    if let Some(d) = delegate::parse(t, r.kb, r.threshold) {
+        return Decision::Delegate(d);
+    }
     if quick_enabled && let Some(o) = kb::learn::parse(t) {
         return Decision::Learn(o);
     }
@@ -145,6 +154,14 @@ pub trait Desktop: Send {
     fn release_held(&mut self) -> bool {
         true
     }
+    /// Un processus claude.exe tourne (continuité dans un terminal Claude Code).
+    fn claude_running(&mut self) -> bool {
+        false
+    }
+    /// Délégation à Claude Code ou ChatGPT (`delegate::execute` sur le vrai bureau).
+    fn delegate(&mut self, _plan: &delegate::Plan) -> Result<(), String> {
+        Err("délégation impossible ici".into())
+    }
 }
 
 /// Le vrai bureau : SendInput, ShellExecute.
@@ -165,6 +182,12 @@ impl Desktop for RealDesktop {
     }
     fn release_held(&mut self) -> bool {
         quick::release_held()
+    }
+    fn claude_running(&mut self) -> bool {
+        delegate::claude_running()
+    }
+    fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
+        delegate::execute(plan)
     }
 }
 
@@ -244,6 +267,7 @@ impl PilotHandle {
             next_check: None,
             release_pending: false,
             prev_forced_cut: false,
+            pending_delegation: None,
         };
         let thread = std::thread::Builder::new()
             .name("sv-pilote".into())
@@ -346,6 +370,8 @@ struct Worker {
     release_pending: bool,
     /// Le segment précédent a été coupé de force (le suivant est la fin d'un ordre tronqué).
     prev_forced_cut: bool,
+    /// Demande déléguée pendant une tâche Freefall : envoyée à la fin de la tâche (arrêtée).
+    pending_delegation: Option<delegate::Delegation>,
 }
 
 impl Worker {
@@ -381,6 +407,7 @@ impl Worker {
     /// Après une panique : Freefall tué (job entier), touches relâchées, dictée débloquée.
     fn recover_from_panic(&mut self) {
         self.task_active.store(false, Ordering::SeqCst);
+        self.pending_delegation = None;
         let had_task = if let Some(mut t) = self.task.take() {
             t.run.kill();
             let _ = t.run.child.wait();
@@ -553,6 +580,16 @@ impl Worker {
                     format!("{} : rien à confirmer", if yes { "Eny" } else { "Tsia" })
                 }
             }
+            Decision::Delegate(d) if self.task.is_some() && self.active && u.segment_id >= self.first_segment && !fragment => {
+                // Jamais de délégation pendant une tâche : elle est arrêtée d'abord, la demande
+                // part à sa fin (Freefall ne tape plus rien).
+                let agent = d.agent.name();
+                self.record(&u, true, &format!("→ {agent} (après arrêt de la tâche)"));
+                info!(segment = u.segment_id, agent, "pilote : délégation, tâche Freefall arrêtée d'abord");
+                self.pending_delegation = Some(d);
+                self.stop("délégation");
+                format!("délégation à {agent} après l'arrêt de la tâche")
+            }
             _ if self.task.is_some() => {
                 self.record(&u, false, "→ pilote (tâche en cours)");
                 self.notify("Tâche en cours : dites « Ajanony » pour l'arrêter.", ToastKind::Info);
@@ -582,6 +619,21 @@ impl Worker {
                     ToastKind::Info,
                 );
                 "ignorée : trop courte pour une tâche".into()
+            }
+            Decision::Delegate(d) => {
+                let agent = d.agent.name();
+                let r = self.delegate(d);
+                self.record(&u, r.is_ok(), &format!("→ {agent}"));
+                match r {
+                    Ok(msg) => {
+                        self.notify(msg, ToastKind::Info);
+                        format!("délégation : {agent}")
+                    }
+                    Err(e) => {
+                        self.notify(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning);
+                        format!("délégation refusée : {agent} ({e})")
+                    }
+                }
             }
             Decision::Learn(order) => {
                 let r = self.learn(order);
@@ -648,6 +700,69 @@ impl Worker {
     fn success(&self, q: &QuickCommand) {
         if let (Some(kb), Some(key)) = (&self.env.kb, q.learn_key()) {
             kb.success(&key);
+        }
+    }
+
+    /// Demande déléguée à Claude Code ou ChatGPT : conversation en cours si la fenêtre au premier
+    /// plan est la leur (et aucun dossier n'est nommé), sinon nouvelle. Rend la bulle de succès.
+    /// Journal sans le texte de la demande.
+    fn delegate(&mut self, d: delegate::Delegation) -> Result<String, String> {
+        use delegate::{Agent, Mode};
+        let fg = if d.folder.is_none() { self.env.desktop.foreground() } else { None };
+        let running = d.agent == Agent::Claude
+            && fg.as_ref().is_some_and(|f| crate::win::foreground::is_terminal(&f.exe, &f.class))
+            && self.env.desktop.claude_running();
+        let cont = fg.as_ref().is_some_and(|f| delegate::continues(d.agent, &f.exe, &f.title, &f.class, running));
+        let index = self.env.kb.as_ref().map(|k| k.index());
+        let chatgpt_app = index
+            .as_deref()
+            .and_then(|i| i.resolve("chatgpt", &[kb::Kind::App], self.s.seuil_correspondance))
+            .map(|e| e.target.clone())
+            .unwrap_or_else(|| delegate::CHATGPT_DEFAULT_APP.to_string());
+        drop(index);
+        let pc_md = self
+            .env
+            .kb
+            .as_ref()
+            .and_then(|k| k.pc_md_path())
+            .or_else(|| crate::config::local_data_dir().ok().map(|d| d.join("connaissance").join("PC.md")))
+            .unwrap_or_else(|| PathBuf::from("PC.md"));
+        let default_dir = delegate::default_dir();
+        let mut dir_label = match &d.folder {
+            Some(f) => f.name.clone(),
+            None => "ClaudePilote".to_string(),
+        };
+        if let Some(f) = &d.folder
+            && !std::path::Path::new(&f.path).is_dir()
+        {
+            dir_label = format!("ClaudePilote, « {} » introuvable", f.name);
+        }
+        if let Some(m) = &d.folder_missing {
+            dir_label = format!("ClaudePilote, « {m} » introuvable");
+        }
+        let plan = delegate::Plan {
+            agent: d.agent,
+            mode: if cont { Mode::Continue } else { Mode::New },
+            text: d.text,
+            dir: d.folder.map(|f| PathBuf::from(f.path)),
+            dir_label,
+            default_dir,
+            pc_md,
+            chatgpt_app,
+        };
+        info!(
+            agent = d.agent.name(),
+            suite = cont,
+            dossier_nomme = plan.dir.is_some(),
+            caracteres = plan.text.chars().count(),
+            "pilote : délégation"
+        );
+        match self.env.desktop.delegate(&plan) {
+            Ok(()) => Ok(plan.sent_message()),
+            Err(e) => {
+                warn!(agent = d.agent.name(), action = %plan.describe(), "pilote : délégation refusée : {e}");
+                Err(e)
+            }
         }
     }
 
@@ -1025,9 +1140,23 @@ impl Worker {
         if self.active && self.s.check_model {
             self.next_check = Some(Instant::now() + RECHECK_EVERY);
         }
+        // Demande déléguée pendant la tâche : envoyée maintenant (sauf mode pilote quitté).
+        if let Some(d) = self.pending_delegation.take() {
+            let agent = d.agent.name();
+            if !self.active {
+                info!(agent, "pilote : délégation abandonnée (mode pilote quitté)");
+                self.notify(format!("{agent} : demande abandonnée (mode pilote quitté)."), ToastKind::Info);
+                return;
+            }
+            match self.delegate(d) {
+                Ok(msg) => self.notify(msg, ToastKind::Info),
+                Err(e) => self.notify(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning),
+            }
+        }
     }
 
     fn shutdown(&mut self) {
+        self.pending_delegation = None;
         // Base de connaissance : arrêt demandé sans attendre un scan en cours (SQLite reste
         // cohérent : chaque source est écrite dans une transaction).
         if let Some(k) = &self.env.kb {
@@ -1181,6 +1310,27 @@ impl Desktop for DryDesktop {
     }
     fn foreground(&mut self) -> Option<Foreground> {
         quick::visible_foreground()
+    }
+    fn claude_running(&mut self) -> bool {
+        delegate::claude_running()
+    }
+    fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
+        use delegate::{Agent, Mode};
+        println!("[action] {} (non exécutée : --sans-action)", plan.describe());
+        match (plan.agent, plan.mode) {
+            (Agent::Claude, Mode::New) => {
+                let dir = delegate::working_dir(plan);
+                let created = if dir.is_dir() { "" } else { " (serait créé, avec CLAUDE.md)" };
+                println!("  dossier : {}{created}", dir.display());
+                let (wt, args) = delegate::claude_command(plan)?;
+                println!("  ligne de commande : {} {}", delegate::quote_arg(&wt.display().to_string()), delegate::command_params(&args));
+            }
+            (Agent::ChatGpt, Mode::New) => {
+                println!("  ouvre {}, Ctrl+Maj+O (nouvelle conversation), tape la demande, Entrée", plan.chatgpt_app);
+            }
+            (_, Mode::Continue) => println!("  tape la demande dans la fenêtre au premier plan, puis Entrée"),
+        }
+        Ok(())
     }
 }
 
@@ -1379,6 +1529,84 @@ mod tests {
         assert!(task.as_deref().is_some_and(|l| l.contains("Déjà fait") && l.contains("ne tape jamais de mot de passe")), "{evs:?}");
     }
 
+    /// Mot-clé en tête : délégation avant les ordres simples et Freefall ; « ouvre Claude » reste
+    /// un ordre simple, « Claude » au milieu d'une phrase part à Freefall.
+    #[test]
+    fn classement_delegation() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        let d = |t: &str| match classify(t, &w, true) {
+            Decision::Delegate(d) => Some((d.agent, d.text)),
+            _ => None,
+        };
+        assert_eq!(d("Claude, ouvre Affinity."), Some((delegate::Agent::Claude, "ouvre Affinity.".into())));
+        assert_eq!(d("ChatGPT, défile."), Some((delegate::Agent::ChatGpt, "défile.".into())));
+        assert_eq!(d("Claude, continue."), Some((delegate::Agent::Claude, "continue.".into())));
+        assert!(matches!(classify("Ouvre Claude.", &w, true), Decision::Quick(_)));
+        assert!(matches!(classify("Écris à Claude que j'arrive.", &w, true), Decision::Task(_)));
+        // Mots de contrôle d'abord.
+        assert_eq!(classify("Ajanony", &w, true), Decision::Control(PilotControl::Stop));
+    }
+
+    /// Nouvel onglet Claude (dossier par défaut, ou dossier de la base), conversation en cours dans
+    /// un terminal Claude Code ou dans ChatGPT, nouvelle conversation ChatGPT ; bulles et historique.
+    #[test]
+    fn delegation_dans_le_pilote() {
+        let kb = kb::KbHandle::detached(kb::tests::sample());
+        let mut h = Harness::with_kb("delegation", |_| {}, Some(kb));
+        *h.desk.1.lock().unwrap() = Some("Notepad.exe|Sans titre - Bloc-notes".into());
+        h.say("Claude, corrige le bug du bouton.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Claude : demande envoyée (dossier ClaudePilote)".to_string()), "{evs:?}");
+        h.say("Claude, dans le dossier Factures, renomme les PDF.");
+        let evs = h.until(handled);
+        // Dossier de l'exemple absent de ce PC : dossier par défaut, signalé.
+        assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Claude : demande envoyée (dossier ClaudePilote, « Factures » introuvable")), "{evs:?}");
+        // Titre de Claude Code mais aucun claude.exe (titre resté après sa fin) : nouvel onglet.
+        *h.desk.1.lock().unwrap() = Some("WindowsTerminal.exe|✳ Claude Code".into());
+        h.say("Claude, continue.");
+        h.until(handled);
+        // Terminal Claude Code au premier plan, claude.exe vivant : conversation en cours.
+        h.desk.2.store(true, Ordering::SeqCst);
+        h.say("Claude, lance les tests.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Claude : demande envoyée (conversation en cours)".to_string()), "{evs:?}");
+        h.say("ChatGPT, une idée de titre.");
+        h.until(handled);
+        *h.desk.1.lock().unwrap() = Some("ChatGPT.exe|ChatGPT".into());
+        h.say("Demande à ChatGPT de raccourcir.");
+        h.until(handled);
+        assert_eq!(
+            *h.desk.0.lock().unwrap(),
+            vec![
+                "Claude : nouvel onglet (dossier ClaudePilote) : corrige le bug du bouton.".to_string(),
+                "Claude : nouvel onglet (dossier ClaudePilote, « Factures » introuvable) : renomme les PDF.".to_string(),
+                "Claude : nouvel onglet (dossier ClaudePilote) : continue.".to_string(),
+                "Claude : conversation en cours : lance les tests.".to_string(),
+                "ChatGPT : nouvelle conversation : une idée de titre.".to_string(),
+                "ChatGPT : conversation en cours : raccourcir.".to_string(),
+            ]
+        );
+        let hist = h.history.lock().unwrap().clone();
+        assert_eq!(hist[0].dest.as_deref(), Some("→ Claude"));
+        assert_eq!(hist[5].dest.as_deref(), Some("→ ChatGPT"));
+        assert!(hist.iter().all(|e| e.delivered));
+    }
+
+    /// Délégation pendant une tâche Freefall : la tâche est arrêtée d'abord, la demande part à sa fin.
+    #[test]
+    fn delegation_arrete_la_tache() {
+        let mut h = Harness::new("delegtache", |_| {});
+        h.say("Fais une tâche lente");
+        h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("turn 2")));
+        h.say("Claude, corrige le bug.");
+        let evs = h.until(|e| matches!(e, AppEvent::Notify { text, .. } if text.starts_with("Claude : demande envoyée")));
+        assert!(evs.iter().any(ended), "{evs:?}");
+        let desk = h.desk.0.lock().unwrap().clone();
+        assert_eq!(desk.first().map(String::as_str), Some("esc esc"), "{desk:?}");
+        assert_eq!(desk.last().map(String::as_str), Some("Claude : nouvel onglet (dossier ClaudePilote) : corrige le bug."), "{desk:?}");
+        assert!(!h.pilot.task_active());
+    }
+
     #[test]
     fn messages_de_fin() {
         let r = |status: &str, summary: &str, error: Option<&str>| {
@@ -1397,7 +1625,7 @@ mod tests {
 
     /// Bureau des tests : enregistre sans agir.
     #[derive(Clone, Default)]
-    struct Rec(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<String>>>);
+    struct Rec(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<String>>>, Arc<AtomicBool>);
 
     impl Desktop for Rec {
         fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String> {
@@ -1419,6 +1647,13 @@ mod tests {
         fn release_held(&mut self) -> bool {
             self.0.lock().unwrap().push("relâche".into());
             true
+        }
+        fn claude_running(&mut self) -> bool {
+            self.2.load(Ordering::SeqCst)
+        }
+        fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
+            self.0.lock().unwrap().push(format!("{} : {}", plan.describe(), plan.text));
+            Ok(())
         }
     }
 
