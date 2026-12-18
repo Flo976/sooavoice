@@ -1462,6 +1462,27 @@ fn hotkey_label(spec: &str) -> String {
     if spec.trim().is_empty() { "aucun".into() } else { hotkeys::display_hotkey(spec) }
 }
 
+/// Ce qui dit un texte et rend son numéro : la voix du pilote (un compteur dans les tests).
+trait Diseur {
+    fn dire(&self, texte: &str) -> u64;
+}
+
+impl Diseur for Voix {
+    fn dire(&self, texte: &str) -> u64 {
+        Voix::dire(self, texte)
+    }
+}
+
+/// Confie `texte` à la voix, ou non : jamais pendant un accord vocal (`accord` : seule sa question
+/// est dite, elle-même confiée avec `accord` à faux), ni quand la voix n'est pas permise (réunion,
+/// session verrouillée) ou absente. Rend son numéro s'il lui a été confié.
+fn confier<D: Diseur>(accord: bool, permise: bool, voix: Option<&D>, texte: &str) -> Option<u64> {
+    if accord || !permise {
+        return None;
+    }
+    voix.map(|v| v.dire(texte))
+}
+
 /// Validation des raccourcis pour le dialogue (fonction simple, sans capture).
 fn validate_hotkey(spec: &str) -> Result<(), String> {
     hotkeys::Hotkeys::validate(spec).map_err(|e| e.to_string())
@@ -1817,18 +1838,21 @@ impl App {
     /// a un.
     fn dire(&self, texte: &str) {
         for t in crate::pilot::parole::dits(texte) {
-            self.prononcer(&t);
+            self.prononcer(&t, false);
         }
     }
 
     /// Dit `texte` tel quel (déjà préparé pour la voix). Jamais pendant une réunion (elle
     /// enregistre les haut-parleurs), ni session verrouillée, ni pendant un accord vocal (seule sa
     /// question est dite, quel que soit le chemin du texte) : la bulle suffit. Les essais en cours
-    /// apprennent si le texte a été confié à la voix, et sous quel numéro.
-    fn prononcer(&self, texte: &str) {
-        let n = if self.accord_voix { None } else { self.voix.as_ref().filter(|_| self.voix_permise()).map(|v| v.dire(texte)) };
+    /// apprennent si le texte a été confié à la voix, et sous quel numéro. `lecture` : réponse de
+    /// ChatGPT à lire.
+    fn prononcer(&self, texte: &str, lecture: bool) {
+        let n = confier(self.accord_voix, self.voix_permise(), self.voix.as_ref(), texte);
+        // Mesure : relie la phrase (journal du pilote) au texte numéro `n` de la voix. Jamais le texte.
+        info!(texte = ?n, lecture, caracteres = texte.chars().count(), "voix : texte du pilote à dire");
         if let Some(p) = self.pilot.as_ref() {
-            crate::pilot::canal::voix_observee(p, texte, n);
+            crate::pilot::canal::voix_observee(p, texte, n, lecture);
         }
     }
 
@@ -1892,21 +1916,27 @@ impl App {
             // Le pilote reçoit les numéros des deux textes : il suit ce qui en est réellement sorti
             // avant d'accepter un oui. Impossible à dire : il refuse l'accord.
             PilotEvent::QuestionAccord { id, texte, consigne } => {
+                // Ce qui se disait (réponse de Claude, lecture de ChatGPT) est coupé et ne sera
+                // pas repris : dit par une bulle, jamais perdu sans un mot.
+                if !self.accord_voix && crate::voix::poignee().parle() {
+                    toast::show("Ce qui se disait est coupé par la demande d'accord et ne sera pas repris : le texte reste à l'écran.", ToastKind::Info);
+                }
                 self.accord_voix = true;
                 let entier = format!("{texte} {consigne}");
                 toast::set_sticky(Some((&entier, ToastKind::Warning)));
                 crate::voix::poignee().couper();
-                let confiee = self.voix.as_ref().filter(|_| self.voix_permise()).map(|v| (v.dire(&texte), v.dire(&consigne)));
+                let permise = self.voix_permise();
+                let confiee = confier(false, permise, self.voix.as_ref(), &texte).zip(confier(false, permise, self.voix.as_ref(), &consigne));
                 if let Some(p) = self.pilot.as_ref() {
                     match confiee {
                         Some((question, consigne)) => p.question_confiee(id, question, consigne),
                         None => p.question_muette(id),
                     }
-                    crate::pilot::canal::voix_observee(p, &entier, confiee.map(|c| c.0));
+                    crate::pilot::canal::voix_observee(p, &entier, confiee.map(|c| c.0), false);
                 }
             }
             PilotEvent::Dire(t) => self.dire(&t),
-            PilotEvent::Lire(t) => self.prononcer(&t),
+            PilotEvent::Lire(t) => self.prononcer(&t, true),
             PilotEvent::Taire => crate::voix::poignee().couper(),
             PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
         }
@@ -3182,6 +3212,27 @@ fn create_float_shown(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pendant un accord vocal, aucun texte n'est confié à la voix, quel que soit son chemin
+    /// (`Dire`, `Lire`, question de Freefall) ; pas non plus en réunion ni session verrouillée.
+    #[test]
+    fn rien_n_est_confie_a_la_voix_pendant_un_accord() {
+        struct Compteur(std::cell::Cell<u64>);
+        impl Diseur for Compteur {
+            fn dire(&self, _texte: &str) -> u64 {
+                self.0.set(self.0.get() + 1);
+                self.0.get()
+            }
+        }
+        let v = Compteur(std::cell::Cell::new(0));
+        assert_eq!(confier(true, true, Some(&v), "réponse de ChatGPT"), None);
+        assert_eq!(confier(false, false, Some(&v), "en réunion"), None);
+        assert_eq!(v.0.get(), 0, "rien n'a atteint la voix");
+        assert_eq!(confier(false, true, None::<&Compteur>, "voix coupée"), None);
+        // Hors accord : confié, avec son numéro (la question de l'accord passe par ce chemin).
+        assert_eq!(confier(false, true, Some(&v), "question"), Some(1));
+        assert_eq!(confier(false, true, Some(&v), "consigne"), Some(2));
+    }
 
     /// Le bouton flottant doit être VISIBLE dès sa création par l'App (défaut float_visible = true).
     /// Crée une petite fenêtre ~0,1 s dans la session de l'utilisateur

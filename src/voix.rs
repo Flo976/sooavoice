@@ -897,11 +897,12 @@ fn dire(
         let mut ech = vec![0.0; if i > 0 { (s.frequence * PAUSE_MS / 1000) as usize } else { 0 }];
         ech.extend(crate::audio::resample(&a.echantillons, a.frequence, s.frequence)?);
         if i == 0 {
-            info!("voix : première phrase prête en {} ms", t0.elapsed().as_millis());
+            info!(texte = n, "voix : première phrase prête en {} ms", t0.elapsed().as_millis());
             if !libre() {
                 if !poignee.coupee(n) {
                     // Jamais le texte : sa longueur seulement.
                     info!(
+                        texte = n,
                         caracteres = texte.chars().count(),
                         "voix : texte abandonné, l'utilisateur parlait encore {} s après la demande",
                         ATTENTE_MAX.as_secs()
@@ -909,16 +910,23 @@ fn dire(
                 }
                 break;
             }
-            // Mesure : demande → son confié à la sortie (file d'attente, synthèse, silence attendu).
+        }
+        let coupe = poignee.0.coupe.load(Ordering::SeqCst);
+        let duree = Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64);
+        s.fin = fin_apres(s.fin, s.coupe < coupe, Instant::now(), duree);
+        s.coupe = coupe;
+        if i == 0 {
+            // Mesure : demande → son confié à la sortie (file d'attente, synthèse, silence attendu),
+            // et premier son PRÉVU (après ce que la sortie a encore à dire ; non constaté ici : le
+            // début réel est dans `Poignee::suivi`). `texte` : numéro rendu par `Voix::dire`.
             info!(
+                texte = n,
                 file_ms = t0.saturating_duration_since(demande).as_millis() as u64,
                 depuis_demande_ms = demande.elapsed().as_millis() as u64,
+                premier_son_prevu_ms = s.fin.checked_sub(duree).unwrap_or(s.fin).saturating_duration_since(demande).as_millis() as u64,
                 "voix : première phrase confiée à la sortie"
             );
         }
-        let coupe = poignee.0.coupe.load(Ordering::SeqCst);
-        s.fin = fin_apres(s.fin, s.coupe < coupe, Instant::now(), Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64));
-        s.coupe = coupe;
         poignee.poser_suite(true);
         let _ = s.vers_rappel.send(Lecture { n, echantillons: ech });
         confie = true;

@@ -7,6 +7,15 @@
 //!   fil de l'eau), `accord` (oui ou non demandé à la voix), `connu` (destinataires déjà confirmés
 //!   à la voix), `memoire_ecrire` / `memoire_lire` (petite mémoire en RAM), `outil` (premier outil
 //!   appelé par Claude après une demande), `reponse` (réponse de Claude remise par son hook).
+//! - Fin d'un essai (`evt: fin`), pour une machine, sans lire aucun texte :
+//!   - `ok` : le chemin de la phrase est allé à son terme (ordre fait, réponse de Claude reçue,
+//!     tâche Freefall finie, réponse de ChatGPT dite en entier). Ce n'est PAS « la demande est
+//!     faite » : pour une réponse de Claude ou une tâche Freefall, rien n'est constaté ici.
+//!   - `constat` : ce que Sooavoice a fait LUI-MÊME pour cette phrase : `fait_constate`,
+//!     `fait_non_verifie`, `echec` ; `non_verifiable` : l'action revient à Claude ou à Freefall,
+//!     Sooavoice ne constate pas son effet ; `aucun` : aucun ordre exécuté.
+//!   - `ouverture` : l'ouverture faite par Sooavoice AVANT une demande à Claude (« Ouvre X et … ») :
+//!     `constatee`, `non_verifiee`, `echec`, `aucune`. Elle ne dit rien de la demande elle-même.
 //! - Une requête mal formée reçoit `{"erreur": "…"}`. Une panique d'un fil du canal est rattrapée :
 //!   l'application ne s'arrête jamais à cause du tube.
 //!
@@ -40,8 +49,12 @@ pub const QUESTION_MAX: usize = 300;
 /// Délai le plus long d'un accord, en secondes.
 pub const ACCORD_DELAI_MAX_S: u64 = 60;
 const ACCORD_DELAI_DEFAUT_S: u64 = 30;
-/// Empreintes par requête.
-const EMPREINTES_MAX: usize = 32;
+/// Question telle qu'elle sera dite, caractères épelés compris (`epeler`).
+const QUESTION_DITE_MAX: usize = 360;
+/// Empreintes par requête (le verrou ne borne pas le nombre de destinataires d'un envoi).
+const EMPREINTES_MAX: usize = 256;
+/// Réponse de ChatGPT confiée à l'App : son texte doit arriver à la voix dans ce délai.
+const LECTURE_CONFIEE_MAX: Duration = Duration::from_secs(5);
 /// Mémoire : longueur d'une clé, nombre de clés, taille d'une valeur (JSON compact).
 const CLE_MAX: usize = 64;
 const CLES_MAX: usize = 64;
@@ -79,21 +92,31 @@ pub const CATEGORIES: &[&str] = &["paiement", "suppression", "envoi"];
 pub enum Obs {
     /// Phrase traitée (compte rendu du pilote) ; `tache` : tâche Freefall lancée ; `claude` : la
     /// demande est partie à la conversation Claude, avec son numéro d'ordre (0 : inconnu) ;
-    /// `lecture` : la réponse de ChatGPT est attendue pour être lue (`Obs::Lecture` suivra).
-    Traite { segment: u64, resultat: String, tache: bool, claude: Option<u64>, lecture: bool },
-    /// Résultat réel d'un ordre exécuté par le pilote lui-même, avant son `Traite` : fait ou non,
-    /// effet constaté ou non, détail.
+    /// `lecture` : la réponse de ChatGPT est attendue pour être lue (`Obs::Lecture` suivra) ;
+    /// `differe` : rien n'est encore fait, la demande partira à la fin de la tâche Freefall en
+    /// cours (`Obs::Differee` suivra).
+    Traite { segment: u64, resultat: String, tache: bool, claude: Option<u64>, lecture: bool, differe: bool },
+    /// Résultat réel d'un ordre exécuté par le pilote lui-même, avant son `Traite` (ou avant son
+    /// `Differee`) : fait ou non, effet constaté ou non, détail.
     Resultat { segment: u64, ok: bool, verifie: bool, note: String },
+    /// « Ouvre X et … » : X ouvert par le pilote AVANT la demande à Claude. À part de `Resultat` :
+    /// elle ne dit rien de la demande elle-même.
+    Ouverture { segment: u64, ok: bool, verifie: bool },
+    /// Demande différée (`Traite { differe }`) enfin traitée, ou abandonnée (`ok` faux) ; `claude`
+    /// et `lecture` : comme pour `Traite`.
+    Differee { segment: u64, ok: bool, claude: Option<u64>, lecture: bool },
     Bulle { texte: String, genre: &'static str },
     /// Texte à dire, tel qu'il est donné à la voix (la question d'un accord, mot pour mot) ;
     /// `numero` : son numéro s'il lui a vraiment été confié (`voix::Poignee::suivi`), None s'il
-    /// n'est pas dit (voix coupée, réunion, session verrouillée, accord vocal en cours).
-    Voix { texte: String, numero: Option<u64> },
+    /// n'est pas dit (voix coupée, réunion, session verrouillée, accord vocal en cours) ;
+    /// `lecture` : c'est la réponse de ChatGPT à lire (`PilotEvent::Lire`).
+    Voix { texte: String, numero: Option<u64>, lecture: bool },
     Question(String),
     /// Tâche Freefall finie ; `claude` : reprise par la conversation Claude (numéro de la demande).
     FinTache { ok: bool, claude: Option<u64> },
-    /// Fin de l'attente de la réponse de ChatGPT : lue (`ok`, nombre de caractères dits), ou non
-    /// (`motif` : catégorie) ; `claude` : échec repris par la conversation Claude.
+    /// Fin de l'attente de la réponse de ChatGPT : `ok` : son texte part à la voix (nombre de
+    /// caractères ; rien ne dit encore qu'il sera dit : `Voix { lecture }` suit), ou non (`motif` :
+    /// catégorie) ; `claude` : échec repris par la conversation Claude.
     Lecture { ok: bool, caracteres: usize, motif: &'static str, claude: Option<u64> },
     /// Demande numéro `seq` écrite (ou non) dans la conversation Claude ; `attente` : demandes
     /// antérieures encore sans réponse.
@@ -164,6 +187,11 @@ impl Diffusion {
         d.push_back((seq, segment, fin_parole, origine));
     }
 
+    /// La demande numéro `seq` n'est pas partie : sa note ne doit prêter sa phrase à aucune autre.
+    pub fn oublier_demande(&self, seq: u64) {
+        self.demandes.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.0 != seq);
+    }
+
     fn demande_notee(&self, seq: u64) -> Option<(u64, Instant, &'static str)> {
         self.demandes.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|d| d.0 == seq).map(|d| (d.1, d.2, d.3))
     }
@@ -209,11 +237,11 @@ pub fn observer(pilot: &PilotHandle, ev: &AppEvent) {
 }
 
 /// Appelé par l'App chaque fois qu'un texte doit être dit : `numero` est celui que la voix lui a
-/// donné, None s'il ne lui a pas été confié (il ne sera pas dit).
-pub fn voix_observee(pilot: &PilotHandle, texte: &str, numero: Option<u64>) {
+/// donné, None s'il ne lui a pas été confié (il ne sera pas dit). `lecture` : réponse de ChatGPT.
+pub fn voix_observee(pilot: &PilotHandle, texte: &str, numero: Option<u64>, lecture: bool) {
     let d = pilot.diffusion();
     if d.ecoutee() {
-        d.diffuser(Obs::Voix { texte: texte.to_string(), numero });
+        d.diffuser(Obs::Voix { texte: texte.to_string(), numero, lecture });
     }
 }
 
@@ -317,6 +345,40 @@ fn dicible(c: char) -> bool {
         || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…' | '\'' | '’' | '"' | '«' | '»' | '(' | ')' | '-' | '–' | '—' | '/' | '+' | '=' | '%' | '€' | '$' | '°' | '&' | '@')
 }
 
+/// Nom dit d'un caractère que la voix laisserait tomber, mais qu'un nom de fichier ou une adresse
+/// porte couramment (le verrou les garde dans ses questions).
+fn nom_dit(c: char) -> Option<&'static str> {
+    Some(match c {
+        '_' => "tiret bas",
+        '#' => "dièse",
+        '*' => "astérisque",
+        '~' => "tilde",
+        '[' => "crochet ouvrant",
+        ']' => "crochet fermant",
+        '\\' => "barre oblique inverse",
+        _ => return None,
+    })
+}
+
+/// Question telle qu'elle sera dite ET affichée : un caractère que la voix tairait est écrit en
+/// toutes lettres (« a_b » → « a tiret bas b »), pour que le oui porte sur tout ce qui est
+/// demandé. Err : caractère sans nom dit.
+fn epeler(question: &str) -> Result<String, char> {
+    let mut s = String::with_capacity(question.len());
+    for c in question.chars() {
+        match nom_dit(c) {
+            Some(nom) => {
+                s.push(' ');
+                s.push_str(nom);
+                s.push(' ');
+            }
+            None if dicible(c) => s.push(c),
+            None => return Err(c),
+        }
+    }
+    Ok(s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 /// Demande d'accord lue d'une requête (Err : réponse de refus à renvoyer telle quelle).
 fn lire_accord(req: &Value, fichier: Option<PathBuf>) -> Result<AccordDemande, Value> {
     let texte = |c: &str| req.get(c).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
@@ -332,13 +394,17 @@ fn lire_accord(req: &Value, fichier: Option<PathBuf>) -> Result<AccordDemande, V
     if question.chars().count() > QUESTION_MAX {
         return Err(refus("invalide", "question trop longue (300 caractères au plus)"));
     }
-    // Dite mot pour mot, sans réécriture : une seule ligne, et rien que la voix laisserait tomber
-    // (le oui porte sur ce que l'utilisateur a entendu).
+    // Dite en entier : une seule ligne, et rien que la voix laisserait tomber (le oui porte sur ce
+    // que l'utilisateur a entendu). Seule réécriture : un caractère tu est épelé.
     if question.chars().any(char::is_control) {
         return Err(refus("invalide", "question sur plusieurs lignes : une seule ligne, dite en entier"));
     }
-    if let Some(c) = question.chars().find(|c| !dicible(*c)) {
-        return Err(refus("invalide", &format!("question : caractère que la voix ne dit pas (« {c} ») ; écrivez-le en toutes lettres")));
+    let question = match epeler(&question) {
+        Ok(q) => q,
+        Err(c) => return Err(refus("invalide", &format!("question : caractère que la voix ne dit pas (« {c} ») ; écrivez-le en toutes lettres"))),
+    };
+    if question.chars().count() > QUESTION_DITE_MAX {
+        return Err(refus("invalide", "question trop longue une fois ses caractères épelés"));
     }
     if crate::voix::phrases(&question).is_empty() {
         return Err(refus("invalide", "question sans rien à dire"));
@@ -354,7 +420,7 @@ fn lire_accord(req: &Value, fichier: Option<PathBuf>) -> Result<AccordDemande, V
                 }
             }
         }
-        Some(_) => return Err(refus("invalide", "« retenir » : liste d'empreintes attendue")),
+        Some(_) => return Err(refus("invalide", "« retenir » : liste d'empreintes attendue (256 au plus)")),
     }
     let delai = req.get("delai_s").and_then(Value::as_u64).unwrap_or(ACCORD_DELAI_DEFAUT_S).clamp(1, ACCORD_DELAI_MAX_S);
     Ok(AccordDemande {
@@ -403,7 +469,7 @@ impl Etat {
 
     fn connu(&self, req: &Value) -> Value {
         let Some(liste) = req.get("empreintes").and_then(Value::as_array).filter(|a| a.len() <= EMPREINTES_MAX) else {
-            return erreur("« empreintes » : liste attendue (32 au plus)");
+            return erreur("« empreintes » : liste attendue (256 au plus)");
         };
         let connus = self.destinataires.as_deref().map(destinataires).unwrap_or_default();
         let r: Vec<bool> = liste.iter().map(|e| e.as_str().and_then(empreinte_valide).is_some_and(|e| connus.contains(&e))).collect();
@@ -503,8 +569,14 @@ impl Etat {
 enum Attente {
     Traite,
     Tache,
+    /// Demande différée par une tâche Freefall : rien n'est encore fait.
+    Differe,
     /// Réponse de ChatGPT attendue pour être lue.
     Lecture,
+    /// Réponse de ChatGPT partie vers l'App : son texte doit être confié à la voix avant l'instant donné.
+    LectureConfiee(Instant),
+    /// Réponse de ChatGPT confiée à la voix sous ce numéro : dite en entier, ou coupée.
+    LectureDite(u64),
     /// La demande numéro `n` (0 : inconnu) n'est pas encore écrite dans la conversation Claude.
     Ecriture(u64),
     /// Demande écrite : la prochaine réponse relevée. `incertaine` : une demande antérieure était
@@ -516,7 +588,7 @@ enum Attente {
 
 /// Ce que le pilote a constaté de l'ordre qu'il a exécuté lui-même (`Obs::Resultat`) : lisible par
 /// une machine, sans lire le texte du compte rendu. « aucun » : pas d'ordre exécuté par le pilote
-/// (demande à Claude, mot de contrôle, phrase ignorée…).
+/// (mot de contrôle, phrase ignorée…).
 pub fn constat(resultat: Option<(bool, bool)>) -> &'static str {
     match resultat {
         Some((true, true)) => "fait_constate",
@@ -526,17 +598,40 @@ pub fn constat(resultat: Option<(bool, bool)>) -> &'static str {
     }
 }
 
+/// Constat de la fin d'un essai : celui de l'ordre exécuté par le pilote ; à défaut, quand l'action
+/// revient à Claude ou à Freefall, « non_verifiable » (Sooavoice n'en constate pas l'effet).
+fn constat_final(resultat: Option<(bool, bool)>, motif: &str) -> &'static str {
+    match resultat {
+        None if matches!(motif, "reponse" | "reponse_incertaine" | "tache") => "non_verifiable",
+        r => constat(r),
+    }
+}
+
+/// Ouverture faite par le pilote avant une demande à Claude (`Obs::Ouverture`).
+fn constat_ouverture(ouverture: Option<(bool, bool)>) -> &'static str {
+    match ouverture {
+        Some((true, true)) => "constatee",
+        Some((true, false)) => "non_verifiee",
+        Some((false, _)) => "echec",
+        None => "aucune",
+    }
+}
+
 /// Durées d'un essai depuis l'injection de la phrase, en ms (None : étape non atteinte).
 #[derive(Default)]
 struct Mesures {
     /// Phrase traitée par le pilote (ordre exécuté, ou demande confiée à Claude).
     traite: Option<u64>,
+    /// Demande différée enfin traitée (ou abandonnée).
+    differee: Option<u64>,
     /// Demande écrite dans la conversation Claude.
     demande: Option<u64>,
     /// Réponse de Claude relevée.
     reponse: Option<u64>,
-    /// Fin de l'attente de la réponse de ChatGPT (lue ou non).
+    /// Fin de l'attente de la réponse de ChatGPT (confiée à la voix, ou non lue).
     lecture: Option<u64>,
+    /// Réponse de ChatGPT dite en entier.
+    lecture_dite: Option<u64>,
     /// Premier texte confié à la voix depuis l'injection.
     voix_demandee: Option<u64>,
     /// Premier son réellement sorti de ce texte.
@@ -546,8 +641,11 @@ struct Mesures {
 /// Suit un essai jusqu'à sa fin ; rend (motif, réussi). Motifs : « traite » (sans Claude),
 /// « tache » (tâche Freefall finie), « reponse » (réponse de Claude reçue), « reponse_incertaine »
 /// (réponse reçue alors qu'une demande antérieure était encore en cours : non réussi, car elle peut
-/// être la sienne), « lecture » (réponse de ChatGPT lue), « lecture_echec », « claude_echec »
-/// (demande non écrite), « delai », « client_parti », « arret ».
+/// être la sienne), « lecture » (réponse de ChatGPT DITE en entier par la voix), « lecture_non_dite »
+/// (jamais confiée à la voix : voix coupée, réunion, session verrouillée, accord en cours),
+/// « lecture_coupee » (coupée ou perdue avant sa fin), « lecture_en_cours » (délai écoulé pendant
+/// qu'elle est dite), « lecture_echec » (réponse non lue), « claude_echec » (demande non écrite),
+/// « delai », « client_parti », « arret ».
 ///
 /// `suivi` : état d'un texte confié à la voix. La fin attend, au plus `VOIX_ESSAI_MAX`, le premier
 /// son d'un texte déjà confié : l'essai dit s'il a été dit, et quand.
@@ -558,12 +656,15 @@ fn suivre_essai(rx: &Receiver<Obs>, segment: u64, t0: Instant, attendre: Duratio
     let mut etat = Attente::Traite;
     // Demandes écrites depuis l'injection : l'écriture peut être annoncée avant le compte rendu.
     let mut demandes: Vec<(bool, u64, u32)> = Vec::new();
-    // Résultat réel de l'ordre de cet essai : (fait, constaté).
+    // Résultat réel de l'ordre de cet essai : (fait, constaté) ; à part, celui de l'ouverture faite
+    // avant une demande à Claude.
     let mut resultat: Option<(bool, bool)> = None;
+    let mut ouverture: Option<(bool, bool)> = None;
     let mut mes = Mesures::default();
     // Textes confiés à la voix dont le premier son n'est pas encore sorti.
     let mut voix: Vec<u64> = Vec::new();
     loop {
+        let apres = |motif, ok| Attente::Fin(Instant::now() + TRAINE_ESSAI, motif, ok);
         // Voix : premier son sorti, ou texte perdu.
         let mut lignes = Vec::new();
         voix.retain(|n| match suivi(*n) {
@@ -581,6 +682,23 @@ fn suivre_essai(rx: &Receiver<Obs>, segment: u64, t0: Instant, attendre: Duratio
                 false
             }
         });
+        // Réponse de ChatGPT : seule la voix dit si elle a été dite, jamais le fait de la lui confier.
+        match etat {
+            Attente::LectureDite(n) => match suivi(n) {
+                Suivi::Dit { fin, .. } => {
+                    mes.lecture_dite = Some(depuis(fin));
+                    lignes.push(json!({ "evt": "lecture_dite", "ok": true, "ms": depuis(fin) }));
+                    etat = apres("lecture", true);
+                }
+                Suivi::Perdu => {
+                    lignes.push(json!({ "evt": "lecture_dite", "ok": false, "ms": ms() }));
+                    etat = apres("lecture_coupee", false);
+                }
+                Suivi::Attente | Suivi::EnCours { .. } => {}
+            },
+            Attente::LectureConfiee(limite) if Instant::now() >= limite => etat = apres("lecture_non_dite", false),
+            _ => {}
+        }
         for l in &lignes {
             if !s.ecrire(l) {
                 return ("client_parti", false);
@@ -592,27 +710,36 @@ fn suivre_essai(rx: &Receiver<Obs>, segment: u64, t0: Instant, attendre: Duratio
             _ => None,
         };
         let limite = fin.unwrap_or(echeance);
-        let attente = if voix.is_empty() { limite } else { limite.min(Instant::now() + PAS_VOIX) };
+        let attente = match etat {
+            Attente::LectureConfiee(l) => limite.min(l),
+            Attente::LectureDite(_) => limite.min(Instant::now() + PAS_VOIX),
+            _ if !voix.is_empty() => limite.min(Instant::now() + PAS_VOIX),
+            _ => limite,
+        };
         let obs = match rx.recv_deadline(attente) {
             Ok(o) => o,
             Err(RecvTimeoutError::Timeout) if Instant::now() < limite => continue,
             Err(e) => {
                 let (motif, ok) = match (etat, e) {
                     (Attente::Fin(_, motif, ok), _) => (motif, ok),
-                    (_, RecvTimeoutError::Timeout) => ("delai", false),
                     (_, RecvTimeoutError::Disconnected) => ("arret", false),
+                    (Attente::LectureDite(n), _) if matches!(suivi(n), Suivi::EnCours { .. }) => ("lecture_en_cours", false),
+                    (_, RecvTimeoutError::Timeout) => ("delai", false),
                 };
                 s.ecrire(&json!({
                     "evt": "fin",
                     "motif": motif,
                     "ok": ok,
-                    "constat": constat(resultat),
+                    "constat": constat_final(resultat, motif),
+                    "ouverture": constat_ouverture(ouverture),
                     "ms": ms(),
                     "mesures": {
                         "traite_ms": mes.traite,
+                        "differee_ms": mes.differee,
                         "demande_ecrite_ms": mes.demande,
                         "reponse_ms": mes.reponse,
                         "lecture_ms": mes.lecture,
+                        "lecture_dite_ms": mes.lecture_dite,
                         "voix_demandee_ms": mes.voix_demandee,
                         "voix_debut_ms": mes.voix_debut,
                     },
@@ -620,7 +747,6 @@ fn suivre_essai(rx: &Receiver<Obs>, segment: u64, t0: Instant, attendre: Duratio
                 return (motif, ok);
             }
         };
-        let apres = |motif, ok| Attente::Fin(Instant::now() + TRAINE_ESSAI, motif, ok);
         let ecrite = |ok: bool, attente: u32| if ok { Attente::Reponse { incertaine: attente > 0 } } else { apres("claude_echec", false) };
         // Demande numéro `n` partie à Claude : déjà écrite (ou en échec), ou encore à écrire.
         let vers_claude = |n: u64, demandes: &[(bool, u64, u32)]| match demandes.iter().find(|d| n != 0 && d.1 == n) {
@@ -628,12 +754,20 @@ fn suivre_essai(rx: &Receiver<Obs>, segment: u64, t0: Instant, attendre: Duratio
             None => Attente::Ecriture(n),
         };
         let ligne = match obs {
-            Obs::Traite { segment: autre, .. } | Obs::Resultat { segment: autre, .. } if autre != segment => continue,
+            Obs::Traite { segment: autre, .. } | Obs::Resultat { segment: autre, .. } | Obs::Ouverture { segment: autre, .. } | Obs::Differee { segment: autre, .. }
+                if autre != segment =>
+            {
+                continue;
+            }
             Obs::Resultat { ok, verifie, note, .. } => {
                 resultat = Some((ok, verifie));
                 json!({ "evt": "resultat", "constat": constat(resultat), "note": note, "ms": ms() })
             }
-            Obs::Traite { resultat: texte, tache, claude, lecture, .. } => {
+            Obs::Ouverture { ok, verifie, .. } => {
+                ouverture = Some((ok, verifie));
+                json!({ "evt": "ouverture", "constat": constat_ouverture(ouverture), "ms": ms() })
+            }
+            Obs::Traite { resultat: texte, tache, claude, lecture, differe, .. } => {
                 mes.traite = Some(ms());
                 etat = match claude {
                     Some(n) => {
@@ -644,21 +778,41 @@ fn suivre_essai(rx: &Receiver<Obs>, segment: u64, t0: Instant, attendre: Duratio
                         vers_claude(n, &demandes)
                     }
                     None if tache => Attente::Tache,
+                    None if differe => Attente::Differe,
                     None if lecture => Attente::Lecture,
-                    // Le résultat réel décide ; à défaut (aucun ordre exécuté), le texte.
+                    // Le résultat réel de l'ordre décide ; à défaut (aucun ordre exécuté : mot de
+                    // contrôle, demande à Claude refusée…), le texte. Jamais l'ouverture d'avant.
                     None => apres("traite", resultat.map_or_else(|| !echec(&texte), |r| r.0)),
                 };
-                json!({ "evt": "traite", "resultat": texte, "ms": ms() })
+                json!({ "evt": "traite", "resultat": texte, "differe": differe, "ms": ms() })
+            }
+            Obs::Differee { ok, claude, lecture, .. } => {
+                if etat != Attente::Differe {
+                    continue;
+                }
+                mes.differee = Some(ms());
+                etat = match claude {
+                    Some(n) => vers_claude(n, &demandes),
+                    None if ok && lecture => Attente::Lecture,
+                    None => apres("traite", ok && resultat.is_none_or(|r| r.0)),
+                };
+                json!({ "evt": "differee", "ok": ok, "ms": ms() })
             }
             Obs::Bulle { texte, genre } => json!({ "evt": "bulle", "texte": texte, "genre": genre, "ms": ms() }),
-            Obs::Voix { texte, numero } => {
+            Obs::Voix { texte, numero, lecture } => {
                 if let Some(n) = numero {
                     voix.push(n);
                     if mes.voix_demandee.is_none() {
                         mes.voix_demandee = Some(ms());
                     }
                 }
-                json!({ "evt": "voix", "texte": texte, "voix_active": numero.is_some(), "ms": ms() })
+                if lecture && matches!(etat, Attente::LectureConfiee(_)) {
+                    etat = match numero {
+                        Some(n) => Attente::LectureDite(n),
+                        None => apres("lecture_non_dite", false),
+                    };
+                }
+                json!({ "evt": "voix", "texte": texte, "voix_active": numero.is_some(), "lecture": lecture, "ms": ms() })
             }
             Obs::Question(q) => json!({ "evt": "question", "texte": q, "ms": ms() }),
             Obs::FinTache { ok, claude } => {
@@ -678,7 +832,8 @@ fn suivre_essai(rx: &Receiver<Obs>, segment: u64, t0: Instant, attendre: Duratio
                 mes.lecture = Some(ms());
                 etat = match claude {
                     Some(n) => vers_claude(n, &demandes),
-                    None => apres(if ok { "lecture" } else { "lecture_echec" }, ok),
+                    None if ok => Attente::LectureConfiee(Instant::now() + LECTURE_CONFIEE_MAX),
+                    None => apres("lecture_echec", false),
                 };
                 json!({ "evt": "lecture", "ok": ok, "caracteres": caracteres, "motif": motif, "ms": ms() })
             }
@@ -1131,14 +1286,30 @@ pub fn suivre_sur(nom: &str, req: &Value, delai: Duration, mut sur: impl FnMut(&
 }
 
 /// Ligne affichée par `pilote-essai` pour un événement du canal. La fin se termine par UNE ligne
-/// lisible par une machine : `[mesures] {…}` (JSON : motif, réussi, constat, durées en ms depuis
-/// l'injection, `null` pour une étape non atteinte).
+/// lisible par une machine : `[mesures] {…}` (JSON : motif, `ok`, constat, ouverture, durées en ms
+/// depuis l'injection, `null` pour une étape non atteinte ; sens des champs en tête de ce fichier).
 pub fn ligne_essai(v: &Value) -> String {
     let texte = |c: &str| v.get(c).and_then(Value::as_str).unwrap_or_default();
     let ms = v.get("ms").and_then(Value::as_u64).unwrap_or(0);
     let vrai = |c: &str| v.get(c).and_then(Value::as_bool) == Some(true);
     match texte("evt") {
+        "traite" if vrai("differe") => format!("[traité] {} : RIEN N'EST ENCORE FAIT, la suite est attendue ({ms} ms)", texte("resultat")),
         "traite" => format!("[traité] {} ({ms} ms)", texte("resultat")),
+        "differee" => {
+            if vrai("ok") {
+                format!("[différée] demande partie après la fin de la tâche ({ms} ms)")
+            } else {
+                format!("[différée] demande NON partie après la fin de la tâche ({ms} ms)")
+            }
+        }
+        "ouverture" => {
+            let quoi = match texte("constat") {
+                "constatee" => "faite et constatée",
+                "non_verifiee" => "lancée, effet non vérifié",
+                _ => "en échec",
+            };
+            format!("[ouverture avant Claude] {quoi} ; ne dit rien de la demande elle-même ({ms} ms)")
+        }
         "resultat" => {
             let quoi = match texte("constat") {
                 "fait_constate" => "fait et constaté",
@@ -1169,9 +1340,16 @@ pub fn ligne_essai(v: &Value) -> String {
         }
         "lecture" => {
             if vrai("ok") {
-                format!("[lecture] réponse de ChatGPT lue, {} caractères confiés à la voix ({ms} ms)", v.get("caracteres").and_then(Value::as_u64).unwrap_or(0))
+                format!("[lecture] réponse de ChatGPT relevée, {} caractères à dire ; pas encore dite ({ms} ms)", v.get("caracteres").and_then(Value::as_u64).unwrap_or(0))
             } else {
                 format!("[lecture] réponse de ChatGPT non lue : {} ({ms} ms)", texte("motif"))
+            }
+        }
+        "lecture_dite" => {
+            if vrai("ok") {
+                format!("[lecture] réponse de ChatGPT dite en entier par la voix ({ms} ms)")
+            } else {
+                format!("[lecture] réponse de ChatGPT coupée ou perdue avant sa fin ({ms} ms)")
             }
         }
         "reponse" => {
@@ -1188,33 +1366,45 @@ pub fn ligne_essai(v: &Value) -> String {
                 "tache" => "tâche Freefall terminée",
                 "reponse" => "réponse de Claude reçue",
                 "reponse_incertaine" => "réponse reçue, peut-être celle d'une demande antérieure",
-                "lecture" => "réponse de ChatGPT lue",
+                "lecture" => "réponse de ChatGPT dite en entier",
                 "lecture_echec" => "réponse de ChatGPT non lue",
+                "lecture_non_dite" => "réponse de ChatGPT relevée mais NON dite (voix coupée, réunion, session verrouillée ou accord en cours)",
+                "lecture_coupee" => "réponse de ChatGPT coupée ou perdue avant sa fin",
+                "lecture_en_cours" => "délai écoulé pendant la lecture de la réponse de ChatGPT",
                 "claude_echec" => "demande non écrite dans la conversation Claude",
                 "delai" => "délai écoulé sans réponse",
                 "vide" => "phrase vide",
                 autre => autre,
             };
-            let issue = if vrai("ok") { "réussi" } else { "non réussi" };
+            // « abouti » : le chemin est allé à son terme ; ce qui est FAIT se lit dans le constat.
+            let issue = if vrai("ok") { "abouti" } else { "non abouti" };
             let constat = match texte("constat") {
                 "fait_constate" => " (fait et constaté)",
                 "fait_non_verifie" => " (fait, effet NON vérifié)",
                 "echec" => " (ordre en échec)",
+                "non_verifiable" => " (ce qui a été fait n'est PAS constaté par Sooavoice)",
+                _ => "",
+            };
+            let ouverture = match texte("ouverture") {
+                "constatee" => "\n[ouverture avant Claude] faite et constatée",
+                "non_verifiee" => "\n[ouverture avant Claude] lancée, effet NON vérifié",
+                "echec" => "\n[ouverture avant Claude] en échec",
                 _ => "",
             };
             let mut m = v.get("mesures").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
             m["motif"] = json!(texte("motif"));
             m["ok"] = json!(vrai("ok"));
             m["constat"] = json!(if texte("constat").is_empty() { "aucun" } else { texte("constat") });
+            m["ouverture"] = json!(if texte("ouverture").is_empty() { "aucune" } else { texte("ouverture") });
             m["total_ms"] = json!(ms);
-            format!("[fin] {quoi} : {issue}{constat}\n[durée] {ms} ms au total\n[mesures] {m}")
+            format!("[fin] {quoi} : {issue}{constat}{ouverture}\n[durée] {ms} ms au total\n[mesures] {m}")
         }
         _ => format!("[?] {v}"),
     }
 }
 
-/// Code de sortie de `pilote-essai` d'après l'événement `fin` : 0 traité ou répondu, 3 délai sans
-/// réponse, 1 refus ou échec.
+/// Code de sortie de `pilote-essai` d'après l'événement `fin` : 0 chemin allé à son terme (`ok`),
+/// 3 délai sans réponse, 1 refus ou échec.
 pub fn code_essai(fin: &Value) -> i32 {
     if fin.get("ok").and_then(Value::as_bool) == Some(true) {
         0
@@ -1244,8 +1434,14 @@ mod tests {
 
     /// Bureau des tests : n'agit pas ; la conversation Claude accepte tout ; voix simulée. Comme
     /// le vrai, un raccourci est fait sans constat, une ouverture est constatée ; « NAVETTE »
-    /// dans la demande : la réponse de ChatGPT n'arrive jamais.
+    /// dans la demande : la réponse de ChatGPT n'arrive jamais ; « REFUS » dans une demande à
+    /// Claude : la conversation la refuse.
     struct Bureau(FausseVoix, Arc<Mutex<String>>);
+
+    /// Sort de la réponse de ChatGPT confiée à la voix simulée du banc.
+    const LECTURE_DITE: u64 = 0;
+    const LECTURE_MUETTE: u64 = 1;
+    const LECTURE_COUPEE: u64 = 2;
 
     impl Desktop for Bureau {
         fn voix_suivi(&mut self, n: u64) -> Suivi {
@@ -1256,8 +1452,8 @@ mod tests {
             Ok(crate::pilot::quick::Effet { verifie: ouverture, ..Default::default() })
         }
         fn escape_twice(&mut self) {}
-        fn session(&mut self, _cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
-            Ok(None)
+        fn session(&mut self, cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
+            if matches!(cmd, claude::Cmd::Say(t) if t.contains("REFUS")) { Err("conversation indisponible".into()) } else { Ok(None) }
         }
         fn delegate(&mut self, plan: &crate::pilot::delegate::Plan) -> Result<(), String> {
             *self.1.lock().unwrap() = plan.text.clone();
@@ -1278,6 +1474,8 @@ mod tests {
         pilot: PilotHandle,
         etat: Arc<Etat>,
         dir: PathBuf,
+        /// Sort de la prochaine réponse de ChatGPT à lire (`LECTURE_*`).
+        lecture: Arc<AtomicU64>,
         /// Les événements du pilote sont rendus à l'observateur, comme le fait l'App.
         _app: std::thread::JoinHandle<()>,
     }
@@ -1304,6 +1502,8 @@ mod tests {
             pilot.set_voix_possible(true);
             pilot.set_sans_touche(true);
             let (p, v) = (pilot.clone(), voix.clone());
+            let lecture: Arc<AtomicU64> = Arc::default();
+            let sort = lecture.clone();
             let app = std::thread::spawn(move || {
                 // Ce que fait l'App : chaque texte à dire est confié à la voix (simulée : dit
                 // aussitôt), sauf pendant un accord, où seule sa question l'est (300 ms de parole).
@@ -1317,18 +1517,31 @@ mod tests {
                             v.lock().unwrap().insert(*n, Suivi::Dit { debut: t, fin: t });
                             *n
                         });
-                        voix_observee(&p, &t, numero);
+                        voix_observee(&p, &t, numero, false);
                     }
                 };
                 for ev in rx {
                     observer(&p, &ev);
                     match ev {
                         AppEvent::Pilot(PilotEvent::Dire(t)) | AppEvent::Pilot(PilotEvent::Question(Some(t))) => dire(&t, &mut n, accord),
+                        // Réponse de ChatGPT : dite en 200 ms, coupée après 200 ms, ou jamais
+                        // confiée à la voix (comme en réunion).
                         AppEvent::Pilot(PilotEvent::Lire(t)) => {
+                            let sort = sort.load(Ordering::SeqCst);
+                            if sort == LECTURE_MUETTE || accord {
+                                voix_observee(&p, &t, None, true);
+                                continue;
+                            }
                             n += 1;
-                            let d = Instant::now();
-                            v.lock().unwrap().insert(n, Suivi::EnCours { debut: d });
-                            voix_observee(&p, &t, Some(n));
+                            let (v, lu) = (v.clone(), n);
+                            voix_observee(&p, &t, Some(lu), true);
+                            std::thread::spawn(move || {
+                                let debut = Instant::now();
+                                v.lock().unwrap().insert(lu, Suivi::EnCours { debut });
+                                std::thread::sleep(Duration::from_millis(200));
+                                let fin = if sort == LECTURE_COUPEE { Suivi::Perdu } else { Suivi::Dit { debut, fin: Instant::now() } };
+                                v.lock().unwrap().insert(lu, fin);
+                            });
                         }
                         AppEvent::Pilot(PilotEvent::Question(None)) => accord = false,
                         AppEvent::Pilot(PilotEvent::QuestionAccord { id, texte, consigne }) => {
@@ -1336,7 +1549,7 @@ mod tests {
                             n += 2;
                             let (q, c) = (n - 1, n);
                             p.question_confiee(id, q, c);
-                            voix_observee(&p, &format!("{texte} {consigne}"), Some(q));
+                            voix_observee(&p, &format!("{texte} {consigne}"), Some(q), false);
                             let v = v.clone();
                             std::thread::spawn(move || {
                                 let debut = Instant::now();
@@ -1353,7 +1566,7 @@ mod tests {
             });
             let mut etat = Etat::new(pilot.clone(), Some(dir.join("destinataires.txt")));
             etat.suivi = Box::new(move |n| suivi_de(&voix, n));
-            Self { pilot, etat: Arc::new(etat), dir, _app: app }
+            Self { pilot, etat: Arc::new(etat), dir, lecture, _app: app }
         }
     }
 
@@ -1498,12 +1711,14 @@ mod tests {
             avec("categorie", json!("lecture")),
             avec("question", json!("  ")),
             avec("question", json!("x".repeat(QUESTION_MAX + 1))),
-            // Rien que la voix ne dirait pas en entier : plusieurs lignes, liste, chemin, code.
+            // Rien que la voix ne dirait pas en entier : plusieurs lignes, liste, code, caractère
+            // sans nom dit, question trop longue une fois épelée.
             avec("question", json!("Supprimer définitivement :\n- A\n- B\nConfirmer ?")),
-            avec("question", json!("Supprimer C:\\Temp\\notes ?")),
             avec("question", json!("Lancer `rm` ?")),
-            avec("question", json!("Envoyer le fichier a_b ?")),
+            avec("question", json!("Envoyer le fichier a|b ?")),
+            avec("question", json!(format!("Supprimer {} ?", "_".repeat(40)))),
             avec("question", json!("?!…")),
+            avec("retenir", Value::Array(vec![json!(empreinte("x")); EMPREINTES_MAX + 1])),
             avec("retenir", json!(["abc"])),
             avec("retenir", json!("abc")),
         ] {
@@ -1515,6 +1730,62 @@ mod tests {
         let mut r = base.clone();
         r["question"] = json!("Payer 120,50 € à « la boutique » (commande n° 3) sur exemple.test/panier ? C'est d'accord ?");
         assert_eq!(lire_accord(&r, None).unwrap().question, r["question"].as_str().unwrap());
+        // Caractère que la voix tairait : épelé dans la question dite et affichée, jamais perdu.
+        r["question"] = json!("Supprimer C:\\Temp\\notes_v2 [copie] ?");
+        assert_eq!(
+            lire_accord(&r, None).unwrap().question,
+            "Supprimer C: barre oblique inverse Temp barre oblique inverse notes tiret bas v2 crochet ouvrant copie crochet fermant ?"
+        );
+    }
+
+    /// Rencontre du verrou et du canal : toute question que le verrou produit doit pouvoir être
+    /// posée (sinon l'action serait impossible même avec un oui), dite en entier, et ses empreintes
+    /// acceptées quel que soit le nombre de destinataires.
+    #[test]
+    fn questions_du_verrou_acceptees() {
+        use crate::pilot::verrou::{self, Categorie, Contexte, Onglets, Verdict as Avis};
+        let (onglets, connus, variables) = (Onglets::default(), HashSet::new(), HashMap::new());
+        let courant = PathBuf::from(r"C:\Users\u\Documents");
+        let ctx = Contexte {
+            onglets: &onglets,
+            connus: &connus,
+            temporaires: &[],
+            proteges: &[],
+            exe: Path::new(r"C:\Program Files\Sooavoice\sooavoice.exe"),
+            courant: Some(&courant),
+            variables: &variables,
+            onglet_inconnu_refuse: false,
+        };
+        let nom = |c: Categorie| match c {
+            Categorie::Paiement => "paiement",
+            Categorie::Suppression => "suppression",
+            Categorie::Envoi => "envoi",
+        };
+        let quarante: Vec<String> = (0..40).map(|i| format!("destinataire_{i}@exemple.test")).collect();
+        let appels = [
+            ("Bash", json!({"command": "rm rapport_final.pdf"})),
+            ("Bash", json!({"command": "rm 'notes #1 [copie]~.txt'"})),
+            ("PowerShell", json!({"command": r"Remove-Item C:\Users\u\Documents\a_b*.txt"})),
+            ("mcp__claude_ai_Gmail__send_message", json!({"to": "prenom_nom@exemple.test", "subject": "s", "body": "b"})),
+            ("mcp__claude_ai_Gmail__send_message", json!({"to": quarante, "subject": "s", "body": "b"})),
+        ];
+        let mut accords = 0;
+        for (outil, entree) in &appels {
+            let Avis::Accord { categorie, question, resume, retenir } = verrou::classer(outil, entree, &ctx) else { continue };
+            accords += 1;
+            // La requête que le hook doit envoyer au canal pour ce verdict.
+            let req = json!({"type": "accord", "categorie": nom(categorie), "question": question, "resume": resume, "retenir": retenir});
+            let d = lire_accord(&req, None).unwrap_or_else(|r| panic!("{outil} : question du verrou refusée par le canal : {r}"));
+            assert_eq!(d.retenir, retenir, "{outil}");
+            // Rien de la question n'est tu : ce qui reste est dicible, et épelé une seule fois.
+            assert!(d.question.chars().all(dicible), "{}", d.question);
+            assert_eq!(epeler(&d.question).as_deref(), Ok(d.question.as_str()));
+            assert!(!crate::voix::phrases(&d.question).is_empty());
+        }
+        assert!(accords >= 4, "le verrou doit demander un accord pour ces appels : {accords}");
+        // Quarante destinataires inconnus : tous retenus après un oui.
+        let Avis::Accord { retenir, .. } = verrou::classer(appels[4].0, &appels[4].1, &ctx) else { panic!("accord attendu") };
+        assert_eq!(retenir.len(), 40);
     }
 
     fn avec_delai(base: &Value, s: u64) -> Value {
@@ -1541,7 +1812,7 @@ mod tests {
         assert_eq!(q, "Envoyer le devis ? Dites oui ou non.");
         // Dite mot pour mot (jamais abrégée comme une réponse de Claude), et confiée à la voix.
         let dit = abo.rx.recv_timeout(Duration::from_secs(10));
-        assert!(matches!(&dit, Ok(Obs::Voix { texte, numero: Some(_) }) if *texte == q), "{dit:?}");
+        assert!(matches!(&dit, Ok(Obs::Voix { texte, numero: Some(_), lecture: false }) if *texte == q), "{dit:?}");
         // Un essai qui dit oui : ignoré ; l'accord tombe au délai.
         let mut s = Rec::default();
         b.etat.traiter(&json!({"type": "essai", "texte": "oui", "touche": true, "attendre_s": 10}), &mut s);
@@ -1635,7 +1906,8 @@ mod tests {
         assert!(b.pilot.diffusion().demandes.lock().unwrap().iter().any(|d| d.3 == "essai"));
         assert_eq!(s.lignes[2]["texte"], "C'est fait.");
         let fin = &s.lignes[3];
-        assert_eq!((fin["motif"].as_str(), fin["constat"].as_str()), (Some("reponse"), Some("aucun")));
+        // Réponse reçue : ce que Claude a fait n'est pas constaté par Sooavoice, et la fin le dit.
+        assert_eq!((fin["motif"].as_str(), fin["constat"].as_str(), fin["ouverture"].as_str()), (Some("reponse"), Some("non_verifiable"), Some("aucune")));
         assert!(fin["mesures"]["demande_ecrite_ms"].is_u64() && fin["mesures"]["reponse_ms"].is_u64(), "{fin}");
         // Sans réponse : délai.
         let mut s = Rec::default();
@@ -1644,12 +1916,45 @@ mod tests {
         assert_eq!((fin["motif"].as_str(), code_essai(fin)), (Some("delai"), 3), "{:?}", s.lignes);
     }
 
+    /// Rencontre des lots par le vrai pilote : « ouvre X et … » dont la demande est refusée par
+    /// la conversation, et « … lis-moi la réponse » selon ce que la voix a réellement dit.
+    #[test]
+    fn essai_ouverture_avant_claude_et_lecture() {
+        let b = Banc::new("essairencontre", PilotBrain::Claude);
+        let essai = |texte: &str| {
+            let mut s = Rec::default();
+            b.etat.traiter(&json!({"type": "essai", "texte": texte, "attendre_s": 10}), &mut s);
+            s
+        };
+        // Ouverture constatée, demande refusée : l'essai ne dit jamais « fait et constaté ».
+        let s = essai("Ouvre la calculatrice et calcule REFUS");
+        let fin = s.lignes.last().unwrap();
+        assert_eq!(
+            (fin["motif"].as_str(), fin["ok"].as_bool(), fin["constat"].as_str(), fin["ouverture"].as_str(), code_essai(fin)),
+            (Some("traite"), Some(false), Some("aucun"), Some("constatee"), 1),
+            "{:?}",
+            s.lignes
+        );
+        assert!(s.lignes.iter().any(|l| l["evt"] == "ouverture") && !s.lignes.iter().any(|l| l["evt"] == "resultat"), "{:?}", s.lignes);
+        // Réponse de ChatGPT : réussi seulement si la voix l'a dite en entier.
+        for (sort, motif, ok) in [(LECTURE_DITE, "lecture", true), (LECTURE_MUETTE, "lecture_non_dite", false), (LECTURE_COUPEE, "lecture_coupee", false)] {
+            b.lecture.store(sort, Ordering::SeqCst);
+            let s = essai("Demande à ChatGPT une idée de titre et lis-moi la réponse.");
+            let fin = s.lignes.last().unwrap();
+            assert_eq!((fin["motif"].as_str(), fin["ok"].as_bool(), code_essai(fin)), (Some(motif), Some(ok), if ok { 0 } else { 1 }), "{:?}", s.lignes);
+            // L'envoi à ChatGPT, lui, est fait et relu dans tous les cas.
+            assert_eq!(fin["constat"], "fait_constate", "{fin}");
+            assert_eq!(fin["mesures"]["lecture_dite_ms"].is_u64(), ok, "{fin}");
+            assert!(s.lignes.iter().any(|l| l["evt"] == "voix" && l["lecture"] == true && l["texte"] == "Trois petits chats."), "{:?}", s.lignes);
+        }
+    }
+
     #[test]
     fn suivi_d_un_essai() {
         let (tx, rx) = unbounded();
         let t0 = Instant::now();
         let d5 = Duration::from_secs(5);
-        let traite = |claude, tache, resultat: &str| Obs::Traite { segment: 7, resultat: resultat.into(), tache, claude, lecture: false };
+        let traite = |claude, tache, resultat: &str| Obs::Traite { segment: 7, resultat: resultat.into(), tache, claude, lecture: false, differe: false };
         let demande = |ok, seq, attente| Obs::Demande { ok, seq, attente };
         let envoyer = |os: Vec<Obs>| os.into_iter().for_each(|o| tx.send(o).unwrap());
         let muette = |_| Suivi::Perdu;
@@ -1688,12 +1993,12 @@ mod tests {
         assert_eq!(s.lignes[2]["texte"], "ok");
         // Tâche Freefall reprise par Claude : la fin attend la réponse.
         envoyer(vec![
-            Obs::Traite { segment: 3, resultat: "autre phrase".into(), tache: false, claude: None, lecture: false },
+            Obs::Traite { segment: 3, resultat: "autre phrase".into(), tache: false, claude: None, lecture: false, differe: false },
             traite(None, true, "tâche Freefall lancée"),
             Obs::FinTache { ok: false, claude: Some(5) },
             demande(true, 5, 0),
             Obs::Reponse("Voilà.".into()),
-            Obs::Voix { texte: "Voilà.".into(), numero: None },
+            Obs::Voix { texte: "Voilà.".into(), numero: None, lecture: false },
         ]);
         let mut s = Rec::default();
         assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut s), ("reponse", true));
@@ -1722,16 +2027,53 @@ mod tests {
         let mut s = Rec::default();
         assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut s), ("reponse", true));
         assert_eq!(s.lignes.last().unwrap()["constat"], "echec");
-        // « … et lis-moi la réponse » : la fin attend la lecture ; celle d'une demande précédente,
-        // abandonnée avant le compte rendu, n'est pas la sienne.
-        let lue = Obs::Lecture { ok: true, caracteres: 42, motif: "lue", claude: None };
+        // « … et lis-moi la réponse » : la fin attend que la voix ait DIT la réponse en entier ; la
+        // lecture d'une demande précédente, abandonnée avant le compte rendu, n'est pas la sienne.
+        let voix: FausseVoix = Arc::default();
+        let suivi = |n| suivi_de(&voix, n);
+        let confiee = || Obs::Lecture { ok: true, caracteres: 42, motif: "confiee", claude: None };
         let abandon = Obs::Lecture { ok: false, caracteres: 0, motif: "abandon", claude: None };
-        let attendue = || Obs::Traite { segment: 7, resultat: "délégation : ChatGPT".into(), tache: false, claude: None, lecture: true };
-        envoyer(vec![abandon.clone(), res(7, true, true), attendue(), Obs::Bulle { texte: "ChatGPT réfléchit…".into(), genre: "info" }, lue]);
+        let attendue = || Obs::Traite { segment: 7, resultat: "délégation : ChatGPT".into(), tache: false, claude: None, lecture: true, differe: false };
+        let dit = |texte: &str, numero, lecture| Obs::Voix { texte: texte.into(), numero, lecture };
+        let t = Instant::now();
+        voix.lock().unwrap().insert(1, Suivi::Dit { debut: t, fin: t });
+        voix.lock().unwrap().insert(2, Suivi::Dit { debut: t, fin: t });
+        envoyer(vec![
+            abandon.clone(),
+            res(7, true, true),
+            attendue(),
+            Obs::Bulle { texte: "ChatGPT réfléchit…".into(), genre: "info" },
+            // L'annonce « ChatGPT répond » n'est pas la réponse.
+            dit("ChatGPT répond.", Some(1), false),
+            confiee(),
+            dit("La réponse.", Some(2), true),
+        ]);
         let mut s = Rec::default();
-        assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut s), ("lecture", true));
-        assert_eq!(evts(&s), ["resultat", "traite", "bulle", "lecture", "fin"], "{:?}", s.lignes);
-        assert_eq!((s.lignes[3]["caracteres"].as_u64(), s.lignes[4]["mesures"]["lecture_ms"].is_u64()), (Some(42), true));
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &suivi, &mut s), ("lecture", true));
+        assert_eq!(evts(&s), ["resultat", "traite", "bulle", "voix", "voix_debut", "lecture", "voix", "voix_debut", "lecture_dite", "fin"], "{:?}", s.lignes);
+        let fin = s.lignes.last().unwrap();
+        assert_eq!((s.lignes[5]["caracteres"].as_u64(), fin["mesures"]["lecture_ms"].is_u64(), fin["mesures"]["lecture_dite_ms"].is_u64()), (Some(42), true, true));
+        // Jamais confiée à la voix (voix coupée, réunion, session verrouillée, accord en cours) :
+        // la réponse est relevée, mais rien n'est dit ; l'essai n'est PAS réussi.
+        envoyer(vec![attendue(), confiee(), dit("La réponse.", None, true)]);
+        let mut s = Rec::default();
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &suivi, &mut s), ("lecture_non_dite", false));
+        assert_eq!(code_essai(s.lignes.last().unwrap()), 1);
+        // L'App ne confie rien à la voix (boucle de messages retenue) : non dite, sans attendre le délai de l'essai.
+        envoyer(vec![attendue(), confiee()]);
+        let t1 = Instant::now();
+        assert_eq!(suivre_essai(&rx, 7, t1, Duration::from_secs(60), &suivi, &mut Rec::default()), ("lecture_non_dite", false));
+        assert!(t1.elapsed() >= LECTURE_CONFIEE_MAX && t1.elapsed() < LECTURE_CONFIEE_MAX + Duration::from_secs(3), "{:?}", t1.elapsed());
+        // Confiée puis coupée avant sa fin (Ajanony, touche du pilote, sortie perdue).
+        voix.lock().unwrap().insert(3, Suivi::Perdu);
+        envoyer(vec![attendue(), confiee(), dit("La réponse.", Some(3), true)]);
+        let mut s = Rec::default();
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &suivi, &mut s), ("lecture_coupee", false));
+        assert!(s.lignes.iter().any(|l| l["evt"] == "lecture_dite" && l["ok"] == false), "{:?}", s.lignes);
+        // Encore en train d'être dite au délai de l'essai : ni réussi ni « délai sans réponse ».
+        voix.lock().unwrap().insert(4, Suivi::EnCours { debut: Instant::now() });
+        envoyer(vec![attendue(), confiee(), dit("La réponse.", Some(4), true)]);
+        assert_eq!(suivre_essai(&rx, 7, Instant::now(), Duration::from_millis(400), &suivi, &mut Rec::default()), ("lecture_en_cours", false));
         envoyer(vec![attendue(), abandon]);
         assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut Rec::default()), ("lecture_echec", false));
         // Lecture en échec reprise par Claude : la fin attend sa réponse.
@@ -1742,6 +2084,51 @@ mod tests {
         // Sans lecture : délai, jamais une fin « traitée » avant la réponse.
         envoyer(vec![attendue()]);
         assert_eq!(suivre_essai(&rx, 7, Instant::now(), Duration::from_millis(300), &muette, &mut Rec::default()), ("delai", false));
+        // « Ouvre X et … » : l'ouverture constatée ne dit rien de la demande. Demande refusée par
+        // la conversation : non réussi, quel que soit le sort de l'ouverture.
+        let ouverte = Obs::Ouverture { segment: 7, ok: true, verifie: true };
+        envoyer(vec![
+            Obs::Ouverture { segment: 3, ok: false, verifie: false },
+            ouverte.clone(),
+            traite(None, false, "demande à la session Claude refusée : indisponible (ouverture avant : constatée)"),
+        ]);
+        let mut s = Rec::default();
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut s), ("traite", false));
+        let fin = s.lignes.last().unwrap();
+        assert_eq!((evts(&s), s.lignes[0]["constat"].as_str()), (vec!["ouverture", "traite", "fin"], Some("constatee")));
+        assert_eq!((fin["ok"].as_bool(), fin["constat"].as_str(), fin["ouverture"].as_str(), code_essai(fin)), (Some(false), Some("aucun"), Some("constatee"), 1), "{fin}");
+        // Claude répond : « réponse reçue », jamais « fait et constaté » pour la demande.
+        envoyer(vec![ouverte, traite(Some(8), false, "demande à la session Claude (ouverture avant : constatée)"), demande(true, 8, 0), Obs::Reponse("Je n'ai pas pu.".into())]);
+        let mut s = Rec::default();
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut s), ("reponse", true));
+        let fin = s.lignes.last().unwrap();
+        assert_eq!((fin["constat"].as_str(), fin["ouverture"].as_str()), (Some("non_verifiable"), Some("constatee")), "{fin}");
+        let l = ligne_essai(fin);
+        assert!(l.contains("n'est PAS constaté") && !l.contains("fait et constaté") && l.contains("[ouverture avant Claude] faite et constatée"), "{l}");
+        assert!(serde_json::from_str::<Value>(l.lines().last().unwrap().strip_prefix("[mesures] ").unwrap()).unwrap()["ouverture"] == "constatee");
+        // Demande différée par une tâche Freefall : rien n'est fait au compte rendu ; l'essai
+        // attend le résultat réel de la demande, puis finit sur lui.
+        let differee = |resultat: &str| Obs::Traite { segment: 7, resultat: resultat.into(), tache: false, claude: None, lecture: false, differe: true };
+        let suite = |ok, claude, lecture| Obs::Differee { segment: 7, ok, claude, lecture };
+        envoyer(vec![differee("délégation à ChatGPT différée"), Obs::FinTache { ok: false, claude: None }, res(7, true, true), Obs::Differee { segment: 3, ok: false, claude: None, lecture: false }, suite(true, None, false)]);
+        let mut s = Rec::default();
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut s), ("traite", true));
+        assert_eq!(evts(&s), ["traite", "resultat", "differee", "fin"], "{:?}", s.lignes);
+        let fin = s.lignes.last().unwrap();
+        assert_eq!((s.lignes[0]["differe"].as_bool(), fin["constat"].as_str(), fin["mesures"]["differee_ms"].is_u64()), (Some(true), Some("fait_constate"), true));
+        assert!(ligne_essai(&s.lignes[0]).contains("RIEN N'EST ENCORE FAIT"));
+        // Envoi différé en échec, abandonné (mode pilote quitté), ou jamais fait : non réussi.
+        envoyer(vec![differee("x"), res(7, false, false), suite(false, None, false)]);
+        let mut s = Rec::default();
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut s), ("traite", false));
+        assert_eq!(s.lignes.last().unwrap()["constat"], "echec");
+        envoyer(vec![differee("x")]);
+        assert_eq!(suivre_essai(&rx, 7, Instant::now(), Duration::from_millis(300), &muette, &mut Rec::default()), ("delai", false));
+        // Échec différé repris par Claude, ou réponse de ChatGPT à lire : la fin les attend.
+        envoyer(vec![differee("x"), res(7, false, false), suite(false, Some(6), false), demande(true, 6, 0), Obs::Reponse("Vu.".into())]);
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &muette, &mut Rec::default()), ("reponse", true));
+        envoyer(vec![differee("x"), res(7, true, true), suite(true, None, true), confiee(), dit("La réponse.", Some(2), true)]);
+        assert_eq!(suivre_essai(&rx, 7, t0, d5, &suivi, &mut Rec::default()), ("lecture", true));
         // Voix : la fin attend le premier son d'un texte confié ; un texte perdu est annoncé.
         let voix: FausseVoix = Arc::default();
         let suivi = |n| suivi_de(&voix, n);
@@ -1754,8 +2141,8 @@ mod tests {
         let t1 = Instant::now();
         envoyer(vec![
             traite(None, false, "ignorée : mode pilote quitté"),
-            Obs::Voix { texte: "Mode pilote quitté.".into(), numero: Some(1) },
-            Obs::Voix { texte: "Autre.".into(), numero: Some(2) },
+            Obs::Voix { texte: "Mode pilote quitté.".into(), numero: Some(1), lecture: false },
+            Obs::Voix { texte: "Autre.".into(), numero: Some(2), lecture: false },
         ]);
         let mut s = Rec::default();
         assert_eq!(suivre_essai(&rx, 7, t1, d5, &suivi, &mut s), ("traite", false));
@@ -1764,7 +2151,7 @@ mod tests {
         let m = &s.lignes[5]["mesures"];
         assert!(m["voix_debut_ms"].as_u64().is_some_and(|d| (550..2_000).contains(&d)) && m["voix_demandee_ms"].as_u64() < m["voix_debut_ms"].as_u64(), "{m}");
         // Texte jamais dit : la fin ne l'attend pas indéfiniment.
-        envoyer(vec![traite(None, false, "x"), Obs::Voix { texte: "Jamais.".into(), numero: Some(3) }]);
+        envoyer(vec![traite(None, false, "x"), Obs::Voix { texte: "Jamais.".into(), numero: Some(3), lecture: false }]);
         let t1 = Instant::now();
         let mut s = Rec::default();
         assert_eq!(suivre_essai(&rx, 7, t1, d5, &suivi, &mut s), ("traite", true));
@@ -1827,7 +2214,7 @@ mod tests {
         assert_eq!(ligne_essai(&json!({"evt": "voix", "texte": "Non.", "voix_active": true, "ms": 3})), "[voix] Non. (3 ms)");
         let r = ligne_essai(&json!({"evt": "reponse", "texte": "Ligne 1\nLigne 2", "ms": 4200}));
         assert!(r.starts_with("[réponse] Ligne 1\nLigne 2\n[durée]") && r.contains("4200 ms"), "{r}");
-        assert!(ligne_essai(&json!({"evt": "fin", "motif": "delai", "ok": false, "ms": 9})).contains("délai écoulé sans réponse : non réussi"));
+        assert!(ligne_essai(&json!({"evt": "fin", "motif": "delai", "ok": false, "ms": 9})).contains("délai écoulé sans réponse : non abouti"));
         // Dernière ligne de la fin : les mesures, lisibles par une machine (JSON sur une ligne).
         let fin = json!({"evt": "fin", "motif": "reponse", "ok": true, "constat": "aucun", "ms": 5300,
             "mesures": {"traite_ms": 12, "demande_ecrite_ms": 80, "reponse_ms": 5000, "lecture_ms": null, "voix_demandee_ms": 5001, "voix_debut_ms": 5290}});
@@ -1835,7 +2222,7 @@ mod tests {
         let mesures = l.lines().last().unwrap().strip_prefix("[mesures] ").expect("ligne de mesures");
         assert_eq!(
             serde_json::from_str::<Value>(mesures).unwrap(),
-            json!({"motif": "reponse", "ok": true, "constat": "aucun", "total_ms": 5300, "traite_ms": 12, "demande_ecrite_ms": 80,
+            json!({"motif": "reponse", "ok": true, "constat": "aucun", "ouverture": "aucune", "total_ms": 5300, "traite_ms": 12, "demande_ecrite_ms": 80,
                 "reponse_ms": 5000, "lecture_ms": null, "voix_demandee_ms": 5001, "voix_debut_ms": 5290})
         );
         assert_eq!(ligne_essai(&json!({"evt": "resultat", "constat": "fait_constate", "note": "", "ms": 7})), "[résultat] fait et constaté (7 ms)");
@@ -1843,6 +2230,10 @@ mod tests {
         assert!(ligne_essai(&json!({"evt": "lecture", "ok": false, "motif": "abandon", "ms": 7})).contains("non lue : abandon"));
         assert!(ligne_essai(&json!({"evt": "voix_perdue", "ms": 7})).contains("non dit en entier"));
         assert_eq!((constat(Some((true, true))), constat(Some((true, false))), constat(Some((false, true))), constat(None)), ("fait_constate", "fait_non_verifie", "echec", "aucun"));
+        // Action laissée à Claude ou à Freefall : jamais « aucun », qui se lirait « rien à constater ».
+        assert_eq!((constat_final(None, "reponse"), constat_final(None, "tache"), constat_final(None, "traite"), constat_final(Some((false, false)), "reponse")), ("non_verifiable", "non_verifiable", "aucun", "echec"));
+        assert!(ligne_essai(&json!({"evt": "fin", "motif": "lecture_non_dite", "ok": false, "ms": 9})).contains("NON dite"));
+        assert!(ligne_essai(&json!({"evt": "lecture", "ok": true, "caracteres": 12, "ms": 9})).contains("pas encore dite"));
         assert_eq!(code_essai(&json!({"evt": "fin", "motif": "traite", "ok": false})), 1);
     }
 
