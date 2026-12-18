@@ -696,6 +696,9 @@ struct Sortie {
     frequence: u32,
     /// Fin prévue de tout ce qui a été confié.
     fin: Instant,
+    /// Dernière coupure connue quand `fin` a été calculée : une coupure plus récente a jeté ce qui
+    /// était confié.
+    coupe: u64,
 }
 
 fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, traite: Arc<AtomicU64>, occupe: fn() -> bool) {
@@ -795,7 +798,9 @@ fn dire(
                 break;
             }
         }
-        s.fin = s.fin.max(Instant::now()) + Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64);
+        let coupe = poignee.0.coupe.load(Ordering::SeqCst);
+        s.fin = fin_apres(s.fin, s.coupe < coupe, Instant::now(), Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64));
+        s.coupe = coupe;
         poignee.poser_suite(true);
         let _ = s.vers_rappel.send(Lecture { n, echantillons: ech });
         // Lecture longue : la synthèse va plus vite que la parole ; elle attend ici, et une coupure
@@ -805,9 +810,21 @@ fn dire(
         }
     }
     if let Some(s) = sortie {
+        if poignee.coupee(n) {
+            // Ce qui restait à sortir est jeté : plus rien n'est prévu.
+            s.fin = Instant::now();
+            s.coupe = poignee.0.coupe.load(Ordering::SeqCst);
+        }
         let _ = s.vers_rappel.send(Lecture { n, echantillons: Vec::new() });
     }
     Ok(())
+}
+
+/// Fin prévue de la sortie une fois confiée une phrase de `duree`. Après une coupure (`coupee`),
+/// l'avance prise par le texte coupé ne compte plus : sans cela le texte suivant attendrait, micro
+/// sourd, un son qui ne sortira jamais.
+fn fin_apres(fin: Instant, coupee: bool, maintenant: Instant, duree: Duration) -> Instant {
+    if coupee { maintenant + duree } else { fin.max(maintenant) + duree }
 }
 
 /// Vrai si plus d'[`AVANCE_MAX`] de son attend déjà la sortie (`fin` : fin prévue de ce qui est confié).
@@ -839,7 +856,7 @@ fn ouvrir_sortie(poignee: Poignee) -> Result<Sortie> {
         match flux {
             Ok(f) => {
                 f.play().context("démarrage de la sortie audio")?;
-                return Ok(Sortie { _flux: f, vers_rappel, erreur, frequence, fin: Instant::now() });
+                return Ok(Sortie { _flux: f, vers_rappel, erreur, frequence, fin: Instant::now(), coupe: poignee.0.coupe.load(Ordering::SeqCst) });
             }
             Err(e) => echec = Some(e),
         }
@@ -1168,6 +1185,25 @@ mod tests {
         // La synthèse n'attend que si la sortie a plus de 15 s d'avance.
         let t = Instant::now();
         assert!(!trop_d_avance(t + Duration::from_secs(14), t) && trop_d_avance(t + Duration::from_secs(16), t) && !trop_d_avance(t, t + AVANCE_MAX));
+    }
+
+    /// Coupure d'une lecture longue puis texte court : l'avance du texte coupé est oubliée, la
+    /// synthèse du texte suivant n'attend pas (et le micro n'est pas sourd pour rien).
+    #[test]
+    fn coupure_puis_texte_court() {
+        let t = Instant::now();
+        let seconde = Duration::from_secs(1);
+        // Lecture longue : 20 s confiées d'avance.
+        let fin = fin_apres(t, false, t, Duration::from_secs(20));
+        assert!(trop_d_avance(fin, t));
+        // Sans coupure, la phrase suivante s'ajoute à ce qui attend.
+        assert_eq!(fin_apres(fin, false, t, seconde), fin + seconde);
+        // Coupée : le texte suivant repart de maintenant.
+        let apres = fin_apres(fin, true, t + seconde, seconde);
+        assert_eq!(apres, t + 2 * seconde);
+        assert!(!trop_d_avance(apres, t + seconde));
+        // Sortie restée ouverte sans rien à dire : on repart aussi de maintenant.
+        assert_eq!(fin_apres(t, false, t + 5 * seconde, seconde), t + 6 * seconde);
     }
 
     #[test]
