@@ -1956,9 +1956,8 @@ mod tests {
             assert!(!crate::voix::phrases(&d.question).is_empty());
         }
         assert!(accords >= 4, "le verrou doit demander un accord pour ces appels : {accords}");
-        // Quarante destinataires inconnus : tous retenus après un oui.
-        let Avis::Accord { retenir, .. } = verrou::classer(appels[4].0, &appels[4].1, &ctx) else { panic!("accord attendu") };
-        assert_eq!(retenir.len(), 40);
+        // Quarante destinataires inconnus : refus (ils ne peuvent pas tous être dits), aucun n'est retenu.
+        assert!(matches!(verrou::classer(appels[4].0, &appels[4].1, &ctx), Avis::Refus { .. }));
     }
 
     fn avec_delai(base: &Value, s: u64) -> Value {

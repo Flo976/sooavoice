@@ -537,7 +537,7 @@ sous-commandes et jusqu'à la consigne de Claude.
   constaté, 1 échec ou effet non constaté, 2 ambigu ou introuvable, 3 refusé. `pilote-ordre` : 0 parti (ligne
   « vérifié : oui|non »), 1 échec, 2 non reconnu ou nom inconnu ; le code vient de
   `PilotEvent::Resultat`, jamais du texte d'une bulle.
-- **Canal local** (`pilot/canal.rs`) : tube nommé `\\.\pipe\sooavoice-pilote-<SID>` servi par
+- **Canal local** (`pilot/canal.rs`) : tube nommé `\\.\pipe\sooavoice-pilote-<SID>-<session Windows>` servi par
   l'application (utilisateur courant seul, clients distants refusés, une ligne JSON par message).
   Requêtes : `essai` (phrase injectée dans le vrai pilote, événements renvoyés), `accord`, `connu`,
   `memoire_ecrire` / `memoire_lire`, `outil`, `reponse`. `pilote-essai` s'en sert pour passer par la

@@ -1053,7 +1053,10 @@ défaut de Windows). La voix est fabriquée sur le PC.
   qu'un brouillon n'a pas été entendu en entier). Un bloc de code ouvert et jamais refermé ne
   fait pas taire la suite du texte. Les balises ne sont ni dites ni affichées.
 - **Répondre** : maintenez Ctrl droit et parlez. L'appui fait **taire la voix tout de suite**, et ce
-  qu'elle avait encore à dire est abandonné. « Ajanony » la fait taire aussi.
+  qu'elle avait encore à dire est abandonné. « Ajanony » la fait taire aussi, et tout changement
+  d'état d'écoute (raccourci d'écoute, entrée ou sortie du mode pilote) la coupe, sauf pendant une
+  question d'accord. Une lecture longue attend que vous ayez fini de parler (hors du mode pilote :
+  3 s de silence) ; si vous parlez encore au bout de 60 s, elle est abandonnée et une bulle le dit.
 - **Pendant que la voix parle, le micro est sourd** (dictée et mains libres), sinon elle serait prise
   pour vous : attendez la fin, ou maintenez la touche.
 - Si vous êtes en train de parler, la voix attend que vous ayez fini ; au bout de 10 s elle renonce,
@@ -1680,7 +1683,7 @@ délai écoulé sans réponse ; **4** application absente (rien n'a été fait :
   (fenêtre → rectangle en pixels physiques, réduite, agrandie, onglet qui serait détaché) sans rien
   déplacer.
 
-**Canal local.** L'application sert un tube nommé (`\\.\pipe\sooavoice-pilote-<SID>`), réservé à
+**Canal local.** L'application sert un tube nommé (`\\.\pipe\sooavoice-pilote-<SID>-<session Windows>`), réservé à
 votre compte sur ce PC, clients distants refusés. Il sert à `pilote-essai` et aux demandes d'accord
 des verrous. S'il est absent (application arrêtée, pilote indisponible), `pilote-essai` rend le
 code 4. Rien du texte d'une phrase, d'une question ou d'une réponse n'y est journalisé.

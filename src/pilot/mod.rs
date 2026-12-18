@@ -1568,7 +1568,7 @@ impl Worker {
                 match r {
                     Ok(msg) => {
                         // Seul l'envoi à ChatGPT est relu (`delegate::execute`).
-                        self.resultat(u.segment_id, true, agent == delegate::Agent::ChatGpt.name(), "");
+                        self.resultat(u.segment_id, true, agent == delegate::Agent::ChatGpt.name(), delegate::reserve_chatgpt().unwrap_or(""));
                         self.notify(msg, ToastKind::Info);
                         format!("délégation : {agent}")
                     }
@@ -2508,7 +2508,7 @@ impl Worker {
             let ok = match self.delegate(d) {
                 Ok(msg) => {
                     // Seul l'envoi à ChatGPT est relu (`delegate::execute`).
-                    self.resultat(segment, true, agent == delegate::Agent::ChatGpt.name(), "");
+                    self.resultat(segment, true, agent == delegate::Agent::ChatGpt.name(), delegate::reserve_chatgpt().unwrap_or(""));
                     self.notify(msg, ToastKind::Info);
                     true
                 }
