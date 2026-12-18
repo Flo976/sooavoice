@@ -9,8 +9,10 @@
 //!    n'injecte RIEN pendant une tâche : Freefall prendrait ces frappes pour l'utilisateur) ;
 //! 3. mot-clé en tête (« Claude, … », « ChatGPT, … ») : demande déléguée (`delegate`) ; pendant
 //!    une tâche Freefall, la tâche est arrêtée d'abord et la demande part à sa fin ;
-//! 4. ordre simple (`quick`) : exécuté tout de suite, sans modèle ;
-//! 5. sinon : tâche Freefall (`freefall`), après vérification du modèle local (`magnitude`).
+//! 4. rangement des fenêtres et onglets (`arrange` : « range l'écran », « mets X et Y côte à
+//!    côte », « va sur l'onglet X », « annule le rangement ») : tout de suite, sans modèle ;
+//! 5. ordre simple (`quick`) : exécuté tout de suite, sans modèle ;
+//! 6. sinon : tâche Freefall (`freefall`), après vérification du modèle local (`magnitude`).
 //!
 //! Hors du mode pilote (`Msg::SetActive`, envoyé dans l'ordre des phrases), une phrase arrivée en
 //! retard (la dernière, transcrite après la sortie) ne lance rien : seuls les mots de contrôle
@@ -23,6 +25,7 @@
 //! (Freefall n'a pas pu le faire). Freefall tourne dans un job Windows : il meurt avec Sooavoice.
 //! Une panique du thread ne laisse ni Freefall seul ni la dictée bloquée (`task_active`).
 
+pub mod arrange;
 pub mod confirm;
 pub mod delegate;
 pub mod freefall;
@@ -82,6 +85,8 @@ pub enum Decision {
     Learn(kb::learn::LearnOrder),
     /// « Claude, … » / « ChatGPT, … » : demande déléguée (`delegate`).
     Delegate(delegate::Delegation),
+    /// Rangement des fenêtres et des onglets (`arrange`).
+    Arrange(arrange::ArrangeOrder),
     Task(String),
     /// Moins de `MIN_TASK_WORDS` mots, ni mot de contrôle ni ordre simple : jamais envoyé à
     /// Freefall (un mot de contrôle mal transcrit, « Annie ? », « Ciao. », lancerait une tâche).
@@ -123,6 +128,11 @@ pub fn classify_with(text: &str, words: &PilotWords, quick_enabled: bool, r: &qu
     if let Some(d) = delegate::parse(t, r.kb, r.threshold) {
         return Decision::Delegate(d);
     }
+    // Rangement : après la délégation, avant les ordres simples (« annule le rangement » n'est pas
+    // Ctrl+Z) et Freefall.
+    if quick_enabled && let Some(o) = arrange::parse(t) {
+        return Decision::Arrange(o);
+    }
     if quick_enabled && let Some(o) = kb::learn::parse(t) {
         return Decision::Learn(o);
     }
@@ -162,6 +172,10 @@ pub trait Desktop: Send {
     fn delegate(&mut self, _plan: &delegate::Plan) -> Result<(), String> {
         Err("délégation impossible ici".into())
     }
+    /// Rangement des fenêtres (`arrange::execute` sur le vrai bureau) : rend la bulle de succès.
+    fn arrange(&mut self, _order: &arrange::ArrangeOrder, _ctx: &arrange::Ctx) -> Result<String, String> {
+        Err("rangement impossible ici".into())
+    }
 }
 
 /// Le vrai bureau : SendInput, ShellExecute.
@@ -188,6 +202,9 @@ impl Desktop for RealDesktop {
     }
     fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
         delegate::execute(plan)
+    }
+    fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
+        arrange::execute(order, ctx, arrange::Run::Apply).map(|o| o.message)
     }
 }
 
@@ -646,6 +663,27 @@ impl Worker {
                     Err(msg) => {
                         self.notify(msg, ToastKind::Warning);
                         "apprentissage : rien retenu".into()
+                    }
+                }
+            }
+            Decision::Arrange(order) => {
+                let d = order.describe();
+                let r = {
+                    let index = self.env.kb.as_ref().map(|k| k.index());
+                    let ctx = arrange::Ctx { kb: index.as_deref(), threshold: self.s.seuil_correspondance };
+                    self.env.desktop.arrange(&order, &ctx)
+                };
+                self.record(&u, r.is_ok(), "→ pilote");
+                match r {
+                    Ok(msg) => {
+                        info!(segment = u.segment_id, ordre = %d, "pilote : rangement fait");
+                        self.notify(msg, ToastKind::Info);
+                        format!("rangement : {d}")
+                    }
+                    Err(e) => {
+                        warn!(segment = u.segment_id, ordre = %d, "pilote : rangement refusé : {e}");
+                        self.notify(arrange::capitalize(&e), ToastKind::Warning);
+                        format!("rangement refusé : {d} ({e})")
                     }
                 }
             }
@@ -1332,6 +1370,14 @@ impl Desktop for DryDesktop {
         }
         Ok(())
     }
+    fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
+        println!("[action] {} (non exécutée : --sans-action)", order.describe());
+        let o = arrange::execute(order, ctx, arrange::Run::Dry)?;
+        for l in &o.lines {
+            println!("  {l}");
+        }
+        Ok(o.message)
+    }
 }
 
 /// `sooavoice pilote-essai "<phrase>"` : même chemin que le mode pilote, sans micro. Les lignes
@@ -1655,6 +1701,13 @@ mod tests {
             self.0.lock().unwrap().push(format!("{} : {}", plan.describe(), plan.text));
             Ok(())
         }
+        fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
+            self.0.lock().unwrap().push(format!("{} (base : {})", order.describe(), ctx.kb.is_some()));
+            match order {
+                arrange::ArrangeOrder::Undo => Err("aucun rangement à annuler".into()),
+                _ => Ok("Écran rangé : 3 fenêtres".into()),
+            }
+        }
     }
 
     fn auto_confirmed(evs: &[AppEvent]) -> bool {
@@ -1791,6 +1844,30 @@ mod tests {
 
     fn handled(e: &AppEvent) -> bool {
         matches!(e, AppEvent::Pilot(PilotEvent::Handled { .. }))
+    }
+
+    /// Rangement : après la délégation, avant les ordres simples (« Annule le rangement » n'est pas
+    /// Ctrl+Z) ; bulle du bureau, historique « → pilote », refus signalé.
+    #[test]
+    fn rangement_dans_le_pilote() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        assert_eq!(classify("Range l'écran.", &w, true), Decision::Arrange(arrange::ArrangeOrder::Tile));
+        assert_eq!(classify("Annule le rangement", &w, true), Decision::Arrange(arrange::ArrangeOrder::Undo));
+        assert!(matches!(classify("Annule.", &w, true), Decision::Quick(QuickCommand::Keys { label: "Ctrl+Z", .. })));
+        assert!(matches!(classify("Mets Word et Excel côte à côte", &w, true), Decision::Arrange(arrange::ArrangeOrder::Named { .. })));
+        assert!(matches!(classify("Claude, range l'écran.", &w, true), Decision::Delegate(_)));
+        // Ordres simples désactivés : pas de rangement (la phrase part à Freefall).
+        assert_eq!(classify("Range les fenêtres", &w, false), Decision::Task("Range les fenêtres".into()));
+        let mut h = Harness::with_kb("range", |_| {}, Some(kb::KbHandle::detached(kb::tests::sample())));
+        h.say("Range l'écran.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Écran rangé : 3 fenêtres".to_string()), "{evs:?}");
+        h.say("Remets comme avant.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Aucun rangement à annuler".to_string()), "{evs:?}");
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["mosaïque des fenêtres (base : true)".to_string(), "annule le rangement (base : true)".to_string()]);
+        let hist = h.history.lock().unwrap().clone();
+        assert_eq!(hist.iter().map(|e| (e.dest.clone(), e.delivered)).collect::<Vec<_>>(), vec![(Some("→ pilote".into()), true), (Some("→ pilote".into()), false)]);
     }
 
     /// Ordre simple : exécuté (bureau enregistreur), historique « → pilote », aucune tâche.

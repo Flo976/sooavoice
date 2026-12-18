@@ -217,6 +217,16 @@ fn app_table() -> &'static [(&'static [&'static str], &'static str)] {
     ]
 }
 
+/// Programme (sans « .exe ») de la table intégrée pour un nom dit normalisé (« bloc notes » →
+/// « notepad », « vs code » → « code ») ; `None` pour un dossier, un réglage ou un protocole.
+pub fn table_exe(norm: &str) -> Option<&'static str> {
+    app_table()
+        .iter()
+        .find(|(names, _)| names.contains(&norm))
+        .map(|(_, t)| t.strip_suffix(".exe").unwrap_or(t))
+        .filter(|t| !t.contains(':'))
+}
+
 /// Sites connus : noms dits (normalisés) → adresse.
 fn site_table() -> &'static [(&'static [&'static str], &'static str)] {
     &[
