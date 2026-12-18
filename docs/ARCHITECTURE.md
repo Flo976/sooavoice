@@ -532,18 +532,20 @@ sous-commandes et jusqu'à la consigne de Claude.
   phrase dite. Un oui d'`Origine::Essai` ne vaut jamais accord.
 - **Verrous** (`pilot/verrou.rs`) : `classer(outil, entrée, contexte)` rend `Libre`, `Accord`
   (paiement, suppression définitive, envoi à un destinataire non confirmé) ou `Refus { motif }` ;
-  `noter` suit les onglets du navigateur d'un appel à l'autre. Fonctions pures, sans effet. Dans
-  cet état du code, rien ne les appelle : `claude::settings_json` ne pose que le hook `Stop`.
-  Elles doivent être appelées par un hook de la conversation Claude (avant et après chaque outil),
-  qui demande l'accord par le canal et renvoie le refus à Claude, motif précédé de « Verrou
-  Sooavoice : ». <!-- à vérifier après fusion du hook --> Tant que ce hook manque, la consigne
-  fait demander l'accord par Claude lui-même ; le test `lancement_de_la_session` lie les deux :
-  sans `PreToolUse` dans les réglages, la consigne doit porter cette règle écrite, avec lui elle ne
-  doit plus la porter, et le préfixe doit exister dans le code.
-  Les limites du classement (analyse lexicale ; scripts écrits puis lancés, frappes simulées et
-  Freefall non vus) sont en tête de `verrou.rs`. `pilote-ui cliquer` a son propre verrou
-  (`outils::geste_verrouille_dans`), dont le point d'accord (`demander_accord`) refuse toujours
-  dans cette version.
+  `noter` suit les onglets du navigateur d'un appel à l'autre. Fonctions pures, sans effet.
+  Elles sont appelées par la sous-commande `claude-verrou` (`pilot/verrou_hook.rs`), hook
+  `PreToolUse` de tous les outils (et `PostToolUse` / `PostToolUseFailure` des outils du
+  navigateur) posé par `claude::settings_json` pour la conversation permanente et par
+  `claude::reglages_du_verrou` pour les onglets « Claude, … ». Libre : sortie 0 sans rien écrire
+  (une dizaine de millisecondes). Accord : demandé à l'application par le canal ; seul un oui
+  réel laisse passer. Refus, erreur interne, entrée illisible, application absente quand un
+  accord est requis : l'appel est refusé, motif précédé de « Verrou Sooavoice : ». Le hook lit
+  le disque (scripts lancés, fichiers vidés, liens) et relève le programme au premier plan ; le
+  client du canal vérifie que le tube est servi par le même exe. Le test
+  `lancement_de_la_session` lie la consigne aux réglages.
+  Les limites du classement (analyse lexicale, listes de formes connues, Freefall non vu) sont en
+  tête de `verrou.rs`. `pilote-ui cliquer` a son propre verrou (`outils::geste_verrouille_dans`),
+  qui demande l'accord par le même canal (`outils::demander_accord`).
 - **Mesure des délais** : une ligne `pilote : phrase traitée` par phrase (`Worker::traitee`) :
   décision, origine, `detection_ms`, `transcription_ms`, `attente_ms`, `action_ms`, `total_ms`.
   Jamais le texte des demandes, des questions ni des réponses dans le journal.

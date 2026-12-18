@@ -574,10 +574,9 @@ pub fn claude_md(pc_md: &Path) -> String {
          - Tout est autorisé (lancé avec `--dangerously-skip-permissions`) : agis sans demander de\n\
            confirmation pour le reste ; pose une question seulement pour une décision qui revient\n\
            à l'utilisateur.\n\
-         - Paiement, suppression définitive, envoi à un destinataire incertain : aucun verrou de\n\
-           Sooavoice ne surveille une conversation ouverte par « Claude, … ». Demande l'accord\n\
-           avant le geste et n'agis qu'après le oui, sauf si la consigne de Sooavoice dit que\n\
-           son verrou s'en charge.\n\
+         - Paiement, suppression définitive, envoi à un destinataire incertain : Sooavoice\n\
+           surveille tes appels d'outil et demande lui-même l'accord à voix haute ; ton appel\n\
+           attend la réponse. Ne le demande pas toi-même.\n\
          - Un appel refusé avec un motif « Verrou Sooavoice : … » ne se contourne par aucun autre\n\
            moyen ; dis-le.\n\
          - Ne tape jamais de mot de passe ni de code de validation.\n\
@@ -665,16 +664,20 @@ pub fn quote_arg(arg: &str) -> String {
 
 /// Arguments de `wt.exe` pour un nouvel onglet Claude (demande déjà nettoyée). Refus si un
 /// chemin contient `;` (`wt` le couperait en deux commandes) ou si la demande est vide.
-pub fn wt_args(dir: &Path, claude: &Path, request: &str) -> Result<Vec<String>, String> {
+///
+/// `reglages` : fichier des réglages du verrou (`claude::reglages_du_verrou`), passé par
+/// `--settings` : un Claude lancé avec tout autorisé ne part jamais sans lui.
+pub fn wt_args(dir: &Path, claude: &Path, reglages: &Path, request: &str) -> Result<Vec<String>, String> {
     let dir_s = dir.display().to_string();
     let claude_s = claude.display().to_string();
-    if dir_s.contains(';') || claude_s.contains(';') {
+    let reglages_s = reglages.display().to_string();
+    if dir_s.contains(';') || claude_s.contains(';') || reglages_s.contains(';') {
         return Err("chemin contenant « ; » (refusé par Windows Terminal)".into());
     }
     if request.trim().is_empty() {
         return Err("demande vide".into());
     }
-    Ok(["-w", "0", "nt", "-d", &dir_s, &claude_s, "--dangerously-skip-permissions", request].iter().map(|s| s.to_string()).collect())
+    Ok(["-w", "0", "nt", "-d", &dir_s, &claude_s, "--dangerously-skip-permissions", "--settings", &reglages_s, request].iter().map(|s| s.to_string()).collect())
 }
 
 /// Ligne d'arguments (après le programme), chaque argument protégé.
@@ -720,8 +723,24 @@ pub fn working_dir(plan: &Plan) -> PathBuf {
 pub fn claude_command(plan: &Plan) -> Result<(PathBuf, Vec<String>), String> {
     let wt = find_wt().ok_or("Windows Terminal (wt.exe) introuvable")?;
     let claude = find_claude().ok_or("claude.exe introuvable (ni dans .local\\bin, ni dans le PATH)")?;
-    let args = wt_args(&working_dir(plan), &claude, &sanitize_request(&plan.text))?;
+    let args = wt_args(&working_dir(plan), &claude, &reglages_du_verrou()?, &sanitize_request(&plan.text))?;
     Ok((wt, args))
+}
+
+/// Chemin du fichier des réglages du verrou pour un onglet « Claude, … » (dossier de travail du
+/// pilote, que le verrou protège). Ne l'écrit pas.
+fn reglages_du_verrou() -> Result<PathBuf, String> {
+    Ok(crate::config::local_data_dir().map_err(|e| format!("dossier de données introuvable : {e:#}"))?.join("pilote").join("reglages-verrou.json"))
+}
+
+/// Écrit les réglages du verrou juste avant de lancer l'onglet : sans eux, rien n'est lancé.
+fn ecrire_reglages_du_verrou() -> Result<(), String> {
+    let p = reglages_du_verrou()?;
+    let exe = std::env::current_exe().map_err(|e| format!("exe de Sooavoice introuvable : {e}"))?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{} non créé : {e}", d.display()))?;
+    }
+    std::fs::write(&p, super::claude::reglages_du_verrou(&exe).to_string()).map_err(|e| format!("réglages du verrou non écrits : {e}"))
 }
 
 // ------------------------------------------------------------------ exécution (Win32)
@@ -745,6 +764,8 @@ fn launch_claude(plan: &Plan) -> Result<(), String> {
     if working_dir(plan) == plan.default_dir {
         ensure_default_dir(&plan.default_dir, &plan.pc_md)?;
     }
+    // Jamais de Claude tout autorisé sans le verrou : réglages écrits d'abord, sinon rien ne part.
+    ecrire_reglages_du_verrou()?;
     let (wt, args) = claude_command(plan)?;
     std::process::Command::new(&wt)
         .raw_arg(command_params(&args))
@@ -1058,16 +1079,17 @@ mod tests {
         assert_eq!(quote_arg(r"C:\x\y"), r"C:\x\y");
         assert_eq!(quote_arg(r#"a\"b c"#), r#""a\\\"b c""#);
         assert_eq!(quote_arg("été à Noël"), "\"été à Noël\"");
-        let args = wt_args(Path::new(r"C:\Users\Jean Dupont\ClaudePilote"), Path::new(r"C:\Users\Jean Dupont\.local\bin\claude.exe"), &sanitize_request("corrige a; puis b & c | d \"e\""))
+        let args = wt_args(Path::new(r"C:\Users\Jean Dupont\ClaudePilote"), Path::new(r"C:\Users\Jean Dupont\.local\bin\claude.exe"), Path::new(r"C:\d\r.json"), &sanitize_request("corrige a; puis b & c | d \"e\""))
             .unwrap();
         assert_eq!(
             command_params(&args),
-            r#"-w 0 nt -d "C:\Users\Jean Dupont\ClaudePilote" "C:\Users\Jean Dupont\.local\bin\claude.exe" --dangerously-skip-permissions "corrige a, puis b & c | d “e”""#
+            r#"-w 0 nt -d "C:\Users\Jean Dupont\ClaudePilote" "C:\Users\Jean Dupont\.local\bin\claude.exe" --dangerously-skip-permissions --settings C:\d\r.json "corrige a, puis b & c | d “e”""#
         );
         // Aucun « ; » ne reste pour wt, aucun guillemet droit dans la demande.
-        assert!(!args[7].contains([';', '"']));
-        assert!(wt_args(Path::new(r"C:\a;b"), Path::new("claude.exe"), "x").is_err());
-        assert!(wt_args(Path::new(r"C:\a"), Path::new("claude.exe"), "  ").is_err());
+        assert!(!args[9].contains([';', '"']));
+        assert!(wt_args(Path::new(r"C:\a;b"), Path::new("claude.exe"), Path::new("r.json"), "x").is_err());
+        assert!(wt_args(Path::new(r"C:\a"), Path::new("claude.exe"), Path::new("r;.json"), "x").is_err());
+        assert!(wt_args(Path::new(r"C:\a"), Path::new("claude.exe"), Path::new("r.json"), "  ").is_err());
     }
 
     #[test]
@@ -1259,14 +1281,11 @@ mod tests {
         assert!(md.contains("Sooavoice") && md.contains(r"C:\X\connaissance\PC.md") && md.contains("français"), "{md}");
         // Même règle que la consigne du pilote : constaté avant « fait », refus jamais contourné.
         assert!(md.contains("sans l'avoir constatée") && md.contains("Verrou Sooavoice"), "{md}");
-        // Un onglet « Claude, … » est lancé sans réglages, donc sans verrou : ce fichier est son
-        // seul garde-fou pour les trois gestes. Le jour où `wt_args` passe `--settings` avec le
-        // verrou, cette règle écrite peut partir (et ce test avec elle).
-        let onglet = wt_args(&dir, Path::new(r"C:\c.exe"), "x").unwrap();
-        assert!(onglet.contains(&"--dangerously-skip-permissions".to_string()));
-        if !onglet.iter().any(|a| a == "--settings") {
-            assert!(md.contains("aucun verrou") && md.contains("Demande l'accord") && md.contains("n'agis qu'après le oui"), "{md}");
-        }
+        // Un onglet « Claude, … » part toujours avec les réglages du verrou.
+        let onglet = wt_args(&dir, Path::new(r"C:\c.exe"), Path::new(r"C:\r.json"), "x").unwrap();
+        let rang = |t: &str| onglet.iter().position(|a| a == t).unwrap();
+        assert_eq!(onglet[rang("--settings") + 1], r"C:\r.json");
+        assert!(rang("--dangerously-skip-permissions") < rang("--settings") && md.contains("demande lui-même"), "{md}");
         // Un CLAUDE.md existant n'est jamais réécrit.
         std::fs::write(dir.join("CLAUDE.md"), "à moi").unwrap();
         ensure_default_dir(&dir, pc).unwrap();

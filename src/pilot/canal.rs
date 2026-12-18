@@ -1801,10 +1801,13 @@ mod tests {
             connus: &connus,
             temporaires: &[],
             proteges: &[],
+            secrets: &[],
             exe: Path::new(r"C:\Program Files\Sooavoice\sooavoice.exe"),
             courant: Some(&courant),
             variables: &variables,
+            premier_plan: None,
             onglet_inconnu_refuse: false,
+            disque: None,
         };
         let nom = |c: Categorie| match c {
             Categorie::Paiement => "paiement",

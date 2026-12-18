@@ -879,7 +879,7 @@ mod tests {
         assert!(rang("Jamais par un script écrit puis lancé") < rang(prefixe) && c.contains("ne relance pas le même appel"), "{c}");
         if branche {
             // Écrit en deux morceaux : ce fichier ne doit pas se suffire à lui-même.
-            let sources = [include_str!("verrou.rs"), include_str!("claude.rs"), include_str!("mod.rs"), include_str!("canal.rs"), include_str!("../main.rs")];
+            let sources = [include_str!("verrou.rs"), include_str!("verrou_hook.rs"), include_str!("claude.rs"), include_str!("mod.rs"), include_str!("canal.rs"), include_str!("../main.rs")];
             assert!(sources.iter().any(|s| s.contains(prefixe)), "le hook doit refuser avec le préfixe « {prefixe} » promis par la consigne");
         }
         // Un code 3 n'est pas une impasse : chaque outil dit par où passer.

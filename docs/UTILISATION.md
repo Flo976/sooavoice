@@ -1355,21 +1355,13 @@ Claude agit seul, sauf pour trois gestes, qui exigent votre accord :
   données d'une base) ;
 - un **envoi** à un destinataire pas encore confirmé, ou depuis une messagerie web.
 
-**État de cette version : le verrou n'est pas encore branché sur la conversation Claude.** Le
-classement des appels existe et il est testé, mais rien ne l'appelle encore. D'ici là, ces trois
-gestes ne sont gardés que par la **consigne** : Claude demande lui-même l'accord avant d'agir. Ce
-qui suit décrit le mécanisme prévu, à relire une fois le branchement fait ; un test de la consigne
-échoue tant que le texte et le branchement ne disent pas la même chose.
-<!-- à vérifier après fusion du hook -->
-
-Les onglets ouverts par « Claude, … » (voir « Déléguer à Claude Code ou ChatGPT ») ne passent pas par
-ce verrou : leur seul garde-fou est le `CLAUDE.md` du dossier, qui demande à Claude votre accord avant ces
-trois gestes. <!-- à vérifier après fusion du hook -->
+Les onglets ouverts par « Claude, … » (voir « Déléguer à Claude Code ou ChatGPT ») sont lancés avec
+les mêmes réglages : le verrou les surveille aussi.
 
 Principe : chaque appel d'outil de la conversation Claude passe devant Sooavoice avant d'être
-exécuté. <!-- à vérifier après fusion du hook --> Sooavoice le laisse passer, le **refuse** (Claude
+exécuté. Sooavoice le laisse passer, le **refuse** (Claude
 reçoit un motif qui commence par « Verrou Sooavoice : » et doit s'y prendre autrement, ou renoncer),
-ou vous **demande l'accord** à voix haute. <!-- à vérifier après fusion du hook --> Tout le reste
+ou vous **demande l'accord** à voix haute. Tout le reste
 est libre : aucune confirmation n'est ajoutée ailleurs.
 
 **Donner l'accord.** La voix se tait, puis pose la question (« Envoyer le devis à … ? Maintenez la
@@ -1386,7 +1378,7 @@ réponse.
 - **Sans réponse** dans le délai (30 s par défaut après la fin de la question, 60 s au plus) :
   refus, la voix dit « Pas de réponse : je n'ai rien fait. ».
 - Un destinataire accepté une fois est retenu (par une empreinte, jamais son adresse en clair) :
-  les envois suivants à cette adresse ne redemandent pas. <!-- à vérifier après fusion du hook -->
+  les envois suivants à cette adresse ne redemandent pas.
 
 **Quand la question ne peut pas être dite, c'est non.** En **réunion**, session **verrouillée**,
 « Réponses à voix haute » décoché, ou hors du mode pilote sans touche configurée : l'accord est
@@ -1396,15 +1388,14 @@ n'a été fait. »). De même si la voix ne se tait pas en 5 s ou si la question
 le geste n'a pas été fait, sans le tenter autrement ni relancer le même appel de lui-même :
 redemandez-le si vous le voulez toujours.
 
-Limites à connaître : le verrou lit le nom de l'outil et ce qu'on lui passe, pas son effet. Un
-script écrit dans un fichier puis lancé, des frappes simulées, Freefall ou un autre outil
-d'automatisation lui échappent. La consigne de Claude lui interdit ces moyens pour les trois
-gestes, dès le départ et pas seulement après un refus (connecteur, clic par référence dans Chrome
-ou commande en clair, rien d'autre) ; ce n'est alors qu'une consigne, pas un mécanisme. `pilote-ui`
-a son propre verrou sur le nom du bouton et ce qui l'entoure : dans cette version il **refuse
-toujours** un geste verrouillé (code 3), sans demander l'accord. Claude passe alors par un
-connecteur ou par un clic par référence dans Chrome ; s'il n'y a ni l'un ni l'autre, il vous dit de
-faire le geste vous-même.
+Limites à connaître : le verrou lit le nom de l'outil et ce qu'on lui passe, pas son effet. Il lit
+aussi le script qu'une commande lance (écrit dans un appel précédent) et refuse les frappes ou
+clics simulés quand un navigateur ou une messagerie est devant. Mais son analyse reste une liste de
+formes connues : une forme inhabituelle, un programme compilé ou Freefall (`pilote-ordre
+--freefall`, qui a ses propres confirmations) lui échappent. La consigne de Claude lui interdit
+ces moyens pour les trois gestes ; ce n'est alors qu'une consigne, pas un mécanisme. `pilote-ui`
+a son propre verrou sur le nom du bouton et ce qui l'entoure : il demande l'accord à voix haute
+avant de cliquer, et rend le code 3 sans rien faire si l'accord n'est pas donné.
 
 ### Les outils que Sooavoice donne à Claude
 
@@ -1660,7 +1651,7 @@ délai écoulé sans réponse ; **4** application absente (rien n'a été fait :
 
 **Canal local.** L'application sert un tube nommé (`\\.\pipe\sooavoice-pilote-<SID>`), réservé à
 votre compte sur ce PC, clients distants refusés. Il sert à `pilote-essai` et aux demandes d'accord
-des verrous. <!-- à vérifier après fusion du hook --> S'il est absent (application arrêtée, pilote indisponible), `pilote-essai` rend le
+des verrous. S'il est absent (application arrêtée, pilote indisponible), `pilote-essai` rend le
 code 4. Rien du texte d'une phrase, d'une question ou d'une réponse n'y est journalisé.
 
 **Mesure des délais.** Chaque phrase adressée au pilote laisse **une** ligne « pilote : phrase
