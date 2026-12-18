@@ -1,6 +1,6 @@
 [package]
 name = "sooavoice"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Dictée vocale locale pour Windows (Whisper via whisper.cpp)"
 license = "UNLICENSED"
@@ -16,6 +16,8 @@ default-members = ["."]
 default = ["cuda"]
 # Backend GPU NVIDIA (whisper.cpp compilé avec CUDA)
 cuda = ["whisper-rs/cuda"]
+# Backend GPU Vulkan (Radeon, Arc ; scripts\package.ps1 -Vulkan). À la place de cuda, pas avec.
+vulkan = ["whisper-rs/vulkan"]
 
 [dependencies]
 sooavoice-proto = { path = "crates/sooavoice-proto" }

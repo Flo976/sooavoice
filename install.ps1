@@ -11,6 +11,8 @@
 #   $env:SOOAVOICE_SANS_MODELES = '1'     ne telecharge pas les modeles
 #   $env:SOOAVOICE_SANS_LANCEMENT = '1'   ne lance pas l'application a la fin
 #   $env:SOOAVOICE_SANS_DEMARRAGE = '1'   ne lance pas Sooavoice au demarrage de Windows
+#   $env:SOOAVOICE_VARIANTE = 'vulkan'   'cuda' (NVIDIA ou processeur) ou 'vulkan' (Radeon, Arc) ;
+#                                         defaut : choisie selon la carte graphique
 #   $env:SOOAVOICE_DOSSIER = 'D:\Sooavoice'  autre dossier d'installation
 #
 # Ce fichier reste en ASCII : Windows PowerShell 5.1 lit en Latin-1 un script recu par irm.
@@ -26,9 +28,18 @@ function Install-Sooavoice {
            else { "https://api.github.com/repos/$repo/releases/latest" }
     Write-Host "[1/5] Recherche de la version ($api)"
     $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'sooavoice-install' }
-    $setup = $rel.assets | Where-Object { $_.name -like 'Sooavoice-Setup-*.exe' } | Select-Object -First 1
+    # Variante : NVIDIA ou aucune carte -> standard (CUDA, repli processeur) ; Radeon ou Arc -> Vulkan.
+    $variante = $env:SOOAVOICE_VARIANTE
+    if (-not $variante) {
+        $cartes = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+        $vk = Test-Path (Join-Path $env:SystemRoot 'System32\vulkan-1.dll')
+        $variante = if ($cartes -match 'NVIDIA') { 'cuda' } elseif ($vk -and ($cartes -match 'Radeon|AMD|Intel\(R\) Arc')) { 'vulkan' } else { 'cuda' }
+        Write-Host "      Carte graphique : $($cartes -join ', ') -> variante $variante"
+    }
+    $motif = if ($variante -eq 'vulkan') { '^Sooavoice-Setup-[0-9.]+-vulkan\.exe$' } else { '^Sooavoice-Setup-[0-9.]+\.exe$' }
+    $setup = $rel.assets | Where-Object { $_.name -match $motif } | Select-Object -First 1
     $sum = $rel.assets | Where-Object { $_.name -eq "$($setup.name).sha256" } | Select-Object -First 1
-    if (-not $setup -or -not $sum) { throw "La version $($rel.tag_name) n'a pas d'installateur ou pas de fichier .sha256." }
+    if (-not $setup -or -not $sum) { throw "La version $($rel.tag_name) n'a pas d'installateur ou pas de fichier .sha256 (variante $variante)." }
 
     $dir = Join-Path $env:TEMP 'sooavoice-install'
     New-Item -ItemType Directory -Force -Path $dir | Out-Null

@@ -7,7 +7,8 @@ Ce que fait cet installateur
 
 Ce qu'il vous faut
 - Windows 10 ou 11, 64 bits, et un microphone.
-- Pour la vitesse maximale : une carte NVIDIA (RTX 20, 30, 40 ou 50) avec un pilote récent.
+- Pour la vitesse maximale : une carte graphique avec un pilote récent. NVIDIA (RTX 20, 30, 40
+  ou 50) avec la version standard, Radeon ou Arc avec la version « vulkan ».
   Sans elle, Sooavoice fonctionne sur le processeur, plus lentement.
 
 Votre voix reste sur ce PC : la dictée n'envoie rien sur Internet et ne garde aucun son.

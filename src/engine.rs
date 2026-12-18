@@ -62,6 +62,9 @@ pub fn models_dir() -> PathBuf {
     base.join("Sooavoice").join("models")
 }
 
+/// Binaire compilé avec un backend GPU (CUDA ou Vulkan).
+const GPU_BUILD: bool = cfg!(any(feature = "cuda", feature = "vulkan"));
+
 /// Backend effectivement utilisé (API du socle, CLI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -75,6 +78,7 @@ pub enum Backend {
 impl Backend {
     pub fn label(self) -> &'static str {
         match self {
+            Backend::Gpu if cfg!(feature = "vulkan") => "GPU (Vulkan)",
             Backend::Gpu => "GPU (CUDA)",
             Backend::Cpu => "CPU",
             Backend::CpuFallback => "CPU de secours",
@@ -129,19 +133,36 @@ pub fn list_devices() -> Vec<Device> {
 /// Résultat de la sonde GPU.
 #[derive(Debug, Clone)]
 pub struct GpuProbe {
+    /// Rang parmi les GPU de ggml (`gpu_device` de whisper.cpp).
+    pub index: i32,
     pub name: String,
     pub free_mb: u64,
     pub total_mb: u64,
+}
+
+/// Circuit graphique intégré au processeur, d'après son nom (ggml ne donne pas son type) :
+/// « Intel(R) Graphics », « Intel(R) UHD Graphics 770 », « AMD Radeon(TM) Graphics »…
+fn integrated_gpu(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let dedicated = n.contains("arc") || n.contains(" rx ") || n.contains("rtx") || n.contains("gtx");
+    !dedicated && (n.contains("intel") || n.ends_with("radeon(tm) graphics") || n.ends_with("radeon graphics") || n.contains("vega"))
 }
 
 /// None si pas de GPU NVIDIA / pilote, ou binaire compilé sans CUDA.
 /// Écart à l'architecture : la sonde passe par ggml (cudaMemGetInfo) et non par NVML, ce qui
 /// évite une dépendance (nvml-wrapper) ; la VRAM libre lue est la même.
 pub fn probe_gpu() -> Option<GpuProbe> {
-    if !cfg!(feature = "cuda") {
+    if !GPU_BUILD {
         return None;
     }
-    list_devices().into_iter().find(|d| d.is_gpu).map(|d| GpuProbe {
+    let mut gpus = list_devices().into_iter().filter(|d| d.is_gpu).enumerate().collect::<Vec<_>>();
+    // Vulkan liste aussi le circuit graphique du processeur : une carte dédiée passe devant
+    // (tri stable, l'ordre de ggml est gardé sinon). CUDA : la première carte.
+    if cfg!(feature = "vulkan") {
+        gpus.sort_by_key(|(_, d)| integrated_gpu(&d.description));
+    }
+    gpus.into_iter().next().map(|(i, d)| GpuProbe {
+        index: i as i32,
         name: d.description,
         free_mb: d.free_bytes / MIB,
         total_mb: d.total_bytes / MIB,
@@ -382,7 +403,8 @@ fn load_context(model: &Path, use_gpu: bool, flash_attn: bool) -> Result<Whisper
         bail!("modèle introuvable : {} (lancer scripts\\fetch-models.ps1)", model.display());
     }
     let mut params = WhisperContextParameters::default();
-    params.use_gpu(use_gpu).flash_attn(flash_attn).gpu_device(0);
+    let device = if use_gpu { probe_gpu().map_or(0, |g| g.index) } else { 0 };
+    params.use_gpu(use_gpu).flash_attn(flash_attn).gpu_device(device);
     // whisper.cpp ouvre le fichier avec la page de code ANSI : nom court 8.3 si accents.
     let path = crate::win::ansi_safe_path(model)?;
     WhisperContext::new_with_params(&path, params).map_err(|e| anyhow!("échec du chargement du modèle ({e:?})"))
@@ -409,17 +431,17 @@ pub fn vram_needed_mb(model_bytes: u64, min_free_vram_mb: u32) -> u64 {
 
 /// Vérifie qu'un GPU existe avec assez de VRAM libre pour le modèle.
 fn gpu_check(model: &Path, min_free_vram_mb: u32) -> std::result::Result<GpuProbe, String> {
-    if !cfg!(feature = "cuda") {
-        return Err("binaire compilé sans CUDA".into());
+    if !GPU_BUILD {
+        return Err("binaire compilé sans GPU".into());
     }
-    if !cublas_available() {
+    if cfg!(feature = "cuda") && !cublas_available() {
         return Err(format!("{CUBLAS_DLL} introuvable à côté de l'exécutable (copier les DLL CUDA, voir scripts\\install.ps1)"));
     }
     let size = std::fs::metadata(model)
         .map(|m| m.len())
         .map_err(|e| format!("modèle GPU illisible ({}) : {e}", model.display()))?;
     let Some(gpu) = probe_gpu() else {
-        return Err("aucun GPU CUDA détecté".into());
+        return Err("aucun GPU utilisable détecté".into());
     };
     let need = vram_needed_mb(size, min_free_vram_mb);
     if gpu.free_mb < need {
@@ -1253,6 +1275,12 @@ fn engine_thread(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn carte_dediee_avant_circuit_integre() {
+        assert!(integrated_gpu("Intel(R) Graphics") && integrated_gpu("Intel(R) UHD Graphics 770") && integrated_gpu("AMD Radeon(TM) Graphics"));
+        assert!(!integrated_gpu("NVIDIA GeForce RTX 5070 Ti") && !integrated_gpu("AMD Radeon RX 7800 XT") && !integrated_gpu("Intel(R) Arc(TM) A770 Graphics"));
+    }
+
     use super::*;
     use crate::types::Replacement;
 

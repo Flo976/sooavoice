@@ -1,6 +1,7 @@
 ﻿<#
 .SYNOPSIS
   Fabrique l'installateur Windows : target\installateur\Sooavoice-Setup-<version>.exe et son .sha256.
+  Avec -Vulkan : Sooavoice-Setup-<version>-vulkan.exe, pour les cartes Radeon et Arc.
 
 .DESCRIPTION
   1. Compile en release pour toutes les cartes NVIDIA que CUDA 13 connaît (RTX 20 à 50), et non
@@ -13,24 +14,31 @@
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -SansCompilation
 #>
-param([switch]$SansCompilation)
+param(
+    [switch]$SansCompilation,
+    [switch]$Vulkan   # variante pour cartes Radeon et Arc : backend Vulkan, sans les DLL NVIDIA
+)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
 
 $env:SOOAVOICE_CUDA_ARCH = '75;80;86;89;120'
-. (Join-Path $PSScriptRoot 'env.ps1')
+. (Join-Path $PSScriptRoot 'env.ps1') -Vulkan:$Vulkan
+$targetDir = if ($Vulkan) { 'target\vulkan' } else { 'target' }
+$suffix = if ($Vulkan) { '-vulkan' } else { '' }
 
 $version = (Select-String -Path (Join-Path $repo 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $version) { throw 'version introuvable dans Cargo.toml' }
 
 if (-not $SansCompilation) {
-    & "$cargoBin\cargo.exe" build --release
+    $cargoArgs = @('build', '--release', '--target-dir', $targetDir)
+    if ($Vulkan) { $cargoArgs += @('--no-default-features', '--features', 'vulkan') }
+    & "$cargoBin\cargo.exe" @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw 'compilation en échec' }
 }
 
-$rel = Join-Path $repo 'target\release'
-$stage = Join-Path $repo 'target\paquet'
+$rel = Join-Path $repo "$targetDir\release"
+$stage = Join-Path $repo "target\paquet$suffix"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'scripts') | Out-Null
 
@@ -43,13 +51,14 @@ $files = @(
     (Join-Path $rel 'sherpa-onnx-c-api.dll'),
     (Join-Path $rel 'onnxruntime.dll'),
     (Join-Path $rel 'onnxruntime_providers_shared.dll'),
-    (Join-Path $cudaPath 'bin\x64\cublas64_13.dll'),
-    (Join-Path $cudaPath 'bin\x64\cublasLt64_13.dll'),
     (Join-Path $crt.FullName 'msvcp140.dll'),
     (Join-Path $crt.FullName 'vcruntime140.dll'),
     (Join-Path $crt.FullName 'vcruntime140_1.dll'),
     (Join-Path $repo 'installer\LICENCES-TIERS.txt')
 )
+if (-not $Vulkan) {
+    $files += @((Join-Path $cudaPath 'bin\x64\cublas64_13.dll'), (Join-Path $cudaPath 'bin\x64\cublasLt64_13.dll'))
+}
 foreach ($f in $files) {
     if (-not (Test-Path $f)) { throw "fichier manquant : $f" }
     Copy-Item -Force $f $stage
@@ -60,13 +69,13 @@ $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", 'C:\Program Files 
     Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $iscc) { throw 'Inno Setup introuvable : winget install JRSoftware.InnoSetup' }
 $out = Join-Path $repo 'target\installateur'
-& $iscc /Qp "/DAppVersion=$version" "/DStage=$stage" "/O$out" (Join-Path $repo 'installer\sooavoice.iss')
+& $iscc /Qp "/DAppVersion=$version" "/DSuffixe=$suffix" "/DStage=$stage" "/O$out" (Join-Path $repo 'installer\sooavoice.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup en échec' }
 
-$setup = Join-Path $out "Sooavoice-Setup-$version.exe"
+$setup = Join-Path $out "Sooavoice-Setup-$version$suffix.exe"
 $hash = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLower()
 # ASCII sans BOM : lu tel quel par install.ps1 et par sha256sum.
-[IO.File]::WriteAllText("$setup.sha256", "$hash  Sooavoice-Setup-$version.exe`n", (New-Object Text.ASCIIEncoding))
+[IO.File]::WriteAllText("$setup.sha256", "$hash  Sooavoice-Setup-$version$suffix.exe`n", (New-Object Text.ASCIIEncoding))
 Write-Host ''
 Write-Host "Installateur : $setup ($([math]::Round((Get-Item $setup).Length / 1MB)) Mo)"
 Write-Host "SHA-256      : $hash"

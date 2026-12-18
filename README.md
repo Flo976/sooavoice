@@ -15,7 +15,7 @@ réunions transcrites avec les voix séparées, et un mode pilote qui commande l
 
 ![Version](https://img.shields.io/github/v/release/Flo976/sooavoice?style=for-the-badge&label=version&color=14774f)
 ![Rust](https://img.shields.io/badge/Rust-2024-0a1b3d?style=for-the-badge&logo=rust&logoColor=white)
-![CUDA](https://img.shields.io/badge/NVIDIA-RTX%2020%20%C3%A0%2050-14774f?style=for-the-badge&logo=nvidia&logoColor=white)
+![GPU](https://img.shields.io/badge/GPU-NVIDIA%20%C2%B7%20Radeon%20%C2%B7%20Arc-14774f?style=for-the-badge&logo=nvidia&logoColor=white)
 ![Local](https://img.shields.io/badge/dict%C3%A9e-100%25%20locale-13316e?style=for-the-badge&logo=shield&logoColor=white)
 
 [**Installer**](#-installation) · [**Pour Claude**](#-pour-claude-et-les-autres-agents) · [**Guide d'utilisation**](docs/UTILISATION.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**Mesures**](docs/MESURES.md)
@@ -33,7 +33,7 @@ Trois façons d'arriver au même résultat. Aucune ne demande de droits administ
 <td width="33%" valign="top">
 
 ### 🖱️ En deux clics
-1. Téléchargez **`Sooavoice-Setup-0.1.0.exe`** sur la [page des versions](https://github.com/Flo976/sooavoice/releases/latest) (528 Mo).
+1. Sur la [page des versions](https://github.com/Flo976/sooavoice/releases/latest), téléchargez l'installateur de votre carte graphique (tableau ci-dessous).
 2. Lancez-le et suivez l'assistant.
 
 </td>
@@ -58,7 +58,12 @@ Dites à Claude Code :
 </tr>
 </table>
 
-L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque.
+| Votre carte graphique | Installateur | Taille |
+|:--|:--|--:|
+| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.1.exe` | 528 Mo |
+| 🔴 **AMD Radeon** ou 🔵 **Intel Arc** | `Sooavoice-Setup-0.1.1-vulkan.exe` | 15 Mo |
+
+La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque.
 
 > [!NOTE]
 > **Windows affiche « Windows a protégé votre ordinateur » ?** L'installateur n'est pas signé. Cliquez sur **Informations complémentaires**, puis **Exécuter quand même**. Vous pouvez vérifier le fichier avec le `.sha256` publié à côté.
@@ -67,7 +72,7 @@ L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** 
 |:--|:--|
 | 🪟 **Windows 10 ou 11**, 64 bits | processeur avec AVX2 (tous depuis 2014 environ) |
 | 🎙️ **Un microphone** | celui du casque ou de la webcam convient |
-| ⚡ **Une carte NVIDIA** *(conseillée)* | RTX 20, 30, 40 ou 50, pilote récent. Sans elle : processeur, plus lent |
+| ⚡ **Une carte graphique** *(conseillée)* | NVIDIA RTX 20 à 50, AMD Radeon ou Intel Arc, pilote récent. Sans elle : processeur, plus lent |
 
 **Ensuite :** l'icône **« s »** apparaît près de l'horloge. Appuyez sur <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Espace</kbd>, parlez, et la phrase s'écrit là où se trouve votre curseur.
 
@@ -149,6 +154,7 @@ Le script affiche cinq étapes, `[1/5]` à `[5/5]` : recherche de la version, t�
 | Variable à poser avant | Effet |
 |:--|:--|
 | `$env:SOOAVOICE_VERSION = 'v0.1.0'` | installe cette version au lieu de la dernière |
+| `$env:SOOAVOICE_VARIANTE = 'vulkan'` | force la variante : `'cuda'` (NVIDIA ou processeur) ou `'vulkan'` (Radeon, Arc). Par défaut, choisie selon la carte |
 | `$env:SOOAVOICE_SANS_MODELES = '1'` | ne télécharge pas les modèles (1,9 Go) |
 | `$env:SOOAVOICE_SANS_LANCEMENT = '1'` | ne lance pas l'application à la fin |
 | `$env:SOOAVOICE_SANS_DEMARRAGE = '1'` | ne lance pas Sooavoice au démarrage de Windows |
@@ -167,7 +173,7 @@ Get-ChildItem "$env:LOCALAPPDATA\Sooavoice\logs" | Sort-Object LastWriteTime | S
   Get-Content -Tail 40 -Encoding UTF8 | Select-String 'modèle chargé|prêt|ERROR'
 ```
 
-Le journal doit contenir `prêt (écoute coupée)` puis `modèle chargé sur GPU` (ou `sur CPU` sans carte NVIDIA compatible).
+Le journal doit contenir `prêt (écoute coupée)` puis `modèle chargé sur GPU` (ou `sur CPU` sans carte graphique utilisable).
 
 ### Où sont les choses
 
@@ -194,7 +200,8 @@ Le journal doit contenir `prêt (écoute coupée)` puis `modèle chargé sur GPU
 |:--|:--|:--|
 | `SHA-256 incorrect` | téléchargement abîmé | relancer la commande |
 | `Modeles incomplets` | connexion coupée | relancer `scripts\fetch-models.ps1` (reprise automatique) |
-| Journal : `modèle chargé sur CPU`, icône au cadre ambre | pas de carte NVIDIA, pilote trop ancien, ou carte antérieure aux RTX 20 | mettre à jour le pilote NVIDIA ; sinon le processeur suffit, en plus lent |
+| Journal : `modèle chargé sur CPU`, icône au cadre ambre | pas de carte graphique utilisable, pilote trop ancien, ou mauvaise variante (Radeon avec l'installateur standard) | mettre à jour le pilote ; sur Radeon ou Arc, réinstaller avec `$env:SOOAVOICE_VARIANTE = 'vulkan'` ; sinon le processeur suffit, en plus lent |
+| L'installateur vulkan dit « Vulkan est absent de ce PC » | pilote graphique sans Vulkan | mettre à jour le pilote, ou prendre l'installateur standard |
 | Journal : `modèle introuvable` | modèles absents | `scripts\fetch-models.ps1` |
 | Rien n'est tapé dans un terminal | protection par défaut | `allow_terminals` dans `config.toml`, voir le guide |
 | Aucune icône près de l'horloge | elle est dans la zone masquée | flèche `^` de la barre des tâches |
@@ -324,6 +331,8 @@ Chargement du modèle : 0,95 s (turbo f16, GPU), 0,14 s (small-q5_1, CPU).
 
 </details>
 
+**Variante Vulkan** (Radeon, Arc) : mesurée faute de Radeon sur la même RTX 5070 Ti, elle donne **169 ms** de médiane contre 96 ms pour CUDA sur les trois mêmes phrases, sans erreur de transcription. Sur une vraie Radeon, le chiffre dépendra de la carte.
+
 > [!NOTE]
 > Ces chiffres viennent de voix de synthèse Windows. L'objectif (< 5 % de WER) reste à vérifier sur une vraie voix avec le banc intégré : `sooavoice bench`.
 
@@ -343,6 +352,7 @@ Chargement du modèle : 0,95 s (turbo f16, GPU), 0,14 s (small-q5_1, CPU).
 | LLVM (libclang, pour bindgen) | `C:\Program Files\LLVM` |
 | CUDA + carte NVIDIA | CUDA 13.1 |
 | Inno Setup 6 *(installateur seulement)* | `winget install JRSoftware.InnoSetup` |
+| SDK Vulkan 1.4.335.0 *(variante Vulkan seulement)* | `winget install KhronosGroup.VulkanSDK --version 1.4.335.0` |
 
 Les chemins sont tous posés dans `scripts\env.ps1` : si une version change, c'est le seul fichier à modifier.
 
@@ -356,8 +366,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 # Modèles dans %LOCALAPPDATA%\Sooavoice\models (taille et SHA-256 vérifiés)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
 
-# Fabriquer l'installateur (compile pour les RTX 20 à 50) : target\installateur\
+# Fabriquer les installateurs : target\installateur\  (standard : RTX 20 à 50 ; -Vulkan : Radeon, Arc)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Vulkan
 ```
 
 ### 📦 Modèles

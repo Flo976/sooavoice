@@ -5,7 +5,7 @@
   Tous les chemins sont explicites : les processus Windows lancés depuis WSL
   n'héritent pas toujours du PATH Windows à jour.
 #>
-param([switch]$Cpu)
+param([switch]$Cpu, [switch]$Vulkan)
 $ErrorActionPreference = 'Stop'
 
 # --- Chemins des outils (à ajuster ici si une version change) ---
@@ -31,7 +31,15 @@ foreach ($line in $envDump) {
 }
 
 $prepend = @($cargoBin, $cmakeBin, $vsNinja, $llvmBin)
-if (-not $Cpu) {
+if ($Vulkan) {
+    # Backend Vulkan (Radeon, Arc) : SDK Vulkan (winget install KhronosGroup.VulkanSDK), sans CUDA.
+    # Version figée : le glslc des SDK 1.4.370 refuse des shaders de whisper.cpp 1.8.3
+    # (« RoundingModeRTE … specified multiple times »), et ggml ne se lie alors plus.
+    $sdk = Get-Item 'C:\VulkanSDK\1.4.335.0' -ErrorAction SilentlyContinue
+    if (-not $sdk) { throw 'SDK Vulkan 1.4.335.0 introuvable : winget install KhronosGroup.VulkanSDK --version 1.4.335.0' }
+    $env:VULKAN_SDK = $sdk.FullName
+    $prepend += @("$($sdk.FullName)\Bin")
+} elseif (-not $Cpu) {
     if (-not (Test-Path $cudaPath)) { throw "CUDA introuvable : $cudaPath" }
     $env:CUDA_PATH = $cudaPath
     $env:CUDA_TOOLKIT_ROOT_DIR = $cudaPath

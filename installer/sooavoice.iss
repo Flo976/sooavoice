@@ -7,6 +7,9 @@
 #ifndef AppVersion
   #error AppVersion manquant (lancer scripts\package.ps1)
 #endif
+#ifndef Suffixe
+  #define Suffixe ""
+#endif
 #ifndef Stage
   #error Stage manquant (lancer scripts\package.ps1)
 #endif
@@ -26,7 +29,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
-OutputBaseFilename=Sooavoice-Setup-{#AppVersion}
+OutputBaseFilename=Sooavoice-Setup-{#AppVersion}{#Suffixe}
 SetupIconFile=..\res\sooavoice.ico
 UninstallDisplayIcon={app}\sooavoice.exe
 UninstallDisplayName=Sooavoice
@@ -74,6 +77,18 @@ begin
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -ExecutionPolicy Bypass -Command "' + Cmd + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
+
+#if Suffixe == "-vulkan"
+// La variante Vulkan ne démarre pas sans vulkan-1.dll (livrée par les pilotes graphiques).
+function InitializeSetup(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{sys}\vulkan-1.dll'));
+  if not Result then
+    SuppressibleMsgBox('Vulkan est absent de ce PC (vulkan-1.dll).' + #13#10 + #13#10 +
+      'Mettez à jour le pilote de la carte graphique, ou installez la version standard de Sooavoice, qui fonctionne aussi sur le processeur.',
+      mbError, MB_OK, IDOK);
+end;
+#endif
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
