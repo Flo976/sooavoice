@@ -541,6 +541,8 @@ pub struct MenuState {
     pub autostart: bool,
     /// Transcription sur le processeur demandée (`[engine] prefer_gpu = false`).
     pub cpu_only: bool,
+    /// Priorité à la qualité : la carte graphique est gardée même lente (`gpu_slow_ms = 0`).
+    pub quality_first: bool,
     pub devices: Vec<InputDeviceInfo>,
     /// `None` = « Par défaut ».
     pub selected_device: Option<DeviceId>,
@@ -607,6 +609,8 @@ pub enum MenuAction {
     ToggleAutostart,
     /// « Utiliser le processeur (sans carte graphique) ».
     ToggleCpuOnly,
+    /// « Priorité à la qualité (garder la carte graphique, même lente) ».
+    ToggleQualityFirst,
     SelectDevice(Option<DeviceId>),
     RetryGpu,
     OpenDataDir,

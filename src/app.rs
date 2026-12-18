@@ -1544,6 +1544,7 @@ impl App {
             float_visible: self.cfg.ui.float_visible,
             autostart: self.autostart,
             cpu_only: !self.cfg.engine.prefer_gpu,
+            quality_first: self.cfg.engine.gpu_slow_ms == 0,
             devices: self.devices.clone(),
             selected_device: self.cfg.audio.device.clone(),
             hotkey_toggle: if self.active_hotkeys.toggle.trim().is_empty() {
@@ -2033,6 +2034,18 @@ impl App {
                 {
                     a.start(CaptureSource::Microphone(d));
                 }
+            }
+            MenuAction::ToggleQualityFirst => {
+                let on = self.cfg.engine.gpu_slow_ms != 0;
+                self.cfg.engine.gpu_slow_ms = if on { 0 } else { crate::types::EngineSettings::default().gpu_slow_ms };
+                self.save_config();
+                if let Some(e) = self.engine.as_ref() {
+                    e.set_slow_ms(self.cfg.engine.gpu_slow_ms);
+                }
+                info!(actif = on, "priorité à la qualité");
+                let msg = if on { "Priorité à la qualité : la carte graphique est gardée, même lente." } else { "Priorité à la vitesse : repli sur le processeur si la carte est lente." };
+                toast::show(msg, ToastKind::Info);
+                userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCpuOnly => {
                 let cpu = self.cfg.engine.prefer_gpu;

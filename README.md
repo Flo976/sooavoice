@@ -60,8 +60,8 @@ Dites à Claude Code :
 
 | Votre carte graphique | Installateur | Taille |
 |:--|:--|--:|
-| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.2.exe` | 528 Mo |
-| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-0.1.2-vulkan.exe` | 15 Mo |
+| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.3.exe` | 528 Mo |
+| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-0.1.3-vulkan.exe` | 15 Mo |
 
 La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque.
 
@@ -340,7 +340,7 @@ Chargement du modèle : 0,95 s (turbo f16, GPU), 0,14 s (small-q5_1, CPU).
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Sooavoice\scripts\comparer.ps1"
 ```
 
-Le script affiche le temps par phrase et le taux d'erreurs des deux. Pour rester sur le processeur : menu de l'icône > **Utiliser le processeur (sans carte graphique)**. Avec plusieurs cartes, `$env:SOOAVOICE_CARTE = 'bout du nom'` choisit celle à utiliser.
+Le script affiche le temps par phrase et le taux d'erreurs des deux. Pour rester sur le processeur : menu de l'icône > **Utiliser le processeur (sans carte graphique)**. Pour garder la carte même lente, parce que la justesse compte plus que le délai : **Priorité à la qualité** (ou `gpu_slow_ms = 0` dans `[engine]` de `config.toml`). Avec plusieurs cartes, `$env:SOOAVOICE_CARTE = 'bout du nom'` choisit celle à utiliser.
 
 > [!NOTE]
 > Ces chiffres viennent de voix de synthèse Windows. L'objectif (< 5 % de WER) reste à vérifier sur une vraie voix avec le banc intégré : `sooavoice bench`.

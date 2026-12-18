@@ -787,6 +787,16 @@ impl Core {
         self.init();
     }
 
+    /// Change le seuil de lenteur. À 0 (priorité à la qualité), un repli pour lenteur est annulé :
+    /// la carte est retentée tout de suite.
+    fn set_slow_ms(&mut self, ms: u32) {
+        self.settings.gpu_slow_ms = ms;
+        self.slow = SlowMonitor::new(ms);
+        if ms == 0 && self.active() == Some(BackendKind::Cpu) && self.why_not_gpu().is_none() {
+            self.init();
+        }
+    }
+
     fn set_force_cpu(&mut self, on: bool) {
         // Vaut aussi pour le réglage `prefer_gpu` (menu « Utiliser le processeur »).
         let was = self.force_cpu || !self.settings.prefer_gpu;
@@ -1046,6 +1056,7 @@ enum Cmd {
     UpdateVocab(Arc<VocabSnapshot>),
     RetryGpu,
     ForceCpu(bool),
+    SetSlowMs(u32),
     SetListening(bool),
     Shutdown,
 }
@@ -1090,6 +1101,11 @@ impl EngineHandle {
     }
 
     /// Forcer le CPU (banc `--cpu`).
+    /// Seuil « carte trop lente » (0 = priorité à la qualité : la carte est gardée, même lente).
+    pub fn set_slow_ms(&self, ms: u32) {
+        let _ = self.cmd.send(Cmd::SetSlowMs(ms));
+    }
+
     pub fn force_cpu(&self, on: bool) {
         let _ = self.cmd.send(Cmd::ForceCpu(on));
     }
@@ -1166,6 +1182,7 @@ fn engine_thread(
                 core.changed = true;
             }
             Cmd::ForceCpu(on) => core.set_force_cpu(on),
+            Cmd::SetSlowMs(ms) => core.set_slow_ms(ms),
             Cmd::SetListening(on) => core.listening = on,
             // Traitée dans la boucle (elle a besoin de la file des segments).
             Cmd::Job(_) => {}
@@ -1501,7 +1518,12 @@ mod tests {
         let samples = crate::audio::load_wav_16k_mono(&wav).unwrap();
         let vocab = VocabSnapshot::default();
         for force_cpu in [false, true] {
-            let mut e = OfflineEngine::load(&EngineSettings::default(), &models_dir(), force_cpu).unwrap();
+            // `SOOAVOICE_TEST_SLOW_MS=0` : priorité à la qualité (carte gardée même lente).
+            let mut settings = EngineSettings::default();
+            if let Some(ms) = std::env::var("SOOAVOICE_TEST_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+                settings.gpu_slow_ms = ms;
+            }
+            let mut e = OfflineEngine::load(&settings, &models_dir(), force_cpu).unwrap();
             let t = e.transcribe(&samples, &vocab).unwrap();
             eprintln!("{:?} {:?} {} ms : {}", e.backend_state(), t.backend, t.inference_ms, t.text);
             assert!(!t.text.is_empty());

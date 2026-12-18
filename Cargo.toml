@@ -1,6 +1,6 @@
 [package]
 name = "sooavoice"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Dictée vocale locale pour Windows (Whisper via whisper.cpp)"
 license = "UNLICENSED"
