@@ -509,6 +509,13 @@ pub enum PilotEvent {
     Dire(String),
     /// Faire taire la voix (« Ajanony »).
     Taire,
+    /// Accord vocal demandé (identifiant) : la voix se tait, sa file est vidée et plus rien d'autre
+    /// n'est dit jusqu'à `Question(None)` ; l'App répond par `PilotHandle::voix_tue`.
+    SilenceAccord(u64),
+    /// Question d'un accord vocal : affichée jusqu'à la réponse et dite MOT POUR MOT (jamais
+    /// abrégée : le oui porte sur ce texte entier). Si elle ne peut pas être dite, l'App répond par
+    /// `PilotHandle::question_muette`.
+    QuestionAccord { id: u64, texte: String },
 }
 
 /// État affiché par l'icône et le bouton flottant.

@@ -64,9 +64,11 @@ enum Cmd {
     },
     /// Liste les micros vus par Windows
     Micros,
-    /// Mode pilote sans micro : la phrase suit le même chemin qu'en mode pilote (mots de
-    /// contrôle, ordre simple, ou tâche Freefall). Les lignes tapées ensuite sont dites aussi
-    /// (« Eny », « Tsia », « Ajanony »).
+    /// Mode pilote sans micro : la phrase est injectée dans le pilote de l'application en cours
+    /// et suit la voie réelle (voix, historique, journal, conversation Claude) ; les événements et
+    /// les durées sont affichés. Codes : 0 traité ou répondu, 1 refus ou échec, 3 délai sans
+    /// réponse, 4 application absente. Avec --faux, --sans-action ou --local : pilote propre à
+    /// cette commande, et les lignes tapées ensuite sont dites aussi (« Eny », « Tsia », « Ajanony »).
     PiloteEssai {
         phrase: String,
         /// Faux Freefall (testdata\faux-freefall.ps1), sans vérification du modèle : rien
@@ -76,6 +78,15 @@ enum Cmd {
         /// Décrit les ordres simples (et Échap Échap) sans les exécuter
         #[arg(long)]
         sans_action: bool,
+        /// Phrase dite touche du pilote maintenue (adressée au pilote dans tous les états)
+        #[arg(long)]
+        touche: bool,
+        /// Attente de la réponse de Claude, en secondes (essai dans l'application)
+        #[arg(long, default_value_t = 180)]
+        attendre: u32,
+        /// Pilote propre à cette commande, même si l'application tourne (ni voix ni historique)
+        #[arg(long)]
+        local: bool,
     },
     /// Ordre simple exécuté par Sooavoice (fenêtres, applications, sites, ChatGPT), pour Claude
     /// Code : rien n'est jamais renvoyé à Claude. Code 2 : ordre non reconnu
@@ -468,7 +479,9 @@ fn real_main() -> Result<i32> {
             }
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
-        Some(Cmd::PiloteEssai { phrase, faux, sans_action }) => return pilot::essai(&phrase, faux, sans_action),
+        Some(Cmd::PiloteEssai { phrase, faux, sans_action, touche, attendre, local }) => {
+            return pilot::essai(&phrase, faux, sans_action, touche, attendre, local);
+        }
         Some(Cmd::PiloteOrdre { ordre, freefall, sans_action }) => return pilot::ordre(&ordre, freefall, sans_action),
         Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
         Some(Cmd::PiloteUi { action }) => return Ok(pilot::outils::ui::executer(&action)),
