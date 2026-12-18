@@ -1770,12 +1770,18 @@ impl App {
     /// Dit ce qui se dit de `texte`. Jamais pendant une réunion (elle enregistre les haut-parleurs)
     /// ni session verrouillée : la bulle suffit.
     fn dire(&self, texte: &str) {
+        // Première ligne, puis le bloc `[lire]` en entier s'il y en a un.
+        for t in crate::pilot::parole::dits(texte) {
+            self.prononcer(&t);
+        }
+    }
+
+    /// Dit `texte` tel quel (déjà préparé pour la voix), aux mêmes conditions que `dire`.
+    fn prononcer(&self, texte: &str) {
         // Bureau relu aussi : Windows signale une reconnexion alors que l'écran reste verrouillé.
         let permis = self.meeting.live.is_none() && !self.locked && foreground::input_desktop_is_default();
-        if let Some(v) = self.voix.as_ref().filter(|_| permis)
-            && let Some(t) = crate::pilot::parole::a_dire(texte)
-        {
-            v.dire(&t);
+        if let Some(v) = self.voix.as_ref().filter(|_| permis) {
+            v.dire(texte);
         }
     }
 
@@ -1813,6 +1819,7 @@ impl App {
                 }
             }
             PilotEvent::Dire(t) => self.dire(&t),
+            PilotEvent::Lire(t) => self.prononcer(&t),
             PilotEvent::Taire => crate::voix::poignee().couper(),
             PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) => {}
         }

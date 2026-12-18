@@ -40,6 +40,8 @@ const TRAINE: Duration = Duration::from_millis(300);
 const FERMETURE: Duration = Duration::from_secs(2);
 /// Attente au plus que l'utilisateur ait fini de parler ; au-delà, le texte n'est pas dit.
 const ATTENTE_MAX: Duration = Duration::from_secs(10);
+/// Texte long : son préparé d'avance au plus (mémoire bornée, presque rien à jeter à la coupure).
+const AVANCE_MAX: Duration = Duration::from_secs(15);
 /// Sans appel de la sortie audio depuis ce temps, plus rien ne sort : la voix ne parle plus.
 const SORTIE_MUETTE: Duration = Duration::from_millis(500);
 
@@ -751,7 +753,6 @@ fn attendre_silence(n: u64, limite: Instant, poignee: &Poignee, occupe: impl Fn(
             poignee.poser_suite(false);
         }
         if Instant::now() >= limite {
-            info!("voix : texte abandonné (l'utilisateur parle)");
             return false;
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -783,17 +784,35 @@ fn dire(
         if i == 0 {
             info!("voix : première phrase prête en {} ms", t0.elapsed().as_millis());
             if !libre() {
+                if !poignee.coupee(n) {
+                    // Jamais le texte : sa longueur seulement.
+                    info!(
+                        caracteres = texte.chars().count(),
+                        "voix : texte abandonné, l'utilisateur parlait encore {} s après la demande",
+                        ATTENTE_MAX.as_secs()
+                    );
+                }
                 break;
             }
         }
         s.fin = s.fin.max(Instant::now()) + Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64);
         poignee.poser_suite(true);
         let _ = s.vers_rappel.send(Lecture { n, echantillons: ech });
+        // Lecture longue : la synthèse va plus vite que la parole ; elle attend ici, et une coupure
+        // arrête tout de suite.
+        while trop_d_avance(s.fin, Instant::now()) && !poignee.coupee(n) && !s.erreur.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     if let Some(s) = sortie {
         let _ = s.vers_rappel.send(Lecture { n, echantillons: Vec::new() });
     }
     Ok(())
+}
+
+/// Vrai si plus d'[`AVANCE_MAX`] de son attend déjà la sortie (`fin` : fin prévue de ce qui est confié).
+fn trop_d_avance(fin: Instant, maintenant: Instant) -> bool {
+    fin.saturating_duration_since(maintenant) > AVANCE_MAX
 }
 
 /// Sortie par défaut, à son format ; blocs de 10 ms si le pilote audio les accepte.
@@ -1125,6 +1144,30 @@ mod tests {
         b.dire(vec![0.25; 100]);
         let v = b.bloc();
         assert!(v[..100].iter().all(|&v| v == 0.25) && v[100..].iter().all(|&v| v == 0.0), "un texte demandé après est dit");
+    }
+
+    /// Lecture longue : toutes les phrases en file du texte coupé sont jetées, le texte suivant est dit.
+    #[test]
+    fn coupure_d_un_texte_long() {
+        let mut b = Banc::new();
+        let n = b.dire(vec![0.5; 4_800]);
+        for _ in 0..40 {
+            b.tx.send(Lecture { n, echantillons: vec![0.5; 4_800] }).unwrap();
+        }
+        b.tx.send(Lecture { n, echantillons: Vec::new() }).unwrap();
+        assert!(b.bloc().iter().all(|&v| v == 0.5));
+        b.p.couper();
+        b.bloc();
+        assert!(b.bloc().iter().all(|&v| v == 0.0) && !b.p.0.suite.load(Ordering::SeqCst), "file vidée d'un coup");
+        b.dire(vec![0.25; 100]);
+        assert!(b.bloc()[..100].iter().all(|&v| v == 0.25));
+        // Aucun plafond de longueur : 4000 caractères donnent toutes leurs phrases.
+        let texte = "Une phrase ordinaire de la réponse lue. ".repeat(100);
+        assert_eq!(texte.chars().count(), 4000);
+        assert_eq!(phrases(&texte).len(), 100);
+        // La synthèse n'attend que si la sortie a plus de 15 s d'avance.
+        let t = Instant::now();
+        assert!(!trop_d_avance(t + Duration::from_secs(14), t) && trop_d_avance(t + Duration::from_secs(16), t) && !trop_d_avance(t, t + AVANCE_MAX));
     }
 
     #[test]

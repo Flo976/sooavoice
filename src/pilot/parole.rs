@@ -1,5 +1,10 @@
 //! Ce qui est dit à voix haute d'une réponse de Claude : sa première ligne utile, puis sa dernière
 //! phrase si c'est une question. Fonctions pures ; la bulle, elle, montre la réponse complète.
+//!
+//! Lecture longue : un bloc délimité par une ligne `[lire]` et une ligne `[/lire]` (seules sur leur
+//! ligne, casse indifférente) est dit EN ENTIER après la première ligne ([`a_lire`], [`dits`]),
+//! jusqu'à [`LECTURE_MAX`] caractères. [`lecture`] prépare de même un texte venu d'ailleurs (la
+//! réponse de ChatGPT).
 
 /// Longueur dite au plus, en caractères (une vingtaine de secondes).
 const DIT_MAX: usize = 300;
@@ -12,8 +17,145 @@ struct Ligne {
     liste: bool,
 }
 
-/// Texte à dire, ou None s'il n'y a rien à dire (« Ignoré. », code seul, réponse vide).
+/// Longueur lue au plus d'un bloc `[lire]` ou d'une réponse de ChatGPT (quatre à cinq minutes).
+pub const LECTURE_MAX: usize = 4000;
+/// Dit à la place de ce qui dépasse [`LECTURE_MAX`].
+const SUITE_A_L_ECRAN: &str = "La suite est à l'écran.";
+
+/// Texte à dire, ou None s'il n'y a rien à dire (« Ignoré. », code seul, réponse vide). Le contenu
+/// d'un bloc `[lire]` n'en fait pas partie : il est rendu par [`a_lire`].
 pub fn a_dire(reponse: &str) -> Option<String> {
+    let p = parties(reponse);
+    match p.bloc {
+        None => premiere_ligne(reponse),
+        Some(_) => premiere_ligne(&format!("{}\n{}", p.avant, p.apres)),
+    }
+}
+
+/// Texte du bloc `[lire]` … `[/lire]` prêt pour la voix, ou None sans bloc (ou bloc sans rien à dire).
+pub fn a_lire(reponse: &str) -> Option<String> {
+    parties(reponse).bloc.and_then(|b| lecture(&b))
+}
+
+/// Tout ce qui se dit d'une réponse, dans l'ordre : sa première ligne, le bloc `[lire]` en entier,
+/// puis la question posée après le bloc. Sans bloc : [`a_dire`] seul.
+pub fn dits(reponse: &str) -> Vec<String> {
+    let p = parties(reponse);
+    let Some(bloc) = &p.bloc else { return premiere_ligne(reponse).into_iter().collect() };
+    let debut = premiere_ligne(&p.avant);
+    // Rien avant le bloc : ce qui le suit est dit après lui ; sinon seulement la question finale.
+    let fin = match debut {
+        Some(_) => question_finale(&lignes_utiles(&p.apres)).map(|q| raccourcir(&q, DIT_MAX)),
+        None => premiere_ligne(&p.apres),
+    };
+    debut.into_iter().chain(lecture(bloc)).chain(fin).collect()
+}
+
+/// Texte entier nettoyé pour la voix (mêmes nettoyages que la première ligne : ni Markdown, ni
+/// adresse web, ni chemin, ni code ; titres et éléments de liste dits comme des phrases), une
+/// ligne par ligne utile. Au-delà de [`LECTURE_MAX`] caractères : coupé en fin de phrase, puis
+/// « La suite est à l'écran. ». None s'il n'y a rien à dire.
+pub fn lecture(texte: &str) -> Option<String> {
+    let place = LECTURE_MAX - SUITE_A_L_ECRAN.chars().count() - 1;
+    let mut out = String::new();
+    let mut pris = 0;
+    let mut coupe = false;
+    'lignes: for l in lignes_utiles(texte) {
+        let mut ligne = String::new();
+        let mut ps = phrases(&l.texte);
+        // Titre ou élément de liste sans ponctuation : une phrase.
+        if let Some(d) = ps.last_mut()
+            && d.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '»' | '"' | '”' | ')' | '%' | '€'))
+        {
+            d.push('.');
+        }
+        for p in ps {
+            let n = p.chars().count() + 1;
+            if pris + n > place {
+                coupe = true;
+                // Une seule phrase démesurée : son début.
+                if pris == 0 {
+                    ligne = raccourcir(&p, place);
+                }
+                if !ligne.is_empty() {
+                    ajouter_ligne(&mut out, &ligne);
+                }
+                break 'lignes;
+            }
+            pris += n;
+            if !ligne.is_empty() {
+                ligne.push(' ');
+            }
+            ligne.push_str(&p);
+        }
+        ajouter_ligne(&mut out, &ligne);
+    }
+    if coupe {
+        ajouter_ligne(&mut out, SUITE_A_L_ECRAN);
+    }
+    Some(out).filter(|o| o.chars().any(char::is_alphanumeric))
+}
+
+fn ajouter_ligne(out: &mut String, ligne: &str) {
+    if ligne.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(ligne);
+}
+
+/// Vrai pour une ligne `[lire]` ou `[/lire]` : jamais affichée ni dite.
+pub fn balise(ligne: &str) -> bool {
+    balise_de(ligne).is_some()
+}
+
+/// `[lire]` : Some(vrai) ; `[/lire]` : Some(faux). Seule sur sa ligne (mise en gras ou entre accents
+/// graves tolérée), casse indifférente.
+fn balise_de(ligne: &str) -> Option<bool> {
+    match ligne.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '`' | '_')).to_lowercase().as_str() {
+        "[lire]" => Some(true),
+        "[/lire]" => Some(false),
+        _ => None,
+    }
+}
+
+/// Réponse séparée de son bloc `[lire]` (plusieurs blocs : réunis). Un bloc jamais fermé va
+/// jusqu'à la fin.
+struct Parties {
+    avant: String,
+    bloc: Option<String>,
+    apres: String,
+}
+
+fn parties(reponse: &str) -> Parties {
+    let mut p = Parties { avant: String::new(), bloc: None, apres: String::new() };
+    let mut dedans = false;
+    for l in reponse.lines() {
+        match balise_de(l) {
+            Some(ouvre) => {
+                dedans = ouvre;
+                if ouvre {
+                    p.bloc.get_or_insert_with(String::new);
+                }
+            }
+            None => {
+                let vers = match (&mut p.bloc, dedans) {
+                    (Some(b), true) => b,
+                    (Some(_), false) => &mut p.apres,
+                    (None, _) => &mut p.avant,
+                };
+                vers.push_str(l);
+                vers.push('\n');
+            }
+        }
+    }
+    p
+}
+
+/// Première ligne utile, puis dernière phrase si c'est une question.
+fn premiere_ligne(reponse: &str) -> Option<String> {
     let lignes = lignes_utiles(reponse);
     // Un titre (« ## Résultat ») n'apprend rien, sauf s'il est seul.
     let premiere = lignes.iter().find(|l| !l.titre).or(lignes.first())?;
@@ -336,6 +478,52 @@ mod tests {
         assert!(d.chars().count() <= DIT_MAX && d.ends_with("… Auquel j'écris ?"), "{d}");
         let d = dit(&format!("Fait.\n\n{}?", "mot ".repeat(400)));
         assert!(d.chars().count() <= DIT_MAX, "{d}");
+    }
+
+    #[test]
+    fn bloc_a_lire() {
+        let r = "Voici le brouillon.\n\n[lire]\nBonjour,\n\nLe **devis** est prêt : voir https://exemple.fr/d.\n- premier point\n- second point !\n```\ncode\n```\n[/LIRE]\n\nJe l'envoie ?";
+        // Le bloc n'est pas dit deux fois : la première ligne et la question restent seules.
+        assert_eq!(dit(r), "Voici le brouillon. Je l'envoie ?");
+        assert_eq!(a_lire(r).unwrap(), "Bonjour,\nLe devis est prêt : voir ce lien.\npremier point.\nsecond point !");
+        assert_eq!(dits(r), ["Voici le brouillon.", "Bonjour,\nLe devis est prêt : voir ce lien.\npremier point.\nsecond point !", "Je l'envoie ?"]);
+        // Sans bloc : comme avant.
+        let simple = "C'est fait.\n\nDétails. Je continue ?";
+        assert_eq!(a_lire(simple), None);
+        assert_eq!(dits(simple), [dit(simple)]);
+        assert!(dits("Ignoré.").is_empty());
+        // Balise au milieu d'une ligne : du texte ordinaire.
+        assert_eq!(a_lire("Écris [lire] puis [/lire] autour du texte."), None);
+        // Bloc seul, puis une phrase : lue après lui. Bloc jamais fermé : jusqu'à la fin.
+        assert_eq!(dits("[lire]\nUn. Deux.\n[/lire]\nRien n'est envoyé."), ["Un. Deux.", "Rien n'est envoyé."]);
+        assert_eq!(dits("Écoute.\n  **[Lire]**  \nUn.\nDeux"), ["Écoute.", "Un.\nDeux."]);
+        // Deux blocs : réunis ; bloc vide ou de code seul : rien à lire.
+        assert_eq!(a_lire("[lire]\nUn.\n[/lire]\nEntre.\n[lire]\nDeux.\n[/lire]").unwrap(), "Un.\nDeux.");
+        assert_eq!(a_lire("Fait.\n[lire]\n```\nx\n```\n[/lire]"), None);
+        assert_eq!(dits("Fait.\n[lire]\n[/lire]"), ["Fait."]);
+        assert!(balise(" [LIRE] ") && balise("`[/lire]`") && !balise("[lire] la suite") && !balise("lire"));
+    }
+
+    #[test]
+    fn lecture_longue() {
+        // Tout est dit sous le plafond, titres et listes compris.
+        assert_eq!(lecture("## Résumé\n1. Le livre parle d'un voyage\n2. Il finit bien.\n\n| a | b |").unwrap(), "Résumé.\nLe livre parle d'un voyage.\nIl finit bien.");
+        let phrase = "Voici une phrase de taille moyenne qui raconte ce qui a été fait. ";
+        let court = lecture(&phrase.repeat(40)).unwrap();
+        assert_eq!(court.matches("Voici").count(), 40);
+        assert!(!court.contains("La suite"));
+        // Au-delà : coupé en fin de phrase, et dit.
+        let long = lecture(&format!("{}\n{}", phrase.repeat(50), phrase.repeat(50))).unwrap();
+        assert!(long.chars().count() <= LECTURE_MAX, "{}", long.chars().count());
+        assert!(long.chars().count() > LECTURE_MAX - 200 && long.ends_with("a été fait.\nLa suite est à l'écran."), "{}", &long[long.len() - 80..]);
+        let d = lecture(&"mot ".repeat(3000)).unwrap();
+        assert!(d.chars().count() <= LECTURE_MAX && d.ends_with("mot…\nLa suite est à l'écran."), "{}", &d[d.len() - 60..]);
+        assert_eq!(lecture("```\ncode\n```\n---"), None);
+        assert_eq!(lecture(""), None);
+        // La voix reçoit tout : ses phrases couvrent les 4000 caractères.
+        let dites = crate::voix::phrases(&long);
+        assert_eq!(dites.iter().filter(|p| p.starts_with("Voici")).count(), long.matches("Voici").count());
+        assert_eq!(dites.last().map(String::as_str), Some("La suite est à l'écran."));
     }
 
     #[test]

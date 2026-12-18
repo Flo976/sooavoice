@@ -507,6 +507,9 @@ pub enum PilotEvent {
     /// À dire à voix haute : réponse de Claude, échec ou refus (texte entier, l'App en garde ce
     /// qui se dit).
     Dire(String),
+    /// À lire à voix haute en entier : texte déjà préparé pour la voix (`parole::lecture`), par
+    /// exemple la réponse de ChatGPT.
+    Lire(String),
     /// Faire taire la voix (« Ajanony »).
     Taire,
 }
