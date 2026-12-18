@@ -467,3 +467,354 @@ fn erreur_sans_titre_d_onglet() {
     assert_eq!(e, "onglet Gmail non détaché : nouvelle fenêtre de l'onglet non apparue ; rien n'est placé");
     assert!(!e.contains(&t.title) && !e.contains("prenom.nom"));
 }
+
+// ------------------------------------------------------------------ formulations, terminal, constat
+
+#[test]
+fn phrases_politesses_et_variantes() {
+    let cols = |names: &[&str]| named(names, Layout::Columns);
+    for p in [
+        "Mets côte à côte Word et Excel",
+        "Mets Word à côté de Excel",
+        "Mets Word à côté d'Excel.",
+        "Mets Word et Excel côtes à côtes",
+        "Mets Word et Excel en côte à côte",
+        "Peux-tu mettre Word et Excel côte à côte ?",
+        "Tu peux mettre Word et Excel côte à côte s'il te plaît",
+        "Est-ce que tu peux mettre Word et Excel côte à côte, merci",
+        "S'il te plaît, mets Word et Excel côte à côte.",
+        "Mets Word et Excel côte à côte, s'il te plaît. Merci !",
+        "Place Word et Excel l'un à côté de l'autre",
+    ] {
+        assert_eq!(parse(p), cols(&["word", "excel"]), "{p}");
+    }
+    assert_eq!(parse("Mets Chrome à côté du terminal"), cols(&["chrome", "terminal"]));
+    assert_eq!(parse("Mets côte à côte Chrome, Word et la console"), cols(&["chrome", "word", "console"]));
+    assert_eq!(parse("Mets Chrome et l'invite de commandes côte à côte"), cols(&["chrome", "invite de commandes"]));
+    assert_eq!(parse("Range l'écran, s'il te plaît."), Some(ArrangeOrder::Tile));
+    assert_eq!(parse("Annule le rangement, merci"), Some(ArrangeOrder::Undo));
+    // Faux noms (mot de liaison en fin de nom, phrase coupée, enchaînement) : pas un rangement.
+    for p in [
+        "Mets Word et côte à côte",
+        "Mets Word et Excel de côte à côte",
+        "Mets Word puis Excel côte à côte",
+        "Mets Chrome à côté de",
+        "Mets Chrome à côté du",
+        "Mets Chrome à côté de Word et ferme Excel",
+        "Mets la lampe à côté de la fenêtre à côté de la porte",
+        "Mets côte à côte Word",
+        "Mets côte à côte",
+        "Merci",
+        "S'il te plaît",
+    ] {
+        assert_eq!(parse(p), None, "{p}");
+    }
+    // « X à côté de Y » sans verbe : seulement si X est un programme ou un site connu, ou un terminal.
+    assert_eq!(parse("Word à côté de Excel"), cols(&["word", "excel"]));
+    assert_eq!(parse("Chrome à côté du terminal, s'il te plaît"), cols(&["chrome", "terminal"]));
+    assert_eq!(parse("Le terminal à côté de Chrome"), cols(&["terminal", "chrome"]));
+    assert_eq!(parse("Gmail à côté d'une fenêtre inconnue"), cols(&["gmail", "inconnue"]));
+    for p in [
+        "Regarde à côté de la porte",
+        "C'est à côté de la gare",
+        "Clique à côté de Chrome",
+        "Ouvre Chrome à côté du terminal",
+        "Le restaurant à côté de Word",
+        "L'onglet Gmail à côté de Chrome",
+        "Chrome à côté de",
+        "Chrome à côté de Word et ferme Excel",
+        "Chrome à côté de la grande fenêtre bleue qui est ouverte là",
+    ] {
+        assert_eq!(parse(p), None, "{p}");
+    }
+    assert_eq!(parse("Mets Word et Excel côte à côte").unwrap().kind(), "colonnes");
+    assert_eq!(parse("Mets Word à gauche et Excel à droite").unwrap().kind(), "gauche et droite");
+    assert_eq!(parse("Mets Word et Excel côte à côte").unwrap().target_count(), 2);
+    assert_eq!((ArrangeOrder::Tile.kind(), ArrangeOrder::Tile.target_count()), ("mosaïque", 0));
+    assert_eq!(parse("Va sur l'onglet Gmail").unwrap().kind(), "onglet");
+}
+
+fn term(hwnd: isize, title: &str) -> WinInfo {
+    WinInfo { class: "CASCADIA_HOSTING_WINDOW_CLASS".into(), ..win(hwnd, "WindowsTerminal.exe", title) }
+}
+
+#[test]
+fn le_terminal_par_ses_synonymes() {
+    let wt = term(1, "Windows PowerShell");
+    let conhost = WinInfo { class: "ConsoleWindowClass".into(), ..win(2, "cmd.exe", "Invite de commandes") };
+    let doc = win(3, "chrome.exe", "Terminal et console - Google Chrome");
+    let word = win(4, "WINWORD.EXE", "Le terminal de fret.docx - Word");
+    for q in ["terminal", "terminale", "console", "invite de commandes", "ligne de commande", "powershell", "terminal windows"] {
+        assert!(is_terminal_name(q), "{q}");
+        assert_eq!(window_score(q, &[], &wt, false), 1.0, "{q}");
+        assert_eq!(window_score(q, &[], &conhost, false), 1.0, "{q}");
+        // Jamais un document ni un onglet dont le titre contient le mot.
+        assert_eq!(window_score(q, &[], &doc, true), 0.0, "{q}");
+        assert_eq!(window_score(q, &[], &word, false), 0.0, "{q}");
+    }
+    assert!(!is_terminal_name("terminal de fret"));
+    assert!(!is_terminal_name("word"));
+    // Les noms analysés tombent bien sur ces synonymes.
+    for (p, n) in [
+        ("Mets Chrome et le terminal côte à côte", "terminal"),
+        ("Mets Chrome et la console côte à côte", "console"),
+        ("Mets Chrome et la ligne de commande côte à côte", "ligne de commande"),
+        ("Mets Chrome et PowerShell côte à côte", "powershell"),
+        ("Mets Chrome et le terminal Windows côte à côte", "terminal windows"),
+        ("Mets Chrome et la terminale côte à côte", "terminale"),
+    ] {
+        match parse(p) {
+            Some(ArrangeOrder::Named { targets, .. }) => assert!(targets[1].name == n && is_terminal_name(&targets[1].name), "{p} : {targets:?}"),
+            o => panic!("{p} : {o:?}"),
+        }
+    }
+}
+
+#[test]
+fn conversation_du_pilote_jamais_prise_pour_le_terminal() {
+    // La fenêtre de la conversation est la plus haute : « le terminal » désigne l'autre.
+    let session = WinInfo { pilot_session: true, ..term(1, "✳ Conversation") };
+    let other = term(2, "Windows PowerShell");
+    let wins = vec![session.clone(), other.clone(), win(3, "chrome.exe", "Nouvel onglet - Google Chrome")];
+    assert_eq!(find_window("terminal", &[], &wins, false, 0.8, &[]).map(|w| w.hwnd), Some(2));
+    // Dans l'autre ordre aussi.
+    let wins = vec![other.clone(), session.clone()];
+    assert_eq!(find_window("console", &[], &wins, false, 0.8, &[]).map(|w| w.hwnd), Some(2));
+    // Seule fenêtre de terminal : acceptée.
+    let wins = vec![win(3, "chrome.exe", "Nouvel onglet - Google Chrome"), session.clone()];
+    assert_eq!(find_window("terminal", &[], &wins, false, 0.8, &[]).map(|w| w.hwnd), Some(1));
+    // L'autre déjà prise par un nom précédent : il reste celle de la conversation.
+    let wins = vec![session, other];
+    assert_eq!(find_window("terminal", &[], &wins, false, 0.8, &[2]).map(|w| w.hwnd), Some(1));
+    // Aucun terminal.
+    assert_eq!(find_window("terminal", &[], &[win(3, "chrome.exe", "Terminal - Google Chrome")], true, 0.8, &[]).map(|w| w.hwnd), None);
+}
+
+#[test]
+fn fenetres_de_la_conversation_du_pilote() {
+    use crate::pilot::delegate::Proc;
+    let p = |pid: u32, parent: u32, exe: &str| Proc { pid, parent, exe: exe.into() };
+    let procs = vec![p(10, 1, "WindowsTerminal.exe"), p(20, 10, "pwsh.exe"), p(30, 20, "claude.exe"), p(11, 1, "WindowsTerminal.exe"), p(50, 1, "chrome.exe")];
+    let at = |hwnd: isize, pid: u32, title: &str| WinInfo { pid, ..term(hwnd, title) };
+    // Deux processus de terminal : celui qui est l'ancêtre de claude.exe.
+    let wins = vec![at(1, 10, "PowerShell"), at(2, 11, "PowerShell"), WinInfo { pid: 50, ..win(3, "chrome.exe", "Page") }];
+    assert_eq!(pilot_session_windows(&wins, &procs, 30), vec![1]);
+    // Un seul processus, deux fenêtres (Windows Terminal) : celle au titre de Claude Code.
+    let wins = vec![at(1, 10, "PowerShell"), at(2, 10, "✳ Rangement des fenêtres")];
+    assert_eq!(pilot_session_windows(&wins, &procs, 30), vec![2]);
+    // Aucun titre ne tranche : les deux (aucune n'est alors préférée à l'autre).
+    let wins = vec![at(1, 10, "PowerShell"), at(2, 10, "Administrateur")];
+    assert_eq!(pilot_session_windows(&wins, &procs, 30), vec![1, 2]);
+    // Processus inconnu, ancêtre qui n'est pas un terminal, boucle de parents : rien, sans boucler.
+    assert!(pilot_session_windows(&wins, &procs, 999).is_empty());
+    let wins = vec![WinInfo { pid: 50, ..win(3, "chrome.exe", "Page") }];
+    assert!(pilot_session_windows(&wins, &[p(50, 1, "chrome.exe"), p(60, 50, "claude.exe")], 60).is_empty());
+    assert!(pilot_session_windows(&[at(1, 10, "PowerShell")], &[p(70, 71, "claude.exe"), p(71, 70, "x.exe")], 70).is_empty());
+}
+
+#[test]
+fn bulle_de_l_annulation_relue() {
+    assert_eq!(undo_message(3, 3), Ok("Rangement annulé : 3 fenêtres remises comme avant".into()));
+    assert_eq!(undo_message(1, 1), Ok("Rangement annulé : 1 fenêtre remise comme avant".into()));
+    assert_eq!(undo_message(3, 2), Err("annulation incomplète : 2 fenêtres sur 3 remises comme avant".into()));
+    assert_eq!(undo_message(2, 0), Err("annulation incomplète : 0 fenêtre sur 2 remise comme avant".into()));
+    assert!(undo_message(0, 0).is_err());
+}
+
+/// Fenêtre de la console lue par le processus auxiliaire : elle seule est marquée, même quand le
+/// titre ne départage rien (plusieurs fenêtres Windows Terminal avec Claude Code, ou aucune).
+#[test]
+fn fenetre_de_la_console_critere_sur() {
+    use crate::pilot::delegate::Proc;
+    let p = |pid: u32, parent: u32, exe: &str| Proc { pid, parent, exe: exe.into() };
+    let procs = vec![p(10, 1, "WindowsTerminal.exe"), p(30, 10, "claude.exe")];
+    let at = |hwnd: isize, pid: u32, title: &str| WinInfo { pid, ..term(hwnd, title) };
+    // Un processus, trois fenêtres, toutes au titre de Claude Code : le titre marquerait les trois.
+    let wins = vec![at(1, 10, "✳ Autre travail"), at(2, 10, "✳ Conversation du pilote"), at(3, 10, "✳ Encore un autre")];
+    assert_eq!(pilot_session_windows(&wins, &procs, 30), vec![1, 2, 3]);
+    assert_eq!(session_marks(&wins, Some(2), &procs, 30), vec![2]);
+    // Aucune au titre de Claude Code : pareil.
+    let wins = vec![at(1, 10, "PowerShell"), at(2, 10, "Administrateur")];
+    assert_eq!(session_marks(&wins, Some(2), &procs, 30), vec![2]);
+    // Console illisible, ou fenêtre absente de la liste (console cachée sans propriétaire) : le
+    // critère incertain.
+    assert_eq!(session_marks(&wins, None, &procs, 30), vec![1, 2]);
+    assert_eq!(session_marks(&wins, Some(99), &procs, 30), vec![1, 2]);
+    // Et « le terminal » désigne alors l'autre fenêtre, même si celle de la conversation est la plus haute.
+    let mut wins = vec![at(2, 10, "✳ Conversation du pilote"), at(1, 10, "✳ Autre travail")];
+    let marks = session_marks(&wins, Some(2), &procs, 30);
+    for w in wins.iter_mut() {
+        w.pilot_session = marks.contains(&w.hwnd);
+    }
+    assert_eq!(find_window("terminal", &[], &wins, false, 0.8, &[]).map(|w| w.hwnd), Some(1));
+    // Sortie du processus auxiliaire.
+    assert_eq!(win::parse_hwnd("  1312066\r\n"), Some(1312066));
+    assert_eq!(win::parse_hwnd("0"), None);
+    assert_eq!(win::parse_hwnd(""), None);
+    assert_eq!(win::parse_hwnd("Erreur : console inaccessible"), None);
+}
+
+/// Fenêtre fictive dont la partie visible est `r`.
+fn at_rect(hwnd: isize, r: Rect) -> WinInfo {
+    WinInfo { rect: r, frame: r, normal: r, ..win(hwnd, "app.exe", &format!("Fenêtre {hwnd}")) }
+}
+
+const LEFT: Rect = Rect::new(0, 0, 1280, 1392);
+const RIGHT: Rect = Rect::new(1280, 0, 2560, 1392);
+
+#[test]
+fn etat_constate_d_une_fenetre() {
+    let state = |after: &[WinInfo], before: Option<Rect>, slots: &[isize]| slot_state(1, LEFT, before, 1, after, OWN, slots);
+    let old = Rect::new(100, 100, 1100, 800);
+    assert_eq!(state(&[at_rect(1, LEFT)], Some(old), &[1]), SlotState::Ok);
+    // Écart admis : 8 px par bord.
+    assert_eq!(state(&[at_rect(1, Rect::new(8, 0, 1272, 1392))], Some(old), &[1]), SlotState::Ok);
+    assert_eq!(state(&[at_rect(1, Rect::new(9, 0, 1280, 1392))], Some(old), &[1]), SlotState::Misplaced);
+    // N'a pas bougé du tout.
+    assert_eq!(state(&[at_rect(1, old)], Some(old), &[1]), SlotState::Unmoved);
+    assert_eq!(state(&[at_rect(1, old)], None, &[1]), SlotState::Misplaced);
+    // Taille minimale plus large que la colonne : en place, et dit.
+    assert_eq!(state(&[at_rect(1, Rect::new(0, 0, 1500, 1392))], Some(old), &[1]), SlotState::Larger);
+    assert_eq!(state(&[at_rect(1, Rect::new(0, 0, 1000, 1392))], Some(old), &[1]), SlotState::Misplaced, "plus étroite : pas en place");
+    // Disparue, cachée, réduite, autre écran.
+    assert_eq!(state(&[], Some(old), &[1]), SlotState::Gone);
+    assert_eq!(state(&[WinInfo { visible: false, ..at_rect(1, LEFT) }], Some(old), &[1]), SlotState::Gone);
+    assert_eq!(state(&[WinInfo { cloaked: true, ..at_rect(1, LEFT) }], Some(old), &[1]), SlotState::Gone);
+    assert_eq!(state(&[WinInfo { minimized: true, ..at_rect(1, LEFT) }], Some(old), &[1]), SlotState::Minimized);
+    assert_eq!(state(&[WinInfo { monitor: 2, ..at_rect(1, LEFT) }], Some(old), &[1]), SlotState::OtherMonitor);
+    // Recouverte : une autre fenêtre utile au-dessus (avant elle dans la liste) sur sa place.
+    let above = at_rect(5, Rect::new(200, 200, 1200, 1000));
+    assert_eq!(state(&[above.clone(), at_rect(1, LEFT)], Some(old), &[1]), SlotState::Covered);
+    // Dessous, autre colonne du même plan, Sooavoice, réduite, petit recouvrement : pas recouverte.
+    assert_eq!(state(&[at_rect(1, LEFT), above.clone()], Some(old), &[1]), SlotState::Ok);
+    assert_eq!(state(&[above.clone(), at_rect(1, LEFT)], Some(old), &[1, 5]), SlotState::Ok);
+    assert_eq!(state(&[WinInfo { pid: OWN, ..above.clone() }, at_rect(1, LEFT)], Some(old), &[1]), SlotState::Ok);
+    assert_eq!(state(&[WinInfo { minimized: true, ..above.clone() }, at_rect(1, LEFT)], Some(old), &[1]), SlotState::Ok);
+    assert_eq!(state(&[at_rect(5, Rect::new(1000, 0, 1600, 500)), at_rect(1, LEFT)], Some(old), &[1]), SlotState::Ok);
+    assert_eq!(state(&[at_rect(5, RIGHT), at_rect(1, LEFT)], Some(old), &[1]), SlotState::Ok);
+}
+
+#[test]
+fn effet_constate_et_bulle_d_une_disposition() {
+    let wins: Vec<WinInfo> = (1..=5).map(|i| win(i, "app.exe", &format!("Fenêtre {i}"))).collect();
+    let plan = named_plan(&[wins[3].clone(), wins[1].clone()], &wins, 1, WORK, OWN, false);
+    let names = ["Chrome", "Terminal"];
+    let min = |i: isize| WinInfo { minimized: true, ..win(i, "app.exe", "x") };
+    // Tout en place, les trois autres réduites.
+    let after = vec![at_rect(4, LEFT), at_rect(2, RIGHT), min(1), min(3), min(5)];
+    let e = plan_effect(&plan, &wins, &after, 1, OWN);
+    assert_eq!(e.states, vec![(4, SlotState::Ok), (2, SlotState::Ok)]);
+    assert_eq!((e.placed(), e.minimized, e.not_minimized, e.all_placed()), (2, 3, 0, true));
+    assert_eq!(named_message(&names, &[4, 2], &e, 0).unwrap(), "Disposition : Chrome | Terminal, 3 réduites");
+    assert_eq!(named_message(&names, &[4, 2], &e, 1).unwrap(), "Disposition : Chrome | Terminal, 3 réduites (1 fenêtre administrateur ignorée)");
+    // La seconde n'a pas bougé : erreur qui dit laquelle, jamais « fait ».
+    let after = vec![at_rect(4, LEFT), wins[1].clone(), min(1), min(3), min(5)];
+    let e = plan_effect(&plan, &wins, &after, 1, OWN);
+    assert_eq!(e.state_of(2), Some(SlotState::Unmoved));
+    assert!(!e.all_placed());
+    assert_eq!(named_message(&names, &[4, 2], &e, 0).unwrap_err(), "Chrome est placé, Terminal n'a pas bougé");
+    // Une fenêtre à réduire restée affichée par-dessus : recouverte, et le compte des réduites est le vrai.
+    let after = vec![at_rect(3, Rect::new(100, 100, 1100, 900)), at_rect(4, LEFT), at_rect(2, RIGHT), min(1), min(5)];
+    let e = plan_effect(&plan, &wins, &after, 1, OWN);
+    assert_eq!((e.minimized, e.not_minimized), (2, 1));
+    assert_eq!(e.state_of(4), Some(SlotState::Covered));
+    assert_eq!(named_message(&names, &[4, 2], &e, 0).unwrap_err(), "Chrome est recouvert par une autre fenêtre, Terminal est placé");
+    // Restée affichée mais ailleurs (ne recouvre rien d'important) : fait, et dit.
+    let after = vec![at_rect(4, LEFT), at_rect(2, RIGHT), at_rect(3, Rect::new(1200, 600, 1500, 800)), min(1), min(5)];
+    let e = plan_effect(&plan, &wins, &after, 1, OWN);
+    assert_eq!(named_message(&names, &[4, 2], &e, 0).unwrap(), "Disposition : Chrome | Terminal, 2 réduites (1 fenêtre non réduite)");
+    // Taille minimale ; fenêtre disparue ; restée réduite.
+    let after = vec![at_rect(4, Rect::new(0, 0, 1400, 1392)), at_rect(2, RIGHT)];
+    let e = plan_effect(&plan, &wins, &after, 1, OWN);
+    assert_eq!(e.minimized, 3, "fenêtres disparues : plus rien à réduire");
+    assert_eq!(
+        named_message(&names, &[4, 2], &e, 0).unwrap(),
+        "Disposition : Chrome | Terminal, 3 réduites ; Chrome garde sa taille minimale, plus large que sa colonne"
+    );
+    let e = plan_effect(&plan, &wins, &[at_rect(4, LEFT), min(2)], 1, OWN);
+    assert_eq!(named_message(&names, &[4, 2], &e, 0).unwrap_err(), "Chrome est placé, Terminal est resté réduit");
+    let e = plan_effect(&plan, &wins, &[at_rect(4, LEFT)], 1, OWN);
+    assert_eq!(named_message(&names, &[4, 2], &e, 0).unwrap_err(), "Chrome est placé, Terminal a disparu");
+    // Fenêtre absente de l'effet (jamais placée) : erreur aussi.
+    assert!(named_message(&names, &[4, 99], &e, 0).is_err());
+}
+
+#[test]
+fn effet_constate_de_la_mosaique() {
+    let wins: Vec<WinInfo> = (1..=2).map(|i| win(i, "app.exe", &format!("Fenêtre {i}"))).collect();
+    let plan = tile_plan(&wins, Some(1), 1, WORK, OWN, false);
+    let (a, b) = (Rect::new(0, 0, 1536, 1392), Rect::new(1536, 0, 2560, 1392));
+    let e = plan_effect(&plan, &wins, &[at_rect(1, a), at_rect(2, b)], 1, OWN);
+    assert_eq!(tile_message(&e, 0).unwrap(), "Écran rangé : 2 fenêtres");
+    let e = plan_effect(&plan, &wins, &[at_rect(1, a), wins[1].clone()], 1, OWN);
+    let err = tile_message(&e, 0).unwrap_err();
+    assert_eq!(err, "1 fenêtre en place sur 2 : 1 n'a pas bougé");
+    // Une seule fenêtre : agrandie, relue agrandie.
+    let one = tile_plan(&wins[..1], None, 1, WORK, OWN, false);
+    let e = plan_effect(&one, &wins, &[WinInfo { maximized: true, ..wins[0].clone() }], 1, OWN);
+    assert_eq!(tile_message(&e, 0).unwrap(), "Écran rangé : 1 fenêtre");
+    let e = plan_effect(&one, &wins, &[wins[0].clone()], 1, OWN);
+    assert!(tile_message(&e, 0).is_err());
+}
+
+#[test]
+fn fenetre_d_une_application_lancee() {
+    let before = [1, 2];
+    let wins = vec![win(9, "Notepad.exe", "Sans titre - Bloc-notes"), win(1, "chrome.exe", "Page - Google Chrome"), win(2, "Notepad.exe", "notes.txt - Bloc-notes")];
+    // La fenêtre NOUVELLE du programme, pas celle qui existait.
+    assert_eq!(launched_window("bloc notes", &[], &before, &wins, 0.8, OWN).map(|w| w.hwnd), Some(9));
+    // Rien de neuf encore ; une fenêtre neuve d'un autre programme ; la nôtre.
+    assert_eq!(launched_window("bloc notes", &[], &[1, 2, 9], &wins, 0.8, OWN).map(|w| w.hwnd), None);
+    assert_eq!(launched_window("excel", &[], &before, &wins, 0.8, OWN).map(|w| w.hwnd), None);
+    let own = vec![WinInfo { pid: OWN, ..win(9, "Notepad.exe", "Bloc-notes") }];
+    assert_eq!(launched_window("bloc notes", &[], &before, &own, 0.8, OWN).map(|w| w.hwnd), None);
+    // Terminal lancé.
+    assert_eq!(launched_window("terminal", &[], &before, &[term(7, "PowerShell")], 0.8, OWN).map(|w| w.hwnd), Some(7));
+}
+
+#[test]
+fn programme_connu_jamais_un_onglet() {
+    use crate::pilot::quick::{QuickCommand, Resolver, programme_connu};
+    let r = Resolver { search_unknown: false, ..Default::default() };
+    let open = |n: &str| programme_connu(n, &r).map(|l| (matches!(l.cmd, QuickCommand::Open { .. }), l.jamais_onglet));
+    // Table des ordres simples, synonymes du terminal : un programme, lancé s'il n'est pas ouvert.
+    for n in ["terminal", "console", "powershell", "bloc notes", "calculatrice", "excel", "chrome"] {
+        assert_eq!(open(n), Some((true, true)), "{n}");
+    }
+    // Sites, dossiers, inconnus : pas des programmes à lancer.
+    for n in ["gmail", "youtube", "telechargements", "zorglub", ""] {
+        assert_eq!(open(n), None, "{n}");
+    }
+    // Application de la base : lancée si aucun onglet ne porte ce nom.
+    let i = sample();
+    let r = Resolver { kb: Some(&i), search_unknown: false, ..Default::default() };
+    assert_eq!(programme_connu("affinity", &r).map(|l| l.jamais_onglet), Some(false));
+    assert!(programme_connu("gmail", &r).is_none());
+}
+
+#[test]
+fn bulle_de_l_onglet_relu() {
+    assert_eq!(tab_message("Gmail", Some(true), true), Ok(("Onglet affiché : Gmail".into(), true)));
+    // Sélection illisible : jamais « affiché ».
+    let (m, v) = tab_message("Gmail", None, true).unwrap();
+    assert!(!v && m.contains("non vérifiée"), "{m}");
+    assert!(tab_message("Gmail", Some(false), true).unwrap_err().contains("n'a pas été sélectionné"));
+    assert!(tab_message("Gmail", Some(true), false).unwrap_err().contains("premier plan"));
+    assert!(tab_message("Gmail", None, false).is_err());
+}
+
+/// Sur le vrai bureau (jamais lancé par la suite ordinaire) : la fenêtre qui affiche la console
+/// de CE processus de test. À lancer depuis un terminal (`cargo test --release --bin sooavoice
+/// console_du_processus -- --ignored`) ; le processus quitte sa console pour la lire, donc le
+/// résultat (programme et classe, jamais de titre) est écrit dans le dossier temporaire :
+/// `sooavoice-console-fenetre.txt`. Attendu : la fenêtre du terminal d'où le test est lancé.
+#[test]
+#[ignore = "vrai bureau : lit la fenêtre de la console d'un processus"]
+fn console_du_processus_lue_en_vrai() {
+    let wins = win::list();
+    let h = win::console_window(std::process::id());
+    let found = h.as_ref().ok().and_then(|h| wins.iter().find(|w| w.hwnd == *h)).map(|w| (w.exe.clone(), w.class.clone()));
+    let text = format!("console : {h:?}\nfenêtre de premier niveau : {found:?}\n");
+    std::fs::write(std::env::temp_dir().join("sooavoice-console-fenetre.txt"), text).unwrap();
+    assert!(found.is_some(), "aucune fenêtre visible pour la console");
+}

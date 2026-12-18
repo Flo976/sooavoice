@@ -1037,8 +1037,8 @@ mod tests {
         fn voix_parle(&mut self) -> bool {
             self.0.load(Ordering::SeqCst)
         }
-        fn quick(&mut self, _cmd: &QuickCommand) -> Result<(), String> {
-            Ok(())
+        fn quick(&mut self, _cmd: &QuickCommand) -> Result<crate::pilot::quick::Effet, String> {
+            Ok(crate::pilot::quick::Effet { verifie: true, ..Default::default() })
         }
         fn escape_twice(&mut self) {}
         fn session(&mut self, _cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
@@ -1311,7 +1311,7 @@ mod tests {
         let mut s = Rec::default();
         b.etat.traiter(&json!({"type": "essai", "texte": "Onglet suivant.", "touche": false, "attendre_s": 10}), &mut s);
         assert_eq!(evts(&s), ["traite", "fin"], "{:?}", s.lignes);
-        assert_eq!(s.lignes[0]["resultat"], "ordre simple : Ctrl+Tab");
+        assert!(s.lignes[0]["resultat"].as_str().is_some_and(|r| r.starts_with("ordre simple : ")), "{:?}", s.lignes);
         assert_eq!((s.lignes[1]["motif"].as_str(), s.lignes[1]["ok"].as_bool()), (Some("traite"), Some(true)));
         assert_eq!(code_essai(&s.lignes[1]), 0);
         // Phrase trop courte : refus, avec sa bulle.
