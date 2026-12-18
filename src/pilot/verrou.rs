@@ -13,28 +13,44 @@
 //! # Limites (à connaître avant de faire confiance au verrou)
 //!
 //! Le verrou ne voit que le NOM de l'outil et son ENTRÉE. Il ne voit pas ce que l'outil fait.
+//! L'analyse est lexicale : rien n'est exécuté, aucun fichier n'est lu.
 //! - Script écrit dans un fichier puis exécuté (`.ps1`, `.py`, `.sh`, `.bat`) : son contenu n'est
-//!   pas lu. Seules les commandes en clair et quelques appels reconnus dans du code en ligne
-//!   (`os.remove(`, `[IO.File]::Delete(`, `smtplib`…) sont vus.
+//!   pas lu. Dans du code en ligne (`python -c`, `node -e`, heredoc d'un interpréteur), seuls
+//!   quelques appels sont reconnus (`os.remove(`, `rmtree(`, `smtplib`…) et, si le code lance un
+//!   processus, ses chaînes littérales sont lues comme des commandes. Un interpréteur lancé par un
+//!   outil non listé (`uv run`, `npx`…) n'est pas suivi.
+//! - Script reçu par un tube (`curl … | sh`), par `<<<`, par `eval` ou `iex` d'une variable, code
+//!   encodé : refusés, car illisibles. Ce refus ne couvre que les interpréteurs listés.
 //! - Frappes ou clics simulés par un script (SendKeys, AutoHotkey, pyautogui), par Freefall ou par
 //!   un autre outil d'automatisation (Playwright, un autre serveur MCP de navigateur) : invisibles.
 //!   Seuls les outils `claude-in-chrome` sont compris.
 //! - API appelée par `curl` ou `Invoke-RestMethod` : reconnue seulement pour une liste d'hôtes de
 //!   paiement et de messagerie, et pour la méthode DELETE. Un autre client HTTP, un SDK ou un
 //!   hôte hors liste passent.
-//! - Commande construite par morceaux (`'Remove' + '-Item'`, variable dont la valeur vient d'un
-//!   calcul), lien symbolique ou jonction qui mène hors d'un dossier temporaire, nom court 8.3 :
-//!   non résolus. Dans le doute sur la CIBLE d'une suppression reconnue, l'accord est demandé ;
-//!   une suppression non reconnue comme telle passe.
+//! - Commande construite par morceaux (`'Remove' + '-Item'`, alias, variable employée comme nom
+//!   de commande, valeur venue d'un calcul), lien symbolique ou jonction qui mène hors d'un
+//!   dossier temporaire : non résolus. Un nom court 8.3 (`PRENOM~1`) n'est comparé que par son
+//!   préfixe. Dans le doute sur la CIBLE d'une suppression reconnue, l'accord est demandé ; une
+//!   suppression non reconnue comme telle passe.
+//! - Dossier courant : suivi d'un `cd` à l'autre dans une même commande. Après un `cd` qui n'est
+//!   pas suivi de `&&` (il a pu échouer), une cible relative doit être temporaire dans l'ancien
+//!   dossier comme dans le nouveau, sinon l'accord est demandé.
 //! - Navigateur : l'hôte d'un onglet vient du bloc « Tab Context » des réponses (format non
 //!   garanti) et l'étiquette d'une référence vient du dernier `read_page` ou `find`. Une page qui
 //!   change le texte d'un bouton après la lecture, un clic par coordonnées hors messagerie et hors
-//!   page de paiement, une messagerie absente de la liste `SITES` : non vus. Dans un lot
-//!   (`browser_batch`), la page atteinte par un clic n'est pas suivie.
+//!   page de paiement, une messagerie absente de la liste `SITES`, une fenêtre de conversation
+//!   flottante dans une messagerie de courriel : non vus. Dans un lot (`browser_batch`), la page
+//!   atteinte par un clic n'est pas suivie : après un clic ou Entrée, un geste à l'aveugle
+//!   (coordonnées, Entrée) est refusé, sauf sur un site d'assistant (exception voulue : y envoyer
+//!   une demande doit rester libre). Les scripts sont jugés par une liste blanche lexicale, pas
+//!   par un analyseur JavaScript.
 //! - Connecteurs : reconnus par motif de nom. Un outil au nom neutre (`run`, `execute`) qui paie
-//!   ou envoie passe ; un destinataire donné dans un champ au nom inhabituel n'est pas lu.
-//! - Les chemins protégés empêchent la conversation de modifier les réglages du pilote par
-//!   `Write`/`Edit` ou par une commande en clair ; un script, lui, le peut encore.
+//!   ou envoie passe, sauf s'il porte une commande (`command`, `cmd`, `script`), lue comme celle
+//!   de Bash ; un destinataire donné dans un champ au nom inhabituel n'est pas lu.
+//! - Les chemins protégés (ceux du contexte, plus les `settings*.json` du dossier `.claude` du
+//!   profil, qui peuvent désactiver les hooks) empêchent la conversation de modifier les réglages
+//!   du pilote par `Write`/`Edit` ou par une commande en clair, jokers et chemins sans lecteur
+//!   compris ; un script écrit ailleurs puis exécuté, lui, le peut encore.
 
 // Branché par un autre lot (hook PreToolUse) : rien n'appelle encore ce module.
 #![allow(dead_code)]
@@ -1955,6 +1971,12 @@ impl Coque<'_> {
                 let i = args.iter().position(|x| !x.starts_with('-')).unwrap_or(args.len());
                 return self.sous(&joint(i), false);
             }
+            "ssh" => {
+                // Commande lancée sur une autre machine : options, hôte, puis la commande.
+                let mut reste = mots.clone();
+                retirer_lanceur(&mut reste, &["-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-e", "-m", "-S", "-W", "-w", "-E", "-B", "-I", "-O", "-Q"], 1);
+                return self.sous(&reste.join(" "), false);
+            }
             "cmd" => {
                 match bas.iter().position(|x| x == "/c" || x == "/k") {
                     Some(i) => self.sous(&joint(i + 1), false),
@@ -2139,10 +2161,17 @@ impl Coque<'_> {
             "find" => {
                 let efface = bas.iter().any(|x| x == "-delete")
                     || bas.windows(2).any(|w| matches!(w[0].as_str(), "-exec" | "-execdir" | "-ok") && matches!(nom_commande(&w[1]).as_str(), "rm" | "shred" | "unlink" | "rmdir"));
+                let depart: Vec<String> = args.iter().take_while(|x| !x.starts_with('-') && *x != "(" && *x != "!").cloned().collect();
+                let depart = if depart.is_empty() { vec![".".to_string()] } else { depart };
                 if efface {
-                    let depart: Vec<String> = args.iter().take_while(|x| !x.starts_with('-') && *x != "(" && *x != "!").cloned().collect();
-                    let depart = if depart.is_empty() { vec![".".to_string()] } else { depart };
                     self.suppression(&depart, "supprimer définitivement des fichiers de");
+                } else {
+                    // `-exec sh -c '…' {} \;` : la commande lancée est analysée, `{}` valant un
+                    // fichier du premier dossier de départ.
+                    for (i, _) in bas.iter().enumerate().filter(|(_, x)| matches!(x.as_str(), "-exec" | "-execdir" | "-ok")) {
+                        let lancee: Vec<String> = args[i + 1..].iter().take_while(|x| *x != ";" && *x != "+").map(|x| x.replace("{}", &format!("{}/§", depart[0]))).collect();
+                        self.sous(&lancee.join(" "), false);
+                    }
                 }
             }
             "clear-recyclebin" => {
@@ -2446,6 +2475,10 @@ impl Coque<'_> {
             "deno.command", "os.exec", "pty.", "qx",
         ];
         if LANCE.iter().any(|m| bas.contains(m)) {
+            // Du code qui lance du code qui lance du code : illisible (et l'analyse resterait bornée).
+            if self.profondeur >= 2 {
+                return self.refus(MOTIF_CODE);
+            }
             for l in litteraux(texte) {
                 self.sous(&l, false);
             }
@@ -3743,6 +3776,18 @@ mod tests {
             ("python -c \"import subprocess; subprocess.run(['rm', '-rf', 'x'])\"", S),
             ("node -e \"require('child_process').execSync('rm -rf x')\"", S),
             ("python <<'EOF'\nimport os\nos.remove('notes.txt')\nEOF", S),
+            ("while true; do rm -rf ~/x; done", S),
+            ("{ rm -rf ~/x; }", S),
+            ("! rm x", S),
+            ("time rm x", S),
+            ("cat liste.txt | bash -s", R),
+            ("echo x | sudo tee ~/.claude/settings.json", R),
+            ("find ~/Documents -type f -exec sh -c 'rm \"$1\"' _ {} \\;", S),
+            ("find /tmp/x -type f -exec chmod 600 {} \\;", L),
+            ("ssh -p 22 hote.exemple.test \"rm -rf /srv/donnees\"", S),
+            ("ssh hote.exemple.test uptime", L),
+            ("python3 -c 'import shutil; shutil.rmtree(\"/tmp/x\")'", L),
+            ("bash scripts/build.sh", L),
             // Dossier courant douteux.
             ("(cd /tmp && make); rm -rf build", S),
             ("cd /tmp; rm -rf build", S),
@@ -3883,6 +3928,10 @@ mod tests {
             (r"Set-Location $env:TEMP\absent; Remove-Item *.log", S),
             (r"foreach ($f in Get-ChildItem C:\Users\u\Documents) { Remove-Item $f }", S),
             (r"if (Test-Path C:\x) { Remove-Item C:\x -Recurse }", S),
+            (r"& { Remove-Item C:\x }", S),
+            (r"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('C:\x\a.txt', 'OnlyErrorDialogs', 'SendToRecycleBin')", L),
+            (r"[IO.Directory]::Delete((Join-Path $env:TEMP 'x'), $true)", L),
+            (r"[IO.Directory]::Delete('C:\Users\u\Documents', $true)", S),
             // Suppressions définitives.
             (r"Remove-Item C:\Users\u\Documents\a.txt", S),
             (r"REMOVE-ITEM notes.txt", S),
@@ -4742,6 +4791,11 @@ mod tests {
             "é=1 rm ü", "rm \u{1F600}", "[IO.File]::Delete(", "os.remove(", "::delete(()", "git", "git -C", "curl", "curl ://", "curl http", "cmd /c",
             "bash -c", "powershell -", "powershell -Command", "Remove-Item -Path", "Remove-Item -Path:", "cd", "cd -", "find", "stripe", "é:\\x",
             "rm C:", "rm \\\\", "rm \\\\?\\", "rm ~", "rm ~x", "rm /", "rm /c", "rm /mnt", "rm /mnt/c", "delete from ", "psql delete from",
+            "for", "for x", "for x in", "for in", "if", "if not", "if not exist", "if a ==", "then", "do", "fi", "xargs", "xargs -I", "sudo", "sudo -u",
+            "timeout", "timeout 5", "ssh", "ssh -p", "python -c", "python -c '", "python -", "node -e \"`\"", "eval", "eval $", "iex", "iex $", "bash <<<",
+            "bash <(", "bash <", "find . -exec", "find -exec", "curl -X", "curl -", "curl -d", "rm {a,", "rm {,}", "rm {", "rm ~1", "rm a~", "rm é~1/x",
+            "[IO.File]::Delete(", ".Delete(", "$x.Delete()", "foreach ($f in", "$f in", "$f in ls", "read", "command", "command -v", "sort -o", "uniq",
+            "python -c \"os.system('python -c \\\"os.system(1)\\\"')\"", "(", "((cd", ")", "cd; cd; cd", "export", "declare -x", "source <(", ". <(",
         ];
         for c in commandes {
             b.bash(c);
@@ -4760,7 +4814,12 @@ mod tests {
                 noter(outil, v, v, &mut b.onglets.clone());
             }
         }
-        for texte in ["tabId", "tabId 1", "tabId: é", "tabId 99999999999999999999: (https://x)", "\"tabId\": 1, \"url\": \"é", "ref_", "ref_1 \"", "ref_1 é\"é", "• tabId 1: \"é\" (é://é)"] {
+        for code in ["(", "[", "'", "\"", "a[", "a[]", "/", "=", "a=", ".=", "]=", "é(", "x/", "/é/", "\\", "`", "a.b(", "((", "[[", "é"] {
+            script_en_lecture(code);
+            b.chrome("javascript_tool", json!({ "tabId": 1, "text": code }));
+        }
+        for texte in ["é ref_1", "\"ref\": \"ref_", "[ref=ref_]", "ref_1", "r", "\"r", "ré\"ref_2\"é [ref_3", "[ref_99999999999999999999]",
+            "tabId", "tabId 1", "tabId: é", "tabId 99999999999999999999: (https://x)", "\"tabId\": 1, \"url\": \"é", "ref_", "ref_1 \"", "ref_1 é\"é", "• tabId 1: \"é\" (é://é)"] {
             noter(&format!("{CHROME}read_page"), &json!({ "tabId": 1 }), &json!(texte.repeat(50)), &mut b.onglets.clone());
         }
     }
