@@ -45,8 +45,12 @@ function Install-Sooavoice {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $exe = Join-Path $dir $setup.name
     Write-Host "[2/5] Telechargement de $($setup.name) ($([math]::Round($setup.size / 1MB)) Mo)"
+    # curl ecrit sa progression sur la sortie d'erreur : elle ne doit pas arreter le script.
+    $ErrorActionPreference = 'Continue'
     & curl.exe -L --fail --retry 3 -C - -o $exe $setup.browser_download_url
-    if ($LASTEXITCODE -ne 0) { throw 'Telechargement en echec. Relancez la commande : il reprend ou il s''est arrete.' }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    if ($code -ne 0) { throw 'Telechargement en echec. Relancez la commande : il reprend ou il s''est arrete.' }
     $expected = ((Invoke-RestMethod -Uri $sum.browser_download_url -Headers @{ 'User-Agent' = 'sooavoice-install' }) -split '\s+')[0].ToLower()
     $actual = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
     if ($expected -notmatch '^[0-9a-f]{64}$' -or $actual -ne $expected) {
@@ -70,8 +74,11 @@ function Install-Sooavoice {
         $models = $false
     } else {
         Write-Host '[4/5] Modeles (1,9 Go, taille et SHA-256 verifies)'
+        $ErrorActionPreference = 'Continue'
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $app 'scripts\fetch-models.ps1')
-        if ($LASTEXITCODE -ne 0) {
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        if ($code -ne 0) {
             $models = $false
             Write-Warning "Modeles incomplets. Relancez : powershell -ExecutionPolicy Bypass -File `"$app\scripts\fetch-models.ps1`""
         }
