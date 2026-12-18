@@ -27,6 +27,7 @@
 //! Une panique du thread ne laisse ni Freefall seul ni la dictée bloquée (`task_active`).
 
 pub mod arrange;
+pub mod chatgpt;
 pub mod claude;
 pub mod confirm;
 pub mod delegate;
@@ -83,6 +84,8 @@ const TASK_TOO_LONG: &str = "délai de la tâche dépassé";
 const TAKEN_OVER: &str = "\nClaude prend la suite.";
 /// Dit alors à voix haute : le résultat viendra de Claude.
 const TAKEN_OVER_SAID: &str = "Freefall n'a pas fini. Claude prend la suite.";
+/// Dit quand un ordre direct a échoué et que Claude le reprend.
+const ORDER_TAKEN_OVER_SAID: &str = "Ça n'a pas marché. Claude regarde et reprend.";
 /// Statut d'une tâche finie parce que l'utilisateur n'a pas permis un geste.
 const NOT_GRANTED: &str = "non accordé";
 /// Dernières étapes de Freefall transmises à Claude.
@@ -790,7 +793,7 @@ impl Worker {
                         format!("délégation : {agent}")
                     }
                     Err(e) => {
-                        self.refuse(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning);
+                        self.failed(&u.text, &e, format!("{agent} : demande non envoyée ({e})"));
                         format!("délégation refusée : {agent} ({e})")
                     }
                 }
@@ -825,7 +828,12 @@ impl Worker {
                     }
                     Err(e) => {
                         warn!(segment = u.segment_id, ordre = %d, "pilote : rangement refusé : {e}");
-                        self.refuse(arrange::capitalize(&e), ToastKind::Warning);
+                        // Rien à annuler : Claude n'y pourrait rien.
+                        if order == arrange::ArrangeOrder::Undo {
+                            self.refuse(arrange::capitalize(&e), ToastKind::Warning);
+                        } else {
+                            self.failed(&u.text, &e, arrange::capitalize(&e));
+                        }
                         format!("rangement refusé : {d} ({e})")
                     }
                 }
@@ -856,7 +864,7 @@ impl Worker {
                         } else {
                             format!("Ordre non exécuté ({d}) : {e}")
                         };
-                        self.refuse(msg, ToastKind::Warning);
+                        self.failed(&u.text, &e, msg);
                         format!("ordre simple refusé : {d} ({e})")
                     }
                 }
@@ -909,6 +917,19 @@ impl Worker {
                 format!("{} refusée : {e}", cmd.describe())
             }
         }
+    }
+
+    /// Ordre direct en échec : Claude regarde l'écran et l'adapte ; sans lui, l'échec est dit.
+    /// Écran verrouillé : il n'y verrait rien non plus.
+    fn failed(&mut self, demande: &str, motif: &str, bulle: String) {
+        if self.s.cerveau != PilotBrain::Claude || motif.contains("verrouillé") {
+            self.refuse(bulle, ToastKind::Warning);
+            return;
+        }
+        info!("pilote : ordre en échec transmis à Claude");
+        self.notify(format!("{bulle}{TAKEN_OVER}"), ToastKind::Warning);
+        self.dire(ORDER_TAKEN_OVER_SAID);
+        self.session(claude::Cmd::Say(claude::echec_message(demande, motif)));
     }
 
     /// Tâche que Freefall n'a pas finie : la conversation Claude la reprend.
@@ -1430,9 +1451,10 @@ impl Worker {
                 self.refuse(format!("{agent} : demande abandonnée (mode pilote quitté)."), ToastKind::Info);
                 return;
             }
+            let demande = format!("{agent}, {}", d.text);
             match self.delegate(d) {
                 Ok(msg) => self.notify(msg, ToastKind::Info),
-                Err(e) => self.refuse(format!("{agent} : demande non envoyée ({e})"), ToastKind::Warning),
+                Err(e) => self.failed(&demande, &e, format!("{agent} : demande non envoyée ({e})")),
             }
         }
     }
@@ -1649,7 +1671,7 @@ impl Desktop for DryDesktop {
                 println!("  ligne de commande : {} {}", delegate::quote_arg(&wt.display().to_string()), delegate::command_params(&args));
             }
             (Agent::ChatGpt, Mode::New) => {
-                println!("  ouvre {}, Ctrl+Maj+O (nouvelle conversation), tape la demande, Entrée", plan.chatgpt_app);
+                println!("  ouvre {}, Ctrl+Maj+O (nouvelle conversation), écrit la demande, l'envoie et vérifie", plan.chatgpt_app);
             }
             (_, Mode::Continue) => println!("  tape la demande dans la fenêtre au premier plan, puis Entrée"),
         }
@@ -2234,6 +2256,29 @@ mod tests {
         assert_eq!(dits(&h.until(ended)), [TAKEN_OVER_SAID]);
     }
 
+    /// Ordre direct en échec : Claude le reprend ; avec `cerveau = "freefall"`, l'échec est dit.
+    #[test]
+    fn ordre_en_echec_transmis_a_claude() {
+        let run = |name: &str, brain: PilotBrain, phrase: &str| {
+            let mut h = Harness::new(name, |s| s.cerveau = brain);
+            h.say(phrase);
+            let evs = h.until(handled);
+            let said: Vec<String> =
+                evs.iter().filter_map(|e| if let AppEvent::Pilot(PilotEvent::Dire(t)) = e { Some(t.clone()) } else { None }).collect();
+            let desk = h.desk.0.lock().unwrap().clone();
+            (desk.into_iter().filter(|l| l.starts_with("session")).collect::<Vec<_>>(), said)
+        };
+        let (s, said) = run("echecordre", PilotBrain::Claude, "ChatGPT, une idée ECHEC.");
+        assert!(s.len() == 1 && s[0].contains("ChatGPT, une idée ECHEC.") && s[0].contains("zone ‹cachée›"), "{s:?}");
+        assert_eq!(said, [ORDER_TAKEN_OVER_SAID]);
+        let (s, _) = run("succesordre", PilotBrain::Claude, "ChatGPT, une idée.");
+        assert!(s.is_empty(), "{s:?}");
+        let (s, _) = run("annulordre", PilotBrain::Claude, "Annule le rangement.");
+        assert!(s.is_empty(), "{s:?}");
+        let (s, said) = run("echecseul", PilotBrain::Freefall, "ChatGPT, une idée ECHEC.");
+        assert!(s.is_empty() && said.len() == 1 && said[0].contains("non envoyée"), "{s:?} {said:?}");
+    }
+
     /// Délai dépassé : transmise, sauf si l'utilisateur l'arrête entre-temps.
     #[test]
     fn delai_transmis_a_claude() {
@@ -2307,7 +2352,7 @@ mod tests {
         }
         fn delegate(&mut self, plan: &delegate::Plan) -> Result<(), String> {
             self.0.lock().unwrap().push(format!("{} : {}", plan.describe(), plan.text));
-            Ok(())
+            if plan.text.contains("ECHEC") { Err("zone <cachée>".into()) } else { Ok(()) }
         }
         fn session(&mut self, cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
             self.0.lock().unwrap().push(format!("session {cmd:?}"));

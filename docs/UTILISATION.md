@@ -1248,7 +1248,7 @@ reste de cette section décrit les onglets séparés.
 |---|---|
 | « Claude, corrige le test qui échoue » / « Demande à Claude de … » / « Dis à Claude … » | Claude Code dans un **nouvel onglet Windows Terminal**, visible, dossier `ClaudePilote` |
 | « Claude, dans Sooavoice, lance les tests » / « Claude, dans le dossier Factures, renomme les PDF » | même chose, dans ce dossier (base de connaissance : projets `dev\*`, accès rapide, alias) |
-| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande tapée, Entrée |
+| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande écrite, relue, envoyée ; l'envoi est vérifié |
 
 - **Mot-clé en tête seulement**, et pour « Claude, … » / « ChatGPT, … » suivi d'une ponctuation
   (virgule, deux-points, point) : « Claude est en retard » ou « écris à Claude que … » partent à
@@ -1291,6 +1291,18 @@ reste de cette section décrit les onglets séparés.
   reliée à sa fenêtre : nouvel onglet. ChatGPT Desktop est l'application du paquet OpenAI du
   Store trouvée dans la base, sinon son identifiant (`OpenAI.Codex_2p2nqsd0c76g0!App`) ; une
   application web « ChatGPT » de Chrome ou d'Edge n'est jamais prise pour elle.
+
+### Quand un ordre échoue
+
+Avec `cerveau = "claude"`, un ordre direct en échec (ouverture, rangement, demande à ChatGPT) n'est
+plus abandonné : la voix dit « Ça n'a pas marché. Claude regarde et reprend. », et Claude reçoit
+votre phrase et le motif. Il regarde l'écran, trouve ce qui bloque (fenêtre d'accueil, mauvaise
+page…), adapte et vérifie. Après trois essais différents, il s'arrête et vous pose une question.
+
+- « ChatGPT : demande envoyée » n'est affiché que si la zone de saisie s'est vidée. Un brouillon déjà
+  présent n'est jamais écrasé : c'est un échec, repris par Claude.
+- Pas de reprise : session verrouillée, « annule le rangement » sans rien à annuler, tâche que vous
+  avez arrêtée.
 
 ### Ranger les fenêtres et aller sur un onglet
 

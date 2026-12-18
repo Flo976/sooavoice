@@ -30,10 +30,10 @@ const NEW_WINDOW_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(100);
 
 /// COM initialisé sur ce fil (défait à la fin si c'est nous qui l'avons fait).
-struct Com(bool);
+pub(crate) struct Com(bool);
 
 impl Com {
-    fn init() -> Self {
+    pub(crate) fn init() -> Self {
         // SAFETY : initialisation COM du fil courant ; S_FALSE (déjà fait) compte aussi un appel.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Com(hr.is_ok())

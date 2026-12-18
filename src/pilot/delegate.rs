@@ -609,6 +609,7 @@ pub fn execute(plan: &Plan) -> Result<(), String> {
         return Err("écran verrouillé ou fenêtre de sécurité (UAC)".into());
     }
     match (plan.agent, plan.mode) {
+        (Agent::ChatGpt, Mode::Continue) => send_chatgpt(&plan.text),
         (agent, Mode::Continue) => type_in_front(agent, &plan.text),
         (Agent::Claude, Mode::New) => launch_claude(plan),
         (Agent::ChatGpt, Mode::New) => open_chatgpt(plan),
@@ -633,7 +634,7 @@ fn launch_claude(plan: &Plan) -> Result<(), String> {
 /// (premier démarrage : une vingtaine de secondes).
 const CHATGPT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
-/// ChatGPT Desktop ouvert ou mis au premier plan, nouvelle conversation, demande, Entrée.
+/// ChatGPT Desktop ouvert ou mis au premier plan, nouvelle conversation, demande envoyée.
 fn open_chatgpt(plan: &Plan) -> Result<(), String> {
     use std::time::{Duration, Instant};
     let in_front = || super::quick::visible_foreground().is_some_and(|f| f.exe.eq_ignore_ascii_case(CHATGPT_EXE));
@@ -661,7 +662,17 @@ fn open_chatgpt(plan: &Plan) -> Result<(), String> {
         super::quick::chord(&[Key::Ctrl, Key::Shift, Key::Char('O')])?;
     }
     std::thread::sleep(Duration::from_millis(700));
-    type_in_front(Agent::ChatGpt, &plan.text)
+    send_chatgpt(&plan.text)
+}
+
+/// Saisie et envoi vérifiés dans la fenêtre ChatGPT au premier plan.
+fn send_chatgpt(text: &str) -> Result<(), String> {
+    let hwnd = super::quick::visible_foreground()
+        .filter(|f| f.exe.eq_ignore_ascii_case(CHATGPT_EXE))
+        .and_then(|_| crate::win::foreground::foreground_window())
+        .ok_or("ChatGPT n'est plus au premier plan")?
+        .hwnd;
+    super::chatgpt::send(hwnd, text)
 }
 
 /// Tape la demande dans la fenêtre au premier plan puis Entrée, seulement si c'est bien la
