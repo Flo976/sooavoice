@@ -897,6 +897,10 @@ impl Worker {
                             "pilote : ordre simple exécuté"
                         );
                         self.resultat(u.segment_id, true, effet.verifie, effet.note.clone().unwrap_or_default());
+                        // Ouverture lancée mais non constatée : dit, jamais passé sous silence.
+                        if let Some(n) = effet.note.as_deref().filter(|_| !effet.verifie) {
+                            self.notify(format!("Ouverture non vérifiée : {n}"), ToastKind::Warning);
+                        }
                         format!("ordre simple : {kind} ({})", effet.compte_rendu())
                     }
                     Err(e) => {
@@ -951,7 +955,8 @@ impl Worker {
     /// « Ouvre X et <suite> » dit à Claude, avec X connu : X est ouvert ICI d'abord (effet constaté),
     /// puis Claude reçoit la phrase précédée d'une note factuelle entre crochets (ce qui est ouvert,
     /// ce qui est constaté, ce qui ne l'est pas ; règle de connexion si la suite en est une).
-    /// Ouverture en échec, nom inconnu, pas de suite : la phrase part telle quelle.
+    /// Ouverture en échec : la note dit « tenté, sans le constater » et le motif (Claude regarde
+    /// avant de rouvrir). Nom inconnu, pas de suite : la phrase part telle quelle.
     fn open_before_claude(&mut self, text: String) -> String {
         if !self.s.quick_commands {
             return text;
@@ -980,8 +985,11 @@ impl Worker {
                 format!("{} {text}", quick::note_prefixe(&q, &effet, login))
             }
             Err(e) => {
-                warn!(ordre = q.kind(), motif_caracteres = e.chars().count(), "pilote : ouverture avant la demande à Claude en échec, phrase transmise telle quelle");
-                text
+                // L'ouverture a pu être lancée sans être constatée (fenêtre apparue trop tard ou
+                // restée derrière) : Claude en est prévenu, pour regarder avant de rouvrir.
+                warn!(ordre = q.kind(), motif_caracteres = e.chars().count(), "pilote : ouverture avant la demande à Claude en échec, Claude prévenu");
+                let login = login || quick::wants_login(&text);
+                format!("{} {text}", quick::note_prefixe_echec(&q, &e, login))
             }
         }
     }
@@ -3171,7 +3179,7 @@ mod tests {
     }
 
     /// Cerveau Claude, « ouvre X et <suite> » : X ouvert ici d'abord, Claude reçoit la phrase
-    /// précédée de la note factuelle ; ouverture en échec : la phrase telle quelle.
+    /// précédée de la note factuelle ; ouverture en échec : la note dit « tenté, sans le constater ».
     #[test]
     fn ouverture_avant_claude() {
         let mut h = Harness::new("avantclaude", |s| s.cerveau = PilotBrain::Claude);
@@ -3196,13 +3204,19 @@ mod tests {
         h.say("Ouvre la calculatrice et calcule 12 fois 7");
         h.until(handled);
         let desk = std::mem::take(&mut *h.desk.0.lock().unwrap());
-        assert!(desk[1].contains("[Sooavoice a déjà ouvert calculatrice : non vérifié."), "{desk:?}");
-        // Ouverture en échec : phrase telle quelle, Claude ouvrira.
+        assert!(desk[1].contains("[Sooavoice a lancé l'ouverture de calculatrice : non vérifié. Regarde l'écran avant de rouvrir"), "{desk:?}");
+        assert!(!desk[1].contains("déjà ouvert"), "{desk:?}");
+        // Ouverture en échec : elle a pu être lancée sans être constatée ; Claude en est prévenu
+        // (il regarde avant de rouvrir), jamais « déjà ouvert ».
         *h.desk.3.lock().unwrap() = Some("rien ne s'est ouvert".into());
         h.say("Ouvre la calculatrice et calcule 12 fois 7");
         h.until(handled);
         let desk = std::mem::take(&mut *h.desk.0.lock().unwrap());
-        assert_eq!(desk[1], r#"session Say("Ouvre la calculatrice et calcule 12 fois 7")"#, "{desk:?}");
+        assert_eq!(
+            desk[1],
+            r#"session Say("[Sooavoice a tenté d'ouvrir calculatrice, sans le constater : rien ne s'est ouvert. Regarde l'écran avant de rouvrir ; finis la demande.] Ouvre la calculatrice et calcule 12 fois 7")"#,
+            "{desk:?}"
+        );
         // X inconnu, pas de suite, ordres simples désactivés : rien n'est ouvert ici.
         *h.desk.3.lock().unwrap() = None;
         h.say("Ouvre Spotify et mets de la musique");

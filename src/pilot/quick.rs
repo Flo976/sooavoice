@@ -18,8 +18,14 @@
 //!    Win, X, Entrée). « Cherche X sur Google » : toujours la recherche Google.
 //!
 //! Une ouverture n'est annoncée faite que si son EFFET est constaté (`execute`) : une fenêtre
-//! nouvelle, ou dont le titre a changé, du programme attendu, au premier plan. Le profil Chrome
-//! d'une fenêtre ne se lit pas : il n'est jamais annoncé vérifié.
+//! nouvelle, ou dont le titre a changé, du programme attendu, au premier plan. Une fenêtre venue
+//! devant sans être reconnue (ni le programme ni le titre attendus) : « non vérifié », dit. Le
+//! profil Chrome d'une fenêtre ne se lit pas : il n'est jamais annoncé vérifié.
+//!
+//! « Peux-tu », « tu peux », « est-ce que tu peux » ne sont retirés que devant une ouverture ou
+//! une recherche : « tu peux annuler », « peux-tu fermer la fenêtre ? » restent des phrases pour
+//! Claude (jamais Ctrl+Z ni Alt+F4). « Va sur X » n'ouvre qu'un site connu ou une adresse dite avec
+//! « point » ou écrite (« va sur tout ça » n'est pas « tout.ca »).
 //!
 //! Un site de la base s'ouvre dans le profil Chrome où il est le plus visité ; « ouvre X avec le
 //! profil Y » le choisit à la voix. Une phrase plus riche (« ouvre Gmail et écris un brouillon »)
@@ -289,12 +295,20 @@ const POLITE_TAILS: &[&[&str]] = &[
 /// merci ») ; les virgules gardées par l'appelant (« , ») sont sautées aux deux bouts. Phrase faite
 /// seulement de politesses : inchangée.
 pub fn sans_politesse(words: &[&str]) -> (usize, usize) {
+    sans_politesse_avec(words, true)
+}
+
+/// `sans_politesse` ; `questions` faux : les tournures « peux-tu », « tu peux », « est-ce que tu
+/// peux » restent en place (seuls « s'il te plaît », « merci »… sont retirés). Devant un raccourci
+/// clavier, « tu peux annuler » est le plus souvent une réponse à Claude, pas l'ordre Ctrl+Z.
+fn sans_politesse_avec(words: &[&str], questions: bool) -> (usize, usize) {
     let (mut a, mut b) = (0, words.len());
+    let simple = |h: &[&str]| h.last().is_some_and(|w| matches!(*w, "plait" | "stp" | "svp"));
     loop {
         while a < b && words[a] == "," {
             a += 1;
         }
-        let Some(h) = POLITE_HEADS.iter().find(|h| words[a..b].starts_with(h)) else { break };
+        let Some(h) = POLITE_HEADS.iter().find(|h| (questions || simple(h)) && words[a..b].starts_with(h)) else { break };
         a += h.len();
         // « peux-tu m'ouvrir », « tu peux nous afficher ».
         if h.len() > 1 && a < b && matches!(words[a], "m" | "me" | "nous") && h.last().is_some_and(|w| *w != "plait") {
@@ -313,11 +327,12 @@ pub fn sans_politesse(words: &[&str]) -> (usize, usize) {
 
 /// Phrase normalisée et phrase d'origine sans leurs politesses. L'origine est coupée aux mêmes
 /// mots (accents et majuscules gardés pour le nom dit) ; découpage différent de `normalize`
-/// (caractère rare) : la phrase normalisée sert aussi d'origine.
-fn core_phrase(text: &str) -> (String, String) {
+/// (caractère rare) : la phrase normalisée sert aussi d'origine. `questions` : retirer aussi
+/// « peux-tu », « tu peux »… (ouvertures et recherches seulement).
+fn core_phrase(text: &str, questions: bool) -> (String, String) {
     let norm = normalize(text);
     let words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
-    let (a, b) = sans_politesse(&words);
+    let (a, b) = sans_politesse_avec(&words, questions);
     if (a, b) == (0, words.len()) {
         return (norm.clone(), text.to_string());
     }
@@ -394,6 +409,11 @@ pub fn table_exe(norm: &str) -> Option<&'static str> {
         .find(|(names, _)| names.contains(&norm))
         .map(|(_, t)| t.strip_suffix(".exe").unwrap_or(t))
         .filter(|t| !t.contains(':'))
+}
+
+/// Vrai si `norm` (normalisé) est un nom de la table intégrée : application, dossier ou site.
+pub fn nom_integre(norm: &str) -> bool {
+    known_app(norm).is_some() || known_site(norm).is_some()
 }
 
 /// Sites connus : noms dits (normalisés) → adresse.
@@ -517,6 +537,13 @@ fn resolve_named(words: &[&str], original: &str, said_site: bool, r: &Resolver) 
 /// `resolve_named`, avec la façon dont X a été résolu (journal) : « alias », « table », « base »
 /// ou « adresse ».
 fn resolve_named_src(words: &[&str], original: &str, said_site: bool, r: &Resolver) -> Option<(QuickCommand, &'static str)> {
+    resolve_named_opts(words, original, said_site, said_site, r)
+}
+
+/// `resolve_named_src` ; `said_site` (sites seulement) séparé de `site_word` : le mot « site » a
+/// été DIT, ce qui seul permet une adresse sans « point » (« le site exemple fr »). « Va sur X »
+/// limite aux sites sans cette permission : « va sur tout ça » n'est pas l'adresse « tout.ca ».
+fn resolve_named_opts(words: &[&str], original: &str, said_site: bool, site_word: bool, r: &Resolver) -> Option<(QuickCommand, &'static str)> {
     if words.is_empty() {
         return None;
     }
@@ -554,7 +581,7 @@ fn resolve_named_src(words: &[&str], original: &str, said_site: bool, r: &Resolv
         }
     }
     // 4. Adresse explicite (le site de la base a la priorité pour son profil).
-    let (host, url) = address(words, original, said_site)?;
+    let (host, url) = address(words, original, site_word)?;
     Some((site_command(host, url, r), "adresse"))
 }
 
@@ -578,12 +605,14 @@ pub fn resolution(text: &str, r: &Resolver) -> &'static str {
 }
 
 fn match_quick_src(text: &str, r: &Resolver) -> Option<(QuickCommand, &'static str)> {
-    // « Peux-tu ouvrir X », « ouvre X s'il te plaît » : politesses retirées.
-    let (norm, original) = core_phrase(text);
-    if norm.is_empty() {
+    // Raccourcis, molette, fermeture : seules les politesses simples sont retirées (« actualise
+    // s'il te plaît »). « Tu peux annuler », « peux-tu fermer la fenêtre ? » restent des phrases
+    // pour Claude : jamais Ctrl+Z ni Alt+F4 sur une tournure de réponse.
+    let (court, court_original) = core_phrase(text, false);
+    if court.is_empty() {
         return None;
     }
-    let n = norm.as_str();
+    let n = court.as_str();
     if SCROLL_DOWN.contains(&n) {
         return Some((QuickCommand::Scroll { notches: -SCROLL_NOTCHES }, "-"));
     }
@@ -595,10 +624,12 @@ fn match_quick_src(text: &str, r: &Resolver) -> Option<(QuickCommand, &'static s
             return Some((QuickCommand::Keys { label, keys: keys.to_vec() }, "-"));
         }
     }
-    match_search(n, r)
+    // « Peux-tu ouvrir X », « ouvre X s'il te plaît » : toutes les politesses retirées.
+    let (norm, original) = core_phrase(text, true);
+    match_search(&norm, r)
         .map(|c| (c, "recherche"))
-        .or_else(|| match_open(n, &original, r))
-        .or_else(|| match_close(n, &original).map(|c| (c, "-")))
+        .or_else(|| match_open(&norm, &original, r))
+        .or_else(|| match_close(n, &court_original).map(|c| (c, "-")))
 }
 
 /// Verbes d'une recherche explicite.
@@ -880,7 +911,8 @@ fn profile_command(site_words: &[&str], profile_words: &[&str], shown: &str, ori
     let (name, url) = if site_words.is_empty() || BROWSER_NAMES.contains(&site.as_str()) {
         ("Chrome".to_string(), None)
     } else {
-        match resolve_named(site_words, original, true, r) {
+        // Sites seulement ; adresse : « point » dit ou écrit exigé (le mot « site » n'a pas été dit).
+        match resolve_named_opts(site_words, original, true, false, r).map(|(c, _)| c) {
             Some(QuickCommand::Url { name, url }) | Some(QuickCommand::Chrome { name, url: Some(url), .. }) => (name, Some(url)),
             _ if !r.search_unknown => return QuickCommand::Unknown { name: site },
             // Recherche dans ce profil : `learn_key` ne l'apprend jamais.
@@ -902,7 +934,7 @@ pub fn open_prefix(text: &str) -> Option<QuickCommand> {
 /// `open_prefix` avec la base : aussi « ouvre Chrome avec le profil X et connecte-toi sur Y »
 /// (Y ouvert dans ce profil) et « ouvre Y et connecte-toi » (`login`).
 pub fn open_prefix_with(text: &str, r: &Resolver) -> Option<Prefix> {
-    let (norm, text) = core_phrase(text);
+    let (norm, text) = core_phrase(text, true);
     let text = text.as_str();
     let mut words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
     if words.is_empty() || !OPEN_VERBS.contains(&words[0]) {
@@ -963,8 +995,10 @@ fn match_open(norm: &str, original: &str, r: &Resolver) -> Option<(QuickCommand,
         return None;
     }
     let mut words: Vec<&str> = all[go.map_or(1, |p| p.len())..].to_vec();
-    let mut said_site = go.is_some();
-    while words.first().is_some_and(|w| OPEN_FILLERS.contains(w) || (*w == "de" && said_site)) {
+    // `said_site` : le mot « site » a été dit (« ouvre le site X ») ; « va sur X » limite aussi
+    // aux sites, mais sans permettre une adresse sans « point » (« va sur tout ça » ≠ tout.ca).
+    let mut said_site = false;
+    while words.first().is_some_and(|w| OPEN_FILLERS.contains(w) || (*w == "de" && (said_site || go.is_some()))) {
         said_site |= words[0] == "site";
         words.remove(0);
     }
@@ -985,7 +1019,7 @@ fn match_open(norm: &str, original: &str, r: &Resolver) -> Option<(QuickCommand,
         return Some((profile_command(sp.site, sp.name, &shown, original, r, sp.strict), "profil"));
     }
     let name = words.join(" ");
-    if let Some(c) = resolve_named_src(&words, original, said_site, r) {
+    if let Some(c) = resolve_named_opts(&words, original, said_site || go.is_some(), said_site, r) {
         return Some(c);
     }
     if known_only {
@@ -1105,8 +1139,11 @@ const BROWSER_EXES: &[&str] =
 pub enum Attendu {
     /// Fenêtre d'un de ces navigateurs, nouvelle ou dont le titre a changé (un nouvel onglet change
     /// le titre de sa fenêtre). `noms` : noms du site (normalisés) attendus dans le titre.
-    Navigateur { exes: Vec<String>, noms: Vec<String> },
-    /// Fenêtre du programme : nom dit (normalisé) et noms tirés de la cible.
+    /// `defaut` : navigateur par défaut, quand l'adresse s'y ouvre et qu'il est connu (le titre
+    /// changé de la fenêtre la plus haute ne compte alors que pour lui).
+    Navigateur { exes: Vec<String>, noms: Vec<String>, defaut: Option<String> },
+    /// Fenêtre du programme : nom dit (normalisé), noms tirés de la cible et autres noms de la
+    /// table intégrée pour la même cible (« réglages » → « parametres », titre de la fenêtre).
     Programme { nom: String, noms: Vec<String> },
 }
 
@@ -1130,18 +1167,30 @@ pub fn attendu(cmd: &QuickCommand, default_browser: Option<&str>) -> Option<Atte
         v
     };
     let chrome = || vec!["chrome.exe".to_string()];
+    let defaut = || default_browser.map(str::to_string);
     match cmd {
         QuickCommand::Open { name, target } => {
+            let nom = normalize(name);
             let stem = super::arrange::file_stem(target);
-            Some(Attendu::Programme { nom: normalize(name), noms: if stem.chars().count() >= 2 { vec![stem] } else { Vec::new() } })
+            let mut noms: Vec<String> = if stem.chars().count() >= 2 { vec![stem] } else { Vec::new() };
+            // Autres noms de la même cible : la fenêtre de « réglages » s'intitule « Paramètres ».
+            for (names, t) in app_table() {
+                if t.eq_ignore_ascii_case(target) {
+                    for n in names.iter().map(|n| n.to_string()) {
+                        if n != nom && !noms.contains(&n) {
+                            noms.push(n);
+                        }
+                    }
+                }
+            }
+            Some(Attendu::Programme { nom, noms })
         }
-        QuickCommand::Url { name, url } => Some(Attendu::Navigateur { exes: any_browser(), noms: site_names(name, url) }),
+        QuickCommand::Url { name, url } => Some(Attendu::Navigateur { exes: any_browser(), noms: site_names(name, url), defaut: defaut() }),
         QuickCommand::Chrome { name, url, .. } => {
-            Some(Attendu::Navigateur { exes: chrome(), noms: url.as_deref().map(|u| site_names(name, u)).unwrap_or_default() })
+            Some(Attendu::Navigateur { exes: chrome(), noms: url.as_deref().map(|u| site_names(name, u)).unwrap_or_default(), defaut: None })
         }
-        QuickCommand::Search { name, profile, .. } => {
-            Some(Attendu::Navigateur { exes: if profile.is_some() { chrome() } else { any_browser() }, noms: vec![normalize(name)] })
-        }
+        QuickCommand::Search { name, profile: Some(_), .. } => Some(Attendu::Navigateur { exes: chrome(), noms: vec![normalize(name)], defaut: None }),
+        QuickCommand::Search { name, .. } => Some(Attendu::Navigateur { exes: any_browser(), noms: vec![normalize(name)], defaut: defaut() }),
         _ => None,
     }
 }
@@ -1154,44 +1203,68 @@ pub struct Vue {
     pub nouvelle: bool,
     /// Déjà au premier plan.
     pub devant: bool,
+    /// Fenêtre du programme attendu. Faux : une fenêtre est passée au premier plan, mais ni son
+    /// programme ni son titre ne sont ceux attendus (dialogue de Windows, autre application…) :
+    /// l'ouverture n'est alors PAS annoncée vérifiée.
+    pub reconnue: bool,
 }
 
 /// Fenêtre que l'ouverture a fait apparaître, d'après les fenêtres d'avant et d'après (listes de
-/// `arrange::win::list`, dans l'ordre Z) et la fenêtre au premier plan ; `None` : rien encore.
+/// `arrange::win::list`, dans l'ordre Z) et la fenêtre au premier plan avant (`devant_avant`) et
+/// après (`devant`) ; `None` : rien encore.
 /// - Navigateur : fenêtre nouvelle, ou dont le titre a changé ; un titre changé ne compte que pour
-///   la fenêtre au premier plan, la plus haute de son navigateur, ou si le titre porte le nom du
-///   site (le titre d'une autre fenêtre peut changer tout seul : compteur de messages…).
+///   la fenêtre au premier plan, la plus haute du navigateur par défaut (de chaque navigateur s'il
+///   est inconnu), ou si le titre porte le nom du site (le titre d'une autre fenêtre peut changer
+///   tout seul : compteur de messages…). `tard` : aussi la fenêtre au premier plan dont le titre,
+///   inchangé, porte le nom du site (site rouvert alors qu'il était déjà affiché devant).
 /// - Programme : fenêtre du programme (`arrange::window_score`) nouvelle, changée ou au premier
-///   plan ; à défaut, une fenêtre nouvelle venue au premier plan. `tard` (après un temps sans rien
-///   de neuf) : la fenêtre du programme déjà ouverte, même derrière (l'appelant l'active).
-pub fn constate(att: &Attendu, avant: &[WinInfo], apres: &[WinInfo], devant: Option<isize>, own_pid: u32, seuil: f64, tard: bool) -> Option<Vue> {
+///   plan. `tard` (après un temps sans rien de neuf) : la fenêtre du programme déjà ouverte, même
+///   derrière (l'appelant l'active).
+/// - Programme, à défaut : une fenêtre NON reconnue venue au premier plan (nouvelle, ou, `tard`,
+///   autre que celle d'avant) : `Vue::reconnue` faux, l'appelant ne l'annonce pas vérifiée.
+#[allow(clippy::too_many_arguments)]
+pub fn constate(
+    att: &Attendu,
+    avant: &[WinInfo],
+    apres: &[WinInfo],
+    devant_avant: Option<isize>,
+    devant: Option<isize>,
+    own_pid: u32,
+    seuil: f64,
+    tard: bool,
+) -> Option<Vue> {
     let old = |w: &WinInfo| avant.iter().find(|o| o.hwnd == w.hwnd);
     let cands = || apres.iter().filter(|w| super::arrange::useful(w, own_pid, true));
     let mut best: Option<(u8, Vue)> = None;
-    let mut keep = |rank: u8, w: &WinInfo, nouvelle: bool| {
+    let mut keep = |rank: u8, w: &WinInfo, nouvelle: bool, reconnue: bool| {
         if best.is_none_or(|(r, _)| rank > r) {
-            best = Some((rank, Vue { hwnd: w.hwnd, nouvelle, devant: devant == Some(w.hwnd) }));
+            best = Some((rank, Vue { hwnd: w.hwnd, nouvelle, devant: devant == Some(w.hwnd), reconnue }));
         }
     };
     match att {
-        Attendu::Navigateur { exes, noms } => {
+        Attendu::Navigateur { exes, noms, defaut } => {
             let mut seen: Vec<String> = Vec::new();
             for w in cands().filter(|w| exes.iter().any(|e| w.exe.eq_ignore_ascii_case(e))) {
                 let exe = w.exe.to_ascii_lowercase();
-                let top = !seen.contains(&exe);
-                if top {
+                // La plus haute de son navigateur ; navigateur par défaut connu : la sienne seule.
+                let top = !seen.contains(&exe) && defaut.as_ref().is_none_or(|d| d.eq_ignore_ascii_case(&exe));
+                if !seen.contains(&exe) {
                     seen.push(exe);
                 }
                 let before = old(w);
                 let nouvelle = before.is_none();
-                if !nouvelle && before.is_some_and(|o| o.title == w.title) {
-                    continue;
-                }
                 let front = devant == Some(w.hwnd);
                 let title = normalize(&w.title);
                 let named = noms.iter().any(|n| super::arrange::has_words(&title, n));
+                if !nouvelle && before.is_some_and(|o| o.title == w.title) {
+                    // Site déjà affiché devant, rouvert : le titre final est le même.
+                    if tard && front && named {
+                        keep(1, w, false, true);
+                    }
+                    continue;
+                }
                 if nouvelle || front || named || top {
-                    keep(if front { 3 } else if nouvelle { 2 } else if named { 1 } else { 0 }, w, nouvelle);
+                    keep(if front { 4 } else if nouvelle { 3 } else if named { 2 } else { 0 }, w, nouvelle, true);
                 }
             }
         }
@@ -1203,10 +1276,10 @@ pub fn constate(att: &Attendu, avant: &[WinInfo], apres: &[WinInfo], devant: Opt
                 let front = devant == Some(w.hwnd);
                 let ours = super::arrange::window_score(nom, noms, w, false) >= seuil;
                 match (ours, changed, front) {
-                    (true, _, true) => keep(4, w, nouvelle),
-                    (true, true, false) => keep(3, w, nouvelle),
-                    (false, _, true) if nouvelle => keep(2, w, true),
-                    (true, false, false) if tard => keep(1, w, false),
+                    (true, _, true) => keep(4, w, nouvelle, true),
+                    (true, true, false) => keep(3, w, nouvelle, true),
+                    (true, false, false) if tard => keep(2, w, false, true),
+                    (false, _, true) if nouvelle || (tard && devant_avant != Some(w.hwnd)) => keep(1, w, nouvelle, false),
                     _ => {}
                 }
             }
@@ -1214,6 +1287,13 @@ pub fn constate(att: &Attendu, avant: &[WinInfo], apres: &[WinInfo], devant: Opt
     }
     best.map(|(_, v)| v)
 }
+
+/// Note d'une ouverture dont la fenêtre n'a pas été reconnue.
+pub const WINDOW_UNRECOGNISED: &str = "une fenêtre est passée au premier plan, programme non reconnu";
+
+/// Règle de connexion ajoutée à la note quand la suite de la demande est une connexion.
+const LOGIN_RULE: &str =
+    " Connexion : seulement si la session est déjà ouverte ou si Chrome remplit lui-même les identifiants ; ne tape jamais de mot de passe.";
 
 /// Note en tête de la phrase envoyée à Claude quand Sooavoice a déjà fait l'ouverture de « ouvre X
 /// et … » : ce qui est constaté, ce qui ne l'est pas, et la règle de connexion si la suite en est
@@ -1225,12 +1305,21 @@ pub fn note_prefixe(cmd: &QuickCommand, effet: &Effet, login: bool) -> String {
         QuickCommand::Url { name, .. } => format!("{name} dans le navigateur"),
         other => other.name().unwrap_or("la fenêtre demandée").to_string(),
     };
-    let regle = if login {
-        " Connexion : seulement si la session est déjà ouverte ou si Chrome remplit lui-même les identifiants ; ne tape jamais de mot de passe."
-    } else {
-        ""
-    };
+    let regle = if login { LOGIN_RULE } else { "" };
+    if !effet.verifie {
+        // Rien de constaté : Claude regarde avant de rouvrir (jamais « déjà ouvert » sur parole).
+        return format!("[Sooavoice a lancé l'ouverture de {quoi} : {}. Regarde l'écran avant de rouvrir ; finis la demande.{regle}]", effet.compte_rendu());
+    }
     format!("[Sooavoice a déjà ouvert {quoi} : {}. Ne rouvre pas ; finis la demande.{regle}]", effet.compte_rendu())
+}
+
+/// Note en tête de la phrase envoyée à Claude quand l'ouverture de « ouvre X et … » a rendu une
+/// erreur : l'ouverture a pu être lancée sans être constatée (fenêtre apparue trop tard, restée
+/// derrière) ; Claude doit regarder l'écran avant de rouvrir (sinon : fenêtre en double).
+pub fn note_prefixe_echec(cmd: &QuickCommand, motif: &str, login: bool) -> String {
+    let quoi = cmd.name().unwrap_or("la fenêtre demandée");
+    let regle = if login { LOGIN_RULE } else { "" };
+    format!("[Sooavoice a tenté d'ouvrir {quoi}, sans le constater : {motif}. Regarde l'écran avant de rouvrir ; finis la demande.{regle}]")
 }
 
 /// Programme que Sooavoice sait lancer pour un nom dit (rangement : « mets X et Y côte à côte »
@@ -1270,13 +1359,17 @@ const WINDOW_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 /// Sans fenêtre nouvelle après ce délai : la fenêtre déjà ouverte du programme est mise au premier
 /// plan (application à instance unique restée derrière).
 const WINDOW_LATE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Une fenêtre non reconnue venue au premier plan n'est retenue (ouverture « non vérifiée »)
+/// qu'après ce délai : la fenêtre du programme attendu peut encore apparaître.
+const UNRECOGNISED_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Temps laissé à Windows pour changer de fenêtre au premier plan après une activation.
 const ACTIVATE_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Exécute l'ordre simple sur CE PC, puis CONSTATE son effet pour une ouverture (application,
 /// site, profil Chrome, recherche) : une fenêtre du programme attendu, nouvelle ou dont le titre a
 /// changé, mise au premier plan si elle ne l'est pas. Aucune fenêtre : Err (rien n'est annoncé
-/// fait). Garde-fous : bureau sécurisé (écran verrouillé, UAC) et modificateurs encore tenus.
+/// fait). Une fenêtre venue devant mais NON reconnue (ni le programme ni le titre attendus) : Ok
+/// « non vérifié », avec la note `WINDOW_UNRECOGNISED`. Garde-fous : bureau sécurisé (écran verrouillé, UAC) et modificateurs encore tenus.
 pub fn execute(cmd: &QuickCommand) -> Result<Effet, String> {
     use super::arrange::win as awin;
     let ms = |t: std::time::Instant| t.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -1285,6 +1378,7 @@ pub fn execute(cmd: &QuickCommand) -> Result<Effet, String> {
     // Fenêtres d'avant : relevées avant d'agir.
     let _dpi = att.as_ref().map(|_| awin::DpiGuard::per_monitor());
     let avant = att.as_ref().map(|_| awin::list());
+    let devant_avant = awin::foreground_hwnd();
     run(cmd)?;
     let execution_ms = ms(t0);
     let (Some(att), Some(avant)) = (att, avant) else {
@@ -1297,13 +1391,18 @@ pub fn execute(cmd: &QuickCommand) -> Result<Effet, String> {
         std::thread::sleep(WINDOW_POLL);
         let apres = awin::list();
         let late = t1.elapsed() >= WINDOW_LATE;
-        if let Some(v) = constate(&att, &avant, &apres, awin::foreground_hwnd(), own_pid, kb::DEFAULT_THRESHOLD, late) {
-            break v;
+        match constate(&att, &avant, &apres, devant_avant, awin::foreground_hwnd(), own_pid, kb::DEFAULT_THRESHOLD, late) {
+            Some(v) if v.reconnue || t1.elapsed() >= UNRECOGNISED_WAIT => break v,
+            _ => {}
         }
         if t1.elapsed() >= WINDOW_WAIT {
             return Err(format!("rien ne s'est ouvert pour {name} (aucune fenêtre en {} s)", WINDOW_WAIT.as_secs()));
         }
     };
+    if !vue.reconnue {
+        // Une fenêtre est venue devant, sans qu'on sache si c'est la bonne : dit, jamais « vérifié ».
+        return Ok(Effet { verifie: false, note: Some(WINDOW_UNRECOGNISED.to_string()), execution_ms, fenetre_ms: ms(t1) });
+    }
     if !vue.devant {
         // Ouverte derrière (Windows refuse parfois le premier plan à un programme lancé par un autre).
         awin::activate(vue.hwnd);
@@ -2249,9 +2348,40 @@ mod tests {
         for t in ["Démarre la calculatrice", "Lance la calculatrice s'il te plaît", "Peux-tu lancer la calculatrice ?", "Affiche-moi la calculatrice"] {
             assert_eq!(match_quick(t), calc, "{t}");
         }
-        // Raccourcis : politesses retirées aussi.
+        // Raccourcis : politesses simples retirées aussi.
         assert_eq!(keys("Actualise s'il te plaît"), Some("F5"));
+        assert_eq!(keys("S'il te plaît, actualise"), Some("F5"));
         assert_eq!(match_quick("Défile, merci"), Some(QuickCommand::Scroll { notches: -5 }));
+        assert_eq!(match_quick("Ferme la fenêtre s'il te plaît"), Some(QuickCommand::CloseWindow { name: None }));
+    }
+
+    /// « Tu peux annuler », « peux-tu fermer la fenêtre ? » : réponses ou questions pour Claude,
+    /// jamais Ctrl+Z, Ctrl+V ni Alt+F4 sur la fenêtre au premier plan.
+    #[test]
+    fn tournures_de_question_jamais_un_raccourci() {
+        for r in [Resolver::default(), sans_recherche()] {
+            for t in [
+                "Tu peux annuler",
+                "Peux-tu annuler ?",
+                "Tu peux coller",
+                "Est-ce que tu peux copier ?",
+                "Tu peux fermer la fenêtre",
+                "Peux-tu fermer Chrome ?",
+                "Tu peux valider",
+                "Tu peux défiler",
+                "Pourrais-tu actualiser s'il te plaît",
+                "Tu peux zoomer",
+            ] {
+                assert_eq!(match_quick_with(t, &r), None, "« {t} »");
+            }
+        }
+        // Les mêmes sans la tournure : toujours des ordres.
+        assert_eq!(keys("Annule"), Some("Ctrl+Z"));
+        assert_eq!(keys("Colle, merci"), Some("Ctrl+V"));
+        assert_eq!(match_quick("Ferme la fenêtre"), Some(QuickCommand::CloseWindow { name: None }));
+        // Ouvertures et recherches : la tournure reste acceptée.
+        assert!(matches!(match_quick("Tu peux ouvrir Gmail"), Some(QuickCommand::Url { .. })));
+        assert!(matches!(match_quick("Peux-tu chercher Spotify sur Google ?"), Some(QuickCommand::Search { .. })));
     }
 
     /// Les verbes ajoutés ne volent pas les phrases de Claude : seulement si X est connu.
@@ -2262,6 +2392,12 @@ mod tests {
                 "Va sur le site et télécharge le fichier",
                 "Va sur Spotify",
                 "Va sur la page des réglages",
+                // Dernier mot = extension connue, sans « point » dit ni écrit : pas une adresse.
+                "Va sur tout ça",
+                "Va au-dessus de ça",
+                "Va sur la page info",
+                "Va à la ligne en dessous de ça",
+                "Va sur mon app",
                 "Va chercher le courrier",
                 "Affiche-moi les mails de la semaine",
                 "Affiche Spotify",
@@ -2271,6 +2407,18 @@ mod tests {
                 "S'il te plaît",
             ] {
                 assert_eq!(match_quick_with(t, &r), None, "« {t} »");
+            }
+        }
+        // Adresse dite avec « point », écrite, ou annoncée par le mot « site » : toujours ouverte.
+        for (t, u) in [
+            ("Va sur lemonde.fr", "https://lemonde.fr/"),
+            ("Va sur exemple point fr", "https://exemple.fr/"),
+            ("Va sur le site exemple fr", "https://exemple.fr/"),
+            ("Ouvre le site exemple fr", "https://exemple.fr/"),
+        ] {
+            match match_quick(t) {
+                Some(QuickCommand::Url { url, .. }) => assert_eq!(url, u, "{t}"),
+                o => panic!("{t} : {o:?}"),
             }
         }
         // « lance la recherche de … » : jamais une ouverture ni une recherche Google.
@@ -2390,10 +2538,17 @@ mod tests {
     #[test]
     fn fenetre_attendue() {
         let calc = QuickCommand::Open { name: "calculatrice".into(), target: "calc.exe".into() };
-        assert_eq!(attendu(&calc, None), Some(Attendu::Programme { nom: "calculatrice".into(), noms: vec!["calc".into()] }));
+        assert_eq!(attendu(&calc, None), Some(Attendu::Programme { nom: "calculatrice".into(), noms: vec!["calc".into(), "calculette".into()] }));
+        // Autres noms de la même cible : la fenêtre de « réglages » s'intitule « Paramètres ».
+        let reglages = QuickCommand::Open { name: "reglages".into(), target: "ms-settings:".into() };
+        match attendu(&reglages, None) {
+            Some(Attendu::Programme { nom, noms }) => assert!(nom == "reglages" && noms.contains(&"parametres".to_string()) && !noms.contains(&nom), "{noms:?}"),
+            o => panic!("{o:?}"),
+        }
         let gmail = QuickCommand::Url { name: "gmail".into(), url: "https://mail.google.com/".into() };
         match attendu(&gmail, Some("monnavigateur.exe")) {
-            Some(Attendu::Navigateur { exes, noms }) => {
+            Some(Attendu::Navigateur { exes, noms, defaut }) => {
+                assert_eq!(defaut.as_deref(), Some("monnavigateur.exe"));
                 assert!(exes.contains(&"chrome.exe".to_string()) && exes.contains(&"msedge.exe".to_string()) && exes.contains(&"monnavigateur.exe".to_string()));
                 assert!(noms.contains(&"gmail".to_string()), "{noms:?}");
             }
@@ -2401,7 +2556,7 @@ mod tests {
         }
         // Profil Chrome : Chrome seulement, jamais « n'importe quel navigateur ».
         let profil = QuickCommand::Chrome { name: "Chrome".into(), profile: "Profile 5".into(), label: "Travail".into(), url: None, exe: None };
-        assert_eq!(attendu(&profil, Some("firefox.exe")), Some(Attendu::Navigateur { exes: vec!["chrome.exe".into()], noms: vec![] }));
+        assert_eq!(attendu(&profil, Some("firefox.exe")), Some(Attendu::Navigateur { exes: vec!["chrome.exe".into()], noms: vec![], defaut: None }));
         let cherche = QuickCommand::Search { name: "Spotify".into(), url: google_url("spotify"), profile: Some("Default".into()), exe: None };
         assert!(matches!(attendu(&cherche, None), Some(Attendu::Navigateur { exes, .. }) if exes == vec!["chrome.exe".to_string()]));
         // Rien à constater : raccourci, molette, menu Démarrer, fermeture, refus.
@@ -2419,8 +2574,8 @@ mod tests {
 
     #[test]
     fn fenetre_constatee_navigateur() {
-        let att = Attendu::Navigateur { exes: vec!["chrome.exe".into(), "msedge.exe".into()], noms: vec!["gmail".into()] };
-        let see = |avant: &[WinInfo], apres: &[WinInfo], devant: Option<isize>| constate(&att, avant, apres, devant, 42, 0.8, false);
+        let att = Attendu::Navigateur { exes: vec!["chrome.exe".into(), "msedge.exe".into()], noms: vec!["gmail".into()], defaut: None };
+        let see = |avant: &[WinInfo], apres: &[WinInfo], devant: Option<isize>| constate(&att, avant, apres, None, devant, 42, 0.8, false);
         let a = fen(1, "chrome.exe", "Nouvel onglet - Google Chrome");
         let b = fen(2, "chrome.exe", "Actualités - Google Chrome");
         let pad = fen(3, "Notepad.exe", "Sans titre - Bloc-notes");
@@ -2430,13 +2585,13 @@ mod tests {
         assert_eq!(see(&avant, &avant, Some(1)), None, "Chrome devant mais titre inchangé");
         // Nouvel onglet dans la fenêtre existante : son titre change, elle passe devant.
         let a2 = fen(1, "chrome.exe", "Boîte de réception - Gmail - Google Chrome");
-        assert_eq!(see(&avant, &[a2.clone(), pad.clone(), b.clone()], Some(1)), Some(Vue { hwnd: 1, nouvelle: false, devant: true }));
+        assert_eq!(see(&avant, &[a2.clone(), pad.clone(), b.clone()], Some(1)), Some(Vue { hwnd: 1, nouvelle: false, devant: true, reconnue: true }));
         // Titre changé, restée derrière : constatée, à mettre devant.
-        assert_eq!(see(&avant, &[pad.clone(), a2.clone(), b.clone()], Some(3)), Some(Vue { hwnd: 1, nouvelle: false, devant: false }));
+        assert_eq!(see(&avant, &[pad.clone(), a2.clone(), b.clone()], Some(3)), Some(Vue { hwnd: 1, nouvelle: false, devant: false, reconnue: true }));
         // Nouvelle fenêtre.
         let n = fen(9, "chrome.exe", "Sans titre - Google Chrome");
-        assert_eq!(see(&avant, &[n.clone(), pad.clone(), a.clone(), b.clone()], Some(9)), Some(Vue { hwnd: 9, nouvelle: true, devant: true }));
-        assert_eq!(see(&avant, &[pad.clone(), a.clone(), b.clone(), n.clone()], Some(3)), Some(Vue { hwnd: 9, nouvelle: true, devant: false }));
+        assert_eq!(see(&avant, &[n.clone(), pad.clone(), a.clone(), b.clone()], Some(9)), Some(Vue { hwnd: 9, nouvelle: true, devant: true, reconnue: true }));
+        assert_eq!(see(&avant, &[pad.clone(), a.clone(), b.clone(), n.clone()], Some(3)), Some(Vue { hwnd: 9, nouvelle: true, devant: false, reconnue: true }));
         // Le titre d'une AUTRE fenêtre du navigateur (ni la plus haute, ni devant, sans le nom du
         // site) change tout seul : ce n'est pas l'ouverture.
         let b2 = fen(2, "chrome.exe", "(3) Actualités - Google Chrome");
@@ -2446,13 +2601,34 @@ mod tests {
         assert_eq!(see(&avant, &[pad.clone(), a.clone(), b3], Some(3)).map(|v| v.hwnd), Some(2));
         // Fenêtre nouvelle d'un programme qui n'est pas un navigateur, fenêtre de Sooavoice : non.
         assert_eq!(see(&avant, &[fen(8, "Notepad.exe", "Gmail.txt - Bloc-notes"), pad.clone(), a.clone(), b.clone()], Some(8)), None);
-        assert_eq!(see(&avant, &[WinInfo { pid: 42, ..n.clone() }, pad, a, b], Some(9)), None);
+        assert_eq!(see(&avant, &[WinInfo { pid: 42, ..n.clone() }, pad.clone(), a.clone(), b.clone()], Some(9)), None);
+        // Navigateur par défaut connu : le titre de la fenêtre la plus haute d'un AUTRE navigateur
+        // qui change tout seul (minuteur, compteur) n'est pas l'ouverture ; celui du navigateur par
+        // défaut, oui.
+        let edge = fen(4, "msedge.exe", "Réunion 12:01 - Edge");
+        let edge2 = fen(4, "msedge.exe", "Réunion 12:02 - Edge");
+        let avant2 = vec![pad.clone(), edge.clone(), a.clone()];
+        let apres2 = vec![pad.clone(), edge2, a.clone()];
+        let par = |d: Option<&str>| Attendu::Navigateur { exes: vec!["chrome.exe".into(), "msedge.exe".into()], noms: vec!["gmail".into()], defaut: d.map(str::to_string) };
+        assert_eq!(constate(&par(Some("chrome.exe")), &avant2, &apres2, Some(3), Some(3), 42, 0.8, false), None);
+        assert_eq!(constate(&par(Some("MSEdge.exe")), &avant2, &apres2, Some(3), Some(3), 42, 0.8, false).map(|v| v.hwnd), Some(4));
+        assert_eq!(constate(&par(None), &avant2, &apres2, Some(3), Some(3), 42, 0.8, false).map(|v| v.hwnd), Some(4));
+        // Site déjà affiché devant et rouvert (titre final identique) : constaté seulement « tard »,
+        // et seulement si le titre porte le nom du site et que la fenêtre est devant.
+        let g = fen(1, "chrome.exe", "Boîte de réception - Gmail - Google Chrome");
+        let deja = vec![g.clone(), pad.clone()];
+        assert_eq!(constate(&att, &deja, &deja, Some(1), Some(1), 42, 0.8, false), None);
+        assert_eq!(constate(&att, &deja, &deja, Some(1), Some(1), 42, 0.8, true), Some(Vue { hwnd: 1, nouvelle: false, devant: true, reconnue: true }));
+        let derriere = vec![pad.clone(), g];
+        assert_eq!(constate(&att, &derriere, &derriere, Some(3), Some(3), 42, 0.8, true), None);
+        let autre = vec![a, pad];
+        assert_eq!(constate(&att, &autre, &autre, Some(1), Some(1), 42, 0.8, true), None, "titre sans le nom du site");
     }
 
     #[test]
     fn fenetre_constatee_programme() {
         let att = Attendu::Programme { nom: "bloc notes".into(), noms: vec!["notepad".into()] };
-        let see = |avant: &[WinInfo], apres: &[WinInfo], devant: Option<isize>, tard: bool| constate(&att, avant, apres, devant, 42, 0.8, tard);
+        let see = |avant: &[WinInfo], apres: &[WinInfo], devant: Option<isize>, tard: bool| constate(&att, avant, apres, Some(1), devant, 42, 0.8, tard);
         let chrome = fen(1, "chrome.exe", "Page - Google Chrome");
         let avant = vec![chrome.clone()];
         let pad = fen(5, "Notepad.exe", "Sans titre - Bloc-notes");
@@ -2460,23 +2636,35 @@ mod tests {
         assert_eq!(see(&avant, &avant, Some(1), false), None);
         assert_eq!(see(&avant, &avant, Some(1), true), None);
         // Fenêtre du programme apparue, devant ou derrière.
-        assert_eq!(see(&avant, &[pad.clone(), chrome.clone()], Some(5), false), Some(Vue { hwnd: 5, nouvelle: true, devant: true }));
-        assert_eq!(see(&avant, &[chrome.clone(), pad.clone()], Some(1), false), Some(Vue { hwnd: 5, nouvelle: true, devant: false }));
+        assert_eq!(see(&avant, &[pad.clone(), chrome.clone()], Some(5), false), Some(Vue { hwnd: 5, nouvelle: true, devant: true, reconnue: true }));
+        assert_eq!(see(&avant, &[chrome.clone(), pad.clone()], Some(1), false), Some(Vue { hwnd: 5, nouvelle: true, devant: false, reconnue: true }));
         // Programme à instance unique déjà ouvert derrière : d'abord rien, puis (tard) sa fenêtre à
         // mettre devant.
         let deja = vec![chrome.clone(), pad.clone()];
         assert_eq!(see(&deja, &deja, Some(1), false), None);
-        assert_eq!(see(&deja, &deja, Some(1), true), Some(Vue { hwnd: 5, nouvelle: false, devant: false }));
+        assert_eq!(see(&deja, &deja, Some(1), true), Some(Vue { hwnd: 5, nouvelle: false, devant: false, reconnue: true }));
         // Déjà ouvert et passé devant.
-        assert_eq!(see(&deja, &[pad.clone(), chrome.clone()], Some(5), false), Some(Vue { hwnd: 5, nouvelle: false, devant: true }));
-        // Fenêtre nouvelle d'un autre nom venue devant (application dont le programme porte un autre
-        // nom) : admise ; nouvelle mais derrière : non.
+        assert_eq!(see(&deja, &[pad.clone(), chrome.clone()], Some(5), false), Some(Vue { hwnd: 5, nouvelle: false, devant: true, reconnue: true }));
+        // Fenêtre nouvelle d'un autre nom venue devant (dialogue de Windows, autre application) :
+        // vue, mais NON reconnue (l'ouverture ne sera pas dite vérifiée) ; nouvelle mais derrière : non.
         let autre = fen(7, "editeur.exe", "Éditeur");
-        assert_eq!(see(&avant, &[autre.clone(), chrome.clone()], Some(7), false), Some(Vue { hwnd: 7, nouvelle: true, devant: true }));
-        assert_eq!(see(&avant, &[chrome.clone(), autre], Some(1), false), None);
+        assert_eq!(see(&avant, &[autre.clone(), chrome.clone()], Some(7), false), Some(Vue { hwnd: 7, nouvelle: true, devant: true, reconnue: false }));
+        assert_eq!(see(&avant, &[chrome.clone(), autre.clone()], Some(1), false), None);
+        // Fenêtre déjà ouverte, d'un autre nom, passée devant : rien d'abord, puis (tard) vue, non
+        // reconnue ; restée devant depuis le début : jamais.
+        let ouverte = vec![chrome.clone(), autre.clone()];
+        let passee = [autre.clone(), chrome.clone()];
+        assert_eq!(see(&ouverte, &passee, Some(7), false), None);
+        assert_eq!(see(&ouverte, &passee, Some(7), true), Some(Vue { hwnd: 7, nouvelle: false, devant: true, reconnue: false }));
+        assert_eq!(constate(&att, &passee, &passee, Some(7), Some(7), 42, 0.8, true), None, "déjà devant avant l'ordre");
         // La fenêtre du programme l'emporte sur une autre fenêtre nouvelle.
-        let both = [fen(7, "x.exe", "Autre"), pad, chrome];
+        let both = [fen(7, "x.exe", "Autre"), pad, chrome.clone()];
         assert_eq!(see(&avant, &both, Some(5), false).map(|v| v.hwnd), Some(5));
+        // « Réglages » : la fenêtre s'intitule « Paramètres » (autre nom de la même cible).
+        let att = attendu(&QuickCommand::Open { name: "reglages".into(), target: "ms-settings:".into() }, None).unwrap();
+        let param = fen(6, "ApplicationFrameHost.exe", "Paramètres");
+        let v = constate(&att, &[chrome.clone(), param.clone()], &[param, chrome], Some(1), Some(6), 42, 0.8, false);
+        assert_eq!(v, Some(Vue { hwnd: 6, nouvelle: false, devant: true, reconnue: true }));
     }
 
     #[test]
@@ -2496,11 +2684,16 @@ mod tests {
         // Jamais l'adresse dans la note ; « non vérifié » dit quand rien n'a été constaté.
         let site = QuickCommand::Url { name: "gmail".into(), url: "https://mail.google.com/".into() };
         let n = note_prefixe(&site, &Effet::default(), true);
-        assert!(n.starts_with("[Sooavoice a déjà ouvert gmail dans le navigateur : non vérifié.") && n.ends_with(']'), "{n}");
+        assert!(n.starts_with("[Sooavoice a lancé l'ouverture de gmail dans le navigateur : non vérifié. Regarde l'écran avant de rouvrir") && n.ends_with(']'), "{n}");
+        assert!(!n.contains("a déjà ouvert") && !n.contains("Ne rouvre pas"), "{n}");
         assert!(!n.contains("http"), "{n}");
         // Suite de connexion : la règle du mot de passe.
         assert!(n.contains("ne tape jamais de mot de passe") && n.contains("session est déjà ouverte"), "{n}");
         assert!(!note_prefixe(&site, &vu, false).contains("mot de passe"));
+        // Ouverture en erreur : tentée, non constatée, avec le motif ; jamais « déjà ouvert ».
+        let e = note_prefixe_echec(&site, "rien ne s'est ouvert pour gmail (aucune fenêtre en 5 s)", false);
+        assert_eq!(e, "[Sooavoice a tenté d'ouvrir gmail, sans le constater : rien ne s'est ouvert pour gmail (aucune fenêtre en 5 s). Regarde l'écran avant de rouvrir ; finis la demande.]");
+        assert!(!e.contains("http") && note_prefixe_echec(&site, "x", true).contains("ne tape jamais de mot de passe"));
     }
 
     #[test]
@@ -2510,5 +2703,38 @@ mod tests {
         assert_eq!(exe_of_command(r#""C:\Nav\msedge.exe""#), Some("msedge.exe".into()));
         assert_eq!(exe_of_command(""), None);
         assert_eq!(exe_of_command("rundll32 url.dll,FileProtocolHandler %1"), None);
+        // Lecture du registre de CE PC (lecture seule, rien d'affiché) : un nom de programme ou rien.
+        if let Some(b) = default_browser() {
+            assert!(b.to_ascii_lowercase().ends_with(".exe") && !b.contains(['\\', '/', '"']), "forme inattendue");
+        }
+    }
+
+    /// Sur le vrai bureau (jamais lancé par la suite ordinaire) : la calculatrice s'ouvre, sa
+    /// fenêtre est constatée au premier plan.
+    #[test]
+    #[ignore = "vrai bureau : ouvre la calculatrice"]
+    fn ouverture_constatee_en_vrai() {
+        let e = execute(&match_quick("Ouvre la calculatrice").unwrap()).expect("ouverture");
+        assert!(e.verifie && e.note.is_none(), "{e:?}");
+    }
+
+    /// Sur le vrai bureau : « ouvre les réglages » avec Paramètres déjà ouvert derrière une autre
+    /// fenêtre doit rendre un effet constaté (fenêtre « Paramètres » reconnue par l'autre nom de la
+    /// table), pas « rien ne s'est ouvert ».
+    #[test]
+    #[ignore = "vrai bureau : ouvre les paramètres de Windows"]
+    fn reglages_constates_en_vrai() {
+        let e = execute(&match_quick("Ouvre les réglages").unwrap()).expect("ouverture");
+        assert!(e.verifie, "{e:?}");
+    }
+
+    /// Sur le vrai bureau : un site de la table dans le navigateur par défaut ; la fenêtre du
+    /// navigateur (nouvelle ou au titre changé) est constatée au premier plan.
+    #[test]
+    #[ignore = "vrai bureau : ouvre un site dans le navigateur"]
+    fn site_constate_en_vrai() {
+        let cmd = QuickCommand::Url { name: "wikipedia".into(), url: "https://fr.wikipedia.org/".into() };
+        let e = execute(&cmd).expect("ouverture");
+        assert!(e.verifie, "{e:?}");
     }
 }
