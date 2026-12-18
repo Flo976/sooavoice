@@ -36,6 +36,7 @@ pub mod kb;
 pub mod magnitude;
 pub mod parole;
 pub mod quick;
+pub mod verrou;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
