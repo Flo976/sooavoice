@@ -762,9 +762,57 @@ pub fn find_tab(q: &str, kb_names: &[String], tabs: &[TabInfo], threshold: f64) 
     best.map(|(_, _, i)| i)
 }
 
-/// Un onglet est détaché seulement s'il partage sa fenêtre avec d'autres onglets.
-pub fn needs_detach(tab: &TabInfo, tabs: &[TabInfo]) -> bool {
-    tabs.iter().filter(|t| t.window == tab.window).count() > 1
+/// Fenêtre ou onglet trouvé pour un nom (indice dans la liste des onglets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    Window(isize),
+    Tab(usize),
+}
+
+/// Ce qui est placé pour un nom : une fenêtre existante, ou l'onglet détaché d'abord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placing {
+    Window(isize),
+    Detach(usize),
+}
+
+/// Onglets à détacher : un onglet resté seul dans sa fenêtre (dès le départ, ou après le
+/// détachement des autres onglets nommés de cette fenêtre) est placé avec sa fenêtre. Err(k) : le
+/// nom n° k désigne une fenêtre déjà placée pour un autre nom.
+pub fn resolve_tabs(picks: &[Pick], tabs: &[TabInfo]) -> Result<Vec<Placing>, usize> {
+    let mut left: std::collections::HashMap<isize, usize> = std::collections::HashMap::new();
+    for t in tabs {
+        *left.entry(t.window).or_insert(0) += 1;
+    }
+    let named_windows: Vec<isize> = picks.iter().filter_map(|p| if let Pick::Window(w) = p { Some(*w) } else { None }).collect();
+    let mut used: Vec<isize> = Vec::new();
+    let mut out = Vec::with_capacity(picks.len());
+    for (k, p) in picks.iter().enumerate() {
+        match *p {
+            Pick::Window(w) => {
+                if used.contains(&w) {
+                    return Err(k);
+                }
+                used.push(w);
+                out.push(Placing::Window(w));
+            }
+            Pick::Tab(i) => {
+                let w = tabs.get(i).map(|t| t.window).ok_or(k)?;
+                let n = left.get(&w).copied().unwrap_or(0);
+                if n <= 1 {
+                    if used.contains(&w) || named_windows.contains(&w) {
+                        return Err(k);
+                    }
+                    used.push(w);
+                    out.push(Placing::Window(w));
+                } else {
+                    left.insert(w, n - 1);
+                    out.push(Placing::Detach(i));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Noms supplémentaires (normalisés) que la base de connaissance donne à `spoken` : nom affiché et
@@ -958,19 +1006,13 @@ fn apply_plan(plan: &Plan, wins: &[WinInfo], run: Run, head: &str) -> Result<Out
     Ok(Outcome { message: report_message(head, plan, &report), lines })
 }
 
-/// Fenêtre ou onglet choisi pour une cible.
-enum Slot {
-    Window(isize),
-    Tab(usize),
-}
-
 /// Disposition nommée : chaque nom trouvé (programme, titre, onglet), onglets détachés, puis
 /// colonnes. Un nom introuvable : rien n'est placé.
 fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: bool) -> Result<Outcome, String> {
     let wins = win::list();
     let cands: Vec<WinInfo> = wins.iter().filter(|w| useful(w, own_pid, true)).cloned().collect();
     let mut tab_reader: Option<Result<(tabs::Uia, Vec<tabs::LiveTab>), String>> = None;
-    let mut slots: Vec<Slot> = Vec::new();
+    let mut slots: Vec<Pick> = Vec::new();
     let mut taken: Vec<isize> = Vec::new();
     let mut taken_tabs: Vec<usize> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
@@ -980,7 +1022,7 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
             && let Some(w) = find_window(&t.name, &names, &cands, false, ctx.threshold, &taken)
         {
             taken.push(w.hwnd);
-            slots.push(Slot::Window(w.hwnd));
+            slots.push(Pick::Window(w.hwnd));
             continue;
         }
         let reader = tab_reader.get_or_insert_with(|| tabs::Uia::open().map(|u| {
@@ -998,7 +1040,7 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
                 match find_tab(&t.name, &names, &free, ctx.threshold) {
                     Some(i) => {
                         taken_tabs.push(i);
-                        slots.push(Slot::Tab(i));
+                        slots.push(Pick::Tab(i));
                     }
                     None => missing.push(t.spoken.clone()),
                 }
@@ -1008,7 +1050,7 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
                 match find_window(&t.name, &names, &cands, true, ctx.threshold, &taken) {
                     Some(w) => {
                         taken.push(w.hwnd);
-                        slots.push(Slot::Window(w.hwnd));
+                        slots.push(Pick::Window(w.hwnd));
                     }
                     None => missing.push(t.spoken.clone()),
                 }
@@ -1023,17 +1065,7 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
         _ => &[],
     };
     let infos: Vec<TabInfo> = live.iter().map(|l| l.info.clone()).collect();
-    // Un onglet seul dans sa fenêtre : la fenêtre elle-même (si elle n'est pas déjà prise).
-    let mut resolved: Vec<Slot> = Vec::new();
-    for s in slots {
-        match s {
-            Slot::Tab(i) if !needs_detach(&infos[i], &infos) && !taken.contains(&infos[i].window) => {
-                taken.push(infos[i].window);
-                resolved.push(Slot::Window(infos[i].window));
-            }
-            other => resolved.push(other),
-        }
-    }
+    let resolved = resolve_tabs(&slots, &infos).map_err(|k| format!("{} : même fenêtre qu'un autre nom, rien n'est placé", targets[k].spoken))?;
     let fg = win::foreground_hwnd();
     let monitor = win::monitor_of(fg);
     let work = win::work_area(monitor).ok_or("zone de travail de l'écran illisible")?;
@@ -1043,8 +1075,8 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
         let mut fake: Vec<WinInfo> = Vec::new();
         for (k, s) in resolved.iter().enumerate() {
             match s {
-                Slot::Window(h) => fake.extend(by_hwnd(*h, &wins)),
-                Slot::Tab(i) => {
+                Placing::Window(h) => fake.extend(by_hwnd(*h, &wins)),
+                Placing::Detach(i) => {
                     let parent = by_hwnd(infos[*i].window, &wins).map(|w| w.label()).unwrap_or_default();
                     lines.push(format!("onglet « {} » de {parent} : détaché dans une nouvelle fenêtre (menu de l'onglet)", infos[*i].title));
                     fake.push(WinInfo {
@@ -1064,8 +1096,8 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
     let mut hwnds: Vec<isize> = Vec::new();
     for s in &resolved {
         match s {
-            Slot::Window(h) => hwnds.push(*h),
-            Slot::Tab(i) => {
+            Placing::Window(h) => hwnds.push(*h),
+            Placing::Detach(i) => {
                 let Some(Ok((uia, _))) = &tab_reader else { return Err("onglets illisibles".into()) };
                 let tab = &live[*i];
                 let h = uia.detach(tab).map_err(|e| format!("onglet « {} » non détaché : {e} ; rien n'est placé", tab.info.title))?;

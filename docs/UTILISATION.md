@@ -1179,6 +1179,59 @@ commandes) se confie à **Claude Code** ou à **ChatGPT** en commençant la phra
   dites un dossier pour forcer un nouvel onglet. ChatGPT Desktop est cherché dans la base
   (application « ChatGPT »), sinon par son identifiant du Store (`OpenAI.Codex_2p2nqsd0c76g0!App`).
 
+### Ranger les fenêtres et aller sur un onglet
+
+Ordres rapides (sans modèle, en moins de 300 ms pour une mosaïque), reconnus sur la **phrase
+entière** comme les ordres simples, après le mot-clé de délégation et avant Freefall
+(`quick_commands = false` les désactive aussi) :
+
+| Dites | Effet |
+|---|---|
+| « Range l'écran », « Organise les fenêtres », « Mosaïque » | **principale + pile** : la fenêtre active à gauche (60 % de la largeur, toute la hauteur), les 3 fenêtres les plus récentes empilées à droite, les autres réduites. 1 fenêtre : agrandie ; 2 : 60/40 |
+| « Mets Word et Excel côte à côte », « Chrome, Word et Excel en colonnes » | seules ces fenêtres sont placées, en colonnes égales dans l'ordre dit (4 au plus) ; les autres sont réduites |
+| « Mets Word à gauche et Excel à droite » | deux colonnes égales, du côté dit |
+| « Va sur l'onglet Gmail », « Passe à l'onglet facture Orange » | l'onglet est trouvé dans toutes les fenêtres de Chrome et d'Edge, sélectionné, et sa fenêtre mise au premier plan (restaurée si réduite) |
+| « Annule le rangement », « Remets comme avant » | position, taille et état (agrandie, réduite, normale) de chaque fenêtre touchée par le **dernier** rangement (un seul niveau), puis la fenêtre active d'alors au premier plan |
+
+- **Écran** : celui de la fenêtre active ; la mosaïque ne touche que les fenêtres de cet écran
+  (les autres écrans restent tels quels). Une disposition nommée amène les fenêtres nommées sur
+  cet écran, même réduites.
+- **Fenêtres prises en compte** (« utiles ») : visibles, sur le bureau virtuel courant, de
+  premier niveau, avec un titre, d'au moins 200×150 ; jamais la barre des tâches, le bureau, le
+  menu Démarrer et la recherche, ni les fenêtres de Sooavoice. La mosaïque laisse les fenêtres déjà
+  réduites ; une disposition nommée les restaure. Une fenêtre qui ne répond plus n'est pas touchée.
+- **Désigner une fenêtre** : par son programme (« Chrome », « Word », « bloc-notes »), son titre
+  (« Rapport annuel »), un nom de la base de connaissance (nom d'application, site, alias), ou un
+  **onglet** de Chrome / Edge (« Gmail », « l'onglet YouTube »), sans accents ni casse, avec la
+  même tolérance aux transcriptions que « Ouvre X ». Deux fenêtres du même programme : la plus
+  récente. Un nom introuvable : bulle « X introuvable : rien n'est placé », **aucune** fenêtre ne
+  bouge.
+- **Un onglet dans une disposition** (« Mets Gmail et Word côte à côte » alors que Gmail est un
+  onglet parmi d'autres) : l'onglet est d'abord **détaché dans sa propre fenêtre** par le menu de
+  l'onglet de Chrome (« Déplacer l'onglet vers une nouvelle fenêtre », ou « … vers une autre
+  fenêtre » → « Nouvelle fenêtre »), puis placé. L'onglet n'est **jamais fermé puis rouvert** :
+  formulaire, connexion, vidéo restent tels quels. Un onglet seul dans sa fenêtre : la fenêtre est
+  placée telle quelle. « Annule le rangement » remet les fenêtres en place mais ne rattache pas
+  l'onglet détaché (glissez-le dans l'autre fenêtre).
+- **Onglets illisibles** (UI Automation indisponible) : « Va sur l'onglet X » passe par la
+  recherche d'onglets de Chrome (Ctrl+Maj+A, le nom, Entrée), seulement si Chrome est resté au
+  premier plan à chaque étape ; dans une disposition, le titre de la fenêtre (onglet actif) sert,
+  et la fenêtre entière est placée.
+- **Fenêtres administrateur** : si Sooavoice n'est pas lui-même lancé en administrateur, Windows
+  refuse de les déplacer ; elles sont laissées telles quelles et la bulle le dit (« 1 fenêtre
+  administrateur ignorée »).
+- Placement **au pixel près** : les bordures invisibles de Windows 10/11 sont compensées (pas de
+  marge entre les fenêtres) ; tout est calculé en pixels physiques, quelle que soit la mise à
+  l'échelle de l'écran. Une fenêtre agrandie est restaurée avant d'être placée ; la fenêtre
+  principale (ou la première nommée) est activée à la fin, les autres ne prennent pas le focus.
+  Une application qui impose une taille minimale peut déborder un peu de sa case.
+- Aucune frappe n'est envoyée, sauf dans le repli Ctrl+Maj+A de Chrome (et Échap pour refermer
+  le menu d'un onglet s'il n'a pas l'élément attendu, seulement si le navigateur est au premier
+  plan). Pendant une tâche Freefall, ces ordres sont ignorés comme les autres. Pas de rangement
+  automatique à l'ouverture d'une fenêtre, pas de bureaux virtuels, pas d'onglets Firefox.
+- Le journal note l'ordre (noms dits), le temps et les nombres de fenêtres ; jamais les titres des
+  fenêtres ou des onglets.
+
 ### Mots de contrôle (malgache, seuls entre deux pauses)
 
 | Dites | Effet |
@@ -1294,12 +1347,15 @@ sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action        # résolu par l
 sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall
 sooavoice.exe pilote-essai "Ouvre Gmail et écris un brouillon à Paul"         # pour de vrai
 sooavoice.exe pilote-essai "Claude, dans Sooavoice, lance les tests" --sans-action  # dossier et ligne de commande
+sooavoice.exe pilote-essai "Range l'écran" --sans-action                 # plan : fenêtre → rectangle
 ```
 
 Même chemin qu'en mode pilote ; les lignes tapées ensuite sont dites comme des phrases
 (« Eny », « Ajanony »). `--faux` utilise `testdata\faux-freefall.ps1` (aucune action de Freefall,
 pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sans les exécuter, et
-pour une délégation affiche le dossier et la ligne de commande échappée sans rien lancer ni créer.
+pour une délégation affiche le dossier et la ligne de commande échappée sans rien lancer ni créer ;
+pour un rangement, il lit les vraies fenêtres et affiche le plan calculé (fenêtre → rectangle en
+pixels physiques, réduite, agrandie, onglet qui serait détaché) sans rien déplacer.
 
 ### Réglages (`[pilot]` de `config.toml`)
 

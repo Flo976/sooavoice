@@ -51,6 +51,9 @@ impl DpiGuard {
             }
             tracing::warn!("pilote : le fil n'est pas « per-monitor DPI aware » ; réglé le temps du rangement");
             let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if !Self::is_per_monitor() {
+                tracing::warn!("pilote : DPI par écran indisponible : rectangles faux sur un écran mis à l'échelle");
+            }
             Self { previous: (!old.is_invalid()).then_some(old) }
         }
     }

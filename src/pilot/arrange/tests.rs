@@ -315,9 +315,6 @@ fn correspondance_des_onglets() {
     // À égalité, l'onglet déjà sélectionné.
     let same = vec![tab(1, "Doc", false), tab(2, "Doc", true)];
     assert_eq!(find_tab("doc", &[], &same, 0.8), Some(1));
-    // Détacher seulement un onglet qui partage sa fenêtre.
-    assert!(needs_detach(&tabs[0], &tabs));
-    assert!(!needs_detach(&tab(9, "Seul", true), &[tab(9, "Seul", true), tab(1, "x", false)]));
 }
 
 #[test]
@@ -325,7 +322,6 @@ fn noms_de_la_base() {
     let i = sample();
     let names = kb_names("affinity photo", Some(&i), 0.8);
     assert!(names.contains(&"affinity photo 2".to_string()), "{names:?}");
-    assert!(names.contains(&"affinity photo 2".to_string()));
     let names = kb_names("malt", Some(&i), 0.8);
     assert!(names.contains(&"malt".to_string()), "{names:?}");
     let names = kb_names("spotify", Some(&i), 0.8);
@@ -393,6 +389,17 @@ fn lecture_des_fenetres() {
     let plan = tile_plan(&wins, fg, monitor, work, std::process::id(), crate::win::foreground::current_process_elevated());
     let ms = t0.elapsed().as_millis();
     let useful_n = wins.iter().filter(|w| useful(w, std::process::id(), false)).count();
+    let count = |f: &dyn Fn(&WinInfo) -> bool| wins.iter().filter(|w| f(w)).count();
+    println!(
+        "écartées : cloakées {}, réduites {}, outils {}, avec propriétaire {}, sans titre {}, shell {}, autre écran {}",
+        count(&|w| w.cloaked),
+        count(&|w| w.minimized),
+        count(&|w| w.tool),
+        count(&|w| w.owned),
+        count(&|w| w.title.trim().is_empty()),
+        count(&|w| crate::win::foreground::is_shell_class(&w.class)),
+        count(&|w| w.monitor != monitor)
+    );
     println!(
         "fenêtres visibles : {}, utiles : {useful_n}, zone : {}×{}, plan : {} placées, {} réduites, {} admin, {ms} ms",
         wins.len(),
@@ -416,4 +423,36 @@ fn lecture_des_onglets() {
     let browsers = wins.iter().filter(|w| w.is_browser()).count();
     let selected = live.iter().filter(|t| t.info.selected).count();
     println!("fenêtres de navigateur : {browsers}, onglets : {}, sélectionnés : {selected}, {} ms", live.len(), t0.elapsed().as_millis());
+}
+
+#[test]
+fn onglets_a_detacher() {
+    // Fenêtre 1 : trois onglets ; fenêtre 2 : deux ; fenêtre 3 : un seul.
+    let tabs = vec![tab(1, "A", true), tab(1, "B", false), tab(1, "C", false), tab(2, "D", true), tab(2, "E", false), tab(3, "F", true)];
+    use Pick::{Tab, Window};
+    // Onglet parmi d'autres : détaché ; onglet seul : sa fenêtre.
+    assert_eq!(resolve_tabs(&[Tab(0), Window(9)], &tabs), Ok(vec![Placing::Detach(0), Placing::Window(9)]));
+    assert_eq!(resolve_tabs(&[Tab(5), Window(9)], &tabs), Ok(vec![Placing::Window(3), Placing::Window(9)]));
+    // Les deux onglets d'une fenêtre : le premier détaché, le second reste dans sa fenêtre.
+    assert_eq!(resolve_tabs(&[Tab(3), Tab(4)], &tabs), Ok(vec![Placing::Detach(3), Placing::Window(2)]));
+    // « Chrome et Gmail » : la fenêtre nommée garde ses autres onglets, Gmail est détaché.
+    assert_eq!(resolve_tabs(&[Window(1), Tab(1)], &tabs), Ok(vec![Placing::Window(1), Placing::Detach(1)]));
+    // Onglet seul dans une fenêtre déjà nommée : conflit sur ce nom.
+    assert_eq!(resolve_tabs(&[Window(3), Tab(5)], &tabs), Err(1));
+    assert_eq!(resolve_tabs(&[Tab(5), Window(3)], &tabs), Err(0));
+    assert_eq!(resolve_tabs(&[Window(9), Window(9)], &tabs), Err(1));
+}
+
+/// Chemin de `pilote-essai --sans-action` sur les vraies fenêtres : plan calculé, RIEN déplacé ;
+/// n'affiche que des nombres et le succès.
+#[test]
+#[ignore]
+fn essai_sans_action() {
+    let ctx = Ctx { kb: None, threshold: kb::DEFAULT_THRESHOLD };
+    for phrase in ["Range l'écran", "Mets Chrome et le bloc-notes côte à côte", "Va sur l'onglet Gmail", "Remets comme avant"] {
+        let order = parse(phrase).expect("ordre reconnu");
+        let t0 = Instant::now();
+        let r = execute(&order, &ctx, Run::Dry);
+        println!("{} : {} ({} lignes, {} ms)", order.describe(), if r.is_ok() { "plan" } else { "refus" }, r.map(|o| o.lines.len()).unwrap_or(0), t0.elapsed().as_millis());
+    }
 }
