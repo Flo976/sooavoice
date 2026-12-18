@@ -361,7 +361,7 @@ pub fn scan_start_menu_into(store: &mut Store, report: &mut ScanReport) {
 pub fn full_scan(store: &mut Store, cfg: &ScanSettings) -> ScanReport {
     let mut report = ScanReport::default();
     scan_start_menu_into(store, &mut report);
-    let mut put = |store: &mut Store, report: &mut ScanReport, source: &str, label: &str, entries: &[Entry]| match store.replace_source(source, entries) {
+    let put = |store: &mut Store, report: &mut ScanReport, source: &str, label: &str, entries: &[Entry]| match store.replace_source(source, entries) {
         Ok(()) => report.counts.push((label.into(), entries.len())),
         Err(e) => report.errors.push(format!("{label} : {e}")),
     };

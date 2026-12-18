@@ -76,6 +76,9 @@ enum Cmd {
         #[arg(long)]
         sans_action: bool,
     },
+    /// Base de connaissance du mode pilote : scan complet maintenant (applications, sites
+    /// fréquents, profils Chrome, dossiers), puis %LOCALAPPDATA%\Sooavoice\connaissance\PC.md
+    Connaissance,
     /// Essai de bout en bout : WAV → VAD → moteur → frappe dans une zone de texte de test
     #[command(hide = true)]
     EssaiSaisie {
@@ -420,6 +423,7 @@ fn real_main() -> Result<i32> {
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
         Some(Cmd::PiloteEssai { phrase, faux, sans_action }) => return pilot::essai(&phrase, faux, sans_action),
+        Some(Cmd::Connaissance) => return pilot::connaissance(),
         Some(Cmd::ApprendreCommandes { depuis_menu }) => apprendre::run(depuis_menu)?,
         Some(Cmd::EssaiSaisie { wav, reference, cpu, collage }) => {
             let opts = bench::BenchOpts { cpu, ..Default::default() };

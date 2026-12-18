@@ -383,9 +383,19 @@ impl Config {
             &mut p.titres_messagerie,
             &mut p.editeurs_documents,
             &mut p.titres_nouveau_document,
+            &mut p.sites_liste_noire,
         ] {
             *list = clean_names(std::mem::take(list));
         }
+        // Base de connaissance.
+        if !p.seuil_correspondance.is_finite() || !(0.6..=1.0).contains(&p.seuil_correspondance) {
+            let v = if p.seuil_correspondance.is_finite() { p.seuil_correspondance.clamp(0.6, 1.0) } else { d.pilot.seuil_correspondance };
+            w.push(fix("pilot.seuil_correspondance", "hors de [0,6 ; 1]", v));
+            p.seuil_correspondance = v;
+        }
+        clamp_u32(&mut p.sites_visites_min, 1, 1_000, "pilot.sites_visites_min", &mut w);
+        clamp_u32(&mut p.sites_jours, 1, 365, "pilot.sites_jours", &mut w);
+        clamp_u32(&mut p.rescan_minutes, 5, 1_440, "pilot.rescan_minutes", &mut w);
         p.ajanony_variants = clean_variants(std::mem::take(&mut p.ajanony_variants), "pilot.ajanony_variants", 4, 28, &mut w);
         p.eny_variants = clean_variants(std::mem::take(&mut p.eny_variants), "pilot.eny_variants", 3, 24, &mut w);
         p.tsia_variants = clean_variants(std::mem::take(&mut p.tsia_variants), "pilot.tsia_variants", 3, 24, &mut w);

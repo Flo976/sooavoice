@@ -272,7 +272,7 @@ mod tests {
             v("https://www.mabanque.fr/", "Ma banque", 50, chrome("Default")),
             v("https://outil.dev/", "Outil", 3, Browser::Edge),
             v("https://outil.dev/x", "Outil x", 3, Browser::Edge),
-            v("https://outil.dev/y", "Outil y", 2, chrome("Profile 2")),
+            v("https://outil.dev/y", "Outil y", 1, chrome("Profile 2")),
             v("file:///C:/Users/x/secret.pdf", "secret", 99, chrome("Default")),
         ];
         let out = aggregate(&visits, 5, &defaults());
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(ex.title.as_deref(), Some("Exemple"));
         // Plus visité dans Edge : navigateur par défaut.
         assert_eq!(out[1].profile, None);
-        assert_eq!(out[1].per_profile, vec![("Profile 2".to_string(), 2)]);
+        assert_eq!(out[1].per_profile, vec![("Profile 2".to_string(), 1)]);
         // Rien de l'adresse complète nulle part.
         let dump = format!("{out:?}");
         for secret in ["factures", "id=99", "Paul", "secret", "mabanque", "rare.fr"] {

@@ -4,16 +4,25 @@
 //! « défile » est un ordre, « défile jusqu'aux commentaires » part à Freefall. On préfère envoyer
 //! un ordre simple à Freefall (plus lent, mais juste) que déclencher un raccourci par surprise.
 //!
-//! « ouvre X » / « lance X » : table d'applications et de dossiers connus (`ShellExecute`), de
-//! sites connus (adresse dans le navigateur par défaut) ; sinon, si X est court et sans mot de
-//! liaison (« et », « puis », « pour »…), recherche du menu Démarrer (Win, X, Entrée). Une phrase
-//! plus riche (« ouvre Gmail et écris un brouillon ») part à Freefall.
+//! « ouvre X » / « lance X » (docs/superpowers/specs/2026-12-18-pilote-connaissance-delegation-design.md) :
+//! 1. alias appris (« Retiens : mon CRM, c'est app.exemple.fr ») ;
+//! 2. table intégrée d'applications, de dossiers et de sites connus ;
+//! 3. adresse dite ou écrite (« malt.fr », « malt point fr ») : avec le profil Chrome de la base si
+//!    le site y est ;
+//! 4. base de connaissance du PC (`kb`), correspondance floue stricte (dans le doute : rien) ;
+//! 5. inconnu, court et sans mot de liaison : recherche Google (ou, si `[pilot]
+//!    repli_menu_demarrer`, recherche du menu Démarrer : Win, X, Entrée).
+//!
+//! Un site de la base s'ouvre dans le profil Chrome où il est le plus visité ; « ouvre X avec le
+//! profil Y » le choisit à la voix. Une phrase plus riche (« ouvre Gmail et écris un brouillon »)
+//! part à Freefall, X ouvert d'abord par Sooavoice (`open_prefix_with`).
 //!
 //! « ferme la fenêtre » / « ferme cette fenêtre » : Alt+F4 sur la fenêtre au premier plan (les
 //! applications proposent d'enregistrer). « ferme X » : Alt+F4 seulement si le programme ou le
 //! titre de la fenêtre au premier plan contient X (sinon bulle « Fenêtre X pas au premier plan ») ;
 //! jamais de processus tué, jamais d'Alt+F4 sur le bureau (il ouvrirait « Arrêter Windows »).
 
+use super::kb::{self, AliasTarget, Index, Kind};
 use crate::voicecmd::normalize;
 
 /// Touche d'un raccourci (codes virtuels Windows).
@@ -52,8 +61,15 @@ pub enum QuickCommand {
     Open { name: String, target: String },
     /// Ouvrir un site connu dans le navigateur par défaut.
     Url { name: String, url: String },
-    /// Inconnu de la table : recherche du menu Démarrer.
+    /// Ouvrir Chrome dans un profil (`--profile-directory`), sur une adresse ou sa page de
+    /// démarrage. `label` : nom du profil pour la bulle ; `exe` : chrome.exe trouvé par le scan.
+    Chrome { name: String, profile: String, label: String, url: Option<String>, exe: Option<String> },
+    /// Inconnu : recherche Google dans le navigateur par défaut (rien n'est appris).
+    Search { name: String, url: String },
+    /// Inconnu (`[pilot] repli_menu_demarrer`) : recherche du menu Démarrer.
     StartSearch { name: String },
+    /// Ordre compris mais impossible (profil Chrome inconnu…) : bulle, rien n'est fait.
+    Refused { message: String },
     /// Alt+F4 sur la fenêtre au premier plan ; `name` (tel que dit) : seulement si elle est à X.
     CloseWindow { name: Option<String> },
 }
@@ -67,10 +83,50 @@ impl QuickCommand {
             QuickCommand::Scroll { notches } => format!("molette vers le haut ({notches} crans)"),
             QuickCommand::Open { name, target } => format!("ouvre {name} ({target})"),
             QuickCommand::Url { name, url } => format!("ouvre {name} ({url})"),
+            QuickCommand::Chrome { name, label, url: Some(u), .. } => format!("ouvre {name} dans Chrome, profil {label} ({u})"),
+            QuickCommand::Chrome { label, url: None, .. } => format!("ouvre Chrome, profil {label}"),
+            QuickCommand::Search { name, .. } => format!("recherche Google « {name} »"),
             QuickCommand::StartSearch { name } => format!("recherche « {name} » dans le menu Démarrer"),
+            QuickCommand::Refused { message } => message.clone(),
             QuickCommand::CloseWindow { name: None } => "Alt+F4 (ferme la fenêtre au premier plan)".to_string(),
             QuickCommand::CloseWindow { name: Some(n) } => format!("Alt+F4 (ferme {n})"),
         }
+    }
+}
+
+impl QuickCommand {
+    /// Cible dont le score de succès augmente après une ouverture réussie (`kb::Index::usage`) :
+    /// cible `ShellExecute`, ou domaine (sans « www. ») d'un site. Jamais une recherche.
+    pub fn learn_key(&self) -> Option<String> {
+        let site = |u: &str| kb::privacy::host_of(u).map(|h| kb::privacy::site_key(&h).to_string());
+        match self {
+            QuickCommand::Open { target, .. } => Some(target.clone()),
+            QuickCommand::Url { url, .. } | QuickCommand::Chrome { url: Some(url), .. } => site(url),
+            _ => None,
+        }
+    }
+}
+
+/// Contexte de résolution de « ouvre X » : index en mémoire de la base de connaissance (aucune
+/// requête SQLite, quelques millisecondes) et réglages `[pilot]`.
+#[derive(Debug, Clone, Copy)]
+pub struct Resolver<'a> {
+    pub kb: Option<&'a Index>,
+    /// `[pilot] seuil_correspondance`.
+    pub threshold: f64,
+    /// `[pilot] repli_menu_demarrer` : inconnu → menu Démarrer au lieu de Google.
+    pub start_menu_fallback: bool,
+}
+
+impl Default for Resolver<'_> {
+    fn default() -> Self {
+        Self { kb: None, threshold: kb::DEFAULT_THRESHOLD, start_menu_fallback: false }
+    }
+}
+
+impl<'a> Resolver<'a> {
+    pub fn new(kb: Option<&'a Index>, s: &crate::types::PilotSettings) -> Self {
+        Self { kb, threshold: s.seuil_correspondance, start_menu_fallback: s.repli_menu_demarrer }
     }
 }
 
@@ -200,45 +256,108 @@ fn site_table() -> &'static [(&'static [&'static str], &'static str)] {
 /// Extensions reconnues dans une adresse dite ou écrite (« malt.fr », « malt point fr »).
 const TLDS: &[&str] = &["fr", "com", "org", "net", "io", "eu", "be", "ch", "ca", "mg", "re", "info", "dev", "app", "ai", "co", "gouv"];
 
-/// Site désigné par les mots restants (`words`, normalisés) : table des sites connus, adresse
-/// écrite (« malt.fr », vue dans `original`) ou dite (« malt point fr »), sinon — si « site » a été
-/// dit — recherche Google des mots (le site cherché est presque toujours le premier résultat).
-/// Renvoie (nom, adresse).
-fn resolve_site(words: &[&str], original: &str, said_site: bool) -> Option<(String, String)> {
-    if words.is_empty() {
-        return None;
-    }
-    let name = words.join(" ");
-    let known = |n: &str| site_table().iter().find(|(names, _)| names.contains(&n)).map(|(_, u)| (*u).to_string());
-    if let Some(url) = known(&name) {
-        return Some((name, url));
-    }
-    // Adresse : mots finissant par une extension, avec « point » dit ou un point écrit.
+/// Adresse de recherche Google des mots dits.
+pub fn google_url(name: &str) -> String {
+    // Encodage octet par octet de l'UTF-8 (jamais de découpe de chaîne).
+    let q: String = name
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") })
+        .collect();
+    format!("https://www.google.com/search?q={q}")
+}
+
+/// Site de la table intégrée pour ce nom (normalisé).
+fn known_site(name: &str) -> Option<String> {
+    site_table().iter().find(|(names, _)| names.contains(&name)).map(|(_, u)| (*u).to_string())
+}
+
+/// Application ou dossier de la table intégrée pour ce nom (normalisé).
+fn known_app(name: &str) -> Option<&'static str> {
+    app_table().iter().find(|(names, _)| names.contains(&name)).map(|(_, t)| *t)
+}
+
+/// Adresse dite ou écrite (« malt.fr » vu dans `original`, « malt point fr ») : mots finissant par
+/// une extension, avec « point » dit, un point écrit, ou « site » dit. Renvoie (hôte, adresse) ;
+/// « malte.fr » transcrit pour « malt.fr » passe par la table des sites.
+fn address(words: &[&str], original: &str, said_site: bool) -> Option<(String, String)> {
     let last = *words.last()?;
     let labels: Vec<&str> = words.iter().copied().filter(|w| *w != "point").collect();
     let spoken_point = words.contains(&"point");
     let written = original.to_lowercase().contains(&format!(".{last}"));
     if words.len() >= 2 && labels.len() >= 2 && labels.len() <= 4 && TLDS.contains(&last) && (spoken_point || written || said_site) {
         let host = labels.join(".");
-        // « malte.fr » transcrit pour « malt.fr » : le nom de base passe par la table.
         let base = labels.iter().find(|l| **l != "www").copied().unwrap_or(labels[0]);
-        if let Some(url) = known(base) {
+        if let Some(url) = known_site(base) {
             return Some((host, url));
         }
         return Some((host.clone(), format!("https://{host}/")));
     }
-    if said_site && words.len() <= 4 && !words.iter().any(|w| LINK_WORDS.contains(w)) {
-        let q: String = name
-            .bytes()
-            .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") })
-            .collect();
-        return Some((name, format!("https://www.google.com/search?q={q}")));
-    }
     None
 }
 
-/// L'ordre simple, si la phrase ENTIÈRE en est un ; None : la phrase part à Freefall.
+/// Ouverture d'un site : dans le profil Chrome où il est le plus visité (base), sinon dans le
+/// navigateur par défaut.
+fn site_command(name: String, url: String, r: &Resolver) -> QuickCommand {
+    if let Some(idx) = r.kb
+        && let Some(host) = kb::privacy::host_of(&url)
+        && let Some(dir) = idx.site_profile(&host)
+        && kb::chrome::valid_profile_dir(dir)
+    {
+        let label = idx.profiles.iter().find(|p| p.dir == dir).map(|p| p.label().to_string()).unwrap_or_else(|| dir.to_string());
+        return QuickCommand::Chrome { name, profile: dir.to_string(), label, url: Some(url), exe: idx.chrome_exe.clone() };
+    }
+    QuickCommand::Url { name, url }
+}
+
+/// Ce que désigne X (`words` normalisés, `original` : la phrase dite), sans repli : alias appris,
+/// table intégrée, adresse, base de connaissance. `said_site` : « le site X » (sites seulement).
+fn resolve_named(words: &[&str], original: &str, said_site: bool, r: &Resolver) -> Option<QuickCommand> {
+    if words.is_empty() {
+        return None;
+    }
+    let name = words.join(" ");
+    // 1. Alias appris.
+    if let Some(a) = r.kb.and_then(|i| i.alias(&name)) {
+        match &a.target {
+            AliasTarget::Site(url) => return Some(site_command(a.name.clone(), url.clone(), r)),
+            AliasTarget::Shell(t) if !said_site => return Some(QuickCommand::Open { name: a.name.clone(), target: t.clone() }),
+            AliasTarget::Profile(dir) if !said_site => {
+                let idx = r.kb?;
+                let label = idx.profiles.iter().find(|p| &p.dir == dir).map(|p| p.label().to_string()).unwrap_or_else(|| dir.clone());
+                return Some(QuickCommand::Chrome { name: a.name.clone(), profile: dir.clone(), label, url: None, exe: idx.chrome_exe.clone() });
+            }
+            _ => {}
+        }
+    }
+    // 2. Table intégrée.
+    if !said_site && let Some(target) = known_app(&name) {
+        return Some(QuickCommand::Open { name, target: target.to_string() });
+    }
+    if let Some(url) = known_site(&name) {
+        return Some(site_command(name, url, r));
+    }
+    // 3. Adresse explicite (le site de la base a la priorité pour son profil).
+    if let Some((host, url)) = address(words, original, said_site) {
+        return Some(site_command(host, url, r));
+    }
+    // 4. Base de connaissance, correspondance floue stricte.
+    let idx = r.kb?;
+    let kinds: &[Kind] = if said_site { &[Kind::Site] } else { &[] };
+    let e = idx.resolve(&name, kinds, r.threshold)?;
+    Some(match e.kind {
+        Kind::Site => site_command(e.name.clone(), format!("https://{}/", e.target), r),
+        _ => QuickCommand::Open { name: e.name.clone(), target: e.target.clone() },
+    })
+}
+
+/// L'ordre simple, si la phrase ENTIÈRE en est un ; None : la phrase part à Freefall. Sans base
+/// de connaissance (contexte par défaut).
 pub fn match_quick(text: &str) -> Option<QuickCommand> {
+    match_quick_with(text, &Resolver::default())
+}
+
+/// `match_quick` avec la base de connaissance et les réglages.
+pub fn match_quick_with(text: &str, r: &Resolver) -> Option<QuickCommand> {
     let norm = normalize(text);
     if norm.is_empty() {
         return None;
@@ -255,7 +374,7 @@ pub fn match_quick(text: &str) -> Option<QuickCommand> {
             return Some(QuickCommand::Keys { label, keys: keys.to_vec() });
         }
     }
-    match_open(n, text).or_else(|| match_close(n, text))
+    match_open(n, text, r).or_else(|| match_close(n, text))
 }
 
 /// Verbes de fermeture (premier mot de la phrase).
@@ -347,12 +466,105 @@ pub fn not_in_front(name: &str) -> String {
 /// Mots qui enchaînent une suite après « ouvre X » (« ouvre la calculatrice et calcule… »).
 const CHAIN_WORDS: &[&str] = &["et", "puis", "ensuite"];
 
-/// « Ouvre X et / puis … » avec X connu (table des applications ou des sites) et une suite :
-/// l'ouverture de X, que Sooavoice fait lui-même (ShellExecute) avant de passer la phrase à
-/// Freefall. Sinon Freefall ouvre X par Win, le nom, Entrée, et Entrée dans la recherche Windows
-/// est toujours demandée à la voix (« Eny » à chaque « ouvre X et … »). X inconnu : None, la
-/// phrase part telle quelle (recherche du menu Démarrer par Freefall, confirmée à la voix).
+/// Ouverture faite par Sooavoice avant de passer la phrase à Freefall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prefix {
+    pub cmd: QuickCommand,
+    /// La suite demande de se connecter au site : consigne de connexion ajoutée pour Freefall.
+    pub login: bool,
+}
+
+/// Verbes de connexion (« connecte-toi sur Supabase », « identifie-toi »).
+const LOGIN_VERBS: &[&str] = &["connecte", "connectes", "connectez", "connecter", "reconnecte", "identifie", "identifiez", "identifier", "logue", "loggue"];
+/// Pronoms autour du verbe de connexion (« connecte-toi », « me connecter »).
+const LOGIN_PRONOUNS: &[&str] = &["toi", "moi", "vous", "me", "te", "se", "nous"];
+/// Prépositions avant le site de connexion.
+const LOGIN_PREPS: &[&str] = &["sur", "a", "au", "dans", "chez", "avec"];
+
+/// Suite « connecte-toi [sur Z] » : Some(mots de Z, éventuellement vides) ; None si la suite est
+/// autre chose qu'une connexion.
+fn login_rest<'w>(rest: &'w [&'w str]) -> Option<&'w [&'w str]> {
+    let mut i = 0;
+    while rest.get(i).is_some_and(|w| LOGIN_PRONOUNS.contains(w)) {
+        i += 1;
+    }
+    if !rest.get(i).is_some_and(|w| LOGIN_VERBS.contains(w)) {
+        return None;
+    }
+    i += 1;
+    while rest.get(i).is_some_and(|w| LOGIN_PRONOUNS.contains(w)) {
+        i += 1;
+    }
+    while rest.get(i).is_some_and(|w| LOGIN_PREPS.contains(w) || OPEN_FILLERS.contains(w)) {
+        i += 1;
+    }
+    let site = &rest[i.min(rest.len())..];
+    // « connecte-toi sur Supabase et vérifie… » : la connexion n'est pas toute la suite, mais le
+    // site est ce qui précède le prochain enchaînement.
+    let end = site.iter().position(|w| CHAIN_WORDS.contains(w)).unwrap_or(site.len());
+    Some(&site[..end.min(4)])
+}
+
+/// Noms du navigateur lui-même (« ouvre Chrome avec le profil X »).
+const BROWSER_NAMES: &[&str] = &["chrome", "google chrome", "navigateur", "le navigateur", "chrome google"];
+/// Mots qui annoncent un profil (« avec le profil X », « dans mon profil X »).
+const PROFILE_PREPS: &[&str] = &["avec", "dans", "sur", "sous"];
+const PROFILE_WORDS: &[&str] = &["profil", "profile", "profils"];
+
+/// « X avec le profil Y » dans `words` : (X, Y, position après Y).
+fn split_profile<'w>(words: &'w [&'w str]) -> Option<(&'w [&'w str], &'w [&'w str], usize)> {
+    for i in 0..words.len() {
+        if !PROFILE_PREPS.contains(&words[i]) {
+            continue;
+        }
+        let mut j = i + 1;
+        while words.get(j).is_some_and(|w| matches!(*w, "le" | "la" | "l" | "mon" | "ma")) {
+            j += 1;
+        }
+        if !words.get(j).is_some_and(|w| PROFILE_WORDS.contains(w)) {
+            continue;
+        }
+        j += 1;
+        let end = words[j..].iter().position(|w| CHAIN_WORDS.contains(w)).map_or(words.len(), |p| j + p);
+        let name = &words[j..end];
+        if name.is_empty() || name.len() > 4 || name.iter().any(|w| LINK_WORDS.contains(w)) {
+            return None;
+        }
+        return Some((&words[..i], name, end));
+    }
+    None
+}
+
+/// Chrome dans le profil nommé `profile_words`, sur le site `site_words` (vide ou « Chrome » :
+/// page de démarrage ; site inconnu : recherche Google dans ce profil). Profil inconnu : refus.
+fn profile_command(site_words: &[&str], profile_words: &[&str], original: &str, r: &Resolver) -> QuickCommand {
+    let spoken = profile_words.join(" ");
+    let Some(p) = r.kb.and_then(|i| i.resolve_profile(&spoken)) else {
+        return QuickCommand::Refused { message: format!("Profil Chrome « {spoken} » inconnu") };
+    };
+    let site = site_words.join(" ");
+    let (name, url) = if site_words.is_empty() || BROWSER_NAMES.contains(&site.as_str()) {
+        ("Chrome".to_string(), None)
+    } else {
+        match resolve_named(site_words, original, true, r) {
+            Some(QuickCommand::Url { name, url }) | Some(QuickCommand::Chrome { name, url: Some(url), .. }) => (name, Some(url)),
+            _ => (site.clone(), Some(google_url(&site))),
+        }
+    };
+    QuickCommand::Chrome { name, profile: p.dir.clone(), label: p.label().to_string(), url, exe: r.kb.and_then(|i| i.chrome_exe.clone()) }
+}
+
+/// « Ouvre X et / puis … » avec X connu (alias, table, adresse, base) et une suite :
+/// l'ouverture de X, que Sooavoice fait lui-même avant de passer la phrase à Freefall. Sinon
+/// Freefall ouvrirait X par Win, le nom, Entrée, et Entrée dans la recherche Windows est toujours
+/// demandée à la voix. X inconnu : None, la phrase part telle quelle. Sans base de connaissance.
 pub fn open_prefix(text: &str) -> Option<QuickCommand> {
+    open_prefix_with(text, &Resolver::default()).map(|p| p.cmd)
+}
+
+/// `open_prefix` avec la base : aussi « ouvre Chrome avec le profil X et connecte-toi sur Y »
+/// (Y ouvert dans ce profil) et « ouvre Y et connecte-toi » (`login`).
+pub fn open_prefix_with(text: &str, r: &Resolver) -> Option<Prefix> {
     let norm = normalize(text);
     let mut words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
     if words.is_empty() || !OPEN_VERBS.contains(&words[0]) {
@@ -362,25 +574,41 @@ pub fn open_prefix(text: &str) -> Option<QuickCommand> {
     while words.first().is_some_and(|w| OPEN_FILLERS.contains(w)) {
         words.remove(0);
     }
+    // « Ouvre Chrome avec le profil X et connecte-toi sur Y » / « Ouvre Y avec le profil X et … ».
+    if let Some((site, profile, end)) = split_profile(&words) {
+        if end + 1 >= words.len() || !CHAIN_WORDS.contains(&words[end]) {
+            return None;
+        }
+        let rest = &words[end + 1..];
+        let login = login_rest(rest);
+        let site_name = site.join(" ");
+        let target: &[&str] = match login {
+            Some(z) if (site.is_empty() || BROWSER_NAMES.contains(&site_name.as_str())) && !z.is_empty() => z,
+            _ => site,
+        };
+        let cmd = profile_command(target, profile, text, r);
+        if matches!(cmd, QuickCommand::Refused { .. }) {
+            return None;
+        }
+        return Some(Prefix { cmd, login: login.is_some() });
+    }
     // Nom le plus long d'abord (« google drive » avant « google »), suivi d'un mot d'enchaînement
     // et d'au moins un mot de suite.
     for n in (1..=words.len().min(4)).rev() {
         if words.len() < n + 2 || !CHAIN_WORDS.contains(&words[n]) {
             continue;
         }
-        let name = words[..n].join(" ");
-        if let Some((_, target)) = app_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
-            return Some(QuickCommand::Open { name, target: (*target).to_string() });
-        }
-        if let Some((name, url)) = resolve_site(&words[..n], text, false) {
-            return Some(QuickCommand::Url { name, url });
+        if let Some(cmd) = resolve_named(&words[..n], text, false, r) {
+            let login = login_rest(&words[n + 1..]).is_some();
+            return Some(Prefix { cmd, login });
         }
     }
     None
 }
 
-/// « ouvre X » : X connu (application, dossier, site) ou court et sans mot de liaison.
-fn match_open(norm: &str, original: &str) -> Option<QuickCommand> {
+/// « ouvre X » : X connu (alias, application, dossier, site, adresse, base), profil Chrome
+/// nommé, ou court et sans mot de liaison (recherche Google ou menu Démarrer).
+fn match_open(norm: &str, original: &str, r: &Resolver) -> Option<QuickCommand> {
     let mut words: Vec<&str> = norm.split(' ').collect();
     if !OPEN_VERBS.contains(&words[0]) {
         return None;
@@ -394,23 +622,75 @@ fn match_open(norm: &str, original: &str) -> Option<QuickCommand> {
     if words.is_empty() {
         return None;
     }
-    let name = words.join(" ");
-    if !said_site {
-        if let Some((_, target)) = app_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
-            return Some(QuickCommand::Open { name, target: (*target).to_string() });
+    // « Ouvre Chrome avec le profil Dexyu », « ouvre Supabase avec le profil Travail ».
+    if let Some((site, profile, end)) = split_profile(&words) {
+        if end != words.len() {
+            return None;
         }
+        return Some(match profile_command(site, profile, original, r) {
+            // Nom du profil tel que dit (accents, majuscules) : derniers mots de la phrase.
+            QuickCommand::Refused { .. } => {
+                QuickCommand::Refused { message: format!("Profil Chrome « {} » inconnu", spoken_name(original, profile.len(), &profile.join(" "))) }
+            }
+            c => c,
+        });
     }
-    if let Some((name, url)) = resolve_site(&words, original, said_site) {
-        return Some(QuickCommand::Url { name, url });
+    let name = words.join(" ");
+    if let Some(c) = resolve_named(&words, original, said_site, r) {
+        return Some(c);
     }
+    let short = words.len() <= 3 && name.chars().count() <= 30 && !words.iter().any(|w| LINK_WORDS.contains(w));
     if said_site {
+        // « site X » inconnu : recherche Google (le site cherché est presque toujours le premier résultat).
+        if words.len() <= 4 && !words.iter().any(|w| LINK_WORDS.contains(w)) {
+            let url = google_url(&name);
+            return Some(QuickCommand::Search { name, url });
+        }
         return None;
     }
-    if words.len() > 3 || name.chars().count() > 30 || words.iter().any(|w| LINK_WORDS.contains(w)) {
+    if !short {
         return None;
     }
-    // Recherche du menu Démarrer avec les mots tels qu'ils ont été dits (accents, majuscules).
-    Some(QuickCommand::StartSearch { name: spoken_name(original, words.len(), &name) })
+    if r.start_menu_fallback {
+        // Recherche du menu Démarrer avec les mots tels qu'ils ont été dits (accents, majuscules).
+        return Some(QuickCommand::StartSearch { name: spoken_name(original, words.len(), &name) });
+    }
+    let url = google_url(&name);
+    Some(QuickCommand::Search { name: spoken_name(original, words.len(), &name), url })
+}
+
+/// Cible d'un alias appris (« Retiens : mon CRM, c'est app.exemple.fr ») : Y (`value`, tel que
+/// dit) résolu comme « ouvre Y » sans repli (alias, table, adresse, base), ou « le profil Z »,
+/// « le dossier Z ». Renvoie (cible, libellé de la bulle) ; None : introuvable, rien n'est appris
+/// (jamais d'une recherche Google). Un site est retenu par son hôte seul.
+pub fn learn_target(value: &str, r: &Resolver) -> Option<(AliasTarget, String)> {
+    let norm = normalize(value);
+    let mut words: Vec<&str> = norm.split(' ').filter(|w| !w.is_empty()).collect();
+    while words.len() > 1 && matches!(words[0], "le" | "la" | "l" | "les" | "mon" | "ma" | "mes" | "un" | "une") {
+        words.remove(0);
+    }
+    let first = *words.first()?;
+    let rest = words[1..].join(" ");
+    if PROFILE_WORDS.contains(&first) {
+        let p = r.kb?.resolve_profile(&rest)?;
+        return Some((AliasTarget::Profile(p.dir.clone()), format!("profil {}", p.label())));
+    }
+    if matches!(first, "dossier" | "repertoire") && words.len() > 1 {
+        let e = r.kb?.resolve_folder(&rest, r.threshold)?;
+        return Some((AliasTarget::Shell(e.target.clone()), e.name.clone()));
+    }
+    let said_site = first == "site" && words.len() > 1;
+    let skip = said_site || (matches!(first, "appli" | "application" | "logiciel" | "programme") && words.len() > 1);
+    let named = if skip { &words[1..] } else { &words[..] };
+    match resolve_named(named, value, said_site, r)? {
+        QuickCommand::Open { name, target } => Some((AliasTarget::Shell(target), name)),
+        QuickCommand::Url { url, .. } | QuickCommand::Chrome { url: Some(url), .. } => {
+            let host = kb::privacy::host_of(&url)?;
+            Some((AliasTarget::Site(format!("https://{host}/")), host))
+        }
+        QuickCommand::Chrome { profile, label, url: None, .. } => Some((AliasTarget::Profile(profile), format!("profil {label}"))),
+        _ => None,
+    }
 }
 
 /// Les `n` derniers mots de la phrase d'origine, découpés comme `normalize` (suites de lettres et
@@ -446,6 +726,9 @@ fn spoken_name(original: &str, n: usize, norm_name: &str) -> String {
 /// modificateurs encore tenus.
 pub fn execute(cmd: &QuickCommand) -> Result<(), String> {
     use crate::win::foreground;
+    if let QuickCommand::Refused { message } = cmd {
+        return Err(message.clone());
+    }
     if !foreground::input_desktop_is_default() {
         return Err("écran verrouillé ou fenêtre de sécurité (UAC)".into());
     }
@@ -462,9 +745,24 @@ pub fn execute(cmd: &QuickCommand) -> Result<(), String> {
             let name = target.trim_end_matches(".exe").trim_end_matches(':');
             win::start_search(name)
         }),
-        QuickCommand::Url { url, .. } => win::shell_open(url),
+        QuickCommand::Url { url, .. } | QuickCommand::Search { url, .. } => win::shell_open(url),
+        QuickCommand::Chrome { profile, url, exe, .. } => open_chrome(profile, url.as_deref(), exe.as_deref()),
         QuickCommand::StartSearch { name } => win::start_search(name),
+        QuickCommand::Refused { message } => Err(message.clone()),
         QuickCommand::CloseWindow { name } => win::close_foreground(name.as_deref()),
+    }
+}
+
+/// Chrome dans le profil `profile` (`chrome.exe --profile-directory=…`), par `ShellExecute` (aucun
+/// shell : arguments validés puis mis entre guillemets). chrome.exe introuvable : l'adresse dans
+/// le navigateur par défaut.
+fn open_chrome(profile: &str, url: Option<&str>, exe: Option<&str>) -> Result<(), String> {
+    let args = kb::chrome::chrome_args(profile, url)?;
+    let exe = exe.map(std::path::PathBuf::from).filter(|p| p.is_file()).or_else(kb::chrome::find_chrome_exe);
+    match (exe, url) {
+        (Some(e), _) => win::shell_exec(&e.display().to_string(), &kb::chrome::command_params(&args)),
+        (None, Some(u)) => win::shell_open(u),
+        (None, None) => Err("chrome.exe introuvable".into()),
     }
 }
 
@@ -612,6 +910,20 @@ mod win {
         use windows::core::{HSTRING, PCWSTR, w};
         // SAFETY : chaînes valides le temps de l'appel.
         let h = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+        let code = h.0 as isize;
+        if code <= 32 {
+            return Err(format!("ShellExecute a échoué (code {code})"));
+        }
+        Ok(())
+    }
+
+    /// `ShellExecuteW(open)` d'un programme avec ses paramètres (ligne déjà protégée).
+    pub fn shell_exec(file: &str, params: &str) -> Result<(), String> {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, PCWSTR, w};
+        // SAFETY : chaînes valides le temps de l'appel.
+        let h = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(file), &HSTRING::from(params), PCWSTR::null(), SW_SHOWNORMAL) };
         let code = h.0 as isize;
         if code <= 32 {
             return Err(format!("ShellExecute a échoué (code {code})"));
@@ -883,25 +1195,27 @@ mod tests {
             match_quick("Ouvre YouTube !"),
             Some(QuickCommand::Url { name: "youtube".into(), url: "https://www.youtube.com/".into() })
         );
-        // Inconnu, court : recherche du menu Démarrer avec les mots dits.
-        assert_eq!(match_quick("Ouvre Spotify."), Some(QuickCommand::StartSearch { name: "Spotify".into() }));
+        // Inconnu, court : recherche Google (plus jamais le menu Démarrer par défaut).
         assert_eq!(
-            match_quick("Lance l'application Adobe Acrobat."),
-            Some(QuickCommand::StartSearch { name: "Adobe Acrobat".into() })
+            match_quick("Ouvre Spotify."),
+            Some(QuickCommand::Search { name: "Spotify".into(), url: "https://www.google.com/search?q=spotify".into() })
         );
+        // Réglage `repli_menu_demarrer` : recherche du menu Démarrer avec les mots dits.
+        let start = Resolver { start_menu_fallback: true, ..Default::default() };
+        let menu = |t: &str| match_quick_with(t, &start);
+        assert_eq!(menu("Ouvre Spotify."), Some(QuickCommand::StartSearch { name: "Spotify".into() }));
+        assert_eq!(menu("Lance l'application Adobe Acrobat."), Some(QuickCommand::StartSearch { name: "Adobe Acrobat".into() }));
         // Trait d'union et apostrophe : le verbe et l'article ne partent pas dans la recherche.
-        assert_eq!(match_quick("Ouvre Visual-Studio."), Some(QuickCommand::StartSearch { name: "Visual-Studio".into() }));
-        assert_eq!(match_quick("Lance l'Audacity !"), Some(QuickCommand::StartSearch { name: "Audacity".into() }));
-        assert_eq!(
-            match_quick("Ouvre l'appli Notion-Calendar"),
-            Some(QuickCommand::StartSearch { name: "Notion-Calendar".into() })
-        );
+        assert_eq!(menu("Ouvre Visual-Studio."), Some(QuickCommand::StartSearch { name: "Visual-Studio".into() }));
+        assert_eq!(menu("Lance l'Audacity !"), Some(QuickCommand::StartSearch { name: "Audacity".into() }));
+        assert_eq!(menu("Ouvre l'appli Notion-Calendar"), Some(QuickCommand::StartSearch { name: "Notion-Calendar".into() }));
+        assert_eq!(menu("Ouvre la calculatrice"), Some(QuickCommand::Open { name: "calculatrice".into(), target: "calc.exe".into() }));
     }
 
     #[test]
     fn ouvre_un_site() {
         let url = |t: &str| match match_quick(t) {
-            Some(QuickCommand::Url { url, .. }) => url,
+            Some(QuickCommand::Url { url, .. } | QuickCommand::Search { url, .. }) => url,
             other => panic!("{t} : {other:?}"),
         };
         // Cas réels (18/12) : partis dans la recherche du menu Démarrer.
@@ -918,8 +1232,8 @@ mod tests {
         assert_eq!(url("Lance le site Welcome to the Jungle"), "https://www.google.com/search?q=welcome+to+the+jungle");
         // « site » dit : pas d'application (« le site Word » n'ouvre pas Word).
         assert_eq!(url("Ouvre le site Paint"), "https://www.google.com/search?q=paint");
-        // Sans « site » ni adresse : toujours la recherche du menu Démarrer.
-        assert_eq!(match_quick("Ouvre Spotify"), Some(QuickCommand::StartSearch { name: "Spotify".into() }));
+        // Sans « site » ni adresse : recherche Google.
+        assert!(matches!(match_quick("Ouvre Spotify"), Some(QuickCommand::Search { .. })));
         // « ouvre X et … » avec un site : ouverture par Sooavoice, suite à Freefall.
         assert_eq!(
             open_prefix("Ouvre Amazon et cherche une souris"),
@@ -1044,5 +1358,152 @@ mod tests {
         ] {
             assert_eq!(open_prefix(t), None, "« {t} »");
         }
+    }
+
+    // ------------------------------------------------------------ base de connaissance
+
+    use crate::pilot::kb::tests::sample;
+    use crate::pilot::kb::{Alias, Entry};
+
+    fn with<'a>(i: &'a Index) -> Resolver<'a> {
+        Resolver { kb: Some(i), ..Default::default() }
+    }
+
+    fn chrome(profile: &str, url: Option<&str>) -> impl Fn(&QuickCommand) -> bool {
+        let (p, u) = (profile.to_string(), url.map(String::from));
+        move |c| matches!(c, QuickCommand::Chrome { profile, url, .. } if *profile == p && *url == u)
+    }
+
+    /// Ordre : alias appris, table intégrée, adresse, base floue, Google.
+    #[test]
+    fn ordre_de_resolution() {
+        let mut i = sample();
+        let q = |i: &Index, t: &str| match_quick_with(t, &with(i));
+        // Table intégrée, avec le profil Chrome où le site est le plus visité.
+        assert!(chrome("Profile 5", Some("https://www.malt.fr/"))(&q(&i, "Ouvre Malte.").unwrap()));
+        assert_eq!(q(&i, "Ouvre la calculatrice"), Some(QuickCommand::Open { name: "calculatrice".into(), target: "calc.exe".into() }));
+        // Base : application (nom affiché), site (profil le plus visité), dossier.
+        assert_eq!(
+            q(&i, "Ouvre Affinity."),
+            Some(QuickCommand::Open { name: "Affinity Photo 2".into(), target: r"C:\Menu\Affinity Photo 2.lnk".into() })
+        );
+        assert!(chrome("Default", Some("https://www.vinted.fr/"))(&q(&i, "Lance Vinted").unwrap()));
+        assert_eq!(q(&i, "Ouvre le dossier Factures"), Some(QuickCommand::Open { name: "Factures".into(), target: r"D:\Compta\Factures".into() }));
+        assert_eq!(q(&i, "Ouvre Spotify"), Some(QuickCommand::Open { name: "Spotify".into(), target: r"shell:AppsFolder\SpotifyAB.Spotify".into() }));
+        // Adresse : site de la base sans profil (plus visité dans Edge) → navigateur par défaut.
+        assert_eq!(q(&i, "Ouvre outil.dev"), Some(QuickCommand::Url { name: "outil.dev".into(), url: "https://outil.dev/".into() }));
+        // « le site X » : jamais une application.
+        assert!(matches!(q(&i, "Ouvre le site Affinity"), Some(QuickCommand::Search { .. })));
+        // Jamais une autre application que celle dite : dans le doute, Google.
+        for t in ["Ouvre Star.", "Lance Outlaws", "Ouvre Steam", "Ouvre Photoshop", "Ouvre Outil Alpha"] {
+            assert!(matches!(q(&i, t), Some(QuickCommand::Search { .. })), "{t} : {:?}", q(&i, t));
+        }
+        // Alias appris : avant la table intégrée.
+        i.set_alias(Alias { key: "calculatrice".into(), name: "calculatrice".into(), target: AliasTarget::Shell(r"C:\Menu\Calc Pro.lnk".into()), label: "Calc Pro".into() });
+        i.set_alias(Alias { key: "crm".into(), name: "mon CRM".into(), target: AliasTarget::Site("https://app.sooatek.com/".into()), label: "app.sooatek.com".into() });
+        assert_eq!(q(&i, "Ouvre la calculatrice"), Some(QuickCommand::Open { name: "calculatrice".into(), target: r"C:\Menu\Calc Pro.lnk".into() }));
+        assert!(chrome("Profile 5", Some("https://app.sooatek.com/"))(&q(&i, "Ouvre mon CRM").unwrap()));
+        // Alias de profil : Chrome sur sa page de démarrage.
+        assert!(chrome("Profile 5", None)(&q(&i, "Ouvre développeur").unwrap()));
+        // Repli menu Démarrer réactivé.
+        let r = Resolver { kb: Some(&i), threshold: 0.8, start_menu_fallback: true };
+        assert_eq!(match_quick_with("Ouvre Steam", &r), Some(QuickCommand::StartSearch { name: "Steam".into() }));
+        // Seuil plus strict : le flou n'ouvre plus rien.
+        let strict = Resolver { kb: Some(&i), threshold: 0.99, start_menu_fallback: false };
+        assert!(matches!(match_quick_with("Ouvre Affinity", &strict), Some(QuickCommand::Search { .. })));
+    }
+
+    /// « Ouvre Chrome avec le profil X », « ouvre Y avec le profil X » ; doublons, alias.
+    #[test]
+    fn profils_a_la_voix() {
+        let i = sample();
+        let q = |t: &str| match_quick_with(t, &with(&i)).unwrap();
+        let c = q("Ouvre Chrome avec le profil Dexyu.");
+        assert!(chrome("Profile 5", None)(&c), "{c:?}");
+        assert_eq!(c.describe(), "ouvre Chrome, profil Travail");
+        assert!(chrome("Profile 5", None)(&q("Lance Google Chrome dans le profil Travail")));
+        assert!(chrome("Profile 5", None)(&q("Ouvre Chrome avec le profil développeur")));
+        // Doublon de nom : le profil le plus utilisé.
+        assert!(chrome("Profile 8", Some("https://www.malt.fr/"))(&q("Ouvre Malt avec le profil Sooatek")));
+        // Site inconnu : recherche Google dans ce profil.
+        assert!(chrome("Profile 5", Some("https://www.google.com/search?q=supabase"))(&q("Ouvre Supabase avec le profil Travail")));
+        assert_eq!(q("Ouvre Chrome avec le profil Inconnu."), QuickCommand::Refused { message: "Profil Chrome « Inconnu » inconnu".into() });
+        // Sans base : profil inconnu.
+        assert!(matches!(match_quick("Ouvre Chrome avec le profil Travail"), Some(QuickCommand::Refused { .. })));
+        // Une suite : tâche (Freefall), Chrome ouvert d'abord.
+        assert_eq!(match_quick_with("Ouvre Chrome avec le profil Travail et va sur Malt", &with(&i)), None);
+    }
+
+    /// « … et connecte-toi sur Y » : Y ouvert dans le bon profil, consigne de connexion.
+    #[test]
+    fn connexion_deleguee() {
+        let i = sample();
+        let p = |t: &str| open_prefix_with(t, &with(&i));
+        let x = p("Ouvre Chrome avec le profil Dexyu et connecte-toi sur Vinted.").unwrap();
+        assert!(x.login);
+        assert!(chrome("Profile 5", Some("https://www.vinted.fr/"))(&x.cmd), "{x:?}");
+        let x = p("Ouvre Vinted avec le profil Sooatek et connecte-toi").unwrap();
+        assert!(x.login && chrome("Profile 8", Some("https://www.vinted.fr/"))(&x.cmd), "{x:?}");
+        let x = p("Ouvre Vinted et connecte-toi.").unwrap();
+        assert!(x.login && chrome("Default", Some("https://www.vinted.fr/"))(&x.cmd), "{x:?}");
+        let x = p("Ouvre Malt et cherche un graphiste").unwrap();
+        assert!(!x.login);
+        let x = p("Ouvre Chrome avec le profil Travail et va sur Malt").unwrap();
+        assert!(!x.login && chrome("Profile 5", None)(&x.cmd), "{x:?}");
+        assert_eq!(p("Ouvre Chrome avec le profil Inconnu et connecte-toi sur Vinted"), None);
+        assert_eq!(p("Ouvre Steam et lance un jeu"), None);
+        assert_eq!(login_rest(&["connecte", "toi", "sur", "supabase"]), Some(&["supabase"][..]));
+        assert_eq!(login_rest(&["me", "connecter", "a", "mon", "compte"]), Some(&["compte"][..]));
+        assert_eq!(login_rest(&["cherche", "un", "graphiste"]), None);
+    }
+
+    #[test]
+    fn cle_de_succes() {
+        assert_eq!(QuickCommand::Open { name: "x".into(), target: "calc.exe".into() }.learn_key().as_deref(), Some("calc.exe"));
+        assert_eq!(QuickCommand::Url { name: "malt".into(), url: "https://www.malt.fr/".into() }.learn_key().as_deref(), Some("malt.fr"));
+        let c = QuickCommand::Chrome { name: "x".into(), profile: "Default".into(), label: "x".into(), url: Some("https://app.exemple.fr/".into()), exe: None };
+        assert_eq!(c.learn_key().as_deref(), Some("app.exemple.fr"));
+        assert_eq!(QuickCommand::Search { name: "x".into(), url: google_url("x") }.learn_key(), None);
+        assert_eq!(QuickCommand::StartSearch { name: "x".into() }.learn_key(), None);
+        assert_eq!(google_url("prix café"), "https://www.google.com/search?q=prix+caf%C3%A9");
+    }
+
+    /// Cible d'un alias : adresse (hôte seul), profil, dossier, application, site ; rien sinon.
+    #[test]
+    fn cibles_d_alias() {
+        let i = sample();
+        let r = with(&i);
+        let t = |v: &str| learn_target(v, &r);
+        assert_eq!(t("app.exemple.fr"), Some((AliasTarget::Site("https://app.exemple.fr/".into()), "app.exemple.fr".into())));
+        assert_eq!(t("le profil Dexyu"), Some((AliasTarget::Profile("Profile 5".into()), "profil Travail".into())));
+        assert_eq!(t("le dossier Factures"), Some((AliasTarget::Shell(r"D:\Compta\Factures".into()), "Factures".into())));
+        assert_eq!(t("Affinity"), Some((AliasTarget::Shell(r"C:\Menu\Affinity Photo 2.lnk".into()), "Affinity Photo 2".into())));
+        assert_eq!(t("la calculatrice"), Some((AliasTarget::Shell("calc.exe".into()), "calculatrice".into())));
+        assert_eq!(t("Malte"), Some((AliasTarget::Site("https://www.malt.fr/".into()), "www.malt.fr".into())));
+        assert_eq!(t("le site Vinted"), Some((AliasTarget::Site("https://www.vinted.fr/".into()), "www.vinted.fr".into())));
+        // Introuvable : rien (jamais d'une recherche Google).
+        assert_eq!(t("Bidule inconnu"), None);
+        assert_eq!(t("le profil Inconnu"), None);
+        assert_eq!(t("Star"), None);
+        assert_eq!(learn_target("le profil Dexyu", &Resolver::default()), None);
+    }
+
+    /// Résolution rapide (< 20 ms) sur une grosse base : index en mémoire, aucune requête SQLite.
+    #[test]
+    fn resolution_rapide() {
+        let mut entries: Vec<Entry> = (0..3000)
+            .map(|n| Entry { kind: Kind::App, name: format!("Application exemple {n}"), target: format!(r"C:\Menu\App{n}.lnk"), source: "demarrer".into(), visits: 0, profile: None })
+            .collect();
+        entries.extend((0..1000).map(|n| crate::pilot::kb::tests::site(&format!("site{n}.exemple.fr"), None, 5 + n, Some("Default"))));
+        entries.push(crate::pilot::kb::tests::app("Affinity Photo 2", r"C:\Menu\Affinity.lnk"));
+        let i = Index::new(entries, vec![], vec![], Default::default(), None);
+        let r = with(&i);
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(matches!(match_quick_with("Ouvre Affinity photo.", &r), Some(QuickCommand::Open { .. })));
+            assert!(matches!(match_quick_with("Ouvre Truc inconnu", &r), Some(QuickCommand::Search { .. })));
+        }
+        let each = t0.elapsed() / 40;
+        assert!(each < std::time::Duration::from_millis(20), "{each:?} par résolution");
     }
 }

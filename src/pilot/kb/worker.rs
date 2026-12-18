@@ -60,6 +60,7 @@ enum KbMsg {
     Alias(Alias),
     Forget(String),
     Success(String),
+    #[allow(dead_code)] // `KbHandle::rescan`, pour la partie B (délégation) et les menus.
     Rescan,
     Shutdown,
 }
@@ -68,6 +69,8 @@ struct Shared {
     index: RwLock<Arc<Index>>,
     swap: Mutex<()>,
     dir: Option<PathBuf>,
+    /// Index enregistré chargé au moins une fois (ou base inutilisable).
+    loaded: std::sync::atomic::AtomicBool,
 }
 
 /// Poignée de la base (clonable).
@@ -83,7 +86,12 @@ impl KbHandle {
     /// enregistré est chargé tout de suite par le fil, le scan suit.
     pub fn spawn(cfg: KbConfig, dir: PathBuf) -> Result<Self> {
         let (tx, rx) = unbounded();
-        let shared = Arc::new(Shared { index: RwLock::new(Arc::new(Index::default())), swap: Mutex::new(()), dir: Some(dir.clone()) });
+        let shared = Arc::new(Shared {
+            index: RwLock::new(Arc::new(Index::default())),
+            swap: Mutex::new(()),
+            dir: Some(dir.clone()),
+            loaded: std::sync::atomic::AtomicBool::new(false),
+        });
         let s2 = shared.clone();
         let thread = std::thread::Builder::new()
             .name("sv-connaissance".into())
@@ -95,8 +103,21 @@ impl KbHandle {
     /// Base fixe, sans fil ni enregistrement (tests, essais) : ce qui est appris reste en mémoire.
     pub fn detached(index: Index) -> Self {
         let (tx, _rx) = unbounded();
-        let shared = Arc::new(Shared { index: RwLock::new(Arc::new(index)), swap: Mutex::new(()), dir: None });
+        let shared = Arc::new(Shared { index: RwLock::new(Arc::new(index)), swap: Mutex::new(()), dir: None, loaded: std::sync::atomic::AtomicBool::new(true) });
         Self { shared, tx, thread: Arc::new(Mutex::new(None)) }
+    }
+
+    /// Attend (au plus `timeout`) le premier chargement de l'index enregistré ; vrai s'il est fait.
+    /// Jamais dans le fil audio ni le pilote : pour l'essai sans micro et les tests.
+    pub fn wait_loaded(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !self.shared.loaded.load(std::sync::atomic::Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
     }
 
     /// Index en mémoire (copie partagée : à garder le temps d'une résolution).
@@ -137,6 +158,7 @@ impl KbHandle {
     }
 
     /// Scan complet demandé (hors calendrier).
+    #[allow(dead_code)] // API pour la partie B (délégation) et les menus.
     pub fn rescan(&self) {
         let _ = self.tx.send(KbMsg::Rescan);
     }
@@ -144,6 +166,12 @@ impl KbHandle {
     /// `PC.md` (None pour une base détachée).
     pub fn pc_md_path(&self) -> Option<PathBuf> {
         self.shared.dir.as_ref().map(|d| d.join("PC.md"))
+    }
+
+    /// Demande l'arrêt du fil sans l'attendre (arrêt de Sooavoice : un scan en cours n'est pas
+    /// attendu).
+    pub fn request_stop(&self) {
+        let _ = self.tx.send(KbMsg::Shutdown);
     }
 
     /// Arrête le fil (attend la fin du scan en cours).
@@ -252,7 +280,9 @@ fn run(shared: &Arc<Shared>, rx: &Receiver<KbMsg>, cfg: &KbConfig, dir: &std::pa
         }
     };
     let mut rescan = false;
-    if reload(shared, rx, &mut store, cfg, dir, &mut rescan) {
+    let stop = reload(shared, rx, &mut store, cfg, dir, &mut rescan);
+    shared.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+    if stop {
         return;
     }
     let mut next_full = if cfg.scan_enabled && first { Some(Instant::now()) } else if cfg.scan_enabled { Some(Instant::now() + cfg.rescan) } else { None };
@@ -391,10 +421,7 @@ mod tests {
         assert!(kb.forget("temp").is_none());
         kb.shutdown();
         let kb = KbHandle::spawn(cfg(&dir), dir.clone()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while kb.index().aliases.is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert!(kb.wait_loaded(Duration::from_secs(10)));
         let idx = kb.index();
         assert_eq!(idx.aliases.len(), 1);
         assert_eq!(idx.alias("mon crm").map(|a| a.label.as_str()), Some("app.exemple.fr"));

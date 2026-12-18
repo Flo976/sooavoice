@@ -28,7 +28,7 @@ mod worker;
 
 use std::collections::HashMap;
 
-pub use worker::KbHandle;
+pub use worker::{KbConfig, KbHandle, scan_now};
 
 use crate::voicecmd::normalize;
 
@@ -222,8 +222,8 @@ impl Index {
             _ => 3,
         };
         entries.sort_by(|a, b| a.kind.rank().cmp(&b.kind.rank()).then(src_rank(&a.source).cmp(&src_rank(&b.source))).then(b.visits.cmp(&a.visits)));
-        let mut seen_apps: Vec<String> = Vec::new();
-        let mut seen_targets: Vec<(Kind, String)> = Vec::new();
+        let mut seen_apps: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut seen_targets: std::collections::HashSet<(Kind, String)> = std::collections::HashSet::new();
         let mut out = Vec::with_capacity(entries.len());
         for e in entries {
             let keys = match e.kind {
@@ -237,13 +237,10 @@ impl Index {
             if seen_targets.contains(&t) {
                 continue;
             }
-            if e.kind == Kind::App {
-                if seen_apps.contains(&keys[0]) {
-                    continue;
-                }
-                seen_apps.push(keys[0].clone());
+            if e.kind == Kind::App && !seen_apps.insert(keys[0].clone()) {
+                continue;
             }
-            seen_targets.push(t);
+            seen_targets.insert(t);
             out.push(Indexed { entry: e, keys });
         }
         Self { entries: out, profiles, aliases, success, chrome_exe }

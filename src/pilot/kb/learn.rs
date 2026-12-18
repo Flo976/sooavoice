@@ -42,7 +42,7 @@ pub fn alias_key(spoken: &str) -> String {
 fn tokens(original: &str) -> Vec<(String, usize, usize)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
-    let mut push = |s: usize, e: usize, out: &mut Vec<(String, usize, usize)>| {
+    let push = |s: usize, e: usize, out: &mut Vec<(String, usize, usize)>| {
         for w in normalize(&original[s..e]).split(' ').filter(|w| !w.is_empty()) {
             out.push((w.to_string(), s, e));
         }

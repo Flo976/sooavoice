@@ -23,6 +23,7 @@
 
 pub mod confirm;
 pub mod freefall;
+pub mod kb;
 pub mod magnitude;
 pub mod quick;
 
@@ -74,6 +75,8 @@ const STDERR_WAIT: Duration = Duration::from_millis(500);
 pub enum Decision {
     Control(PilotControl),
     Quick(QuickCommand),
+    /// « Retiens : X, c'est Y » / « Oublie X » (base de connaissance).
+    Learn(kb::learn::LearnOrder),
     Task(String),
     /// Moins de `MIN_TASK_WORDS` mots, ni mot de contrôle ni ordre simple : jamais envoyé à
     /// Freefall (un mot de contrôle mal transcrit, « Annie ? », « Ciao. », lancerait une tâche).
@@ -96,8 +99,13 @@ pub fn open_first_text(text: &str, name: &str) -> String {
 /// Mots au moins d'un ordre envoyé à Freefall (« Ouvre X », « Défile »… sont des ordres simples).
 pub const MIN_TASK_WORDS: usize = 3;
 
-/// Classement d'une phrase (pur, sans état).
+/// Classement d'une phrase (pur, sans état), sans base de connaissance.
 pub fn classify(text: &str, words: &PilotWords, quick_enabled: bool) -> Decision {
+    classify_with(text, words, quick_enabled, &quick::Resolver::default())
+}
+
+/// Classement d'une phrase avec la base de connaissance (`r`) : « ouvre X » résolu par elle.
+pub fn classify_with(text: &str, words: &PilotWords, quick_enabled: bool, r: &quick::Resolver) -> Decision {
     let t = text.trim();
     if crate::voicecmd::normalize(t).is_empty() {
         return Decision::Empty;
@@ -105,7 +113,10 @@ pub fn classify(text: &str, words: &PilotWords, quick_enabled: bool) -> Decision
     if let Some(c) = words.matches(t) {
         return Decision::Control(c);
     }
-    if quick_enabled && let Some(q) = quick::match_quick(t) {
+    if quick_enabled && let Some(o) = kb::learn::parse(t) {
+        return Decision::Learn(o);
+    }
+    if quick_enabled && let Some(q) = quick::match_quick_with(t, r) {
         return Decision::Quick(q);
     }
     if crate::voicecmd::normalize(t).split(' ').filter(|w| !w.is_empty()).count() < MIN_TASK_WORDS {
@@ -183,6 +194,8 @@ pub struct PilotEnv {
     pub freefall_config: Option<PathBuf>,
     /// Texte des phrases dans le journal (`[log] log_text`).
     pub log_text: bool,
+    /// Base de connaissance du PC (`[pilot] connaissance`) : « ouvre X », alias, profils Chrome.
+    pub kb: Option<kb::KbHandle>,
 }
 
 enum Msg {
@@ -482,7 +495,11 @@ impl Worker {
     }
 
     fn on_utterance(&mut self, u: Utterance) {
-        let decision = classify(&u.text, &self.words, self.s.quick_commands);
+        // Index en mémoire (copie partagée) : aucune attente sur SQLite ni sur un scan.
+        let index = self.env.kb.as_ref().map(|k| k.index());
+        let resolver = quick::Resolver::new(index.as_deref(), &self.s);
+        let decision = classify_with(&u.text, &self.words, self.s.quick_commands, &resolver);
+        drop(index);
         if self.env.log_text {
             info!(segment = u.segment_id, "pilote, phrase : {}", u.text);
         }
@@ -565,6 +582,20 @@ impl Worker {
                 );
                 "ignorée : trop courte pour une tâche".into()
             }
+            Decision::Learn(order) => {
+                let r = self.learn(order);
+                self.record(&u, r.is_ok(), "→ pilote");
+                match r {
+                    Ok(msg) => {
+                        self.notify(msg, ToastKind::Info);
+                        "apprentissage : alias modifié".into()
+                    }
+                    Err(msg) => {
+                        self.notify(msg, ToastKind::Warning);
+                        "apprentissage : rien retenu".into()
+                    }
+                }
+            }
             Decision::Quick(q) => {
                 let d = q.describe();
                 // « ferme X » : seulement si X est au premier plan (vérifié encore à l'exécution).
@@ -574,17 +605,19 @@ impl Worker {
                     {
                         Err(quick::not_in_front(n))
                     }
+                    QuickCommand::Refused { message } => Err(message.clone()),
                     _ => self.env.desktop.quick(&q),
                 };
                 self.record(&u, r.is_ok(), "→ pilote");
                 match r {
                     Ok(()) => {
+                        self.success(&q);
                         info!(segment = u.segment_id, ordre = %d, "pilote : ordre simple exécuté");
                         format!("ordre simple : {d}")
                     }
                     Err(e) => {
                         warn!(segment = u.segment_id, ordre = %d, "pilote : ordre simple refusé : {e}");
-                        let msg = if matches!(q, QuickCommand::CloseWindow { .. }) {
+                        let msg = if matches!(q, QuickCommand::CloseWindow { .. } | QuickCommand::Refused { .. }) {
                             e.clone()
                         } else {
                             format!("Ordre non exécuté ({d}) : {e}")
@@ -608,6 +641,43 @@ impl Worker {
         };
         debug!(segment = u.segment_id, resultat = %outcome, "pilote : phrase traitée");
         self.sink.send(AppEvent::Pilot(PilotEvent::Handled { segment_id: u.segment_id, outcome, task_started }));
+    }
+
+    /// Ouverture réussie par un ordre simple : score de la cible augmenté (jamais une recherche).
+    fn success(&self, q: &QuickCommand) {
+        if let (Some(kb), Some(key)) = (&self.env.kb, q.learn_key()) {
+            kb.success(&key);
+        }
+    }
+
+    /// « Retiens : X, c'est Y » / « Oublie X » : bulle de confirmation (Ok) ou d'échec (Err).
+    fn learn(&mut self, order: kb::learn::LearnOrder) -> Result<String, String> {
+        use kb::learn::LearnOrder;
+        let Some(handle) = self.env.kb.clone() else {
+            return Err("Base de connaissance désactivée ([pilot] connaissance) : rien retenu.".into());
+        };
+        match order {
+            LearnOrder::Remember { name, key, value } => {
+                let index = handle.index();
+                let r = quick::Resolver::new(Some(&*index), &self.s);
+                let Some((target, label)) = quick::learn_target(&value, &r) else {
+                    info!("pilote : apprentissage refusé (cible introuvable)");
+                    return Err(format!("« {value} » introuvable : rien retenu."));
+                };
+                drop(index);
+                let msg = kb::learn::remembered_message(&name, &label);
+                info!(nature = target.kind_str(), "pilote : alias appris");
+                handle.learn(kb::Alias { key, name, target, label });
+                Ok(msg)
+            }
+            LearnOrder::Forget { name, key } => match handle.forget(&key) {
+                Some(_) => {
+                    info!("pilote : alias oublié");
+                    Ok(format!("Oublié : {name}"))
+                }
+                None => Err(format!("Aucun alias « {name} » à oublier.")),
+            },
+        }
     }
 
     /// Modèle attendu dans Magnitude : celui que Freefall demandera (voir `magnitude::model_id`).
@@ -669,18 +739,28 @@ impl Worker {
         if !self.s.quick_commands {
             return text.to_string();
         }
-        let Some(q) = quick::open_prefix(text) else {
+        let index = self.env.kb.as_ref().map(|k| k.index());
+        let prefix = quick::open_prefix_with(text, &quick::Resolver::new(index.as_deref(), &self.s));
+        drop(index);
+        let Some(quick::Prefix { cmd: q, login }) = prefix else {
             return text.to_string();
         };
         let name = match &q {
-            QuickCommand::Open { name, .. } | QuickCommand::Url { name, .. } => name.clone(),
+            QuickCommand::Open { name, .. } | QuickCommand::Url { name, .. } | QuickCommand::Chrome { name, .. } => name.clone(),
             _ => return text.to_string(),
+        };
+        // « … et connecte-toi » : consigne de connexion (jamais de mot de passe tapé).
+        let consigne = login.then(|| self.s.consigne_connexion.clone());
+        let with_login = move |t: String| match &consigne {
+            Some(c) => freefall::task_text(&t, c),
+            None => t,
         };
         let before = self.env.desktop.foreground();
         if let Err(e) = self.env.desktop.quick(&q) {
             warn!(ordre = %q.describe(), "pilote : ouverture avant la tâche refusée, Freefall ouvrira : {e}");
-            return text.to_string();
+            return with_login(text.to_string());
         }
+        self.success(&q);
         let deadline = Instant::now() + OPEN_FIRST_WAIT;
         let mut appeared = false;
         while Instant::now() < deadline {
@@ -693,8 +773,8 @@ impl Worker {
                 break;
             }
         }
-        info!(ordre = %q.describe(), fenetre = appeared, "pilote : ouvert avant la tâche Freefall");
-        open_first_text(text, &name)
+        info!(ordre = %q.describe(), fenetre = appeared, connexion = login, "pilote : ouvert avant la tâche Freefall");
+        with_login(open_first_text(text, &name))
     }
 
     /// Lance une tâche Freefall (modèle vérifié d'abord).
@@ -947,6 +1027,11 @@ impl Worker {
     }
 
     fn shutdown(&mut self) {
+        // Base de connaissance : arrêt demandé sans attendre un scan en cours (SQLite reste
+        // cohérent : chaque source est écrite dans une transaction).
+        if let Some(k) = &self.env.kb {
+            k.request_stop();
+        }
         if self.task.is_none() {
             return;
         }
@@ -1113,6 +1198,20 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
         s.warm_up = false;
     }
     let work_dir = crate::config::local_data_dir()?.join("pilote");
+    // Base de connaissance enregistrée, lue sans scan (`sooavoice connaissance` la met à jour).
+    let kb = if s.connaissance {
+        let kb_dir = crate::config::local_data_dir()?.join("connaissance");
+        let mut c = kb::KbConfig::from_settings(&s, &kb_dir);
+        c.scan_enabled = false;
+        let k = kb::KbHandle::spawn(c, kb_dir)?;
+        k.wait_loaded(Duration::from_secs(10));
+        if k.index().is_empty() {
+            println!("[connaissance] base vide : lancez « sooavoice connaissance » pour la remplir");
+        }
+        Some(k)
+    } else {
+        None
+    };
     let (tx, rx) = unbounded();
     let sink = EventSink::detached(tx);
     let desktop: Box<dyn Desktop> = if sans_action { Box::new(DryDesktop) } else { Box::new(RealDesktop) };
@@ -1123,6 +1222,7 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
         freefall_config: crate::config::freefall_config_path(),
         work_dir,
         log_text: false,
+        kb,
     };
     let pilot = PilotHandle::spawn(s, env, sink)?;
     pilot.set_active(true);
@@ -1173,6 +1273,29 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
     Ok(code)
 }
 
+/// `sooavoice connaissance` : scan complet de la base de connaissance maintenant (base et
+/// `PC.md` mis à jour), compte rendu en nombres seulement.
+pub fn connaissance() -> Result<i32> {
+    let (cfg, warnings) = crate::config::Config::load_or_default(&crate::config::config_path()?);
+    for w in warnings {
+        eprintln!("configuration : {w}");
+    }
+    let dir = crate::config::local_data_dir()?.join("connaissance");
+    let (report, index) = kb::scan_now(&kb::KbConfig::from_settings(&cfg.pilot, &dir), &dir)?;
+    println!("Scan : {}", report.summary());
+    for e in &report.errors {
+        println!("  erreur : {e}");
+    }
+    println!(
+        "Base : {} éléments, {} profils Chrome, {} alias. Lisible dans {}",
+        index.len(),
+        index.profiles.len(),
+        index.aliases.len(),
+        dir.join("PC.md").display()
+    );
+    Ok(i32::from(!report.errors.is_empty()))
+}
+
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
@@ -1197,6 +1320,62 @@ mod tests {
             Decision::Task("Ouvre Gmail et écris un brouillon à Paul.".into())
         );
         assert_eq!(classify(" … ", &w, true), Decision::Empty);
+        // Apprentissage (ordres simples activés seulement).
+        assert!(matches!(classify("Retiens : mon CRM, c'est app.exemple.fr", &w, true), Decision::Learn(kb::learn::LearnOrder::Remember { .. })));
+        assert!(matches!(classify("Oublie mon CRM.", &w, true), Decision::Learn(kb::learn::LearnOrder::Forget { .. })));
+        assert!(matches!(classify("Retiens que mon CRM c'est app.exemple.fr", &w, false), Decision::Task(_)));
+        // « Ouvre X » résolu par la base.
+        let i = kb::tests::sample();
+        let r = quick::Resolver { kb: Some(&i), ..Default::default() };
+        assert!(matches!(classify_with("Ouvre Affinity.", &w, true, &r), Decision::Quick(QuickCommand::Open { .. })));
+        assert!(matches!(classify("Ouvre Affinity.", &w, true), Decision::Quick(QuickCommand::Search { .. })));
+    }
+
+    /// « Retiens… » puis « ouvre » l'alias, succès compté, « oublie » ; profil inconnu refusé ;
+    /// « … et connecte-toi » : site ouvert dans le profil, consigne de connexion pour Freefall.
+    #[test]
+    fn base_de_connaissance_dans_le_pilote() {
+        let kb = kb::KbHandle::detached(kb::tests::sample());
+        let mut h = Harness::with_kb("connaissance", |_| {}, Some(kb.clone()));
+        h.say("Retiens : mon CRM, c'est app.exemple.fr.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Retenu : mon CRM → app.exemple.fr".to_string()), "{evs:?}");
+        assert_eq!(kb.index().alias("crm").map(|a| a.target.clone()), Some(kb::AliasTarget::Site("https://app.exemple.fr/".into())));
+        h.say("Ouvre mon CRM.");
+        h.until(handled);
+        h.say("Ouvre Affinity.");
+        h.until(handled);
+        assert_eq!(
+            *h.desk.0.lock().unwrap(),
+            vec!["ouvre mon CRM (https://app.exemple.fr/)".to_string(), r"ouvre Affinity Photo 2 (C:\Menu\Affinity Photo 2.lnk)".to_string()]
+        );
+        assert_eq!(kb.index().success.get(r"C:\Menu\Affinity Photo 2.lnk"), Some(&1));
+        assert_eq!(kb.index().success.get("app.exemple.fr"), Some(&1));
+        h.say("Retiens : la compta, c'est Bidule inconnu.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("introuvable")), "{evs:?}");
+        h.say("Oublie mon CRM.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Oublié : mon CRM".to_string()), "{evs:?}");
+        assert!(kb.index().alias("crm").is_none());
+        h.say("Oublie mon CRM.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Aucun alias")), "{evs:?}");
+        // Profil inconnu : bulle, rien d'exécuté.
+        h.desk.0.lock().unwrap().clear();
+        h.say("Ouvre Chrome avec le profil Inconnu.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).contains(&"Profil Chrome « Inconnu » inconnu".to_string()), "{evs:?}");
+        assert!(h.desk.0.lock().unwrap().is_empty());
+        // Connexion : Chrome dans le profil sur le site, puis Freefall avec la consigne.
+        h.say("Ouvre Chrome avec le profil Dexyu et connecte-toi sur Vinted.");
+        let evs = h.until(ended);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["ouvre www.vinted.fr dans Chrome, profil Travail (https://www.vinted.fr/)".to_string()]);
+        let task = evs.iter().find_map(|e| match e {
+            AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("task: ") => Some(l.clone()),
+            _ => None,
+        });
+        assert!(task.as_deref().is_some_and(|l| l.contains("Déjà fait") && l.contains("ne tape jamais de mot de passe")), "{evs:?}");
     }
 
     #[test]
@@ -1294,6 +1473,10 @@ mod tests {
 
     impl Harness {
         fn new(tag: &str, adjust: impl FnOnce(&mut PilotSettings)) -> Self {
+            Self::with_kb(tag, adjust, None)
+        }
+
+        fn with_kb(tag: &str, adjust: impl FnOnce(&mut PilotSettings), kb: Option<kb::KbHandle>) -> Self {
             let dir = std::env::temp_dir().join(format!("sooavoice-pilote-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let mut s = PilotSettings { command: fake_command(), check_model: false, warm_up: false, stop_grace_s: 1, ..Default::default() };
@@ -1309,6 +1492,7 @@ mod tests {
                 status_file: None,
                 freefall_config: None,
                 log_text: false,
+                kb,
             };
             let pilot = PilotHandle::spawn(s, env, EventSink::detached(tx)).unwrap();
             pilot.set_active(true);

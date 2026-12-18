@@ -85,6 +85,12 @@ pub fn chrome_args(profile_dir: &str, url: Option<&str>) -> Result<Vec<String>, 
     Ok(args)
 }
 
+/// Ligne de paramètres pour `ShellExecute` : chaque argument (validé par `chrome_args`, sans
+/// guillemet) entre guillemets s'il contient un espace.
+pub fn command_params(args: &[String]) -> String {
+    args.iter().map(|a| if a.is_empty() || a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ")
+}
+
 /// Dossier « User Data » de Chrome et d'Edge.
 pub fn user_data_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
     let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from);
@@ -226,6 +232,9 @@ mod tests {
         assert!(chrome_args("Default", Some("file:///C:/x")).is_err());
         assert!(chrome_args("Default", Some("https://a.fr/ --disable-web-security")).is_err());
         assert!(chrome_args("Default", Some("javascript:alert(1)")).is_err());
+        let args = chrome_args("Profile 5", Some("https://app.exemple.fr/")).unwrap();
+        assert_eq!(command_params(&args), "\"--profile-directory=Profile 5\" https://app.exemple.fr/");
+        assert_eq!(command_params(&chrome_args("Default", None).unwrap()), "--profile-directory=Default");
     }
 
     #[test]
