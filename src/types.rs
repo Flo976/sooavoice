@@ -506,7 +506,7 @@ pub enum PilotEvent {
     AutoConfirmed(String),
     /// Résultat réel d'un ordre direct (ouverture, rangement, délégation) : fait ou non, effet
     /// constaté ou non, détail (motif de l'échec, ce qui reste non vérifiable). Lu par
-    /// `pilote-ordre`.
+    /// `pilote-ordre` ; les essais du canal le reçoivent du pilote lui-même (`canal::Obs::Resultat`).
     Resultat { segment_id: u64, ok: bool, verifie: bool, note: String },
     /// À dire à voix haute : réponse de Claude, échec ou refus (texte entier, l'App en garde ce
     /// qui se dit).
@@ -516,13 +516,12 @@ pub enum PilotEvent {
     Lire(String),
     /// Faire taire la voix (« Ajanony »).
     Taire,
-    /// Accord vocal demandé (identifiant) : la voix se tait, sa file est vidée et plus rien d'autre
-    /// n'est dit jusqu'à `Question(None)` ; l'App répond par `PilotHandle::voix_tue`.
-    SilenceAccord(u64),
     /// Question d'un accord vocal : affichée jusqu'à la réponse et dite MOT POUR MOT (jamais
-    /// abrégée : le oui porte sur ce texte entier). Si elle ne peut pas être dite, l'App répond par
-    /// `PilotHandle::question_muette`.
-    QuestionAccord { id: u64, texte: String },
+    /// abrégée : le oui porte sur ce texte entier), suivie de `consigne` (comment répondre). La voix
+    /// est d'abord coupée et plus rien d'autre n'est dit jusqu'à `Question(None)`. L'App répond par
+    /// `PilotHandle::question_confiee` (numéros des deux textes confiés à la voix) ou, si elle ne
+    /// peut pas la dire, par `PilotHandle::question_muette`.
+    QuestionAccord { id: u64, texte: String, consigne: String },
 }
 
 /// État affiché par l'icône et le bouton flottant.

@@ -22,23 +22,9 @@ pub const LECTURE_MAX: usize = 4000;
 /// Dit à la place de ce qui dépasse [`LECTURE_MAX`].
 const SUITE_A_L_ECRAN: &str = "La suite est à l'écran.";
 
-/// Texte à dire, ou None s'il n'y a rien à dire (« Ignoré. », code seul, réponse vide). Le contenu
-/// d'un bloc `[lire]` n'en fait pas partie : il est rendu par [`a_lire`].
-pub fn a_dire(reponse: &str) -> Option<String> {
-    let p = parties(reponse);
-    match p.bloc {
-        None => premiere_ligne(reponse),
-        Some(_) => premiere_ligne(&format!("{}\n{}", p.avant, p.apres)),
-    }
-}
-
-/// Texte du bloc `[lire]` … `[/lire]` prêt pour la voix, ou None sans bloc (ou bloc sans rien à dire).
-pub fn a_lire(reponse: &str) -> Option<String> {
-    parties(reponse).bloc.and_then(|b| lecture(&b))
-}
-
 /// Tout ce qui se dit d'une réponse, dans l'ordre : sa première ligne, le bloc `[lire]` en entier,
-/// puis la question posée après le bloc. Sans bloc : [`a_dire`] seul.
+/// puis la question posée après le bloc. Sans bloc : la première ligne seule (et la question
+/// finale), ou rien s'il n'y a rien à dire (« Ignoré. », code seul, réponse vide).
 pub fn dits(reponse: &str) -> Vec<String> {
     let p = parties(reponse);
     let Some(bloc) = &p.bloc else { return premiere_ligne(reponse).into_iter().collect() };
@@ -403,6 +389,20 @@ fn raccourcir(p: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ce qui se dit hors du bloc `[lire]` (première ligne et question), en une chaîne.
+    fn a_dire(reponse: &str) -> Option<String> {
+        let p = parties(reponse);
+        match p.bloc {
+            None => premiere_ligne(reponse),
+            Some(_) => premiere_ligne(&format!("{}\n{}", p.avant, p.apres)),
+        }
+    }
+
+    /// Texte du bloc `[lire]` … `[/lire]` prêt pour la voix, ou None sans bloc (ou sans rien à dire).
+    fn a_lire(reponse: &str) -> Option<String> {
+        parties(reponse).bloc.and_then(|b| lecture(&b))
+    }
 
     /// Question de confirmation de Freefall : le geste et la façon de répondre.
     #[test]

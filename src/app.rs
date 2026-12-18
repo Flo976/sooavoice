@@ -1630,7 +1630,8 @@ impl App {
     }
 
     fn handle(&mut self, ev: AppEvent) {
-        // Essais en cours par le canal du pilote : bulles, voix et questions leur sont rendues.
+        // Essais en cours par le canal du pilote : bulles et questions leur sont rendues (la voix
+        // l'est par `prononcer`, qui sait si le texte a vraiment été confié à la voix).
         if let Some(p) = self.pilot.as_ref() {
             crate::pilot::canal::observer(p, &ev);
         }
@@ -1812,23 +1813,22 @@ impl App {
         }
     }
 
-    /// Dit ce qui se dit de `texte`. Jamais pendant une réunion (elle enregistre les haut-parleurs)
-    /// ni session verrouillée : la bulle suffit.
+    /// Dit ce qui se dit de `texte` : la première ligne, puis le bloc `[lire]` en entier s'il y en
+    /// a un.
     fn dire(&self, texte: &str) {
-        // Accord vocal en attente : seule sa question est dite (la bulle suffit pour le reste).
-        if self.accord_voix {
-            return;
-        }
-        // Première ligne, puis le bloc `[lire]` en entier s'il y en a un.
         for t in crate::pilot::parole::dits(texte) {
             self.prononcer(&t);
         }
     }
 
-    /// Dit `texte` tel quel (déjà préparé pour la voix), aux mêmes conditions que `dire`.
+    /// Dit `texte` tel quel (déjà préparé pour la voix). Jamais pendant une réunion (elle
+    /// enregistre les haut-parleurs), ni session verrouillée, ni pendant un accord vocal (seule sa
+    /// question est dite, quel que soit le chemin du texte) : la bulle suffit. Les essais en cours
+    /// apprennent si le texte a été confié à la voix, et sous quel numéro.
     fn prononcer(&self, texte: &str) {
-        if let Some(v) = self.voix.as_ref().filter(|_| self.voix_permise()) {
-            v.dire(texte);
+        let n = if self.accord_voix { None } else { self.voix.as_ref().filter(|_| self.voix_permise()).map(|v| v.dire(texte)) };
+        if let Some(p) = self.pilot.as_ref() {
+            crate::pilot::canal::voix_observee(p, texte, n);
         }
     }
 
@@ -1886,26 +1886,23 @@ impl App {
                     self.dire(&q);
                 }
             }
-            // Accord vocal : la voix se tait et sa file est vidée ; jusqu'à la fin de l'accord, elle
-            // ne dira que la question (le pilote relève son début réel pour accepter un oui).
-            PilotEvent::SilenceAccord(id) => {
+            // Question d'un accord : affichée jusqu'à la réponse. La voix est coupée et sa file
+            // vidée, puis la question lui est confiée mot pour mot (sans `parole::dits`, qui
+            // abrège), suivie de la consigne ; jusqu'à la fin de l'accord, elle ne dira rien d'autre.
+            // Le pilote reçoit les numéros des deux textes : il suit ce qui en est réellement sorti
+            // avant d'accepter un oui. Impossible à dire : il refuse l'accord.
+            PilotEvent::QuestionAccord { id, texte, consigne } => {
                 self.accord_voix = true;
+                let entier = format!("{texte} {consigne}");
+                toast::set_sticky(Some((&entier, ToastKind::Warning)));
                 crate::voix::poignee().couper();
+                let confiee = self.voix.as_ref().filter(|_| self.voix_permise()).map(|v| (v.dire(&texte), v.dire(&consigne)));
                 if let Some(p) = self.pilot.as_ref() {
-                    p.voix_tue(id);
-                }
-            }
-            // Question d'un accord : affichée jusqu'à la réponse, dite mot pour mot (sans
-            // `parole::a_dire`, qui abrège) ; impossible à dire : le pilote refuse l'accord.
-            PilotEvent::QuestionAccord { id, texte } => {
-                toast::set_sticky(Some((&texte, ToastKind::Warning)));
-                match self.voix.as_ref().filter(|_| self.voix_permise()) {
-                    Some(v) => v.dire(&texte),
-                    None => {
-                        if let Some(p) = self.pilot.as_ref() {
-                            p.question_muette(id);
-                        }
+                    match confiee {
+                        Some((question, consigne)) => p.question_confiee(id, question, consigne),
+                        None => p.question_muette(id),
                     }
+                    crate::pilot::canal::voix_observee(p, &entier, confiee.map(|c| c.0));
                 }
             }
             PilotEvent::Dire(t) => self.dire(&t),

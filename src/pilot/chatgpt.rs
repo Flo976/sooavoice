@@ -1,12 +1,12 @@
 //! ChatGPT Desktop par UI Automation : saisie vérifiée, puis lecture de la réponse.
 //!
-//! **Envoi** ([`send`], [`send_marked`]) : la demande est écrite dans la zone de saisie, relue,
+//! **Envoi** ([`send_marked`]) : la demande est écrite dans la zone de saisie, relue,
 //! envoyée par le bouton, et l'envoi n'est annoncé que si la zone s'est vidée ET qu'une seconde
 //! preuve existe (bouton d'arrêt apparu, demande visible dans la conversation, ou réponse
 //! commencée). Une fenêtre d'accueil qui couvre la page donne donc un échec (repris par Claude),
 //! jamais un faux succès.
 //!
-//! **Lecture** ([`repere`], [`read_reply`]) : l'arbre de la fenêtre est photographié d'un coup
+//! **Lecture** ([`read_reply_until`]) : l'arbre de la fenêtre est photographié d'un coup
 //! (requête en cache) dans une structure simple ([`Noeud`]) ; la réponse en est extraite par des
 //! fonctions pures, essayées dans l'ordre :
 //! 1. les tours de l'assistant, reconnus par leur titre (« ChatGPT a dit : ») ou par la classe ou
@@ -624,6 +624,7 @@ fn preuve_par_arbre(avant: &Repere, arbre: &Noeud) -> Option<&'static str> {
 }
 
 /// Arbre imprimé : profondeur, rôle, nom (40 caractères), classe, identifiant.
+#[cfg(test)]
 fn dump_arbre(n: &Noeud, profondeur: usize, reste: &mut usize, out: &mut String) {
     if *reste == 0 {
         return;
@@ -831,12 +832,7 @@ fn wait<T>(limit: Duration, f: impl FnMut() -> Option<T>) -> Option<T> {
 // ------------------------------------------------------------------ envoi
 
 /// Écrit et envoie `text` dans la fenêtre ChatGPT `hwnd`. `Err` : pas envoyé, ou pas de preuve.
-#[allow(dead_code)] // Interface du module : le pilote passe par `send_marked`.
-pub fn send(hwnd: isize, text: &str) -> Result<(), String> {
-    send_marked(hwnd, text).map(drop)
-}
-
-/// Comme [`send`] ; rend l'état de la conversation juste avant l'envoi, pour [`read_reply`].
+/// Rend l'état de la conversation juste avant l'envoi, pour [`read_reply_until`].
 pub fn send_marked(hwnd: isize, text: &str) -> Result<Repere, String> {
     let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = text.trim();
@@ -944,24 +940,10 @@ fn conversation_vide(arbre: &Noeud) -> bool {
 
 // ------------------------------------------------------------------ lecture de la réponse
 
-/// État de la conversation de la fenêtre `hwnd`, à prendre juste avant l'envoi (la demande reste à
-/// y inscrire : `demande`). Fenêtre illisible : repère vide.
-#[allow(dead_code)] // Interface du module : `send_marked` prend lui-même ce repère.
-pub fn repere(hwnd: isize) -> Repere {
-    let _com = super::arrange::tabs::Com::init();
-    Page::open(hwnd).ok().and_then(|p| p.repere()).unwrap_or_default()
-}
-
 /// Attend la réponse à la demande envoyée après `avant` et la rend une fois finie (bouton d'arrêt
 /// absent et texte stable). `Err` : « aucune réponse en N s », « ChatGPT demande une connexion »,
-/// « réponse encore en cours après N s (début : …) » — jamais un succès partiel.
-#[allow(dead_code)] // Interface du module : le pilote passe par `read_reply_until` (abandon possible).
-pub fn read_reply(hwnd: isize, avant: &Repere, limite: Duration) -> Result<String, String> {
-    read_reply_until(hwnd, avant, limite, &AtomicBool::new(false), &|| {})
-}
-
-/// Comme [`read_reply`] ; `abandon` mis à vrai arrête l'attente ([`ABANDON`]) ; `patience` est
-/// appelé une fois si rien n'est arrivé après 8 s.
+/// « réponse encore en cours après N s (début : …) » — jamais un succès partiel. `abandon` mis à
+/// vrai arrête l'attente ([`ABANDON`]) ; `patience` est appelé une fois si rien n'est arrivé après 8 s.
 pub fn read_reply_until(hwnd: isize, avant: &Repere, limite: Duration, abandon: &AtomicBool, patience: &dyn Fn()) -> Result<String, String> {
     let _com = super::arrange::tabs::Com::init();
     let page = Page::open(hwnd)?;
@@ -997,6 +979,8 @@ pub fn read_reply_until(hwnd: isize, avant: &Repere, limite: Duration, abandon: 
 /// Diagnostic : l'arbre de la fenêtre (rôle, nom tronqué à 40 caractères, classe, identifiant,
 /// profondeur), `max` éléments au plus, puis ce que les stratégies y reconnaissent (en nombres).
 /// Ne met pas la fenêtre au premier plan. Contient du texte de l'écran : jamais au journal.
+/// Outil de mise au point seulement : lancé à la main par le test ignoré `arbre_chatgpt`.
+#[cfg(test)]
 pub fn dump(hwnd: isize, max: usize) -> String {
     let _com = super::arrange::tabs::Com::init();
     let Some(vue) = Page::open(hwnd).ok().and_then(|p| p.capture()) else { return "fenêtre illisible par UI Automation\n".into() };

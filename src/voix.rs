@@ -44,6 +44,8 @@ const ATTENTE_MAX: Duration = Duration::from_secs(10);
 const AVANCE_MAX: Duration = Duration::from_secs(15);
 /// Sans appel de la sortie audio depuis ce temps, plus rien ne sort : la voix ne parle plus.
 const SORTIE_MUETTE: Duration = Duration::from_millis(500);
+/// Textes suivis à la fois ([`Poignee::suivi`]) ; un texte plus ancien est rendu « perdu ».
+const SUIVIS: usize = 8;
 
 // =========================================================================== texte
 
@@ -545,7 +547,33 @@ struct Partage {
     battement: AtomicU64,
     /// Un texte n'a pas pu être dit (sous-commande d'essai).
     echec: AtomicBool,
+    /// Suivi des derniers textes, par numéro modulo [`SUIVIS`] : écrit sans verrou par le rappel audio.
+    suivis: [Case; SUIVIS],
     origine: Instant,
+}
+
+/// Suivi d'un texte. Instants en ms depuis `origine`, plus un (0 : pas encore).
+#[derive(Default)]
+struct Case {
+    n: AtomicU64,
+    debut: AtomicU64,
+    fin: AtomicU64,
+    perdu: AtomicBool,
+}
+
+/// Où en est un texte demandé à la voix (numéro rendu par [`Voix::dire`]) : ce qui est réellement
+/// sorti, pas ce qui a été demandé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Suivi {
+    /// Demandé, aucun son encore.
+    Attente,
+    /// Son en cours depuis `debut`.
+    EnCours { debut: Instant },
+    /// Dit jusqu'au bout, sans coupure.
+    Dit { debut: Instant, fin: Instant },
+    /// Ne sera pas, ou plus, dit en entier : abandonné, en échec, coupé avant la fin, sans rien de
+    /// prononçable, ou numéro qui n'est plus suivi.
+    Perdu,
 }
 
 /// Coupure et état de la voix, sans verrou : à donner aux fils du micro et du clavier. Peut
@@ -562,6 +590,7 @@ impl Default for Poignee {
             jusqua: AtomicU64::new(0),
             battement: AtomicU64::new(0),
             echec: AtomicBool::new(false),
+            suivis: Default::default(),
             origine: Instant::now(),
         }))
     }
@@ -579,6 +608,66 @@ impl Poignee {
     pub fn parle(&self) -> bool {
         let vivante = || self.maintenant() < self.0.battement.load(Ordering::SeqCst) + SORTIE_MUETTE.as_millis() as u64;
         (self.0.suite.load(Ordering::SeqCst) && vivante()) || self.maintenant() < self.0.jusqua.load(Ordering::SeqCst)
+    }
+
+    /// Où en est le texte `n` : rien entendu, en cours, dit en entier, ou perdu.
+    pub fn suivi(&self, n: u64) -> Suivi {
+        let c = self.case(n);
+        if c.n.load(Ordering::SeqCst) != n {
+            return Suivi::Perdu;
+        }
+        let instant = |ms: u64| self.0.origine + Duration::from_millis(ms - 1);
+        match (c.debut.load(Ordering::SeqCst), c.fin.load(Ordering::SeqCst)) {
+            (d, f) if d > 0 && f > 0 => Suivi::Dit { debut: instant(d), fin: instant(f) },
+            _ if c.perdu.load(Ordering::SeqCst) => Suivi::Perdu,
+            (0, _) => Suivi::Attente,
+            (d, _) => Suivi::EnCours { debut: instant(d) },
+        }
+    }
+
+    fn case(&self, n: u64) -> &Case {
+        &self.0.suivis[(n % SUIVIS as u64) as usize]
+    }
+
+    /// Nouveau texte : son numéro, suivi dès maintenant.
+    fn numeroter(&self) -> u64 {
+        let n = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let c = self.case(n);
+        // Numéro en dernier : jusque-là, la case est encore celle d'un texte plus ancien.
+        c.debut.store(0, Ordering::SeqCst);
+        c.fin.store(0, Ordering::SeqCst);
+        c.perdu.store(false, Ordering::SeqCst);
+        c.n.store(n, Ordering::SeqCst);
+        n
+    }
+
+    /// Le premier son du texte `n` sort.
+    fn commence(&self, n: u64) {
+        let c = self.case(n);
+        if c.n.load(Ordering::SeqCst) == n && c.debut.load(Ordering::SeqCst) == 0 {
+            c.debut.store(self.maintenant() + 1, Ordering::SeqCst);
+        }
+    }
+
+    /// Fin du texte `n` atteinte par la sortie : dit en entier si rien n'en a été perdu.
+    fn acheve(&self, n: u64) {
+        let c = self.case(n);
+        if c.n.load(Ordering::SeqCst) != n {
+            return;
+        }
+        if c.debut.load(Ordering::SeqCst) == 0 || c.perdu.load(Ordering::SeqCst) {
+            c.perdu.store(true, Ordering::SeqCst);
+        } else if c.fin.load(Ordering::SeqCst) == 0 {
+            c.fin.store(self.maintenant() + 1, Ordering::SeqCst);
+        }
+    }
+
+    /// Le texte `n` ne sera pas dit en entier. Sans effet s'il l'a déjà été.
+    fn perd(&self, n: u64) {
+        let c = self.case(n);
+        if c.n.load(Ordering::SeqCst) == n && c.fin.load(Ordering::SeqCst) == 0 {
+            c.perdu.store(true, Ordering::SeqCst);
+        }
     }
 
     fn battre(&self) {
@@ -641,10 +730,14 @@ impl Voix {
         Ok(Self { ordres, poignee, traite, fil: Some(fil) })
     }
 
-    /// Dit `texte` après ce qui est déjà en file. Non bloquant.
-    pub fn dire(&self, texte: &str) {
-        let n = self.poignee.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.ordres.send(Ordre::Dire { n, texte: texte.into(), demande: Instant::now() });
+    /// Dit `texte` après ce qui est déjà en file. Non bloquant. Rend le numéro du texte, pour
+    /// savoir ensuite s'il a réellement été dit ([`Poignee::suivi`]).
+    pub fn dire(&self, texte: &str) -> u64 {
+        let n = self.poignee.numeroter();
+        if self.ordres.send(Ordre::Dire { n, texte: texte.into(), demande: Instant::now() }).is_err() {
+            self.poignee.perd(n);
+        }
+        n
     }
 
     /// Change de voix et de vitesse pour les textes demandés ensuite.
@@ -705,6 +798,8 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
     let mut synth = Synthetiseur::default();
     synth.preparer(&reglage);
     let mut sortie: Option<Sortie> = None;
+    // Dernier texte traité : s'il n'est pas fini quand la sortie se ferme, il ne le sera jamais.
+    let mut dernier = 0;
     loop {
         let attente = sortie
             .as_ref()
@@ -712,12 +807,19 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
         match ordres.recv_timeout(attente) {
             Ok(Ordre::Dire { n, texte, demande }) => {
                 let libre = || attendre_silence(n, demande + ATTENTE_MAX, &poignee, occupe);
-                if let Err(e) = sans_panique(|| dire(n, &texte, &mut synth, &reglage, &mut sortie, &poignee, libre)) {
-                    warn!("voix : {e:#}");
-                    poignee.0.echec.store(true, Ordering::SeqCst);
-                    sortie = None;
-                    poignee.poser_suite(false);
+                match sans_panique(|| dire(n, &texte, demande, &mut synth, &reglage, &mut sortie, &poignee, libre)) {
+                    // Rien n'a été confié à la sortie (abandonné, coupé avant, rien à dire).
+                    Ok(false) => poignee.perd(n),
+                    Ok(true) => {}
+                    Err(e) => {
+                        warn!("voix : {e:#}");
+                        poignee.0.echec.store(true, Ordering::SeqCst);
+                        poignee.perd(n);
+                        sortie = None;
+                        poignee.poser_suite(false);
+                    }
                 }
+                dernier = n;
                 traite.store(n, Ordering::SeqCst);
             }
             Ok(Ordre::Regler(r)) => {
@@ -727,16 +829,18 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
             Err(RecvTimeoutError::Timeout) => {
                 sortie = None;
                 poignee.poser_suite(false);
+                poignee.perd(dernier);
             }
             Ok(Ordre::Arreter) | Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     drop(sortie);
     poignee.poser_suite(false);
+    poignee.perd(dernier);
 }
 
 /// Une panique ne perd que le texte en cours : la voix continue avec le suivant.
-fn sans_panique(f: impl FnOnce() -> Result<()>) -> Result<()> {
+fn sans_panique<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow!("erreur interne (panique)")))
 }
 
@@ -762,21 +866,29 @@ fn attendre_silence(n: u64, limite: Instant, poignee: &Poignee, occupe: impl Fn(
     }
 }
 
+/// Vrai si au moins une phrase a été confiée à la sortie.
+#[allow(clippy::too_many_arguments)]
 fn dire(
     n: u64,
     texte: &str,
+    demande: Instant,
     synth: &mut Synthetiseur,
     reglage: &Reglage,
     sortie: &mut Option<Sortie>,
     poignee: &Poignee,
     libre: impl Fn() -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     let t0 = Instant::now();
+    let mut confie = false;
     for (i, phrase) in phrases(texte).iter().enumerate() {
         if poignee.coupee(n) {
             break;
         }
         if sortie.as_ref().is_none_or(|s| s.erreur.load(Ordering::SeqCst)) {
+            // Sortie perdue en cours de texte : ce qui lui était confié ne sortira pas.
+            if confie {
+                poignee.perd(n);
+            }
             *sortie = None;
             *sortie = Some(ouvrir_sortie(poignee.clone())?);
         }
@@ -797,12 +909,19 @@ fn dire(
                 }
                 break;
             }
+            // Mesure : demande → son confié à la sortie (file d'attente, synthèse, silence attendu).
+            info!(
+                file_ms = t0.saturating_duration_since(demande).as_millis() as u64,
+                depuis_demande_ms = demande.elapsed().as_millis() as u64,
+                "voix : première phrase confiée à la sortie"
+            );
         }
         let coupe = poignee.0.coupe.load(Ordering::SeqCst);
         s.fin = fin_apres(s.fin, s.coupe < coupe, Instant::now(), Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64));
         s.coupe = coupe;
         poignee.poser_suite(true);
         let _ = s.vers_rappel.send(Lecture { n, echantillons: ech });
+        confie = true;
         // Lecture longue : la synthèse va plus vite que la parole ; elle attend ici, et une coupure
         // arrête tout de suite.
         while trop_d_avance(s.fin, Instant::now()) && !poignee.coupee(n) && !s.erreur.load(Ordering::SeqCst) {
@@ -817,7 +936,7 @@ fn dire(
         }
         let _ = s.vers_rappel.send(Lecture { n, echantillons: Vec::new() });
     }
-    Ok(())
+    Ok(confie)
 }
 
 /// Fin prévue de la sortie une fois confiée une phrase de `duree`. Après une coupure (`coupee`),
@@ -921,15 +1040,24 @@ impl Rappel {
     /// bloc soit entendue.
     fn debut_de_bloc(&mut self, retard: Duration) {
         self.poignee.battre();
-        if self.fondu.is_none() && self.cur.as_ref().is_some_and(|l| self.poignee.coupee(l.n)) {
+        if self.fondu.is_none()
+            && let Some(l) = self.cur.as_ref().filter(|l| self.poignee.coupee(l.n))
+        {
             self.fondu = Some(self.fondu_total());
+            self.poignee.perd(l.n);
         }
         while self.cur.is_none() {
             let Ok(l) = self.rx.try_recv() else { break };
             let jouer = !l.echantillons.is_empty() && !self.poignee.coupee(l.n);
             self.poignee.poser_suite(jouer);
             if jouer {
+                self.poignee.commence(l.n);
                 (self.cur, self.pos, self.fondu) = (Some(l), 0, None);
+            } else if l.echantillons.is_empty() {
+                // Fin du texte : dit en entier si aucune de ses phrases n'a été coupée ni sautée.
+                self.poignee.acheve(l.n);
+            } else {
+                self.poignee.perd(l.n);
             }
         }
         if self.cur.is_some() {
@@ -1137,9 +1265,12 @@ mod tests {
         }
         /// Première phrase d'un nouveau texte ; rend le numéro du texte.
         fn dire(&self, ech: Vec<f32>) -> u64 {
-            let n = self.p.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let n = self.p.numeroter();
             self.tx.send(Lecture { n, echantillons: ech }).unwrap();
             n
+        }
+        fn fin(&self, n: u64) {
+            self.tx.send(Lecture { n, echantillons: Vec::new() }).unwrap();
         }
         fn bloc(&mut self) -> Vec<f32> {
             self.rappel.debut_de_bloc(Duration::ZERO);
@@ -1225,6 +1356,81 @@ mod tests {
         assert!(!b.p.parle());
     }
 
+    /// Suivi d'un texte : rien, en cours, dit en entier ; coupé avant la fin, sauté ou jamais
+    /// confié : perdu. Une coupure APRÈS la fin ne change rien à ce qui a été dit.
+    #[test]
+    fn suivi_d_un_texte() {
+        let mut b = Banc::new();
+        let t0 = Instant::now();
+        assert_eq!(b.p.suivi(1), Suivi::Perdu, "numéro jamais demandé");
+        // Dit en entier : deux phrases, puis la fin.
+        let n = b.dire(vec![0.5; 480]);
+        assert_eq!(b.p.suivi(n), Suivi::Attente);
+        b.bloc();
+        let Suivi::EnCours { debut } = b.p.suivi(n) else { panic!("{:?}", b.p.suivi(n)) };
+        assert!(debut >= t0 - Duration::from_millis(2) && debut <= Instant::now());
+        b.tx.send(Lecture { n, echantillons: vec![0.5; 480] }).unwrap();
+        b.bloc();
+        assert!(matches!(b.p.suivi(n), Suivi::EnCours { .. }), "la fin n'est pas encore sortie");
+        b.fin(n);
+        for _ in 0..3 {
+            b.bloc();
+        }
+        let Suivi::Dit { debut: d, fin } = b.p.suivi(n) else { panic!("{:?}", b.p.suivi(n)) };
+        assert!(d == debut && fin >= d);
+        // Coupure après la fin (la touche du pilote pour répondre) : toujours « dit ».
+        b.p.couper();
+        b.bloc();
+        assert!(matches!(b.p.suivi(n), Suivi::Dit { .. }));
+        // Coupé en route : perdu, même si la fin du texte arrive ensuite.
+        let n = b.dire(vec![0.5; 48_000]);
+        b.fin(n);
+        b.bloc();
+        assert!(matches!(b.p.suivi(n), Suivi::EnCours { .. }));
+        b.p.couper();
+        b.bloc();
+        assert_eq!(b.p.suivi(n), Suivi::Perdu);
+        b.bloc();
+        assert_eq!(b.p.suivi(n), Suivi::Perdu);
+        // Coupé avant le premier son : perdu sans avoir commencé.
+        let n = b.dire(vec![0.5; 480]);
+        b.fin(n);
+        b.p.couper();
+        b.bloc();
+        assert_eq!(b.p.suivi(n), Suivi::Perdu);
+        // Deuxième phrase sautée (coupure entre deux phrases) : perdu.
+        let n = b.dire(vec![0.5; 480]);
+        b.bloc();
+        b.bloc();
+        b.p.couper();
+        b.tx.send(Lecture { n, echantillons: vec![0.5; 480] }).unwrap();
+        b.fin(n);
+        b.bloc();
+        assert_eq!(b.p.suivi(n), Suivi::Perdu);
+        // Jamais confié à la sortie (abandonné, rien à dire) : la boucle le déclare perdu.
+        let n = b.p.numeroter();
+        assert_eq!(b.p.suivi(n), Suivi::Attente);
+        b.p.perd(n);
+        assert_eq!(b.p.suivi(n), Suivi::Perdu);
+        // Deux textes de suite : chacun son suivi ; le second n'efface pas le premier.
+        let (n1, n2) = (b.dire(vec![0.5; 480]), b.p.numeroter());
+        b.fin(n1);
+        b.tx.send(Lecture { n: n2, echantillons: vec![0.5; 4_800] }).unwrap();
+        for _ in 0..3 {
+            b.bloc();
+        }
+        assert!(matches!(b.p.suivi(n1), Suivi::Dit { .. }) && matches!(b.p.suivi(n2), Suivi::EnCours { .. }));
+        b.p.couper();
+        b.bloc();
+        assert!(matches!(b.p.suivi(n1), Suivi::Dit { .. }), "couper la suite ne retire rien à ce qui est dit");
+        assert_eq!(b.p.suivi(n2), Suivi::Perdu);
+        // Plus suivi au-delà de SUIVIS textes : perdu, jamais « dit » par erreur.
+        for _ in 0..SUIVIS {
+            b.p.numeroter();
+        }
+        assert_eq!(b.p.suivi(n1), Suivi::Perdu);
+    }
+
     /// Sortie débranchée ou fil mort en pleine lecture : le micro est rendu.
     #[test]
     fn sortie_muette_rend_le_micro() {
@@ -1236,7 +1442,7 @@ mod tests {
         assert!(!b.p.parle(), "plus aucun bloc demandé");
         b.bloc();
         assert!(b.p.parle(), "la sortie a repris");
-        let r = sans_panique(|| panic!("panique de test"));
+        let r: Result<()> = sans_panique(|| panic!("panique de test"));
         assert!(r.unwrap_err().to_string().contains("panique") && sans_panique(|| Ok(())).is_ok());
     }
 
@@ -1244,7 +1450,7 @@ mod tests {
     #[test]
     fn attend_la_fin_de_la_parole() {
         let p = Poignee::default();
-        let n = p.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let n = p.numeroter();
         let dans = |ms| Instant::now() + Duration::from_millis(ms);
         let reste = std::cell::Cell::new(3);
         let occupe = || {
