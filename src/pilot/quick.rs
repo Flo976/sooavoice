@@ -174,7 +174,67 @@ fn site_table() -> &'static [(&'static [&'static str], &'static str)] {
         (&["linkedin"], "https://www.linkedin.com/"),
         (&["facebook"], "https://www.facebook.com/"),
         (&["whatsapp", "whatsapp web"], "https://web.whatsapp.com/"),
+        // « Malt » est souvent transcrit « Malte ».
+        (&["malt", "malte"], "https://www.malt.fr/"),
+        (&["amazon", "amazone"], "https://www.amazon.fr/"),
+        (&["leboncoin", "le bon coin", "bon coin"], "https://www.leboncoin.fr/"),
+        (&["netflix"], "https://www.netflix.com/"),
+        (&["instagram"], "https://www.instagram.com/"),
+        (&["twitter", "x com"], "https://x.com/"),
+        (&["github", "git hub"], "https://github.com/"),
+        (&["outlook web", "hotmail"], "https://outlook.live.com/"),
+        (&["deepl"], "https://www.deepl.com/translator"),
+        (&["google traduction", "traducteur", "google translate"], "https://translate.google.com/"),
+        (&["impots", "impots gouv"], "https://www.impots.gouv.fr/"),
+        (&["ameli"], "https://www.ameli.fr/"),
+        (&["doctolib"], "https://www.doctolib.fr/"),
+        (&["cdiscount"], "https://www.cdiscount.com/"),
+        (&["fnac"], "https://www.fnac.com/"),
+        (&["airbnb"], "https://www.airbnb.fr/"),
+        (&["booking"], "https://www.booking.com/"),
+        (&["spotify web"], "https://open.spotify.com/"),
+        (&["le monde"], "https://www.lemonde.fr/"),
     ]
+}
+
+/// Extensions reconnues dans une adresse dite ou écrite (« malt.fr », « malt point fr »).
+const TLDS: &[&str] = &["fr", "com", "org", "net", "io", "eu", "be", "ch", "ca", "mg", "re", "info", "dev", "app", "ai", "co", "gouv"];
+
+/// Site désigné par les mots restants (`words`, normalisés) : table des sites connus, adresse
+/// écrite (« malt.fr », vue dans `original`) ou dite (« malt point fr »), sinon — si « site » a été
+/// dit — recherche Google des mots (le site cherché est presque toujours le premier résultat).
+/// Renvoie (nom, adresse).
+fn resolve_site(words: &[&str], original: &str, said_site: bool) -> Option<(String, String)> {
+    if words.is_empty() {
+        return None;
+    }
+    let name = words.join(" ");
+    let known = |n: &str| site_table().iter().find(|(names, _)| names.contains(&n)).map(|(_, u)| (*u).to_string());
+    if let Some(url) = known(&name) {
+        return Some((name, url));
+    }
+    // Adresse : mots finissant par une extension, avec « point » dit ou un point écrit.
+    let last = *words.last()?;
+    let labels: Vec<&str> = words.iter().copied().filter(|w| *w != "point").collect();
+    let spoken_point = words.contains(&"point");
+    let written = original.to_lowercase().contains(&format!(".{last}"));
+    if words.len() >= 2 && labels.len() >= 2 && labels.len() <= 4 && TLDS.contains(&last) && (spoken_point || written || said_site) {
+        let host = labels.join(".");
+        // « malte.fr » transcrit pour « malt.fr » : le nom de base passe par la table.
+        let base = labels.iter().find(|l| **l != "www").copied().unwrap_or(labels[0]);
+        if let Some(url) = known(base) {
+            return Some((host, url));
+        }
+        return Some((host.clone(), format!("https://{host}/")));
+    }
+    if said_site && words.len() <= 4 && !words.iter().any(|w| LINK_WORDS.contains(w)) {
+        let q: String = name
+            .bytes()
+            .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") })
+            .collect();
+        return Some((name, format!("https://www.google.com/search?q={q}")));
+    }
+    None
 }
 
 /// L'ordre simple, si la phrase ENTIÈRE en est un ; None : la phrase part à Freefall.
@@ -312,8 +372,8 @@ pub fn open_prefix(text: &str) -> Option<QuickCommand> {
         if let Some((_, target)) = app_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
             return Some(QuickCommand::Open { name, target: (*target).to_string() });
         }
-        if let Some((_, url)) = site_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
-            return Some(QuickCommand::Url { name, url: (*url).to_string() });
+        if let Some((name, url)) = resolve_site(&words[..n], text, false) {
+            return Some(QuickCommand::Url { name, url });
         }
     }
     None
@@ -326,18 +386,25 @@ fn match_open(norm: &str, original: &str) -> Option<QuickCommand> {
         return None;
     }
     words.remove(0);
-    while words.first().is_some_and(|w| OPEN_FILLERS.contains(w)) {
+    let mut said_site = false;
+    while words.first().is_some_and(|w| OPEN_FILLERS.contains(w) || (*w == "de" && said_site)) {
+        said_site |= words[0] == "site";
         words.remove(0);
     }
     if words.is_empty() {
         return None;
     }
     let name = words.join(" ");
-    if let Some((_, target)) = app_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
-        return Some(QuickCommand::Open { name, target: (*target).to_string() });
+    if !said_site {
+        if let Some((_, target)) = app_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
+            return Some(QuickCommand::Open { name, target: (*target).to_string() });
+        }
     }
-    if let Some((_, url)) = site_table().iter().find(|(names, _)| names.contains(&name.as_str())) {
-        return Some(QuickCommand::Url { name, url: (*url).to_string() });
+    if let Some((name, url)) = resolve_site(&words, original, said_site) {
+        return Some(QuickCommand::Url { name, url });
+    }
+    if said_site {
+        return None;
     }
     if words.len() > 3 || name.chars().count() > 30 || words.iter().any(|w| LINK_WORDS.contains(w)) {
         return None;
@@ -828,6 +895,35 @@ mod tests {
         assert_eq!(
             match_quick("Ouvre l'appli Notion-Calendar"),
             Some(QuickCommand::StartSearch { name: "Notion-Calendar".into() })
+        );
+    }
+
+    #[test]
+    fn ouvre_un_site() {
+        let url = |t: &str| match match_quick(t) {
+            Some(QuickCommand::Url { url, .. }) => url,
+            other => panic!("{t} : {other:?}"),
+        };
+        // Cas réels (18/12) : partis dans la recherche du menu Démarrer.
+        assert_eq!(url("Lance le site Malte"), "https://www.malt.fr/");
+        assert_eq!(url("Lance le site de malte.fr."), "https://www.malt.fr/");
+        assert_eq!(url("Ouvre Amazon."), "https://www.amazon.fr/");
+        assert_eq!(url("Lance le site Malt.fr"), "https://www.malt.fr/");
+        // Adresse écrite ou dite.
+        assert_eq!(url("Ouvre lemonde.fr"), "https://lemonde.fr/");
+        assert_eq!(url("Ouvre le site exemple point com"), "https://exemple.com/");
+        assert_eq!(url("Ouvre www.exemple.org"), "https://www.exemple.org/");
+        // « site X » inconnu : recherche Google.
+        assert_eq!(url("Ouvre le site de la SNCF"), "https://www.google.com/search?q=sncf");
+        assert_eq!(url("Lance le site Welcome to the Jungle"), "https://www.google.com/search?q=welcome+to+the+jungle");
+        // « site » dit : pas d'application (« le site Word » n'ouvre pas Word).
+        assert_eq!(url("Ouvre le site Paint"), "https://www.google.com/search?q=paint");
+        // Sans « site » ni adresse : toujours la recherche du menu Démarrer.
+        assert_eq!(match_quick("Ouvre Spotify"), Some(QuickCommand::StartSearch { name: "Spotify".into() }));
+        // « ouvre X et … » avec un site : ouverture par Sooavoice, suite à Freefall.
+        assert_eq!(
+            open_prefix("Ouvre Amazon et cherche une souris"),
+            Some(QuickCommand::Url { name: "amazon".into(), url: "https://www.amazon.fr/".into() })
         );
     }
 
