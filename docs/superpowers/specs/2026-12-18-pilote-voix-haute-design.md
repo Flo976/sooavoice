@@ -23,7 +23,7 @@ construit pour lui, mais la synthèse et la lecture sont séparées (`voix.rs`).
 |---|---|
 | réponse de Claude : première ligne utile, plus la question finale | la suite de la réponse, « Ignoré. » |
 | confirmation demandée par Freefall | confirmation accordée d'office |
-| échec ou refus d'un ordre ; tâche Freefall non finie (« Claude prend la suite ») | succès, tâche arrêtée par l'utilisateur |
+| échec ou refus d'un ordre ; tâche Freefall non finie (« Claude prend la suite ») | succès d'un ordre simple, tâche arrêtée par l'utilisateur, phrase trop courte en mains libres |
 | | bulles de service (« demande envoyée ») |
 
 Au plus 300 caractères, sans Markdown, adresse, chemin ni code (`pilot/parole.rs`). Le pilote émet
@@ -44,7 +44,7 @@ Au plus 300 caractères, sans Markdown, adresse, chemin ni code (`pilot/parole.r
 ## Écarté
 
 - Annulation d'écho (parler par-dessus la voix sans toucher le clavier) : la touche suffit.
-- Dire aussi les succès : l'écran les montre.
+- Dire aussi les succès des ordres simples : l'écran les montre. Une tâche Freefall finie est dite « Freefall pense avoir fini » : il n'a pas vérifié.
 
 ## Limites
 

@@ -773,7 +773,7 @@ impl Worker {
             Decision::TooShort(t) => {
                 info!(segment = u.segment_id, "pilote : ordre ignoré (trop court)");
                 self.record(&u, false, "→ pilote (trop court)");
-                self.dire("Ordre non compris.");
+                // Bulle seule : en mains libres, chaque bruit de la pièce ferait parler la voix.
                 self.notify(
                     format!("Ordre non compris : « {t} ». Dites un ordre complet, ou « Ajanony », « Eny », « Tsia » seuls."),
                     ToastKind::Info,
@@ -1410,6 +1410,10 @@ impl Worker {
                 refus: t.refused,
             });
         } else if matches!(status.as_str(), "done" | "stopped" | NOT_GRANTED) {
+            if ok {
+                // « done » : ce que croit le modèle local, pas un résultat vérifié.
+                self.dire("Freefall pense avoir fini.");
+            }
             self.notify(msg.clone(), kind);
         } else {
             self.refuse(msg.clone(), kind);
@@ -2207,11 +2211,11 @@ mod tests {
         h.say("Défile.");
         assert!(dits(&h.until(handled)).is_empty(), "succès d'un ordre simple");
         h.say("Kenny.");
-        assert_eq!(dits(&h.until(handled)), ["Ordre non compris."]);
+        assert!(dits(&h.until(handled)).is_empty(), "bruit");
         h.say("Ajanony");
         assert_eq!(dits(&h.until(handled)), ["[silence]"]);
         h.say("Trie les factures par date");
-        assert!(dits(&h.until(ended)).is_empty(), "tâche faite");
+        assert_eq!(dits(&h.until(ended)), ["Freefall pense avoir fini."]);
         h.say("Fais ça, lequel");
         let d = dits(&h.until(ended));
         assert!(d.len() == 1 && d[0].starts_with("Freefall demande : Quel fichier ?"), "{d:?}");
