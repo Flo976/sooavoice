@@ -31,7 +31,10 @@ de l'autonomie : pas de confirmation à chaque ordre.
 - Réponse : hook `Stop`, fichier lu puis supprimé, bulle.
 - Freefall appelle Claude : une tâche qui ne finit pas en « done » est transmise à la conversation
   (demande, statut, motif ou question, 8 dernières étapes). Le rapport est entre balises et présenté
-  comme une donnée. Jamais si l'utilisateur l'a arrêtée (statut « stopped » compris).
+  comme une donnée. Jamais si l'utilisateur l'a arrêtée (Ajanony, Échap deux fois).
+  Freefall finit aussi en « stopped » quand un geste rate ou n'est pas permis : c'est le motif qui
+  distingue, et ces tâches-là sont transmises. Un résultat n'est lu que sur une ligne horodatée, avec
+  un statut connu ; s'il y en a deux, « done » ne l'emporte jamais.
 - Pas de boucle : `pilote-ordre` force le cerveau Freefall et n'admet que ouvertures, rangement et
   ChatGPT (ou Freefall avec `--freefall`, refusé si la tâche parle d'envoyer, payer ou supprimer).
 

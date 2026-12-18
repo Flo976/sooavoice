@@ -33,7 +33,8 @@ Au plus 300 caractères, sans Markdown, adresse, chemin ni code (`pilot/parole.r
 
 - `parle` est vrai avant le premier son et jusqu'à 300 ms après le dernier. Pendant ce temps le
   découpeur tient toute trame pour du silence et vide sa marge avant. Exceptions : touche
-  maintenue, réunion.
+  maintenue, réunion. Si la sortie audio n'appelle plus depuis 500 ms (débranchée, fil mort), `parle`
+  redevient faux : le micro n'est jamais sourd derrière une voix muette.
 - Touche enfoncée : la voix est coupée et sa file vidée avant que la capture commence.
 - Utilisateur en train de parler (`vad::user_speaking` : parole en cours ou touche tenue) : le fil de
   la voix attend, 10 s au plus depuis la demande, puis abandonne. Le micro est rendu sourd, puis la

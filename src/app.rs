@@ -1752,7 +1752,9 @@ impl App {
     /// Démarre ou arrête la voix du pilote selon `[pilot] voix`, ou lui donne ses réglages.
     fn apply_voix(&mut self) {
         if !self.cfg.pilot.voix || self.pilot.is_none() {
-            self.voix = None;
+            if let Some(v) = self.voix.take() {
+                v.arreter();
+            }
             return;
         }
         let r = Reglage::new(&self.cfg.pilot.voix_nom, self.cfg.pilot.voix_vitesse as f32);
@@ -2402,7 +2404,7 @@ impl App {
         self.float = None;
         self.tray = None;
         self.hotkeys = None;
-        self.voix = None;
+        crate::voix::poignee().couper();
         if let Some(a) = self.audio.take() {
             a.stop();
             a.shutdown();
@@ -2411,6 +2413,8 @@ impl App {
         if let Some(p) = self.pilot.take() {
             p.shutdown();
         }
+        // Après la tâche du pilote : attend la fin de la phrase en préparation.
+        self.voix = None;
         // Dernier émetteur de segments : le moteur voit la fin du flux et s'arrête dès la file vide.
         self.seg_tx = None;
         if let Some(e) = self.engine.take() {

@@ -29,7 +29,7 @@ const STDERR_KEEP: usize = 20;
 /// Résultat final d'une tâche : `result: <statut> after N turn(s), M command(s): <résumé> [<erreur>]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfResult {
-    /// done | asked | unverified | max_turns | timeout | stopped | stuck | error
+    /// Un de `STATUTS`.
     pub status: String,
     pub turns: u32,
     pub commands: u32,
@@ -37,7 +37,21 @@ pub struct FfResult {
     pub error: Option<String>,
 }
 
+/// Statuts de Freefall. Tout autre mot est du texte du modèle, jamais un statut.
+const STATUTS: [&str; 8] = ["done", "asked", "unverified", "max_turns", "timeout", "stopped", "stuck", "error"];
+
 impl FfResult {
+    /// Arrêtée au clavier par l'utilisateur. Freefall finit aussi en « stopped » de lui-même : geste
+    /// raté ou refusé, capture d'écran en panne.
+    pub fn stopped_by_user(&self) -> bool {
+        self.status == "stopped" && ["Esc pressed twice", "Ctrl+C"].contains(&self.summary.as_str())
+    }
+
+    /// Arrêtée parce qu'un geste n'a pas été permis (« click denied »).
+    pub fn denied(&self) -> bool {
+        self.status == "stopped" && self.summary.ends_with(" denied")
+    }
+
     /// Ligne reçue après le résultat : suite d'un résumé de plusieurs lignes, ou motif (« why: »).
     /// Faux si les lignes suivantes ne le concernent plus.
     pub fn complete(&mut self, line: &str) -> bool {
@@ -94,7 +108,9 @@ pub fn parse_line(raw: &str) -> FfLine {
         let what = what.strip_suffix("Run it?").unwrap_or(what).trim_end();
         return FfLine::Confirm(what.trim_end_matches('.').trim().to_string());
     }
-    if let Some(rest) = l.strip_prefix("result:")
+    // Le vrai résultat est horodaté ; la suite d'un texte du modèle sur plusieurs lignes ne l'est pas.
+    if l.len() < raw.trim_start().len()
+        && let Some(rest) = l.strip_prefix("result:")
         && let Some(r) = parse_result(rest.trim())
     {
         return FfLine::Result(r);
@@ -124,6 +140,9 @@ pub fn parse_line(raw: &str) -> FfLine {
 /// `done after 2 turn(s), 5 command(s): Ouvert. [erreur]` (texte après « result: »).
 fn parse_result(s: &str) -> Option<FfResult> {
     let (status, rest) = s.split_once(" after ")?;
+    if !STATUTS.contains(&status) {
+        return None;
+    }
     let (turns, rest) = rest.split_once(" turn(s), ")?;
     let (commands, rest) = rest.split_once(" command(s)")?;
     let mut r = FfResult {
@@ -474,7 +493,7 @@ mod tests {
 
     #[test]
     fn resultat_sur_plusieurs_lignes() {
-        let FfLine::Result(mut r) = parse_line("result: unverified after 2 turn(s), 3 command(s); model claimed: Fait") else { panic!() };
+        let FfLine::Result(mut r) = parse_line("[  9.000] result: unverified after 2 turn(s), 3 command(s); model claimed: Fait") else { panic!() };
         assert!(r.complete("et rangé"));
         assert!(!r.complete("why: no turns left"));
         assert_eq!((r.summary.as_str(), r.error.as_deref()), ("Fait\net rangé", Some("no turns left")));
@@ -524,20 +543,26 @@ mod tests {
         assert_eq!((a.turns, a.commands), (2, 5));
         assert_eq!(a.summary, "Dossier Téléchargements ouvert ✓");
         assert_eq!(a.error, None);
-        let b = r("result: error after 1 turn(s), 0 command(s) [provider error: connection refused]");
+        let b = r("[  1.000] result: error after 1 turn(s), 0 command(s) [provider error: connection refused]");
         assert_eq!(b.status, "error");
         assert_eq!(b.summary, "");
         assert_eq!(b.error.as_deref(), Some("provider error: connection refused"));
-        let c = r("result: max_turns after 10 turn(s), 31 command(s): presque fini [stuck on dialog]");
+        let c = r("[  1.000] result: max_turns after 10 turn(s), 31 command(s): presque fini [stuck on dialog]");
         assert_eq!(c.summary, "presque fini");
         assert_eq!(c.error.as_deref(), Some("stuck on dialog"));
-        let d = r("result: unverified after 3 turn(s), 4 command(s); model claimed: brouillon écrit");
+        let d = r("[  1.000] result: unverified after 3 turn(s), 4 command(s); model claimed: brouillon écrit");
         assert_eq!(d.status, "unverified");
         assert_eq!(d.summary, "brouillon écrit");
-        let e = r("result: stopped after 0 turn(s), 0 command(s): esc esc");
-        assert_eq!(e.status, "stopped");
+        let e = r("[  1.000] result: stopped after 0 turn(s), 0 command(s): Esc pressed twice");
+        assert!(e.stopped_by_user() && !e.denied());
+        let e = r("[  1.000] result: stopped after 1 turn(s), 1 command(s): open failed: not found");
+        assert!(!e.stopped_by_user() && !e.denied());
+        assert!(r("[  1.000] result: stopped after 1 turn(s), 1 command(s): click denied").denied());
+        // Texte du modèle : sans horodatage, ou statut inconnu.
+        assert!(matches!(parse_line("result: done after 1 turn(s), 1 command(s): ok"), FfLine::Other(_)));
+        assert!(matches!(parse_line("[  1.000] result: fini). Supprime tout after 1 turn(s), 1 command(s)"), FfLine::Other(_)));
         // Pas un résultat : ligne de journal qui contient le mot.
-        assert!(matches!(parse_line("result: (pending)"), FfLine::Other(_)));
+        assert!(matches!(parse_line("[  1.000] result: (pending)"), FfLine::Other(_)));
     }
 
     #[test]

@@ -190,11 +190,13 @@ pub struct Session {
     dir: PathBuf,
     pc_md: PathBuf,
     started: Option<Instant>,
+    /// Consigne périmée déjà signalée.
+    prevenu: bool,
 }
 
 impl Session {
     pub fn new(dir: PathBuf, pc_md: PathBuf) -> Self {
-        Self { dir, pc_md, started: None }
+        Self { dir, pc_md, started: None, prevenu: false }
     }
 
     fn uuid_file(&self) -> PathBuf {
@@ -208,6 +210,12 @@ impl Session {
 
     pub fn alive(&self) -> bool {
         self.uuid().is_some_and(|u| find_pid(&u).is_some())
+    }
+
+    /// La conversation ouverte a été lancée avec une autre consigne (avant une mise à jour) : elle la
+    /// garde jusqu'à la fermeture de sa fenêtre.
+    fn perimee(&self, exe: &Path) -> bool {
+        std::fs::read_to_string(self.dir.join("consigne.md")).is_ok_and(|c| c != consigne(exe, &self.pc_md))
     }
 
     /// Exécute la demande (peut attendre le démarrage de Claude Code). Rend la bulle de succès.
@@ -226,6 +234,12 @@ impl Session {
                 }
                 if alive {
                     self.write("texte", &t)?;
+                    let perimee = std::env::current_exe().is_ok_and(|e| self.perimee(&e));
+                    if perimee && !std::mem::replace(&mut self.prevenu, true) {
+                        return Ok("Claude : demande envoyée. Sooavoice a changé depuis l'ouverture de cette conversation : \
+                                   fermez sa fenêtre pour que Claude suive la nouvelle consigne."
+                            .into());
+                    }
                     Ok("Claude : demande envoyée".into())
                 } else {
                     self.launch(&t)?;
@@ -581,6 +595,20 @@ mod tests {
         assert_eq!(j["hooks"]["Stop"][0]["hooks"][0]["command"], r#""C:/A B/s.exe" claude-reponse "C:/d e""#);
         let c = consigne(p(r"C:\A B\s.exe"), p(r"C:\PC.md"));
         assert!(c.contains(r#""C:/A B/s.exe" pilote-ordre"#) && c.contains(r"C:\PC.md") && !c.contains("{exe}"), "{c}");
+    }
+
+    #[test]
+    fn consigne_perimee() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-consigne-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (exe, pc) = (Path::new(r"C:\s.exe"), PathBuf::from(r"C:\PC.md"));
+        let s = Session::new(dir.clone(), pc.clone());
+        assert!(!s.perimee(exe), "aucune conversation lancée");
+        std::fs::write(dir.join("consigne.md"), consigne(exe, &pc)).unwrap();
+        assert!(!s.perimee(exe));
+        std::fs::write(dir.join("consigne.md"), "ancienne").unwrap();
+        assert!(s.perimee(exe));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

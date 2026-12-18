@@ -1022,7 +1022,9 @@ contexte d'une demande à l'autre.
   et toujours avant un paiement ou une suppression définitive ; de ne jamais taper de mot de passe.
   C'est une consigne donnée au modèle, pas un verrou technique.
 - Fermer la fenêtre termine la conversation ; la demande suivante en ouvre une autre. Quitter
-  Sooavoice ne la ferme pas : elle est retrouvée au lancement suivant.
+  Sooavoice ne la ferme pas : elle est retrouvée au lancement suivant. Après une mise à jour de
+  Sooavoice, **fermez-la** : une conversation garde la consigne de son ouverture (« Nouvelle
+  conversation » n'y change rien). Une bulle le rappelle.
 - « Claude, dans Sooavoice, … » ouvre toujours un onglet à part dans ce dossier.
 - `[pilot] cerveau = "freefall"` revient à l'ancien fonctionnement (tout en local).
 
@@ -1214,7 +1216,7 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
   votre part avant de reprendre.
 - Fin : bulle « Fait : … », « Pas fini après N tours : … », « Échec : … » ou « Freefall a refusé
   la tâche : … » (par exemple un autre agent agit déjà sur l'écran).
-- Avec `cerveau = "claude"`, toute tâche qui ne finit pas en « Fait » (question, échec, délai
+- Avec `cerveau = "claude"`, toute tâche qui ne finit pas en « Fait » (question, échec, geste raté ou non accordé, délai
   dépassé, refus, plantage, modèle pas prêt, Freefall introuvable) passe à la conversation Claude,
   avec votre demande, le motif et les dernières étapes (elles peuvent contenir du texte tapé ou lu à
   l'écran, qui part alors chez Anthropic). Bulle : « Claude prend la suite. » Jamais si vous l'avez
@@ -1642,7 +1644,7 @@ Rien de personnel n'est écrit dans le dépôt.
 | Pilote : « Freefall a refusé la tâche : … another agent is acting » | Une autre tâche Freefall tourne déjà (autre programme) : attendre sa fin. |
 | Pilote : un ordre simple part à Freefall | Seule la phrase exacte compte (« Défile. », pas « Défile un peu plus bas s'il te plaît ») : redire l'ordre seul. |
 | Pilote : « Ajanony », « Eny » ou « Tsia » mal compris | Les dire seuls, après une pause ; ajouter la transcription vue dans l'historique à `[pilot] …_variants`. |
-| Pilote : il ne parle pas | Menu **Réponses à voix haute** coché ? Réunion en cours ? Vérifier la sortie par défaut de Windows, puis `sooavoice.exe voix-essai "Bonjour."`. |
+| Pilote : il ne parle pas | Menu **Réponses à voix haute** coché ? Réunion en cours ? Vérifier la sortie par défaut de Windows, puis `sooavoice.exe voix-essai "Bonjour."` : il affiche ce qui ne va pas. Réponses de Claude muettes ou mal formées après une mise à jour : fermer la fenêtre Claude. |
 | Une phrase dictée pendant que le pilote parlait a disparu | Le micro est sourd pendant la voix : maintenir la touche pour lui couper la parole. |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 

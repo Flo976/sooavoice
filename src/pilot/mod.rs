@@ -83,6 +83,8 @@ const TASK_TOO_LONG: &str = "délai de la tâche dépassé";
 const TAKEN_OVER: &str = "\nClaude prend la suite.";
 /// Dit alors à voix haute : le résultat viendra de Claude.
 const TAKEN_OVER_SAID: &str = "Freefall n'a pas fini. Claude prend la suite.";
+/// Statut d'une tâche finie parce que l'utilisateur n'a pas permis un geste.
+const NOT_GRANTED: &str = "non accordé";
 /// Dernières étapes de Freefall transmises à Claude.
 const STEPS_KEPT: usize = 8;
 /// Fin de tâche : attente de la fin de la sortie d'erreur (motif d'un refus).
@@ -1265,7 +1267,14 @@ impl Worker {
                             "Confirmer : {what} ? Dites « Eny » (oui) ou « Tsia » (non)."
                         )))));
                     }
-                    FfLine::Result(r) => t.result = Some(r),
+                    // Deux résultats : l'un est un texte du modèle qui imite l'autre. Jamais « done »
+                    // dans le doute.
+                    FfLine::Result(r) => {
+                        if t.result.as_ref().is_none_or(|p| p.status == "done" && r.status != "done") {
+                            t.result = Some(r);
+                            t.result_closed = false;
+                        }
+                    }
                     FfLine::Say(s) => self.notify(format!("Freefall : {s}"), ToastKind::Info),
                     FfLine::Other(o) => {
                         if !t.result_closed && let Some(r) = t.result.as_mut() {
@@ -1378,7 +1387,7 @@ impl Worker {
         }
         // Le motif d'un refus (sortie d'erreur) arrive parfois après la fin de la sortie standard.
         t.run.wait_stderr(STDERR_WAIT);
-        let (status, detail) = outcome_report(&t.result, code, t.stopping.map(|s| s.1), t.run.last_error(), &t.last_line);
+        let (status, detail) = outcome_report(&t.result, code, t.stopping.map(|s| s.1), t.refused, t.run.last_error(), &t.last_line);
         let (ok, kind, msg) = outcome_message(&t.result, code, t.stopping.map(|s| s.1), t.killed, t.run.last_error(), &t.last_line, &t.text);
         info!(
             code = ?code,
@@ -1389,7 +1398,7 @@ impl Worker {
         );
         self.set_phase(PilotPhase::Ready);
         let claude = self.s.cerveau == PilotBrain::Claude;
-        // « stopped » : arrêtée par l'utilisateur (Ajanony, Échap deux fois, sortie, verrouillage…).
+        // « stopped » : arrêtée par l'utilisateur (voir `outcome_report`).
         let relay = claude && !matches!(status.as_str(), "done" | "stopped");
         if relay {
             self.notify(format!("{msg}{TAKEN_OVER}"), kind);
@@ -1400,7 +1409,7 @@ impl Worker {
                 etapes: &Vec::from(t.steps),
                 refus: t.refused,
             });
-        } else if matches!(status.as_str(), "done" | "stopped") {
+        } else if matches!(status.as_str(), "done" | "stopped" | NOT_GRANTED) {
             self.notify(msg.clone(), kind);
         } else {
             self.refuse(msg.clone(), kind);
@@ -1524,11 +1533,13 @@ fn step_line(l: &FfLine) -> Option<String> {
 }
 
 /// Statut et détail entier de la fin d'une tâche, pour Claude. Aux statuts de Freefall s'ajoutent
-/// « refus » (tâche non démarrée) et « plantage ».
+/// « refus » (tâche non démarrée), « plantage » et « non accordé ». « stopped » ne reste que pour un
+/// arrêt par l'utilisateur ; Freefall arrêté de lui-même (geste raté…) est en « error ».
 fn outcome_report(
     result: &Option<FfResult>,
     code: Option<i32>,
     stopped: Option<&str>,
+    refused: bool,
     stderr: Option<String>,
     last_line: &str,
 ) -> (String, String) {
@@ -1537,7 +1548,13 @@ fn outcome_report(
     }
     if let Some(r) = result {
         let parts: Vec<&str> = [r.summary.as_str(), r.error.as_deref().unwrap_or_default()].into_iter().filter(|p| !p.is_empty()).collect();
-        return (r.status.clone(), parts.join("\n"));
+        let status = match r.status.as_str() {
+            "stopped" if r.stopped_by_user() => "stopped",
+            "stopped" if refused && r.denied() => NOT_GRANTED,
+            "stopped" => "error",
+            s => s,
+        };
+        return (status.into(), parts.join("\n"));
     }
     let detail = stderr.filter(|e| !e.is_empty()).unwrap_or_else(|| last_line.to_string());
     (if code == Some(2) { "refus" } else { "plantage" }.into(), detail)
@@ -1573,7 +1590,9 @@ fn outcome_message(
         "asked" => (false, ToastKind::Info, format!("Freefall demande : {summary}")),
         "max_turns" => (false, ToastKind::Warning, format!("Pas fini après {} tours : {summary}", r.turns)),
         "unverified" => (false, ToastKind::Warning, format!("Fait sans vérification possible : {summary}")),
-        "stopped" => (false, ToastKind::Info, "Tâche arrêtée.".to_string()),
+        "stopped" if r.stopped_by_user() => (false, ToastKind::Info, "Tâche arrêtée.".to_string()),
+        "stopped" if r.denied() => (false, ToastKind::Info, format!("Tâche arrêtée, geste non permis : {summary}")),
+        "stopped" => (false, ToastKind::Error, format!("Échec : {summary}")),
         status => {
             let detail = r.error.as_deref().map(short).unwrap_or(summary);
             (false, ToastKind::Error, format!("Échec ({status}) : {detail}"))
@@ -1770,6 +1789,9 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
                     waiting_task = true;
                 } else if segment_id == 1 && !waiting_task {
                     code = i32::from(outcome.contains("refusé") || outcome.contains("non lancée"));
+                    if ordre == Some(true) {
+                        println!("statut : non lancée\ndétail : {outcome}");
+                    }
                     break;
                 }
             }
@@ -2097,11 +2119,20 @@ mod tests {
     fn compte_rendu_de_fin() {
         let long = "mot ".repeat(200);
         let r = FfResult { status: "stuck".into(), turns: 3, commands: 4, summary: long.clone(), error: Some("why".into()) };
-        assert_eq!(outcome_report(&Some(r.clone()), Some(1), None, None, ""), ("stuck".into(), format!("{long}\nwhy")));
-        assert_eq!(outcome_report(&Some(r), None, Some(TASK_TOO_LONG), None, "").0, "timeout");
-        assert_eq!(outcome_report(&None, None, Some("Ajanony"), None, "").0, "stopped");
-        assert_eq!(outcome_report(&None, Some(2), None, Some("occupé".into()), "x"), ("refus".into(), "occupé".into()));
-        assert_eq!(outcome_report(&None, Some(1), None, None, "Traceback"), ("plantage".into(), "Traceback".into()));
+        assert_eq!(outcome_report(&Some(r.clone()), Some(1), None, false, None, ""), ("stuck".into(), format!("{long}\nwhy")));
+        assert_eq!(outcome_report(&Some(r), None, Some(TASK_TOO_LONG), false, None, "").0, "timeout");
+        assert_eq!(outcome_report(&None, None, Some("Ajanony"), false, None, "").0, "stopped");
+        assert_eq!(outcome_report(&None, Some(2), None, false, Some("occupé".into()), "x"), ("refus".into(), "occupé".into()));
+        assert_eq!(outcome_report(&None, Some(1), None, false, None, "Traceback"), ("plantage".into(), "Traceback".into()));
+        // « stopped » de Freefall : l'utilisateur au clavier, un geste non permis, ou un échec.
+        let arret = |motif: &str, refused| {
+            let r = FfResult { status: "stopped".into(), turns: 1, commands: 1, summary: motif.into(), error: None };
+            outcome_report(&Some(r), Some(1), None, refused, None, "").0
+        };
+        assert_eq!(arret("Esc pressed twice", false), "stopped");
+        assert_eq!(arret("click denied", true), NOT_GRANTED);
+        assert_eq!(arret("click denied", false), "error", "refusé par Freefall lui-même");
+        assert_eq!(arret("open failed: not found", false), "error");
     }
 
     /// Cerveau Claude : une tâche Freefall non finie part à la conversation ; faite ou arrêtée par
@@ -2138,12 +2169,26 @@ mod tests {
         h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("turn 2")));
         h.say("Arrête.");
         h.until(ended);
-        // Refus à la confirmation : le faux Freefall finit en « stopped ».
+        // Échap deux fois au clavier : pareil.
+        h.say("Freefall, fais ça, clavier");
+        h.until(ended);
+        assert_eq!(sessions(&h).len(), 3);
+        // Geste raté, puis geste non accordé : Freefall s'arrête de lui-même, Claude reprend.
+        h.say("Freefall, fais ça, manque");
+        h.until(ended);
+        let s = sessions(&h);
+        assert!(s.len() == 4 && s[3].contains("statut error") && s[3].contains("click failed"), "{s:?}");
         h.say("Freefall, clique ici, confirme");
         h.until(|e| is_phase(e, PilotPhase::Confirm));
         h.say("Tsia");
         h.until(ended);
-        assert_eq!(sessions(&h).len(), 3);
+        let s = sessions(&h);
+        assert!(s.len() == 5 && s[4].contains(NOT_GRANTED) && s[4].contains("sans son accord"), "{s:?}");
+        // Un faux « done » dans le texte du modèle ne cache pas la question.
+        h.say("Freefall, fais ça, piege");
+        h.until(ended);
+        let s = sessions(&h);
+        assert!(s.len() == 6 && s[5].contains("statut asked") && s[5].contains("Quel fichier"), "{s:?}");
     }
 
     /// À voix haute : échecs, refus et questions, jamais un succès ; « Ajanony » demande le silence.
@@ -2546,7 +2591,7 @@ mod tests {
         h.say("Tsia");
         let evs = h.until(ended);
         match evs.last() {
-            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary, .. })) => assert_eq!(summary, "Tâche arrêtée."),
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary, .. })) => assert_eq!(summary, "Tâche arrêtée, geste non permis : click denied"),
             other => panic!("{other:?}"),
         }
     }

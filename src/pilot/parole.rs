@@ -21,7 +21,7 @@ pub fn a_dire(reponse: &str) -> Option<String> {
         return None;
     }
     let mut debut = phrases(&premiere.texte);
-    let question = question_finale(&lignes).filter(|q| debut.last() == Some(q) || !debut.contains(q));
+    let question = question_finale(&lignes).or_else(|| debut.last().filter(|p| est_question(p)).cloned()).filter(|q| debut.last() == Some(q) || !debut.contains(q));
     if question.is_some() && debut.last() == question.as_ref() {
         debut.pop();
     }
@@ -57,9 +57,13 @@ pub fn a_dire(reponse: &str) -> Option<String> {
     Some(dit).filter(|d| d.chars().any(char::is_alphanumeric))
 }
 
+fn est_question(phrase: &str) -> bool {
+    phrase.trim_end_matches(['»', '"', ')', ' ']).ends_with('?')
+}
+
 /// Dernière phrase de la réponse, si c'est une question ; une liste de choix peut la suivre.
 fn question_finale(lignes: &[Ligne]) -> Option<String> {
-    let question = |l: &Ligne| phrases(&l.texte).pop().filter(|p| p.trim_end_matches(['»', '"', ')', ' ']).ends_with('?'));
+    let question = |l: &Ligne| phrases(&l.texte).pop().filter(|p| est_question(p));
     let derniere = lignes.last()?;
     question(derniere).or_else(|| if derniere.liste { lignes.iter().rev().find(|l| !l.liste).and_then(question) } else { None })
 }
@@ -325,6 +329,11 @@ mod tests {
         assert!(d.chars().count() <= DIT_MAX && d.ends_with("a été fait. Je continue ?"), "{d}");
         let d = dit(&"mot ".repeat(400));
         assert!(d.chars().count() <= DIT_MAX && d.ends_with("mot…"), "{d}");
+        // Question au bout d'une première ligne trop longue, détails ensuite.
+        let d = dit(&format!("{}Auquel j'écris ?\n\nDétails : deux Paul.", phrase.repeat(5)));
+        assert!(d.chars().count() <= DIT_MAX && d.ends_with("a été fait. Auquel j'écris ?"), "{d}");
+        let d = dit(&format!("J'ai trouvé {}. Auquel j'écris ?\nDétails.", "deux Paul ".repeat(28).trim_end()));
+        assert!(d.chars().count() <= DIT_MAX && d.ends_with("… Auquel j'écris ?"), "{d}");
         let d = dit(&format!("Fait.\n\n{}?", "mot ".repeat(400)));
         assert!(d.chars().count() <= DIT_MAX, "{d}");
     }

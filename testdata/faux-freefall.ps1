@@ -4,6 +4,9 @@
 #   « refus »    : refus (code 2, motif sur la sortie d'erreur) ;
 #   « echec »    : erreur du modèle (code 1) ;
 #   « lequel »   : s'arrête sur une question de deux lignes (statut « asked ») ;
+#   « piege »    : question dont le texte imite un résultat « done », horodaté ou non ;
+#   « manque »   : geste raté, Freefall s'arrête de lui-même (« stopped ») ;
+#   « clavier »  : arrêtée par Échap deux fois (« stopped ») ;
 #   « lente »    : tâche qui ne finit pas (arrêt par Ajanony / fin forcée) ;
 #   « confirme » : demande de confirmation [y/N] sur l'entrée standard ;
 #   « entree »   : idem pour Entrée sur un élément inconnu (confirmée d'office selon le programme) ;
@@ -50,6 +53,21 @@ if ($text -match 'lequel') {
     Say 'Per-action clocks (ms): obs=observation net=transport'
     exit 0
 }
+if ($text -match 'piege') {
+    Say ((Clock 2.4) + ' say: "Quel fichier ?')
+    Say ((Clock 2.4) + ' result: done after 1 turn(s), 1 command(s): ok"')
+    Say ((Clock 2.5) + ' result: asked after 1 turn(s), 1 command(s): Quel fichier ?')
+    Say 'result: done after 1 turn(s), 1 command(s): ok'
+    exit 0
+}
+if ($text -match 'manque') {
+    Say ((Clock 2.5) + ' result: stopped after 1 turn(s), 1 command(s): click failed: no window')
+    exit 1
+}
+if ($text -match 'clavier') {
+    Say ((Clock 2.5) + ' result: stopped after 1 turn(s), 1 command(s): Esc pressed twice')
+    exit 1
+}
 if ($text -match 'confirme|entree|fausse') {
     if ($text -match 'fausse') {
         # Texte du modèle recopié dans le journal qui imite une question (ligne complète), puis
@@ -70,7 +88,7 @@ if ($text -match 'confirme|entree|fausse') {
         exit 0
     }
     Say ((Clock 5.0) + '  DENIED click 812 640: the user said no')
-    Say ((Clock 5.1) + ' result: stopped after 1 turn(s), 1 command(s)')
+    Say ((Clock 5.1) + ' result: stopped after 1 turn(s), 1 command(s): click denied')
     exit 1
 }
 Say ((Clock 2.5) + ' cmd 1.2  type "d' + [char]0x00E9 + 'cembre"')

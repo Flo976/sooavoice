@@ -40,6 +40,8 @@ const TRAINE: Duration = Duration::from_millis(300);
 const FERMETURE: Duration = Duration::from_secs(2);
 /// Attente au plus que l'utilisateur ait fini de parler ; au-delà, le texte n'est pas dit.
 const ATTENTE_MAX: Duration = Duration::from_secs(10);
+/// Sans appel de la sortie audio depuis ce temps, plus rien ne sort : la voix ne parle plus.
+const SORTIE_MUETTE: Duration = Duration::from_millis(500);
 
 // =========================================================================== texte
 
@@ -536,6 +538,11 @@ struct Partage {
     suite: AtomicBool,
     /// Fin du son audible, traîne comprise (ms depuis `origine`).
     jusqua: AtomicU64,
+    /// Dernier appel de la sortie audio (ms depuis `origine`). Sans lui, une sortie débranchée ou un
+    /// fil mort laisseraient `suite` à vrai, donc le micro sourd.
+    battement: AtomicU64,
+    /// Un texte n'a pas pu être dit (sous-commande d'essai).
+    echec: AtomicBool,
     origine: Instant,
 }
 
@@ -551,6 +558,8 @@ impl Default for Poignee {
             coupe: AtomicU64::new(0),
             suite: AtomicBool::new(false),
             jusqua: AtomicU64::new(0),
+            battement: AtomicU64::new(0),
+            echec: AtomicBool::new(false),
             origine: Instant::now(),
         }))
     }
@@ -563,9 +572,15 @@ impl Poignee {
         self.0.coupe.fetch_max(self.0.seq.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
-    /// Vrai de la première à la dernière donnée audible, plus 300 ms.
+    /// Vrai de la première à la dernière donnée audible, plus 300 ms. Faux si la sortie ne répond
+    /// plus : le micro ne doit jamais rester sourd derrière une voix muette.
     pub fn parle(&self) -> bool {
-        self.0.suite.load(Ordering::SeqCst) || self.maintenant() < self.0.jusqua.load(Ordering::SeqCst)
+        let vivante = || self.maintenant() < self.0.battement.load(Ordering::SeqCst) + SORTIE_MUETTE.as_millis() as u64;
+        (self.0.suite.load(Ordering::SeqCst) && vivante()) || self.maintenant() < self.0.jusqua.load(Ordering::SeqCst)
+    }
+
+    fn battre(&self) {
+        self.0.battement.store(self.maintenant(), Ordering::SeqCst);
     }
 
     fn maintenant(&self) -> u64 {
@@ -577,6 +592,9 @@ impl Poignee {
     }
 
     fn poser_suite(&self, oui: bool) {
+        if oui {
+            self.battre();
+        }
         self.0.suite.store(oui, Ordering::SeqCst);
     }
 
@@ -632,6 +650,18 @@ impl Voix {
         let _ = self.ordres.send(Ordre::Regler(reglage));
     }
 
+    /// Arrêt sans attendre le fil, qui peut être en train de charger le modèle ou de préparer une
+    /// phrase : il se tait tout de suite et finit seul.
+    pub fn arreter(mut self) {
+        self.demander_arret();
+        self.fil = None;
+    }
+
+    fn demander_arret(&self) {
+        self.poignee.couper();
+        let _ = self.ordres.send(Ordre::Arreter);
+    }
+
     /// Attend que tout soit dit (sous-commande d'essai).
     pub fn attendre(&self) {
         let vivant = || self.fil.as_ref().is_some_and(|f| !f.is_finished());
@@ -644,9 +674,8 @@ impl Voix {
 
 impl Drop for Voix {
     fn drop(&mut self) {
-        self.poignee.couper();
-        let _ = self.ordres.send(Ordre::Arreter);
         if let Some(f) = self.fil.take() {
+            self.demander_arret();
             let _ = f.join();
         }
     }
@@ -678,8 +707,9 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
         match ordres.recv_timeout(attente) {
             Ok(Ordre::Dire { n, texte, demande }) => {
                 let libre = || attendre_silence(n, demande + ATTENTE_MAX, &poignee, occupe);
-                if let Err(e) = dire(n, &texte, &mut synth, &reglage, &mut sortie, &poignee, libre) {
+                if let Err(e) = sans_panique(|| dire(n, &texte, &mut synth, &reglage, &mut sortie, &poignee, libre)) {
                     warn!("voix : {e:#}");
+                    poignee.0.echec.store(true, Ordering::SeqCst);
                     sortie = None;
                     poignee.poser_suite(false);
                 }
@@ -698,6 +728,11 @@ fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, trait
     }
     drop(sortie);
     poignee.poser_suite(false);
+}
+
+/// Une panique ne perd que le texte en cours : la voix continue avec le suivant.
+fn sans_panique(f: impl FnOnce() -> Result<()>) -> Result<()> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err(anyhow!("erreur interne (panique)")))
 }
 
 /// Attend que l'utilisateur ait fini de parler. Vrai : la voix est déjà marquée « en cours » (micro
@@ -769,7 +804,7 @@ fn ouvrir_sortie(poignee: Poignee) -> Result<Sortie> {
     let (format, base): (_, cpal::StreamConfig) = (defaut.sample_format(), defaut.config());
     let frequence = base.sample_rate;
     let erreur = Arc::new(AtomicBool::new(false));
-    let mut echec = None;
+    let mut echec: Option<cpal::Error> = None;
     for taille in [cpal::BufferSize::Fixed(frequence / 100), cpal::BufferSize::Default] {
         let config = cpal::StreamConfig { buffer_size: taille, ..base.clone() };
         let (vers_rappel, rx) = unbounded();
@@ -803,6 +838,7 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let canaux = config.channels.max(1) as usize;
+    let poignee = rappel.poignee.clone();
     device.build_output_stream::<T, _, _>(
         config.clone(),
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
@@ -818,6 +854,7 @@ where
             if !matches!(e.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged) {
                 warn!("voix : erreur de la sortie audio : {e}");
                 erreur.store(true, Ordering::SeqCst);
+                poignee.0.echec.store(true, Ordering::SeqCst);
             }
         },
         Some(Duration::from_secs(2)),
@@ -847,6 +884,7 @@ impl Rappel {
     /// Voit les coupures et prend la phrase suivante. `retard` : délai avant que la fin de ce
     /// bloc soit entendue.
     fn debut_de_bloc(&mut self, retard: Duration) {
+        self.poignee.battre();
         if self.fondu.is_none() && self.cur.as_ref().is_some_and(|l| self.poignee.coupee(l.n)) {
             self.fondu = Some(self.fondu_total());
         }
@@ -897,9 +935,20 @@ pub fn essai(texte: &str, nom: &str, vitesse: f32, wav: Option<&Path>) -> Result
         bail!("rien à dire");
     }
     let Some(wav) = wav else {
-        let voix = Voix::demarrer(reglage, Poignee::default(), || false)?;
+        // Voix de Windows prise en secours, sortie absente… : sans journal ici, dit à l'écran.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::WARN)
+            .with_target(false)
+            .without_time()
+            .try_init();
+        let poignee = Poignee::default();
+        let voix = Voix::demarrer(reglage, poignee.clone(), || false)?;
         voix.dire(texte);
         voix.attendre();
+        if poignee.0.echec.load(Ordering::SeqCst) {
+            bail!("le texte n'a pas été dit en entier (motif ci-dessus)");
+        }
         return Ok(());
     };
     let mut synth = Synthetiseur::default();
@@ -1095,6 +1144,21 @@ mod tests {
         assert!(b.p.parle(), "traîne");
         std::thread::sleep(TRAINE + Duration::from_millis(50));
         assert!(!b.p.parle());
+    }
+
+    /// Sortie débranchée ou fil mort en pleine lecture : le micro est rendu.
+    #[test]
+    fn sortie_muette_rend_le_micro() {
+        let mut b = Banc::new();
+        b.dire(vec![0.5; 48_000]);
+        b.bloc();
+        assert!(b.p.parle());
+        std::thread::sleep(SORTIE_MUETTE + Duration::from_millis(50));
+        assert!(!b.p.parle(), "plus aucun bloc demandé");
+        b.bloc();
+        assert!(b.p.parle(), "la sortie a repris");
+        let r = sans_panique(|| panic!("panique de test"));
+        assert!(r.unwrap_err().to_string().contains("panique") && sans_panique(|| Ok(())).is_ok());
     }
 
     /// L'utilisateur parle : le texte attend, part dès qu'il a fini, ou est abandonné.
