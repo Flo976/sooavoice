@@ -3,15 +3,20 @@
 //!
 //! - `lire` : l'arbre utile de la fenêtre, une ligne par élément (rôle, nom, valeur, états,
 //!   repère #n). Pour Chrome et Edge, le contenu de la page de l'onglet actif en fait partie.
-//! - `cliquer` : élément trouvé par son nom (candidat unique exigé), actionné par un motif UI
-//!   Automation (Invoke, SelectionItem, Toggle, ExpandCollapse, action par défaut), puis ce qui a
-//!   changé de manière observable est imprimé — ou « effet non constaté ».
+//! - `cliquer` : élément trouvé par son nom (candidat unique exigé), actionné par UN motif UI
+//!   Automation (le premier qu'il possède : Invoke, SelectionItem, Toggle, ExpandCollapse, action
+//!   par défaut), puis ce qui a changé est imprimé. Seul un changement lié à la cible vaut
+//!   « constaté » (état ou disparition de l'élément, titre ou contenu de la fenêtre s'ils ne
+//!   bougeaient pas avant le geste, fenêtre du même programme) ; une notification, un autre
+//!   programme ou un changement de premier plan sont dits, sans valoir preuve (code 1).
+//!   Le verrou des gestes regarde le nom de l'élément, ceux des éléments actionnables qui le
+//!   contiennent, et, pour un bouton passe-partout (« Confirmer », « Oui »), ce qui l'entoure.
 //! - `ecrire` : ValuePattern.SetValue puis relecture ; jamais dans un champ mot de passe.
 //! - `attendre` : jusqu'à l'apparition d'un élément dont le nom contient un texte.
 //!
 //! Le repère #n est le rang de l'élément dans le parcours (profondeur par défaut) : il ne vaut
 //! que tant que la fenêtre n'a pas changé, c'est pourquoi `cliquer --n` exige aussi le nom.
-//! La valeur d'un champ mot de passe n'est jamais lue.
+//! La valeur d'un champ mot de passe n'est jamais lue. Les fenêtres de Sooavoice ne se pilotent pas.
 //!
 //! La partie pure (rôles, rendu, choix du candidat, constat) est testée sans fenêtre ; `uia`
 //! parle à Windows.
@@ -38,10 +43,14 @@ const MAX_NOM: usize = 300;
 /// Attente avant de constater l'effet d'un clic, puis seconde lecture si rien n'a changé.
 const ATTENTE_EFFET: Duration = Duration::from_millis(600);
 const ATTENTE_EFFET_LENT: Duration = Duration::from_millis(900);
+/// Attente entre les deux lectures d'avant le geste (une fenêtre qui change seule s'y trahit).
+const ATTENTE_TEMOIN: Duration = Duration::from_millis(300);
 /// Attente du retour de l'application actionnée (un dialogue modal retient l'appel).
 const ATTENTE_ACTION: Duration = Duration::from_secs(3);
 /// Attente avant de relire un champ écrit.
 const ATTENTE_RELECTURE: Duration = Duration::from_millis(300);
+/// Délai de `attendre` au plus, en secondes.
+const DELAI_MAX: u64 = 600;
 /// Période de `attendre`.
 const PERIODE_ATTENTE: Duration = Duration::from_millis(400);
 
@@ -402,15 +411,79 @@ pub fn empreinte(noeuds: &[Noeud]) -> u64 {
     h.finish()
 }
 
+// ------------------------------------------------------------------ ce qui entoure un élément
+
+/// Taille au plus du voisinage d'un élément (dialogue, encart) dont les textes sont lus.
+const VOISINAGE: usize = 80;
+/// Textes du voisinage gardés au plus.
+const TEXTES_VOISINAGE: usize = 60;
+
+/// Indice qui suit le dernier descendant de l'élément `j`.
+fn fin_du_sous_arbre(noeuds: &[Noeud], j: usize) -> usize {
+    (j + 1..noeuds.len()).find(|k| noeuds[*k].profondeur <= noeuds[j].profondeur).unwrap_or(noeuds.len())
+}
+
+/// Ce qui entoure l'élément d'indice `i`, pour le verrou des gestes (`geste_verrouille_dans`) :
+/// - les porteurs : noms des éléments actionnables qui le contiennent (lien, bouton, élément de
+///   liste) ; actionner un texte par son action par défaut, c'est actionner son porteur ;
+/// - le cadre : le titre de la fenêtre, les noms de tous les éléments qui le contiennent, et les
+///   textes de son voisinage — le plus grand ensemble qui le contient sans dépasser 80 éléments
+///   (un dialogue entier, un encart d'une page).
+pub fn contexte_de(noeuds: &[Noeud], i: usize, titre: &str) -> (Vec<String>, Vec<String>) {
+    let mut porteurs = Vec::new();
+    let mut cadre: Vec<String> = Vec::new();
+    if !titre.trim().is_empty() {
+        cadre.push(titre.to_string());
+    }
+    let Some(cible) = noeuds.get(i) else { return (porteurs, cadre) };
+    let mut profondeur = cible.profondeur;
+    let mut boite = i;
+    for j in (0..i).rev() {
+        let a = &noeuds[j];
+        if a.profondeur >= profondeur {
+            continue;
+        }
+        profondeur = a.profondeur;
+        if !a.nom.trim().is_empty() {
+            cadre.push(a.nom.clone());
+            if a.actionnable || matches!(a.role, Role::Bouton | Role::Lien | Role::Element | Role::Option | Role::Onglet | Role::Menu | Role::Noeud | Role::Case) {
+                porteurs.push(a.nom.clone());
+            }
+        }
+        if fin_du_sous_arbre(noeuds, j) - j <= VOISINAGE {
+            boite = j;
+        }
+        if profondeur == 0 {
+            break;
+        }
+    }
+    let textes = (boite..fin_du_sous_arbre(noeuds, boite))
+        .filter(|k| *k != i)
+        .map(|k| &noeuds[k])
+        .filter(|n| matches!(n.role, Role::Texte | Role::Entete) && !n.nom.trim().is_empty())
+        .take(TEXTES_VOISINAGE);
+    cadre.extend(textes.map(|n| n.nom.clone()));
+    (porteurs, cadre)
+}
+
 // ------------------------------------------------------------------ constat
+
+/// Fenêtre visible du bureau, pour le constat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenetreVue {
+    pub hwnd: isize,
+    /// Processus de la fenêtre : seule une fenêtre du programme actionné est liée au geste.
+    pub pid: u32,
+    pub libelle: String,
+}
 
 /// Ce qu'on observe d'une fenêtre et de l'élément actionné, avant ou après le geste.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Instantane {
     /// Titre de la fenêtre ; `None` : elle n'existe plus.
     pub titre: Option<String>,
-    /// Fenêtres visibles et titrées du bureau (poignée, libellé).
-    pub fenetres: Vec<(isize, String)>,
+    /// Fenêtres visibles et titrées du bureau, hors Sooavoice.
+    pub fenetres: Vec<FenetreVue>,
     pub premier_plan: Option<isize>,
     /// L'élément actionné (au même repère, même rôle et même nom) ; `None` : il n'y est plus.
     pub element: Option<Noeud>,
@@ -422,64 +495,92 @@ pub struct Instantane {
     pub tronque: bool,
 }
 
-/// Changements observables entre `avant` et `apres` ; vide : effet non constaté.
-pub fn constat(avant: &Instantane, apres: &Instantane) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(titre) = &apres.titre else {
-        out.push("la fenêtre s'est fermée".to_string());
-        for (h, l) in &apres.fenetres {
-            if !avant.fenetres.iter().any(|(a, _)| a == h) {
-                out.push(format!("nouvelle fenêtre : {l}"));
-            }
+/// Ce qui a changé après un geste.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Effet {
+    /// Changements liés à la cible : eux seuls valent « constaté ».
+    pub preuves: Vec<String>,
+    /// Changements vus sur le bureau que rien ne lie au geste (notification, autre programme,
+    /// fenêtre qui changeait déjà seule).
+    pub autres: Vec<String>,
+}
+
+/// Changements observables entre `avant` et `apres` le geste fait dans une fenêtre du processus
+/// `pid`. `temoin` : lecture antérieure à `avant`, sans geste entre les deux ; ce qui a bougé de
+/// l'une à l'autre (titre animé, horloge, page encore en construction) change seul et ne prouve
+/// rien. Sont des preuves : l'état de l'élément, sa disparition, la fermeture de la fenêtre, son
+/// titre ou son contenu s'ils étaient stables, une fenêtre du même programme apparue ou fermée.
+/// Une fenêtre d'un autre programme et un changement de premier plan n'en sont pas.
+pub fn constat(temoin: &Instantane, avant: &Instantane, apres: &Instantane, pid: u32) -> Effet {
+    let mut e = Effet::default();
+    let connue = |h: isize| avant.fenetres.iter().chain(&temoin.fenetres).any(|f| f.hwnd == h);
+    for f in apres.fenetres.iter().filter(|f| !connue(f.hwnd)) {
+        if f.pid == pid {
+            e.preuves.push(format!("nouvelle fenêtre du même programme : {}", f.libelle));
+        } else {
+            e.autres.push(format!("nouvelle fenêtre d'un autre programme : {}", f.libelle));
         }
-        return out;
+    }
+    let Some(titre) = &apres.titre else {
+        e.preuves.insert(0, "la fenêtre s'est fermée".to_string());
+        return e;
     };
     if avant.titre.as_deref() != Some(titre.as_str()) {
-        out.push(format!("le titre de la fenêtre est maintenant « {} »", tronque(titre, 80)));
-    }
-    for (h, l) in &apres.fenetres {
-        if !avant.fenetres.iter().any(|(a, _)| a == h) {
-            out.push(format!("nouvelle fenêtre : {l}"));
+        if temoin.titre == avant.titre {
+            e.preuves.push(format!("le titre de la fenêtre est maintenant « {} »", tronque(titre, 80)));
+        } else {
+            e.autres.push("le titre de la fenêtre a changé, mais il changeait déjà avant le geste".to_string());
         }
     }
-    for (h, l) in &avant.fenetres {
-        if !apres.fenetres.iter().any(|(a, _)| a == h) {
-            out.push(format!("fenêtre fermée : {l}"));
+    for f in avant.fenetres.iter().filter(|f| !apres.fenetres.iter().any(|a| a.hwnd == f.hwnd)) {
+        if f.pid == pid {
+            e.preuves.push(format!("fenêtre du même programme fermée : {}", f.libelle));
+        } else {
+            e.autres.push(format!("fenêtre d'un autre programme fermée : {}", f.libelle));
         }
     }
     if avant.premier_plan != apres.premier_plan {
-        match apres.premier_plan.and_then(|f| apres.fenetres.iter().find(|(h, _)| *h == f)) {
-            Some((_, l)) => out.push(format!("le premier plan est passé à {l}")),
-            None => out.push("le premier plan a changé".to_string()),
+        match apres.premier_plan.and_then(|p| apres.fenetres.iter().find(|f| f.hwnd == p)) {
+            Some(f) => e.autres.push(format!("le premier plan est passé à {}", f.libelle)),
+            None => e.autres.push("le premier plan a changé".to_string()),
         }
     }
     match (&avant.element, &apres.element) {
         (Some(a), Some(b)) => {
             if a.coche != b.coche {
-                out.push(if b.coche { "l'élément est maintenant coché" } else { "l'élément n'est plus coché" }.to_string());
+                e.preuves.push(if b.coche { "l'élément est maintenant coché" } else { "l'élément n'est plus coché" }.to_string());
             }
             if a.selectionne != b.selectionne {
-                out.push(if b.selectionne { "l'élément est maintenant sélectionné" } else { "l'élément n'est plus sélectionné" }.to_string());
+                e.preuves.push(if b.selectionne { "l'élément est maintenant sélectionné" } else { "l'élément n'est plus sélectionné" }.to_string());
             }
             if a.desactive != b.desactive {
-                out.push(if b.desactive { "l'élément est maintenant désactivé" } else { "l'élément est maintenant activé" }.to_string());
+                e.preuves.push(if b.desactive { "l'élément est maintenant désactivé" } else { "l'élément est maintenant activé" }.to_string());
             }
             if !a.mot_de_passe && !b.mot_de_passe && a.valeur != b.valeur {
-                out.push("la valeur de l'élément a changé".to_string());
+                e.preuves.push("la valeur de l'élément a changé".to_string());
             }
         }
-        (Some(_), None) if apres.homonymes < avant.homonymes && !apres.tronque => out.push("l'élément a disparu".to_string()),
+        (Some(_), None) if apres.homonymes < avant.homonymes && !apres.tronque => e.preuves.push("l'élément a disparu".to_string()),
         _ => {}
     }
     if avant.empreinte != apres.empreinte && !(avant.tronque || apres.tronque) {
-        out.push(format!("le contenu de la fenêtre a changé ({} éléments avant, {} après)", avant.elements, apres.elements));
+        if temoin.empreinte == avant.empreinte && !temoin.tronque {
+            e.preuves.push(format!("le contenu de la fenêtre a changé ({} éléments avant, {} après ; il ne bougeait pas avant le geste)", avant.elements, apres.elements));
+        } else {
+            e.autres.push("le contenu de la fenêtre a changé, mais il changeait déjà avant le geste".to_string());
+        }
     }
-    out
+    e
 }
 
 /// Même texte, aux espaces et fins de ligne près (un éditeur en ajoute).
 fn meme_texte(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
+}
+
+/// Vrai si le premier Document du parcours n'a aucun descendant.
+fn premier_document_vide(noeuds: &[Noeud]) -> bool {
+    noeuds.iter().position(|n| n.role == Role::Document).is_some_and(|i| noeuds.get(i + 1).is_none_or(|s| s.profondeur <= noeuds[i].profondeur))
 }
 
 // ------------------------------------------------------------------ UI Automation
@@ -534,12 +635,10 @@ mod uia {
             self.coupe.is_some()
         }
 
-        /// Vrai si un document (page d'un navigateur) est présent mais vide.
+        /// Vrai si le premier document de la fenêtre (la page d'un navigateur) est vide. Les
+        /// documents suivants (cadres vides, encarts) ne comptent pas.
         pub fn page_vide(&self) -> bool {
-            self.noeuds
-                .iter()
-                .enumerate()
-                .any(|(i, n)| n.role == Role::Document && self.noeuds.get(i + 1).is_none_or(|s| s.profondeur <= n.profondeur))
+            super::premier_document_vide(&self.noeuds)
         }
     }
 
@@ -582,7 +681,8 @@ mod uia {
                 let dispo = |id: UIA_PROPERTY_ID| el.GetCachedPropertyValue(id).ok().and_then(|v| bool::try_from(&v).ok()).unwrap_or(false);
                 let entier = |id: UIA_PROPERTY_ID| el.GetCachedPropertyValueEx(id, true).ok().and_then(|v| i32::try_from(&v).ok());
                 let role = el.CachedControlType().map(|t| Role::de_type(t.0)).unwrap_or(Role::Autre);
-                let mot_de_passe = el.CachedIsPassword().is_ok_and(|b| b.as_bool());
+                // Illisible : traité comme un mot de passe (la valeur n'est ni lue ni imprimée).
+                let mot_de_passe = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(true);
                 let a_valeur = dispo(UIA_IsValuePatternAvailablePropertyId);
                 // Lue hors cache, et jamais pour un mot de passe.
                 let valeur = if a_valeur && !mot_de_passe && role != Role::Decor {
@@ -667,39 +767,42 @@ mod uia {
     // être appelée depuis n'importe quel fil du processus.
     unsafe impl Send for Passe {}
 
-    /// Actionne l'élément par le premier motif qui l'accepte ; rend le nom du motif.
-    fn actionner_ici(el: &IUIAutomationElement) -> Result<&'static str, String> {
-        // SAFETY : appels COM sur un élément valide ; chaque échec passe au motif suivant.
+    /// Issue d'un geste lancé.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Geste {
+        /// Le motif a rendu la main sans erreur.
+        Fait(&'static str),
+        /// Le motif a rendu une erreur : le geste a pu agir quand même (dialogue modal, élément
+        /// détruit par son propre clic). Aucun autre motif n'est essayé.
+        Inconnu(&'static str),
+    }
+
+    /// Actionne l'élément par le PREMIER motif qu'il possède, et par lui seul : une erreur de
+    /// l'appel ne fait pas essayer le motif suivant (le geste serait fait deux fois).
+    fn actionner_ici(el: &IUIAutomationElement) -> Result<Geste, String> {
+        let issue = |r: windows::core::Result<()>, motif: &'static str| if r.is_ok() { Geste::Fait(motif) } else { Geste::Inconnu(motif) };
+        // SAFETY : appels COM sur un élément valide ; un motif absent passe au suivant.
         unsafe {
-            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                && p.Invoke().is_ok()
-            {
-                return Ok("Invoke");
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+                return Ok(issue(p.Invoke(), "Invoke"));
             }
-            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
-                && p.Select().is_ok()
-            {
-                return Ok("SelectionItem");
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId) {
+                return Ok(issue(p.Select(), "SelectionItem"));
             }
-            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                && p.Toggle().is_ok()
-            {
-                return Ok("Toggle");
+            if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+                return Ok(issue(p.Toggle(), "Toggle"));
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
                 && let Ok(etat) = p.CurrentExpandCollapseState()
                 && etat != ExpandCollapseState_LeafNode
             {
                 let r = if etat == ExpandCollapseState_Collapsed { p.Expand() } else { p.Collapse() };
-                if r.is_ok() {
-                    return Ok("ExpandCollapse");
-                }
+                return Ok(issue(r, "ExpandCollapse"));
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                 && p.CurrentDefaultAction().is_ok_and(|a| !a.to_string().trim().is_empty())
-                && p.DoDefaultAction().is_ok()
             {
-                return Ok("action par défaut");
+                return Ok(issue(p.DoDefaultAction(), "action par défaut"));
             }
         }
         Err("l'élément n'accepte aucune action sans souris (ni Invoke, ni sélection, ni bascule, ni action par défaut)".into())
@@ -708,7 +811,7 @@ mod uia {
     /// Actionne l'élément sur un autre fil et attend son retour au plus `attente` : une
     /// application qui ouvre un dialogue modal peut retenir l'appel. `Ok(None)` : pas de retour
     /// dans le délai (le geste est parti).
-    pub fn actionner(el: &IUIAutomationElement, attente: std::time::Duration) -> Result<Option<&'static str>, String> {
+    pub fn actionner(el: &IUIAutomationElement, attente: std::time::Duration) -> Result<Option<Geste>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         let passe = Passe(el.clone());
         std::thread::spawn(move || {
@@ -789,23 +892,27 @@ fn lire_arbre(s: &uia::Session, w: &WinInfo, profondeur: usize) -> Result<uia::A
 /// Fenêtre désignée, lisible par UI Automation ; sinon le code et le motif.
 fn fenetre(selecteur: &str) -> Result<WinInfo, i32> {
     if !crate::win::foreground::input_desktop_is_default() {
-        println!("échec : session verrouillée ou bureau sécurisé, rien n'a été fait");
+        dire!("échec : session verrouillée ou bureau sécurisé, rien n'a été fait");
         return Err(CODE_ECHEC);
     }
     let (w, ligne) = match super::fenetre_designee(selecteur) {
         Ok(x) => x,
         Err(e) => {
-            println!("introuvable : {e}");
+            dire!("introuvable : {e}");
             return Err(CODE_AMBIGU);
         }
     };
-    println!("{ligne}");
+    dire!("{ligne}");
+    if super::fenetre_de_sooavoice(&w, &super::exe_propre()) {
+        dire!("refusé : Sooavoice ne pilote pas ses propres fenêtres ; rien n'a été fait");
+        return Err(CODE_REFUSE);
+    }
     if w.elevated == Some(true) && !crate::win::foreground::current_process_elevated() {
-        println!("échec : fenêtre administrateur, illisible pour Sooavoice ; rien n'a été fait");
+        dire!("échec : fenêtre administrateur, illisible pour Sooavoice ; rien n'a été fait");
         return Err(CODE_ECHEC);
     }
     if w.hung {
-        println!("échec : la fenêtre ne répond plus ; rien n'a été fait");
+        dire!("échec : la fenêtre ne répond plus ; rien n'a été fait");
         return Err(CODE_ECHEC);
     }
     Ok(w)
@@ -813,14 +920,14 @@ fn fenetre(selecteur: &str) -> Result<WinInfo, i32> {
 
 fn session() -> Result<uia::Session, i32> {
     uia::Session::ouvrir().map_err(|e| {
-        println!("échec : {e}");
+        dire!("échec : {e}");
         CODE_ECHEC
     })
 }
 
 fn note_coupe(a: &uia::Arbre) {
     if let Some(c) = a.coupe {
-        println!("(tronqué : parcours arrêté par la limite de {c}, {} éléments lus)", a.noeuds.len());
+        dire!("(tronqué : parcours arrêté par la limite de {c}, {} éléments lus)", a.noeuds.len());
     }
 }
 
@@ -828,7 +935,7 @@ fn lire(sel: &str, filtre: Option<&str>, max: usize, profondeur: usize, roles: O
     let roles = match roles.map(roles_depuis).transpose() {
         Ok(r) => r.unwrap_or_default(),
         Err(inconnu) => {
-            println!("échec : {}", role_inconnu(&inconnu));
+            dire!("échec : {}", role_inconnu(&inconnu));
             return CODE_ECHEC;
         }
     };
@@ -843,47 +950,47 @@ fn lire(sel: &str, filtre: Option<&str>, max: usize, profondeur: usize, roles: O
     let a = match lire_arbre(&s, &w, profondeur) {
         Ok(a) => a,
         Err(e) => {
-            println!("échec : {e}");
+            dire!("échec : {e}");
             return CODE_ECHEC;
         }
     };
     let reperes = profondeur == PROFONDEUR;
     let (lignes, omises) = rendre(&a.noeuds, &Rendu { filtre: filtre.map(str::to_string), roles, max, reperes });
     for l in &lignes {
-        println!("{l}");
+        dire!("{l}");
     }
     if lignes.is_empty() {
-        println!("(aucun élément à imprimer sur {} lus)", a.noeuds.len());
+        dire!("(aucun élément à imprimer sur {} lus)", a.noeuds.len());
     }
     if omises > 0 {
-        println!("(tronqué : {omises} lignes de plus ; préciser --filtre ou --roles, ou augmenter --max)");
+        dire!("(tronqué : {omises} lignes de plus ; préciser --filtre ou --roles, ou augmenter --max)");
     }
     note_coupe(&a);
     if a.plus_profond {
-        println!("(tronqué : des éléments existent sous la profondeur {profondeur})");
+        dire!("(tronqué : des éléments existent sous la profondeur {profondeur})");
     }
     if w.is_browser() && a.page_vide() {
-        println!("(le navigateur n'expose pas le contenu de la page : seule son interface est lue)");
+        dire!("(le navigateur n'expose pas le contenu de la page : seule son interface est lue)");
     }
     if w.minimized {
-        println!("(fenêtre réduite : son contenu peut être incomplet)");
+        dire!("(fenêtre réduite : son contenu peut être incomplet)");
     }
     if !reperes {
-        println!("(repères #n non donnés : ils ne valent qu'à la profondeur par défaut)");
+        dire!("(repères #n non donnés : ils ne valent qu'à la profondeur par défaut)");
     }
     CODE_FAIT
 }
 
 /// Imprime les candidats (avec leur repère) ; code 2.
 fn lister(noeuds: &[Noeud], indices: &[usize], pourquoi: &str) -> i32 {
-    println!("{pourquoi} Rien n'a été fait. Candidats :");
+    dire!("{pourquoi} Rien n'a été fait. Candidats :");
     for i in indices.iter().take(30) {
-        println!("  {}", noeuds[*i].ligne(true));
+        dire!("  {}", noeuds[*i].ligne(true));
     }
     if indices.len() > 30 {
-        println!("  … et {} autres", indices.len() - 30);
+        dire!("  … et {} autres", indices.len() - 30);
     }
-    println!("Préciser le nom, --role ou --n <repère>.");
+    dire!("Préciser le nom, --role ou --n <repère>.");
     CODE_AMBIGU
 }
 
@@ -892,12 +999,12 @@ fn trouver(s: &uia::Session, w: &WinInfo, nom: &str, role: Option<&str>, n: Opti
     let role = match role.map(|r| Role::depuis_nom(r).ok_or(r)).transpose() {
         Ok(r) => r,
         Err(inconnu) => {
-            println!("échec : {}", role_inconnu(inconnu));
+            dire!("échec : {}", role_inconnu(inconnu));
             return Err(CODE_ECHEC);
         }
     };
     let a = lire_arbre(s, w, PROFONDEUR).map_err(|e| {
-        println!("échec : {e}");
+        dire!("échec : {e}");
         CODE_ECHEC
     })?;
     match candidats(&a.noeuds, nom, role, n, pour_ecrire) {
@@ -910,21 +1017,25 @@ fn trouver(s: &uia::Session, w: &WinInfo, nom: &str, role: Option<&str>, n: Opti
         }
         Choix::Aucun => {
             note_coupe(&a);
-            println!("introuvable : aucun élément{} nommé « {} » parmi {} éléments. Rien n'a été fait.", if pour_ecrire { " inscriptible" } else { "" }, tronque(nom, 60), a.noeuds.len());
+            dire!("introuvable : aucun élément{} nommé « {} » parmi {} éléments. Rien n'a été fait.", if pour_ecrire { " inscriptible" } else { "" }, tronque(nom, 60), a.noeuds.len());
             Err(CODE_AMBIGU)
         }
         Choix::Plusieurs(v) => Err(lister(&a.noeuds, &v, &format!("ambigu : {} éléments correspondent à « {} ».", v.len(), tronque(nom, 60)))),
         Choix::RepereInvalide(m) => {
-            println!("introuvable : {m}. Rien n'a été fait.");
+            dire!("introuvable : {m}. Rien n'a été fait.");
             Err(CODE_AMBIGU)
         }
     }
 }
 
-/// Fenêtres visibles et titrées du bureau (hors Sooavoice), pour le constat.
-fn fenetres_visibles() -> Vec<(isize, String)> {
-    let own = std::process::id();
-    arrange::win::list().iter().filter(|w| w.visible && !w.cloaked && w.pid != own && !w.title.trim().is_empty()).map(|w| (w.hwnd, super::libelle(w))).collect()
+/// Fenêtres visibles et titrées de `wins`, hors Sooavoice (reconnu à son programme : ce
+/// processus court n'a pas le PID de l'application), pour le constat.
+fn fenetres_visibles(wins: &[WinInfo]) -> Vec<FenetreVue> {
+    let propre = super::exe_propre();
+    wins.iter()
+        .filter(|w| w.visible && !w.cloaked && !w.title.trim().is_empty() && !super::fenetre_de_sooavoice(w, &propre))
+        .map(|w| FenetreVue { hwnd: w.hwnd, pid: w.pid, libelle: super::libelle(w) })
+        .collect()
 }
 
 /// Ce qu'on observe maintenant de la fenêtre `hwnd` et de l'élément `cible`.
@@ -935,7 +1046,7 @@ fn instantane(hwnd: isize, arbre: Option<&uia::Arbre>, cible: &Noeud) -> Instant
     let noeuds: &[Noeud] = arbre.map(|a| a.noeuds.as_slice()).unwrap_or(&[]);
     Instantane {
         titre,
-        fenetres: fenetres_visibles(),
+        fenetres: fenetres_visibles(&wins),
         premier_plan: arrange::win::foreground_hwnd(),
         element: noeuds.iter().find(|n| n.repere == cible.repere && meme(n)).cloned(),
         homonymes: noeuds.iter().filter(|n| meme(n)).count(),
@@ -947,7 +1058,7 @@ fn instantane(hwnd: isize, arbre: Option<&uia::Arbre>, cible: &Noeud) -> Instant
 
 fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
     if normalize(nom).is_empty() {
-        println!("échec : un nom d'élément est exigé (Sooavoice n'actionne pas un élément sans savoir ce qu'il est)");
+        dire!("échec : un nom d'élément est exigé (Sooavoice n'actionne pas un élément sans savoir ce qu'il est)");
         return CODE_ECHEC;
     }
     let w = match fenetre(sel) {
@@ -963,55 +1074,80 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
         Err(c) => return c,
     };
     let cible = a.noeuds[i].clone();
-    println!("élément : {}", cible.ligne(true));
+    dire!("élément : {}", cible.ligne(true));
     if cible.desactive {
-        println!("échec : l'élément est désactivé ; rien n'a été fait");
+        dire!("échec : l'élément est désactivé ; rien n'a été fait");
         return CODE_ECHEC;
     }
-    if let Some((categorie, question)) = super::geste_verrouille(&cible.nom, &w.exe) {
+    // Le verrou regarde le nom, mais aussi ce qui porte l'élément et ce qui l'entoure.
+    let (porteurs, cadre) = contexte_de(&a.noeuds, i, &w.title);
+    if let Some((categorie, question)) = super::geste_verrouille_dans(&cible.nom, &w.exe, &porteurs, &cadre) {
         match super::demander_accord(categorie, &question) {
-            Ok(true) => println!("accord vocal donné"),
+            Ok(true) => dire!("accord vocal donné"),
             Ok(false) => {
-                println!("refusé : l'utilisateur n'a pas donné son accord ({categorie:?}). Rien n'a été fait ; ne le fais par aucun autre moyen.");
+                dire!("refusé : l'utilisateur n'a pas donné son accord ({categorie:?}). Rien n'a été fait ; ne le fais par aucun autre moyen.");
                 return CODE_REFUSE;
             }
             Err(e) => {
-                println!("refusé : geste verrouillé ({categorie:?}), {e}. Rien n'a été fait ; demande à l'utilisateur de le faire lui-même.");
+                dire!("refusé : geste verrouillé ({categorie:?}), {e}. Rien n'a été fait ; demande à l'utilisateur de le faire lui-même.");
                 return CODE_REFUSE;
             }
         }
     }
-    let avant = instantane(w.hwnd, Some(&a), &cible);
+    // Deux lectures avant le geste : ce qui change de l'une à l'autre change seul.
+    let temoin = instantane(w.hwnd, Some(&a), &cible);
+    std::thread::sleep(ATTENTE_TEMOIN);
+    let Ok(relu) = s.arbre(w.hwnd, &limites(PROFONDEUR)) else {
+        dire!("échec : la fenêtre n'est plus lisible ; rien n'a été fait");
+        return CODE_ECHEC;
+    };
+    let avant = instantane(w.hwnd, Some(&relu), &cible);
+    drop(relu);
     let motif = match uia::actionner(&a.elements[i], ATTENTE_ACTION) {
         Ok(m) => m,
         Err(e) => {
-            println!("échec : {e} ; rien n'a été fait");
+            dire!("échec : {e} ; rien n'a été fait");
             return CODE_ECHEC;
         }
     };
     match motif {
-        Some(m) => println!("actionné par {m}"),
-        None => println!("actionné, sans retour de l'application après {} s (un dialogue s'est peut-être ouvert)", ATTENTE_ACTION.as_secs()),
+        Some(uia::Geste::Fait(m)) => dire!("actionné par {m}"),
+        Some(uia::Geste::Inconnu(m)) => dire!("geste parti par {m}, mais l'application a rendu une erreur : résultat inconnu"),
+        None => dire!("actionné, sans retour de l'application après {} s (un dialogue s'est peut-être ouvert)", ATTENTE_ACTION.as_secs()),
     }
     std::thread::sleep(ATTENTE_EFFET);
-    let mut vu = Vec::new();
+    let mut vu = Effet::default();
     for essai in 0..2 {
         if essai > 0 {
             std::thread::sleep(ATTENTE_EFFET_LENT);
         }
         let apres_arbre = s.arbre(w.hwnd, &limites(PROFONDEUR)).ok();
-        vu = constat(&avant, &instantane(w.hwnd, apres_arbre.as_ref(), &cible));
-        if !vu.is_empty() {
+        vu = constat(&temoin, &avant, &instantane(w.hwnd, apres_arbre.as_ref(), &cible), w.pid);
+        if !vu.preuves.is_empty() {
             break;
         }
     }
-    if vu.is_empty() {
-        println!("effet non constaté : rien d'observable n'a changé. Le geste a pu agir quand même : vérifier avant de recommencer.");
+    if vu.preuves.is_empty() {
+        if vu.autres.is_empty() {
+            dire!("effet non constaté : rien d'observable n'a changé. Le geste a pu agir quand même : vérifier avant de recommencer.");
+        } else {
+            dire!("effet non constaté : des changements ont été vus, mais rien ne les lie au geste :");
+            for l in &vu.autres {
+                dire!("  {l}");
+            }
+            dire!("Le geste a pu agir quand même : vérifier avant de recommencer.");
+        }
         return CODE_ECHEC;
     }
-    println!("constaté :");
-    for l in &vu {
-        println!("  {l}");
+    dire!("constaté :");
+    for l in &vu.preuves {
+        dire!("  {l}");
+    }
+    if !vu.autres.is_empty() {
+        dire!("vu aussi, sans lien établi avec le geste :");
+        for l in &vu.autres {
+            dire!("  {l}");
+        }
     }
     CODE_FAIT
 }
@@ -1031,38 +1167,38 @@ fn ecrire(sel: &str, champ: &str, texte: &str, role: Option<&str>, n: Option<usi
     };
     let cible = &a.noeuds[i];
     // La ligne ne porte jamais la valeur d'un champ mot de passe.
-    println!("champ : {}", cible.ligne(true));
+    dire!("champ : {}", cible.ligne(true));
     if cible.mot_de_passe {
-        println!("refusé : Sooavoice ne tape jamais de mot de passe");
+        dire!("refusé : Sooavoice ne tape jamais de mot de passe");
         return CODE_REFUSE;
     }
     let champ = match uia::Champ::de(&a.elements[i]) {
         Ok(c) => c,
         Err(uia::Refus::MotDePasse) => {
-            println!("refusé : Sooavoice ne tape jamais de mot de passe");
+            dire!("refusé : Sooavoice ne tape jamais de mot de passe");
             return CODE_REFUSE;
         }
         Err(uia::Refus::Echec(e)) => {
-            println!("échec : {e} ; rien n'a été écrit");
+            dire!("échec : {e} ; rien n'a été écrit");
             return CODE_ECHEC;
         }
     };
     if let Err(e) = champ.ecrire(texte) {
-        println!("échec : {e}");
+        dire!("échec : {e}");
         return CODE_ECHEC;
     }
     std::thread::sleep(ATTENTE_RELECTURE);
     match champ.lire() {
         Some(v) if meme_texte(&v, texte) => {
-            println!("écrit et relu : le champ contient le texte ({} caractères)", texte.chars().count());
+            dire!("écrit et relu : le champ contient le texte ({} caractères)", texte.chars().count());
             CODE_FAIT
         }
         Some(v) => {
-            println!("échec : après écriture, le champ contient autre chose ({} caractères au lieu de {})", v.chars().count(), texte.chars().count());
+            dire!("échec : après écriture, le champ contient autre chose ({} caractères au lieu de {})", v.chars().count(), texte.chars().count());
             CODE_ECHEC
         }
         None => {
-            println!("échec : écrit, mais le champ n'a pas pu être relu (non vérifié)");
+            dire!("échec : écrit, mais le champ n'a pas pu être relu (non vérifié)");
             CODE_ECHEC
         }
     }
@@ -1070,7 +1206,7 @@ fn ecrire(sel: &str, champ: &str, texte: &str, role: Option<&str>, n: Option<usi
 
 fn attendre(sel: &str, texte: &str, delai: u64) -> i32 {
     if normalize(texte).is_empty() {
-        println!("échec : texte à attendre vide");
+        dire!("échec : texte à attendre vide");
         return CODE_ECHEC;
     }
     let w = match fenetre(sel) {
@@ -1082,22 +1218,26 @@ fn attendre(sel: &str, texte: &str, delai: u64) -> i32 {
         Err(c) => return c,
     };
     let debut = Instant::now();
-    let fin = debut + Duration::from_secs(delai.min(600));
+    let fin = debut + Duration::from_secs(delai.min(DELAI_MAX));
+    if delai > DELAI_MAX {
+        dire!("(délai ramené à {DELAI_MAX} s)");
+    }
     loop {
-        match s.arbre(w.hwnd, &limites(PROFONDEUR)) {
-            Ok(a) => {
-                if let Some(n) = premier_contenant(&a.noeuds, texte) {
-                    println!("apparu après {:.1} s : {}", debut.elapsed().as_secs_f64(), n.ligne(true));
-                    return CODE_FAIT;
-                }
-            }
+        let a = match s.arbre(w.hwnd, &limites(PROFONDEUR)) {
+            Ok(a) => a,
             Err(e) => {
-                println!("échec : {e}");
+                dire!("échec : {e}");
                 return CODE_ECHEC;
             }
+        };
+        if let Some(n) = premier_contenant(&a.noeuds, texte) {
+            dire!("apparu après {:.1} s : {}", debut.elapsed().as_secs_f64(), n.ligne(true));
+            return CODE_FAIT;
         }
         if Instant::now() >= fin {
-            println!("non apparu après {delai} s : aucun élément dont le nom contient « {} »", tronque(texte, 60));
+            dire!("non apparu après {:.1} s : aucun élément dont le nom contient « {} »", debut.elapsed().as_secs_f64(), tronque(texte, 60));
+            // Fenêtre lue incomplètement : l'élément peut exister au-delà de ce qui a été lu.
+            note_coupe(&a);
             return CODE_ECHEC;
         }
         std::thread::sleep(PERIODE_ATTENTE);
@@ -1293,11 +1433,18 @@ mod tests {
         assert_eq!(premier_contenant(&a, "défilement"), None);
     }
 
+    /// Processus de la fenêtre actionnée dans les tests.
+    const PID: u32 = 40;
+
+    fn vue(hwnd: isize, pid: u32, libelle: &str) -> FenetreVue {
+        FenetreVue { hwnd, pid, libelle: libelle.into() }
+    }
+
     fn photo(a: &[Noeud], cible: &Noeud, titre: Option<&str>) -> Instantane {
         let meme = |x: &Noeud| x.role == cible.role && normalize(&x.nom) == normalize(&cible.nom);
         Instantane {
             titre: titre.map(str::to_string),
-            fenetres: vec![(1, "navigateur.exe « Boutique »".into())],
+            fenetres: vec![vue(1, PID, "navigateur.exe « Boutique »")],
             premier_plan: Some(1),
             element: a.iter().find(|x| x.repere == cible.repere && meme(x)).cloned(),
             homonymes: a.iter().filter(|x| meme(x)).count(),
@@ -1312,35 +1459,128 @@ mod tests {
         let a = arbre();
         let cible = a[14].clone();
         let avant = photo(&a, &cible, Some("Boutique"));
+        let vu = |apres: &Instantane| constat(&avant, &avant, apres, PID);
         // Rien n'a changé : effet non constaté.
-        assert!(constat(&avant, &photo(&a, &cible, Some("Boutique"))).is_empty());
+        assert_eq!(vu(&photo(&a, &cible, Some("Boutique"))), Effet::default());
         // La case a été décochée.
         let mut b = a.clone();
         b[14].coche = false;
-        let vu = constat(&avant, &photo(&b, &cible, Some("Boutique")));
-        assert_eq!(vu[0], "l'élément n'est plus coché");
-        assert!(vu[1].starts_with("le contenu de la fenêtre a changé (20 éléments avant, 20 après)"));
+        let e = vu(&photo(&b, &cible, Some("Boutique")));
+        assert_eq!(e.preuves[0], "l'élément n'est plus coché");
+        assert!(e.preuves[1].starts_with("le contenu de la fenêtre a changé (20 éléments avant, 20 après"));
+        assert!(e.autres.is_empty());
         // Le titre a changé.
-        let vu = constat(&avant, &photo(&a, &cible, Some("Paiement")));
-        assert_eq!(vu, ["le titre de la fenêtre est maintenant « Paiement »"]);
+        let e = vu(&photo(&a, &cible, Some("Paiement")));
+        assert_eq!(e.preuves, ["le titre de la fenêtre est maintenant « Paiement »"]);
         // L'élément a disparu.
         let mut c = a.clone();
         c.remove(14);
-        let vu = constat(&avant, &photo(&c, &cible, Some("Boutique")));
-        assert!(vu.contains(&"l'élément a disparu".to_string()), "{vu:?}");
-        // La fenêtre s'est fermée, une autre est apparue.
+        let e = vu(&photo(&c, &cible, Some("Boutique")));
+        assert!(e.preuves.contains(&"l'élément a disparu".to_string()), "{e:?}");
+        // La fenêtre s'est fermée, une autre du même programme est apparue.
         let mut ferme = photo(&[], &cible, None);
-        ferme.fenetres = vec![(2, "navigateur.exe « Merci »".into())];
-        assert_eq!(constat(&avant, &ferme), ["la fenêtre s'est fermée", "nouvelle fenêtre : navigateur.exe « Merci »"]);
-        // Nouvelle fenêtre et premier plan.
+        ferme.fenetres = vec![vue(2, PID, "navigateur.exe « Merci »")];
+        assert_eq!(vu(&ferme).preuves, ["la fenêtre s'est fermée", "nouvelle fenêtre du même programme : navigateur.exe « Merci »"]);
+        // Dialogue du même programme : preuve ; le premier plan seul n'en est pas une.
         let mut dialogue = photo(&a, &cible, Some("Boutique"));
-        dialogue.fenetres.push((7, "navigateur.exe « Enregistrer sous »".into()));
+        dialogue.fenetres.push(vue(7, PID, "navigateur.exe « Enregistrer sous »"));
         dialogue.premier_plan = Some(7);
-        assert_eq!(constat(&avant, &dialogue), ["nouvelle fenêtre : navigateur.exe « Enregistrer sous »", "le premier plan est passé à navigateur.exe « Enregistrer sous »"]);
+        let e = vu(&dialogue);
+        assert_eq!(e.preuves, ["nouvelle fenêtre du même programme : navigateur.exe « Enregistrer sous »"]);
+        assert_eq!(e.autres, ["le premier plan est passé à navigateur.exe « Enregistrer sous »"]);
         // Parcours tronqué : ni disparition ni changement de contenu ne sont affirmés.
         let mut coupe = photo(&c, &cible, Some("Boutique"));
         coupe.tronque = true;
-        assert!(constat(&avant, &coupe).is_empty());
+        assert_eq!(vu(&coupe), Effet::default());
+    }
+
+    #[test]
+    fn constat_sans_lien_avec_le_geste() {
+        let a = arbre();
+        let cible = a[16].clone();
+        let avant = photo(&a, &cible, Some("Boutique"));
+        // Notification d'un autre programme, et l'utilisateur qui change de fenêtre : pas des preuves.
+        let mut apres = photo(&a, &cible, Some("Boutique"));
+        apres.fenetres.push(vue(9, 77, "messagerie.exe « Nouveau message »"));
+        apres.premier_plan = Some(9);
+        let e = constat(&avant, &avant, &apres, PID);
+        assert!(e.preuves.is_empty(), "{e:?}");
+        assert_eq!(e.autres, ["nouvelle fenêtre d'un autre programme : messagerie.exe « Nouveau message »", "le premier plan est passé à messagerie.exe « Nouveau message »"]);
+        // Fenêtre d'un autre programme qui se ferme.
+        let mut avec = avant.clone();
+        avec.fenetres.push(vue(9, 77, "messagerie.exe « Nouveau message »"));
+        let e = constat(&avec, &avec, &photo(&a, &cible, Some("Boutique")), PID);
+        assert!(e.preuves.is_empty() && e.autres == ["fenêtre d'un autre programme fermée : messagerie.exe « Nouveau message »"], "{e:?}");
+        // Fenêtre déjà vue à la première lecture d'avant le geste : pas nouvelle.
+        let e = constat(&avec, &avant, &avec, PID);
+        assert_eq!(e, Effet::default());
+        // Contenu qui changeait déjà avant le geste (horloge, page en construction) : pas une preuve.
+        let mut b = a.clone();
+        b[5].valeur = Some("https://boutique.example/suite".into());
+        let mut c = a.clone();
+        c[5].valeur = Some("https://boutique.example/fin".into());
+        let (temoin, avant2, apres2) = (photo(&a, &cible, Some("Boutique")), photo(&b, &cible, Some("Boutique")), photo(&c, &cible, Some("Boutique")));
+        let e = constat(&temoin, &avant2, &apres2, PID);
+        assert!(e.preuves.is_empty() && e.autres == ["le contenu de la fenêtre a changé, mais il changeait déjà avant le geste"], "{e:?}");
+        // Titre animé : pas une preuve non plus.
+        let e = constat(&photo(&a, &cible, Some("Lecture 0:01")), &photo(&a, &cible, Some("Lecture 0:02")), &photo(&a, &cible, Some("Lecture 0:03")), PID);
+        assert!(e.preuves.is_empty() && e.autres == ["le titre de la fenêtre a changé, mais il changeait déjà avant le geste"], "{e:?}");
+        // L'état de l'élément reste une preuve, même dans une fenêtre qui change seule.
+        let mut d = c.clone();
+        d[16].desactive = true;
+        let e = constat(&temoin, &avant2, &photo(&d, &cible, Some("Boutique")), PID);
+        assert_eq!(e.preuves, ["l'élément est maintenant désactivé"]);
+    }
+
+    #[test]
+    fn contexte_d_un_element() {
+        // Page : un lien « Payer » qui contient un prix, puis un dialogue de suppression.
+        let mut a = vec![
+            n(1, 0, Role::Fenetre, "Boutique - Navigateur"),
+            n(2, 1, Role::Document, "Panier"),
+            n(3, 2, Role::Lien, "Payer"),
+            n(4, 3, Role::Groupe, ""),
+            n(5, 4, Role::Texte, "12,90 €"),
+            n(6, 2, Role::Groupe, "Confirmation"),
+            n(7, 3, Role::Texte, "Supprimer définitivement cet article ?"),
+            n(8, 3, Role::Bouton, "Oui"),
+            n(9, 3, Role::Bouton, "Non"),
+        ];
+        let (porteurs, cadre) = contexte_de(&a, 4, "Boutique");
+        assert_eq!(porteurs, ["Payer"]);
+        // Titre, ancêtres du plus proche au plus lointain, puis textes du voisinage (toute la fenêtre ici).
+        assert_eq!(cadre, ["Boutique", "Payer", "Panier", "Boutique - Navigateur", "Supprimer définitivement cet article ?"]);
+        let (porteurs, cadre) = contexte_de(&a, 7, "Boutique");
+        assert!(porteurs.is_empty());
+        assert_eq!(cadre, ["Boutique", "Confirmation", "Panier", "Boutique - Navigateur", "12,90 €", "Supprimer définitivement cet article ?"]);
+        // Le verrou s'en sert : texte dans un lien de paiement, « Oui » d'une suppression définitive.
+        use super::super::{Categorie, geste_verrouille_dans};
+        let verrou = |a: &[Noeud], i: usize| {
+            let (p, c) = contexte_de(a, i, "Boutique");
+            geste_verrouille_dans(&a[i].nom, "chrome.exe", &p, &c).map(|(c, _)| c)
+        };
+        assert_eq!(verrou(&a, 4), Some(Categorie::Paiement));
+        assert_eq!(verrou(&a, 7), Some(Categorie::Suppression));
+        assert_eq!(verrou(&a, 8), None);
+        // Grande page : le voisinage se limite au dialogue, les textes lointains ne comptent pas.
+        for k in 0..100 {
+            a.push(n(10 + k, 2, Role::Texte, "Paiement en trois fois"));
+        }
+        let (_, cadre) = contexte_de(&a, 7, "Boutique");
+        assert_eq!(cadre, ["Boutique", "Confirmation", "Panier", "Boutique - Navigateur", "Supprimer définitivement cet article ?"]);
+        // Indice hors de l'arbre : seulement le titre.
+        assert_eq!(contexte_de(&a, 999, "Boutique"), (vec![], vec!["Boutique".to_string()]));
+    }
+
+    #[test]
+    fn page_vide_seulement_le_premier_document() {
+        let page = |suite: Vec<Noeud>| [vec![n(1, 0, Role::Fenetre, "Navigateur"), n(2, 1, Role::Document, "Page")], suite].concat();
+        assert!(premier_document_vide(&page(vec![])));
+        assert!(premier_document_vide(&page(vec![n(3, 1, Role::Barre, "Outils")])));
+        assert!(!premier_document_vide(&page(vec![n(3, 2, Role::Texte, "Bonjour")])));
+        // Un cadre vide dans une page remplie ne la rend pas « vide ».
+        assert!(!premier_document_vide(&page(vec![n(3, 2, Role::Texte, "Bonjour"), n(4, 2, Role::Document, "Encart")])));
+        assert!(!premier_document_vide(&[n(1, 0, Role::Fenetre, "Éditeur")]));
     }
 
     #[test]

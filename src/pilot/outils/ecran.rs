@@ -426,6 +426,7 @@ pub fn dossier_captures() -> PathBuf {
 struct Capture {
     image: Image,
     quoi: String,
+    /// Ligne entière à imprimer (« attention : … » ou une simple note).
     reserve: Option<&'static str>,
 }
 
@@ -451,9 +452,10 @@ fn capturer(a: &EcranArgs, wins: &[WinInfo], ecrans: &[EcranInfo]) -> Result<Cap
     }
     let visible = w.visible_rect();
     if Some(w.hwnd) == premier_plan {
-        // Au premier plan : l'écran montre aussi ses menus et ses listes déroulantes.
+        // Au premier plan : l'écran montre aussi ses menus et ses listes déroulantes — et ce qui
+        // reste au-dessus d'elle.
         let image = win::capturer_zone(visible).map_err(|m| (CODE_ECHEC, m))?;
-        return Ok(Capture { image, quoi, reserve: None });
+        return Ok(Capture { image, quoi, reserve: Some("note : image de sa zone à l'écran : une fenêtre toujours au-dessus (bulle, mini-fenêtre d'appel) peut y figurer") });
     }
     let dessinee = win::capturer_fenetre(w.hwnd, w.rect).map(|img| {
         let (dx, dy) = ((visible.left - w.rect.left).max(0) as usize, (visible.top - w.rect.top).max(0) as usize);
@@ -463,7 +465,7 @@ fn capturer(a: &EcranArgs, wins: &[WinInfo], ecrans: &[EcranInfo]) -> Result<Cap
         Ok(image) if !uniforme(&image) => Ok(Capture { image, quoi, reserve: None }),
         _ => {
             let image = win::capturer_zone(visible).map_err(|m| (CODE_ECHEC, m))?;
-            Ok(Capture { image, quoi, reserve: Some("la fenêtre ne s'est pas dessinée seule : image de sa zone à l'écran, d'autres fenêtres peuvent la recouvrir") })
+            Ok(Capture { image, quoi, reserve: Some("attention : la fenêtre ne s'est pas dessinée seule : image de sa zone à l'écran, d'autres fenêtres peuvent la recouvrir") })
         }
     }
 }
@@ -476,21 +478,21 @@ pub fn executer(a: &EcranArgs) -> i32 {
     let wins = arrange::win::list();
     let ecrans = ecrans();
     let verrouillee = !crate::win::foreground::input_desktop_is_default();
-    print!("{}", etat_texte(&etat_de(&wins, arrange::win::foreground_hwnd(), &ecrans, verrouillee, std::process::id())));
+    dire!("{}", etat_texte(&etat_de(&wins, arrange::win::foreground_hwnd(), &ecrans, verrouillee, std::process::id())).trim_end());
     if !arrange::win::DpiGuard::is_per_monitor() {
-        println!("attention : DPI par écran indisponible, tailles peut-être fausses sur un écran mis à l'échelle");
+        dire!("attention : DPI par écran indisponible, tailles peut-être fausses sur un écran mis à l'échelle");
     }
     if a.sans_image {
         return CODE_FAIT;
     }
     if verrouillee {
-        println!("image : aucune (session verrouillée ou bureau sécurisé)");
+        dire!("image : aucune (session verrouillée ou bureau sécurisé)");
         return CODE_ECHEC;
     }
     let c = match capturer(a, &wins, &ecrans) {
         Ok(c) => c,
         Err((code, motif)) => {
-            println!("image : aucune ({motif})");
+            dire!("image : aucune ({motif})");
             return code;
         }
     };
@@ -503,18 +505,18 @@ pub fn executer(a: &EcranArgs) -> i32 {
         std::fs::create_dir_all(&dossier).and_then(|_| std::fs::write(&chemin, png)).map_err(|e| format!("écriture de la capture ({e})"))
     });
     if let Err(e) = ecrit {
-        println!("image : aucune ({e})");
+        dire!("image : aucune ({e})");
         return CODE_ECHEC;
     }
     let reduite = if (image.largeur, image.hauteur) != (w0, h0) { format!(", réduite de {w0}×{h0}") } else { String::new() };
-    println!("capture : {} ({}×{}{reduite})", c.quoi, image.largeur, image.hauteur);
+    dire!("capture : {} ({}×{}{reduite})", c.quoi, image.largeur, image.hauteur);
     if let Some(r) = c.reserve {
-        println!("attention : {r}");
+        dire!("{r}");
     }
     if vide {
-        println!("attention : image d'une seule couleur (contenu protégé, écran éteint ou fenêtre non rendue ?)");
+        dire!("attention : image d'une seule couleur (contenu protégé, écran éteint ou fenêtre non rendue ?)");
     }
-    println!("image : {}", chemin.display());
+    dire!("image : {}", chemin.display());
     CODE_FAIT
 }
 
