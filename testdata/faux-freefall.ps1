@@ -3,6 +3,7 @@
 # imite sa sortie selon des mots de la phrase :
 #   « refus »    : refus (code 2, motif sur la sortie d'erreur) ;
 #   « echec »    : erreur du modèle (code 1) ;
+#   « lequel »   : s'arrête sur une question de deux lignes (statut « asked ») ;
 #   « lente »    : tâche qui ne finit pas (arrêt par Ajanony / fin forcée) ;
 #   « confirme » : demande de confirmation [y/N] sur l'entrée standard ;
 #   « entree »   : idem pour Entrée sur un élément inconnu (confirmée d'office selon le programme) ;
@@ -42,6 +43,13 @@ if ($text -match 'lente') {
 }
 Say ((Clock 0.4) + ' turn 1: frame #1 age 30 ms, 1280x720')
 Say ((Clock 2.4) + ' cmd 1.1  click 500 300')
+if ($text -match 'lequel') {
+    Say ((Clock 2.5) + ' result: asked after 1 turn(s), 1 command(s): Quel fichier ?')
+    Say 'Le premier ou le second ?'
+    Say ''
+    Say 'Per-action clocks (ms): obs=observation net=transport'
+    exit 0
+}
 if ($text -match 'confirme|entree|fausse') {
     if ($text -match 'fausse') {
         # Texte du modèle recopié dans le journal qui imite une question (ligne complète), puis

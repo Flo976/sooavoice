@@ -496,8 +496,9 @@ pub enum PilotEvent {
     Progress(String),
     /// Phrase traitée : compte rendu court ; `task_started` si une tâche Freefall a été lancée.
     Handled { segment_id: u64, outcome: String, task_started: bool },
-    /// Tâche Freefall terminée (`ok` : faite).
-    TaskEnded { ok: bool, summary: String },
+    /// Tâche Freefall terminée (`ok` : faite) ; `summary` : bulle ; `status` et `detail` : compte
+    /// rendu entier pour Claude.
+    TaskEnded { ok: bool, summary: String, status: String, detail: String },
     /// Question de confirmation en attente (texte à garder affiché jusqu'à la réponse), ou None
     /// quand elle est répondue, refusée au délai ou abandonnée.
     Question(Option<String>),

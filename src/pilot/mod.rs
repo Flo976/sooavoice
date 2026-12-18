@@ -13,6 +13,7 @@
 //!    côte », « va sur l'onglet X », « annule le rangement ») : tout de suite, sans modèle ;
 //! 5. ordre simple (`quick`) : exécuté tout de suite, sans modèle ;
 //! 6. sinon : tâche Freefall (`freefall`), après vérification du modèle local (`magnitude`).
+//!    Avec `cerveau = "claude"`, une tâche non finie passe à la conversation Claude (`relay`).
 //!
 //! Hors du mode pilote (`Msg::SetActive`, envoyé dans l'ordre des phrases), une phrase arrivée en
 //! retard (la dernière, transcrite après la sortie) ne lance rien : seuls les mots de contrôle
@@ -32,8 +33,10 @@ pub mod delegate;
 pub mod freefall;
 pub mod kb;
 pub mod magnitude;
+pub mod parole;
 pub mod quick;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -74,6 +77,12 @@ const RESTART_EVERY: Duration = Duration::from_secs(120);
 const WARM_UP_EVERY: Duration = Duration::from_secs(300);
 /// Sortie fermée mais processus encore vivant (ou l'inverse) : fin forcée après ce délai.
 const EXIT_WAIT: Duration = Duration::from_secs(3);
+/// Motif d'arrêt posé par Sooavoice lui-même : le seul qui ne vient pas de l'utilisateur.
+const TASK_TOO_LONG: &str = "délai de la tâche dépassé";
+/// Ajouté à la bulle d'une tâche que Claude reprend.
+const TAKEN_OVER: &str = "\nClaude prend la suite.";
+/// Dernières étapes de Freefall transmises à Claude.
+const STEPS_KEPT: usize = 8;
 /// Fin de tâche : attente de la fin de la sortie d'erreur (motif d'un refus).
 const STDERR_WAIT: Duration = Duration::from_millis(500);
 
@@ -426,6 +435,8 @@ impl PilotHandle {
 struct Task {
     id: u64,
     run: Running,
+    /// Demande telle que dite ; `text` : ce que Freefall a reçu.
+    request: String,
     text: String,
     started: Instant,
     /// Confirmation en attente : (question, échéance du refus automatique, instant de la question).
@@ -438,7 +449,13 @@ struct Task {
     /// Processus terminé : (instant, code).
     exited: Option<(Instant, Option<i32>)>,
     result: Option<FfResult>,
+    /// Les lignes suivantes ne complètent plus le résultat (statistiques de Freefall).
+    result_closed: bool,
     last_line: String,
+    /// Derniers gestes et paroles de Freefall.
+    steps: VecDeque<String>,
+    /// Geste non accordé par l'utilisateur (« Tsia » ou pas de réponse).
+    refused: bool,
 }
 
 struct Worker {
@@ -516,7 +533,12 @@ impl Worker {
         self.release_input();
         if had_task {
             self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
-            self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary: "Tâche arrêtée : erreur interne du pilote.".into() }));
+            self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded {
+                ok: false,
+                summary: "Tâche arrêtée : erreur interne du pilote.".into(),
+                status: "plantage".into(),
+                detail: "erreur interne du pilote".into(),
+            }));
         }
         self.phase = PilotPhase::NotReady;
         self.set_phase(PilotPhase::Ready);
@@ -628,6 +650,10 @@ impl Worker {
         let claude = self.s.cerveau == PilotBrain::Claude;
         if claude {
             decision = to_claude(decision, &u.text, u.ptt);
+            // « Arrête » pendant une tâche Freefall : c'est elle qui agit, donc elle qu'on arrête.
+            if self.task.is_some() && decision == Decision::Session(claude::Cmd::Interrupt) {
+                decision = Decision::Control(PilotControl::Stop);
+            }
         }
         // Hors du mode pilote, seule la touche maintenue donne des ordres.
         let current = u.ptt || (self.active && u.segment_id >= self.first_segment);
@@ -818,13 +844,18 @@ impl Worker {
             }
             Decision::Task(text) => {
                 let r = self.launch(&text);
-                self.record(&u, r.is_ok(), "→ Freefall");
+                self.record(&u, r.is_ok() || claude, "→ Freefall");
                 match r {
                     Ok(()) => {
                         task_started = true;
                         "tâche Freefall lancée".into()
                     }
-                    Err(e) => format!("tâche non lancée : {e}"),
+                    Err(e) => {
+                        if claude {
+                            self.relay(&claude::Reprise { demande: &text, statut: "non lancée", detail: &e, etapes: &[], refus: false });
+                        }
+                        format!("tâche non lancée : {e}")
+                    }
                 }
             }
         };
@@ -859,6 +890,12 @@ impl Worker {
                 format!("{} refusée : {e}", cmd.describe())
             }
         }
+    }
+
+    /// Tâche que Freefall n'a pas finie : la conversation Claude la reprend.
+    fn relay(&mut self, r: &claude::Reprise) {
+        info!(statut = r.statut, etapes = r.etapes.len(), "pilote : tâche Freefall transmise à Claude");
+        self.session(claude::Cmd::Say(r.message()));
     }
 
     /// Demande déléguée à Claude Code ou ChatGPT : conversation en cours si la fenêtre au premier
@@ -970,6 +1007,7 @@ impl Worker {
     fn check(&mut self) {
         // Claude est le cerveau : le modèle local ne sert qu'à « Freefall, … », vérifié au lancement.
         if self.task.is_some() || self.s.cerveau == PilotBrain::Claude {
+            self.next_check = None;
             return;
         }
         let model = self.model();
@@ -1060,17 +1098,24 @@ impl Worker {
 
     /// Lance une tâche Freefall (modèle vérifié d'abord).
     fn launch(&mut self, text: &str) -> Result<(), String> {
+        let request = text;
+        let claude = self.s.cerveau == PilotBrain::Claude;
         if self.s.check_model
             && let Err(why) = magnitude::check(&self.s.magnitude, self.env.status_file.as_deref(), self.model().as_deref())
         {
             warn!("pilote : modèle pas prêt : {why}");
-            self.set_phase(PilotPhase::NotReady);
-            // L'icône repassera à « prêt » d'elle-même quand le modèle répondra.
-            self.next_check = Some(Instant::now() + RECHECK_EVERY);
-            self.notify(
-                format!("Modèle pas prêt ({why}) : ordre ignoré. Redites-le dans un moment."),
-                ToastKind::Warning,
-            );
+            if claude {
+                // Claude, lui, est prêt : l'icône ne change pas.
+                self.notify(format!("Modèle de Freefall pas prêt ({why}) : Claude prend la suite."), ToastKind::Info);
+            } else {
+                self.set_phase(PilotPhase::NotReady);
+                // L'icône repassera à « prêt » d'elle-même quand le modèle répondra.
+                self.next_check = Some(Instant::now() + RECHECK_EVERY);
+                self.notify(
+                    format!("Modèle pas prêt ({why}) : ordre ignoré. Redites-le dans un moment."),
+                    ToastKind::Warning,
+                );
+            }
             if self.last_restart.is_none_or(|t| t.elapsed() >= RESTART_EVERY) {
                 self.last_restart = Some(Instant::now());
                 magnitude::restart_supervisor(&self.s.magnitude_task);
@@ -1090,7 +1135,7 @@ impl Worker {
             Err(e) => {
                 let msg = format!("Freefall n'a pas pu être lancé ({}) : {e}", program.display());
                 warn!("pilote : {msg}");
-                self.notify(msg.clone(), ToastKind::Error);
+                self.notify(if claude { format!("{msg}{TAKEN_OVER}") } else { msg.clone() }, ToastKind::Error);
                 self.set_phase(PilotPhase::Ready);
                 return Err(msg);
             }
@@ -1100,6 +1145,7 @@ impl Worker {
         self.task = Some(Task {
             id,
             run,
+            request: request.to_string(),
             text: text.to_string(),
             started: Instant::now(),
             confirm: None,
@@ -1108,7 +1154,10 @@ impl Worker {
             eof: None,
             exited: None,
             result: None,
+            result_closed: false,
             last_line: String::new(),
+            steps: VecDeque::new(),
+            refused: false,
         });
         self.task_active.store(true, Ordering::SeqCst);
         self.set_phase(PilotPhase::Task);
@@ -1135,6 +1184,12 @@ impl Worker {
                 let log_text = self.env.log_text;
                 debug!(tache = id, "freefall : {}", line_for_log(&parsed, &l, log_text));
                 self.sink.send(AppEvent::Pilot(PilotEvent::Progress(l.trim().to_string())));
+                if let Some(step) = step_line(&parsed) {
+                    if t.steps.len() == STEPS_KEPT {
+                        t.steps.pop_front();
+                    }
+                    t.steps.push_back(step);
+                }
                 match parsed {
                     FfLine::Confirm(_) if !pending => {
                         // Ligne complète : pas une question en attente (texte recopié dans le
@@ -1190,7 +1245,12 @@ impl Worker {
                     }
                     FfLine::Result(r) => t.result = Some(r),
                     FfLine::Say(s) => self.notify(format!("Freefall : {s}"), ToastKind::Info),
-                    FfLine::Other(o) => t.last_line = o,
+                    FfLine::Other(o) => {
+                        if !t.result_closed && let Some(r) = t.result.as_mut() {
+                            t.result_closed = !r.complete(&o);
+                        }
+                        t.last_line = o;
+                    }
                     FfLine::Turn(_) | FfLine::Cmd { .. } | FfLine::Interrupted => {}
                 }
             }
@@ -1201,6 +1261,7 @@ impl Worker {
     fn answer(&mut self, yes: bool, how: &str) {
         let Some(t) = self.task.as_mut() else { return };
         let Some((what, _, _)) = t.confirm.take() else { return };
+        t.refused |= !yes;
         let ok = t.run.answer(yes);
         info!(oui = yes, transmis = ok, "pilote : réponse à la confirmation ({how})");
         self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
@@ -1213,7 +1274,11 @@ impl Worker {
     /// après `stop_grace_s`.
     fn stop(&mut self, why: &'static str) {
         let Some(t) = self.task.as_mut() else { return };
-        if t.stopping.is_some() {
+        if let Some((_, w)) = t.stopping.as_mut() {
+            // L'utilisateur arrête une tâche déjà en cours d'arrêt au délai : son motif l'emporte.
+            if *w == TASK_TOO_LONG {
+                *w = why;
+            }
             return;
         }
         info!(motif = why, "pilote : arrêt de la tâche");
@@ -1266,7 +1331,7 @@ impl Worker {
         }
         if t.stopping.is_none() && now.saturating_duration_since(t.started) > task_timeout {
             self.notify("Tâche trop longue : arrêtée.", ToastKind::Warning);
-            self.stop("délai de la tâche dépassé");
+            self.stop(TASK_TOO_LONG);
             return;
         }
         if let Some((at, _)) = t.stopping
@@ -1291,18 +1356,31 @@ impl Worker {
         }
         // Le motif d'un refus (sortie d'erreur) arrive parfois après la fin de la sortie standard.
         t.run.wait_stderr(STDERR_WAIT);
+        let (status, detail) = outcome_report(&t.result, code, t.stopping.map(|s| s.1), t.run.last_error(), &t.last_line);
         let (ok, kind, msg) = outcome_message(&t.result, code, t.stopping.map(|s| s.1), t.killed, t.run.last_error(), &t.last_line, &t.text);
         info!(
             code = ?code,
-            statut = t.result.as_ref().map_or("aucun", |r| r.status.as_str()),
+            statut = %status,
             tours = t.result.as_ref().map_or(0, |r| r.turns),
             duree_ms = t.started.elapsed().as_millis() as u64,
             "pilote : tâche terminée"
         );
         self.set_phase(PilotPhase::Ready);
-        self.notify(msg.clone(), kind);
-        self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary: msg }));
-        if self.active && self.s.check_model {
+        let claude = self.s.cerveau == PilotBrain::Claude;
+        // « stopped » : arrêtée par l'utilisateur (Ajanony, Échap deux fois, sortie, verrouillage…).
+        let relay = claude && !matches!(status.as_str(), "done" | "stopped");
+        self.notify(if relay { format!("{msg}{TAKEN_OVER}") } else { msg.clone() }, kind);
+        if relay {
+            self.relay(&claude::Reprise {
+                demande: &t.request,
+                statut: &status,
+                detail: &detail,
+                etapes: &Vec::from(t.steps),
+                refus: t.refused,
+            });
+        }
+        self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary: msg, status, detail }));
+        if self.active && self.s.check_model && !claude {
             self.next_check = Some(Instant::now() + RECHECK_EVERY);
         }
         // Demande déléguée pendant la tâche : envoyée maintenant (sauf mode pilote quitté).
@@ -1408,6 +1486,37 @@ pub fn purge_runs(dir: &std::path::Path, days: u32) -> usize {
     n
 }
 
+/// Étape de Freefall utile à Claude : geste, parole, geste refusé.
+fn step_line(l: &FfLine) -> Option<String> {
+    let s = match l {
+        FfLine::Cmd { line, .. } => line.clone(),
+        FfLine::Say(s) => format!("dit : {s}"),
+        FfLine::Other(o) if o.starts_with("DENIED ") => o.clone(),
+        _ => return None,
+    };
+    Some(crate::ui::icons::truncate_chars(&s, 160))
+}
+
+/// Statut et détail entier de la fin d'une tâche, pour Claude. Aux statuts de Freefall s'ajoutent
+/// « refus » (tâche non démarrée) et « plantage ».
+fn outcome_report(
+    result: &Option<FfResult>,
+    code: Option<i32>,
+    stopped: Option<&str>,
+    stderr: Option<String>,
+    last_line: &str,
+) -> (String, String) {
+    if let Some(why) = stopped {
+        return (if why == TASK_TOO_LONG { "timeout" } else { "stopped" }.into(), why.into());
+    }
+    if let Some(r) = result {
+        let parts: Vec<&str> = [r.summary.as_str(), r.error.as_deref().unwrap_or_default()].into_iter().filter(|p| !p.is_empty()).collect();
+        return (r.status.clone(), parts.join("\n"));
+    }
+    let detail = stderr.filter(|e| !e.is_empty()).unwrap_or_else(|| last_line.to_string());
+    (if code == Some(2) { "refus" } else { "plantage" }.into(), detail)
+}
+
 /// Message de fin de tâche : (réussie, type de bulle, texte).
 fn outcome_message(
     result: &Option<FfResult>,
@@ -1435,7 +1544,7 @@ fn outcome_message(
     let summary = if r.summary.trim().is_empty() { short(text) } else { short(&r.summary) };
     match r.status.as_str() {
         "done" => (true, ToastKind::Info, format!("Fait : {summary}")),
-        "asked" => (true, ToastKind::Info, format!("Freefall demande : {summary}")),
+        "asked" => (false, ToastKind::Info, format!("Freefall demande : {summary}")),
         "max_turns" => (false, ToastKind::Warning, format!("Pas fini après {} tours : {summary}", r.turns)),
         "unverified" => (false, ToastKind::Warning, format!("Fait sans vérification possible : {summary}")),
         "stopped" => (false, ToastKind::Info, "Tâche arrêtée.".to_string()),
@@ -1519,7 +1628,8 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
 }
 
 /// `sooavoice pilote-ordre "<ordre>"` : ouverture, rangement, ChatGPT, ou (`freefall`) tâche de
-/// Freefall, demandés par Claude Code. Jamais renvoyé à Claude (boucle). Code 2 : non reconnu.
+/// Freefall, demandés par Claude Code. Jamais renvoyé à Claude (boucle). Code 2 : non reconnu ;
+/// code 1 : refusé, ou tâche de Freefall au statut autre que « done ».
 pub fn ordre(phrase: &str, freefall: bool, sans_action: bool) -> Result<i32> {
     if freefall && risky(phrase) {
         println!("Refusé : Freefall n'envoie, ne paie et ne supprime jamais.");
@@ -1629,8 +1739,11 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
                     break;
                 }
             }
-            AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary }) => {
+            AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary, status, detail }) => {
                 println!("[fin] {summary}");
+                if ordre.is_some() {
+                    println!("statut : {status}\ndétail : {detail}");
+                }
                 code = if ok { 0 } else { 1 };
                 break;
             }
@@ -1938,10 +2051,108 @@ mod tests {
         assert_eq!(m(r("done", "", None), Some(0)).2, "Fait : ouvre x");
         assert_eq!(m(r("max_turns", "presque", None), Some(0)).2, "Pas fini après 3 tours : presque");
         assert_eq!(m(r("error", "", Some("provider error")), Some(1)), (false, ToastKind::Error, "Échec (error) : provider error".into()));
+        assert!(!m(r("asked", "Lequel ?", None), Some(0)).0, "une question n'est pas une tâche faite");
         let refus = outcome_message(&None, Some(2), None, false, Some("refusing --live: another agent is acting".into()), "", "x");
         assert_eq!(refus.2, "Freefall a refusé la tâche : refusing --live: another agent is acting");
         let arret = outcome_message(&None, None, Some("Ajanony"), true, None, "", "x");
         assert_eq!(arret, (false, ToastKind::Info, "Tâche arrêtée (processus terminé) : Ajanony.".into()));
+    }
+
+    /// Statut et détail entier rendus à Claude.
+    #[test]
+    fn compte_rendu_de_fin() {
+        let long = "mot ".repeat(200);
+        let r = FfResult { status: "stuck".into(), turns: 3, commands: 4, summary: long.clone(), error: Some("why".into()) };
+        assert_eq!(outcome_report(&Some(r.clone()), Some(1), None, None, ""), ("stuck".into(), format!("{long}\nwhy")));
+        assert_eq!(outcome_report(&Some(r), None, Some(TASK_TOO_LONG), None, "").0, "timeout");
+        assert_eq!(outcome_report(&None, None, Some("Ajanony"), None, "").0, "stopped");
+        assert_eq!(outcome_report(&None, Some(2), None, Some("occupé".into()), "x"), ("refus".into(), "occupé".into()));
+        assert_eq!(outcome_report(&None, Some(1), None, None, "Traceback"), ("plantage".into(), "Traceback".into()));
+    }
+
+    /// Cerveau Claude : une tâche Freefall non finie part à la conversation ; faite ou arrêtée par
+    /// l'utilisateur, non.
+    #[test]
+    fn freefall_appelle_claude() {
+        let mut h = Harness::new("relais", |s| s.cerveau = PilotBrain::Claude);
+        let sessions = |h: &Harness| h.desk.0.lock().unwrap().iter().filter(|l| l.starts_with("session")).cloned().collect::<Vec<_>>();
+        h.say("Freefall, trie les factures par date");
+        h.until(ended);
+        assert!(sessions(&h).is_empty(), "tâche faite : {:?}", sessions(&h));
+        h.say("Freefall, fais ça, lequel");
+        let evs = h.until(ended);
+        assert!(Harness::notes(&evs).iter().any(|n| n.ends_with(TAKEN_OVER)), "{evs:?}");
+        match evs.last() {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, status, detail, .. })) => {
+                assert_eq!((status.as_str(), detail.as_str()), ("asked", "Quel fichier ?\nLe premier ou le second ?"))
+            }
+            other => panic!("{other:?}"),
+        }
+        let s = sessions(&h);
+        assert_eq!(s.len(), 1, "{s:?}");
+        for part in ["fais ça, lequel", "asked", "Le premier ou le second ?", "click 500 300", "une donnée"] {
+            assert!(s[0].contains(part), "« {part} » absent : {s:?}");
+        }
+        h.say("Freefall, fais ça, echec");
+        h.until(ended);
+        h.say("Freefall, fais ça, refus");
+        h.until(ended);
+        let s = sessions(&h);
+        assert!(s.len() == 3 && s[1].contains("provider error") && s[2].contains("another agent is acting"), "{s:?}");
+        // « Arrête » arrête la tâche, sans la transmettre ni interrompre Claude.
+        h.say("Freefall, fais une tâche lente");
+        h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Progress(l)) if l.contains("turn 2")));
+        h.say("Arrête.");
+        h.until(ended);
+        // Refus à la confirmation : le faux Freefall finit en « stopped ».
+        h.say("Freefall, clique ici, confirme");
+        h.until(|e| is_phase(e, PilotPhase::Confirm));
+        h.say("Tsia");
+        h.until(ended);
+        assert_eq!(sessions(&h).len(), 3);
+    }
+
+    /// Délai dépassé : transmise, sauf si l'utilisateur l'arrête entre-temps.
+    #[test]
+    fn delai_transmis_a_claude() {
+        let mut h = Harness::new("relaisdelai", |s| {
+            s.cerveau = PilotBrain::Claude;
+            s.task_timeout_s = 1;
+        });
+        h.say("Freefall, fais une tâche lente");
+        h.until(ended);
+        assert!(h.desk.0.lock().unwrap().iter().any(|l| l.contains("statut timeout")), "{:?}", h.desk.0.lock().unwrap());
+        h.desk.0.lock().unwrap().clear();
+        h.say("Freefall, fais une tâche lente");
+        h.until(|e| matches!(e, AppEvent::Notify { text, .. } if text.starts_with("Tâche trop longue")));
+        h.say("Ajanony");
+        h.until(ended);
+        assert!(!h.desk.0.lock().unwrap().iter().any(|l| l.starts_with("session")), "{:?}", h.desk.0.lock().unwrap());
+    }
+
+    /// Modèle pas prêt ou Freefall introuvable : Claude reçoit la demande ; l'icône reste prête.
+    #[test]
+    fn lancement_impossible_transmis_a_claude() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let mut h = Harness::new("relaismodele", |s| {
+            s.cerveau = PilotBrain::Claude;
+            s.check_model = true;
+            s.magnitude = free;
+            s.magnitude_task = String::new();
+        });
+        h.say("Freefall, trie les factures par date");
+        let evs = h.until(handled);
+        assert!(!evs.iter().any(|e| is_phase(e, PilotPhase::NotReady)), "{evs:?}");
+        let desk = h.desk.0.lock().unwrap().clone();
+        assert!(desk.len() == 1 && desk[0].contains("modèle pas prêt"), "{desk:?}");
+        let mut h = Harness::new("relaisabsent", |s| {
+            s.cerveau = PilotBrain::Claude;
+            s.command = vec![r"C:\absent\freefall.exe".into()];
+        });
+        h.say("Freefall, trie les factures par date");
+        h.until(handled);
+        let desk = h.desk.0.lock().unwrap().clone();
+        assert!(desk.len() == 1 && desk[0].contains("trie les factures par date"), "{desk:?}");
     }
 
     /// Bureau des tests : enregistre sans agir.
@@ -2223,7 +2434,7 @@ mod tests {
         assert!(!args.contains("--no-confirm"), "{args}");
         assert!(evs.iter().any(|e| is_phase(e, PilotPhase::Task)));
         match evs.last() {
-            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary })) => {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary, .. })) => {
                 assert!(ok);
                 assert_eq!(summary, "Fait : Factures triées → décembre ✓ « 12 fichiers »");
             }
@@ -2249,7 +2460,7 @@ mod tests {
         let evs = h.until(ended);
         assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Confirmé")), "{evs:?}");
         match evs.last() {
-            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, summary })) => assert_eq!(summary, "Fait : Message envoyé (confirmé)"),
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: true, summary, .. })) => assert_eq!(summary, "Fait : Message envoyé (confirmé)"),
             other => panic!("{other:?}"),
         }
     }
@@ -2262,7 +2473,7 @@ mod tests {
         h.say("Tsia");
         let evs = h.until(ended);
         match evs.last() {
-            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => assert_eq!(summary, "Tâche arrêtée."),
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary, .. })) => assert_eq!(summary, "Tâche arrêtée."),
             other => panic!("{other:?}"),
         }
     }
@@ -2288,7 +2499,7 @@ mod tests {
         // Fin forcée : Freefall n'a pas relâché ses touches, Sooavoice le fait.
         assert_eq!(*h.desk.0.lock().unwrap(), vec!["esc esc".to_string(), "relâche".to_string()]);
         match evs.last() {
-            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary, .. })) => {
                 assert_eq!(summary, "Tâche arrêtée (processus terminé) : Ajanony.")
             }
             other => panic!("{other:?}"),
@@ -2304,7 +2515,7 @@ mod tests {
         h.say("Fais ça, refus");
         let evs = h.until(ended);
         match evs.last() {
-            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary, .. })) => {
                 assert_eq!(summary, "Freefall a refusé la tâche : refusing --live: another agent is acting (pid 123)")
             }
             other => panic!("{other:?}"),
@@ -2312,7 +2523,7 @@ mod tests {
         h.say("Fais ça, echec");
         let evs = h.until(ended);
         match evs.last() {
-            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary })) => {
+            Some(AppEvent::Pilot(PilotEvent::TaskEnded { ok: false, summary, .. })) => {
                 assert_eq!(summary, "Échec (error) : provider error: connection refused")
             }
             other => panic!("{other:?}"),

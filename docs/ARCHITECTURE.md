@@ -498,6 +498,8 @@ src/voix.rs                mode pilote — réponses à voix haute (Supertonic-3
 src/pilot/mod.rs           mode pilote — fil du pilote, classement des phrases, tâche Freefall
 src/pilot/quick.rs         mode pilote — ordres simples (touches, molette, « ouvre X »)
 src/pilot/freefall.rs      mode pilote — processus Freefall et lecture de sa sortie
+src/pilot/claude.rs        mode pilote — conversation Claude permanente, reprise des tâches de Freefall
+src/pilot/parole.rs        mode pilote — ce qui est dit à voix haute d'une réponse de Claude
 src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/ui/mod.rs              agent 4

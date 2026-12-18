@@ -37,6 +37,22 @@ pub struct FfResult {
     pub error: Option<String>,
 }
 
+impl FfResult {
+    /// Ligne reçue après le résultat : suite d'un résumé de plusieurs lignes, ou motif (« why: »).
+    /// Faux si les lignes suivantes ne le concernent plus.
+    pub fn complete(&mut self, line: &str) -> bool {
+        if let Some(why) = line.strip_prefix("why:") {
+            self.error = Some(why.trim().to_string());
+            return false;
+        }
+        if line.starts_with("Per-action clocks") {
+            return false;
+        }
+        self.summary = format!("{}\n{}", self.summary, line.trim()).trim().to_string();
+        true
+    }
+}
+
 /// Ligne de sortie de Freefall, analysée.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FfLine {
@@ -454,6 +470,15 @@ mod tests {
         assert_eq!(parse_line("[  4.100] interrupted: waiting for the user to be idle for 1.5 s"), FfLine::Interrupted);
         assert_eq!(parse_line("[  0.010] provider=openai-compatible decider=local"), FfLine::Other("provider=openai-compatible decider=local".into()));
         assert_eq!(parse_line("\u{feff}log: C:\\runs\\x.jsonl"), FfLine::Other("log: C:\\runs\\x.jsonl".into()));
+    }
+
+    #[test]
+    fn resultat_sur_plusieurs_lignes() {
+        let FfLine::Result(mut r) = parse_line("result: unverified after 2 turn(s), 3 command(s); model claimed: Fait") else { panic!() };
+        assert!(r.complete("et rangé"));
+        assert!(!r.complete("why: no turns left"));
+        assert_eq!((r.summary.as_str(), r.error.as_deref()), ("Fait\net rangé", Some("no turns left")));
+        assert!(!r.complete("Per-action clocks (ms): obs=observation"));
     }
 
     #[test]

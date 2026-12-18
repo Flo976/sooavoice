@@ -1010,7 +1010,7 @@ contexte d'une demande à l'autre.
 | « Ajanony » (ou « Claude, arrête ») | interrompt ce que Claude fait |
 | « Nouvelle conversation » | repart de zéro dans la même fenêtre |
 | « Eny » / « Tsia » touche maintenue | répond « Oui » / « Non » à la question de Claude |
-| « Freefall, clique sur … » | confie la tâche à Freefall |
+| « Freefall, clique sur … » | confie la tâche à Freefall ; s'il ne la finit pas, **Claude la reprend** |
 
 - Claude agit **sans demander de permission** (`--dangerously-skip-permissions`) avec ses outils :
   Chrome, connecteurs, fichiers. Il commande aussi les fenêtres, les applications et ChatGPT par
@@ -1191,8 +1191,14 @@ clique / tape avec le modèle local. Premier geste en 3 s environ, puis 3 à 6 s
   votre part avant de reprendre.
 - Fin : bulle « Fait : … », « Pas fini après N tours : … », « Échec : … » ou « Freefall a refusé
   la tâche : … » (par exemple un autre agent agit déjà sur l'écran).
+- Avec `cerveau = "claude"`, toute tâche qui ne finit pas en « Fait » (question, échec, délai
+  dépassé, refus, plantage, modèle pas prêt, Freefall introuvable) passe à la conversation Claude,
+  avec votre demande, le motif et les dernières étapes (elles peuvent contenir du texte tapé ou lu à
+  l'écran, qui part alors chez Anthropic). Bulle : « Claude prend la suite. » Jamais si vous l'avez
+  arrêtée : « Ajanony » ou « arrête », Échap deux fois, sortie du mode pilote, verrouillage.
 - Le modèle est vérifié avant chaque tâche (Magnitude sur 127.0.0.1:10100). S'il ne répond pas :
-  bulle « Modèle pas prêt », point gris, l'ordre est **ignoré** (redites-le) et la tâche planifiée
+  bulle « Modèle pas prêt », point gris, l'ordre est **ignoré** (redites-le ; avec
+  `cerveau = "claude"`, il passe à Claude et l'icône ne change pas) et la tâche planifiée
   `\Sooavoice\Magnitude` est relancée si elle existe. En mode pilote, sans tâche, le modèle est
   revérifié toutes les 20 s : le point gris disparaît de lui-même quand le modèle a fini de
   charger (et revient s'il s'arrête).
@@ -1425,6 +1431,7 @@ reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus lo
 
 ```
 sooavoice.exe pilote-ordre "mets Word et Excel côte à côte"      # ordre simple seulement (utilisé par Claude)
+sooavoice.exe pilote-ordre --freefall "clique sur Exporter"      # une étape par Freefall : lignes « statut » et « détail », code 0 seulement si « done »
 sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action   # dit ce qui serait fait
 sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action        # résolu par la base enregistrée
 sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall

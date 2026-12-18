@@ -29,6 +29,9 @@ de l'autonomie : pas de confirmation à chaque ordre.
   simulée. Alternatives écartées : frappe dans la fenêtre (vole le premier plan, peut taper ailleurs) ;
   `claude -p` par demande (pas de conversation visible, 6 s de démarrage à chaque fois).
 - Réponse : hook `Stop`, fichier lu puis supprimé, bulle.
+- Freefall appelle Claude : une tâche qui ne finit pas en « done » est transmise à la conversation
+  (demande, statut, motif ou question, 8 dernières étapes). Le rapport est entre balises et présenté
+  comme une donnée. Jamais si l'utilisateur l'a arrêtée (statut « stopped » compris).
 - Pas de boucle : `pilote-ordre` force le cerveau Freefall et n'admet que ouvertures, rangement et
   ChatGPT (ou Freefall avec `--freefall`, refusé si la tâche parle d'envoyer, payer ou supprimer).
 
