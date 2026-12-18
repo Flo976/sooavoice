@@ -5,9 +5,15 @@
 //!   (c'est le chemin de presque tous les appels : ni journal, ni canal, ni modèle). Refus : la
 //!   décision `deny` de Claude Code, avec le motif. Accord : la question est posée à la voix par
 //!   l'application (requête `accord` du canal) ; seul un oui venu du micro laisse passer.
+//! - Un accord à la fois, pour toutes les conversations : le hook qui demande tient un fichier
+//!   témoin (ouvert sans partage, supprimé par le système à la fermeture, donc aussi si le hook
+//!   est tué). Un autre accord attend son tour, et tout autre appel d'outil attend la fin de
+//!   l'accord en cours avant de partir : pendant la question, la conversation ne lance rien. Coût
+//!   sur le chemin libre : un regard sur ce fichier. Si le pilote répond « occupé » (une tâche
+//!   tourne), la demande est reposée tant qu'il reste assez de temps avant la garde.
 //! - `PostToolUse` (outils du navigateur) : `verrou::noter` met à jour l'état des onglets, gardé
 //!   dans un fichier du dossier de la conversation (ouvert sans partage : deux hooks en parallèle
-//!   s'attendent). `PostToolUseFailure` : les onglets visés sont oubliés. Un appel du navigateur
+//!   s'attendent), une entrée par conversation (`session_id` du hook). `PostToolUseFailure` : les onglets visés sont oubliés. Un appel du navigateur
 //!   laissé passer met ses onglets « en attente » (`verrou::engager`) jusqu'à sa réponse : s'il
 //!   échoue, s'il est interrompu ou si sa réponse se perd, la page n'est plus tenue pour connue.
 //! - Le hook lit le disque pour le classement (`verrou::Disque`) : script lancé par son fichier,
@@ -23,7 +29,7 @@
 //! Journal : une ligne par décision non libre (outil, catégorie, verdict, durées). Jamais la
 //! commande, la question ni le motif.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,9 +43,17 @@ use super::verrou::{self, Categorie, Contexte, Disque, Fichier, Onglets, Verdict
 
 /// Délai laissé à l'utilisateur pour répondre, une fois la question dite.
 const DELAI_REPONSE_S: u64 = 30;
-/// Le canal peut tenir la requête jusqu'à ce délai + 55 s (silence imposé à la voix, question
-/// dite, marge) ; le hook attend un peu plus que lui.
-const ATTENTE_CANAL: Duration = Duration::from_secs(DELAI_REPONSE_S + 55 + 5);
+/// Accord demandé après une attente (autre accord, pilote occupé) : délai de réponse raccourci
+/// pour finir avant la garde, jamais sous ce minimum (sinon la demande n'est pas posée).
+const DELAI_REPONSE_MIN_S: u64 = 15;
+/// Le canal peut tenir la requête jusqu'au délai de réponse + 55 s (silence imposé à la voix,
+/// question dite, marge) ; le hook attend un peu plus que lui.
+const TENUE_CANAL_S: u64 = 55;
+const MARGE_S: u64 = 5;
+/// Entre deux regards sur le témoin d'un accord en cours.
+const PAS_TEMOIN: Duration = Duration::from_millis(250);
+/// Entre deux demandes à un pilote qui répond « occupé ».
+const PAS_OCCUPE: Duration = Duration::from_secs(2);
 /// Garde : passé ce délai, le hook répond `deny` quoi qu'il arrive. Plus court que le délai
 /// déclaré à Claude Code, qui sinon abandonnerait le hook sans décision.
 const GARDE: Duration = Duration::from_secs(105);
@@ -56,6 +70,10 @@ const PEREMPTION_S: u64 = 600;
 /// Attente d'un autre hook qui tient le fichier des onglets.
 const ATTENTE_FICHIER: Duration = Duration::from_secs(3);
 const FICHIER_ONGLETS: &str = "verrou-onglets.json";
+/// Conversations gardées dans l'état des onglets (les plus anciennes sont oubliées).
+const SESSIONS_MAX: usize = 12;
+/// Témoin d'un accord en cours, dans le dossier (protégé) de la conversation.
+const FICHIER_TEMOIN: &str = "verrou-accord.temoin";
 /// Script plus gros : non lu (il existe, son contenu n'est pas jugé).
 const SCRIPT_MAX: u64 = 200_000;
 /// Code de sortie d'un hook qui bloque l'appel sans JSON (le motif est sur l'erreur standard).
@@ -64,6 +82,10 @@ const CODE_BLOCAGE: i32 = 2;
 const PREFIXE: &str = "Verrou Sooavoice : ";
 const SUITE_REFUS: &str = " Ne contourne pas ce refus par un autre moyen ; si tu ne peux pas faire comme indiqué, dis-le à l'utilisateur.";
 const SUITE_ACCORD: &str = " Rien n'a été fait. Ne contourne pas ce refus, par aucun autre moyen, et dis-le à l'utilisateur.";
+/// Personne n'a dit non : la question n'a pas pu être posée à temps.
+const SUITE_OCCUPE: &str = " Rien n'a été fait. Ne contourne pas ce refus par un autre moyen : refais seulement ce même appel, seul, une fois ; s'il est encore refusé, dis-le à l'utilisateur.";
+/// Caractères que le canal épelle (« tiret bas ») au lieu de les refuser : gardés dans la question.
+const EPELES: &str = "_#*~[]\\";
 
 // ------------------------------------------------------------------ accord vocal
 
@@ -117,29 +139,47 @@ impl Issue {
             Issue::Muet => {
                 format!("un accord vocal est requis ({c}) et la question ne peut pas être dite maintenant (réunion en cours, session verrouillée ou voix coupée).")
             }
-            Issue::Occupe => format!("un accord vocal est requis ({c}) et Sooavoice est déjà occupé par un autre accord ou par une tâche."),
+            Issue::Occupe => {
+                format!("un accord vocal est requis ({c}) et la question n'a pas pu être posée : Sooavoice est resté occupé par un autre accord ou par une tâche. Personne n'a dit non.")
+            }
             Issue::Absente => format!("un accord vocal est requis ({c}) et l'application Sooavoice ne tourne pas, ou sa version ne sait pas le demander."),
             Issue::Erreur(e) => format!("un accord vocal est requis ({c}) et n'a pas pu être demandé ({e})."),
         }
     }
+
+    /// Ce que Claude lit après le motif.
+    fn suite(&self) -> &'static str {
+        if matches!(self, Issue::Occupe) { SUITE_OCCUPE } else { SUITE_ACCORD }
+    }
 }
 
 /// Question telle que la voix peut la dire : le canal refuse tout caractère qu'elle laisserait
-/// tomber (le oui porte sur ce qui a été entendu).
+/// tomber (le oui porte sur ce qui a été entendu). Les caractères qu'il sait épeler (« a_b » :
+/// « a tiret bas b ») sont gardés : une adresse dite sans son tiret bas serait une autre adresse.
+/// Si la question épelée devient trop longue, le canal la refuse et l'accord n'est pas demandé.
 pub fn question_dicible(question: &str) -> String {
-    let net: String = question.chars().map(|c| if canal::dicible(c) { c } else { ' ' }).collect();
+    let net: String = question.chars().map(|c| if canal::dicible(c) || EPELES.contains(c) { c } else { ' ' }).collect();
     crate::ui::icons::truncate_chars(&net.split_whitespace().collect::<Vec<_>>().join(" "), canal::QUESTION_MAX)
 }
 
-fn requete_accord(d: &Demande) -> Value {
+fn requete_accord(d: &Demande, delai_s: u64) -> Value {
     json!({
         "type": "accord",
         "categorie": d.categorie.nom(),
         "question": question_dicible(d.question),
         "resume": d.resume,
         "retenir": d.retenir,
-        "delai_s": DELAI_REPONSE_S,
+        "delai_s": delai_s,
     })
+}
+
+/// Délai de réponse à laisser pour qu'un accord demandé `ecoule` après le début du hook finisse
+/// avant la garde (le canal peut tenir la demande ce délai + `TENUE_CANAL_S`). None : plus assez
+/// de temps, la demande n'est pas posée.
+fn delai_de_reponse(ecoule: Duration) -> Option<u64> {
+    let reste = GARDE.checked_sub(ecoule)?.as_secs();
+    let d = reste.checked_sub(TENUE_CANAL_S + 2 * MARGE_S)?.min(DELAI_REPONSE_S);
+    (d >= DELAI_REPONSE_MIN_S).then_some(d)
 }
 
 /// Lecture de la réponse du canal. Accordé seulement sur `"accorde": true` ET le motif « oui » :
@@ -166,9 +206,43 @@ fn issue_de(reponse: Result<Value, String>) -> Issue {
     }
 }
 
-/// Demande l'accord à l'application, par le canal. Bloque jusqu'au verdict (au plus `ATTENTE_CANAL`).
+/// Demande l'accord à l'application, par le canal, chacun son tour. Bloque jusqu'au verdict (au
+/// plus `GARDE`).
 pub fn accord_vocal(d: &Demande) -> Issue {
-    issue_de(canal::demander_a_l_application(&requete_accord(d), ATTENTE_CANAL))
+    demander_accord(&Reel { debut: Instant::now() }, d)
+}
+
+/// Tour de parole pour une demande d'accord.
+pub enum Tour {
+    /// À rendre (en le lâchant) quand l'accord est fini.
+    Pris(Box<dyn std::any::Any>),
+    /// Un autre accord est en cours.
+    Occupe,
+    Erreur(String),
+}
+
+/// Un accord à la fois : attend son tour, puis demande ; un pilote occupé (une tâche tourne, ou
+/// un accord venu d'ailleurs) est redemandé. Tout cela dans le temps qui reste avant la garde :
+/// sinon `Occupe`, sans que la question ait été posée.
+fn demander_accord(monde: &dyn Monde, d: &Demande) -> Issue {
+    let _tour = loop {
+        match monde.prendre_tour() {
+            Tour::Pris(t) => break t,
+            Tour::Erreur(e) => return Issue::Erreur(e),
+            Tour::Occupe => {}
+        }
+        if delai_de_reponse(monde.horloge() + PAS_TEMOIN).is_none() {
+            return Issue::Occupe;
+        }
+        monde.patienter(PAS_TEMOIN);
+    };
+    loop {
+        let Some(delai) = delai_de_reponse(monde.horloge()) else { return Issue::Occupe };
+        match monde.accord(d, delai) {
+            Issue::Occupe => monde.patienter(PAS_OCCUPE),
+            autre => return autre,
+        }
+    }
 }
 
 // ------------------------------------------------------------------ décision
@@ -197,7 +271,15 @@ pub trait Monde {
     /// Oublie tout l'état des onglets (il ne peut plus être mis à jour).
     fn effacer(&self, session: &str);
     fn disque(&self) -> &dyn Disque;
-    fn accord(&self, d: &Demande) -> Issue;
+    /// Une demande au pilote, avec ce délai de réponse (voir `demander_accord`).
+    fn accord(&self, d: &Demande, delai_s: u64) -> Issue;
+    /// Prend le tour de parole (témoin d'accord en cours).
+    fn prendre_tour(&self) -> Tour;
+    /// Un accord est demandé en ce moment, par ce hook ou par un autre.
+    fn accord_en_cours(&self) -> bool;
+    /// Temps écoulé depuis le début du hook.
+    fn horloge(&self) -> Duration;
+    fn patienter(&self, d: Duration);
     fn journal(&self, t: &Trace);
 }
 
@@ -209,7 +291,7 @@ pub struct Trace {
     /// « paiement », « suppression », « envoi », ou « - ».
     pub categorie: &'static str,
     /// « refus », « accorde », « non », « sans_reponse », « muet », « occupe », « absente »,
-    /// « erreur », « illisible », « panique », « onglets_non_notes ».
+    /// « erreur », « illisible », « panique », « onglets_non_notes », « accord_en_cours ».
     pub verdict: &'static str,
     /// Règle du refus (`verrou::regle`), ou « - ».
     pub regle: &'static str,
@@ -227,6 +309,10 @@ fn illisible() -> String {
 
 fn panne() -> String {
     refus_json(&format!("{PREFIXE}erreur interne du verrou, appel refusé par précaution.{SUITE_ACCORD}"))
+}
+
+fn accord_ailleurs() -> String {
+    refus_json(&format!("{PREFIXE}un accord vocal demandé par un autre appel est encore en cours : cet appel ne part pas pendant la question.{SUITE_OCCUPE}"))
 }
 
 fn hors_delai() -> String {
@@ -317,18 +403,29 @@ fn decider(brut: &[u8], monde: &dyn Monde) -> Option<String> {
                 None
             };
             match verrou::classer(outil, entree, &ctx) {
-                Verdict::Libre => engager(),
+                Verdict::Libre => {
+                    // Pendant qu'un accord est demandé, rien d'autre ne part (un son joué alors
+                    // pourrait répondre à la question) : l'appel attend la fin de l'accord.
+                    while monde.accord_en_cours() {
+                        if monde.horloge() + Duration::from_secs(2 * MARGE_S) >= GARDE {
+                            monde.journal(&trace(outil, "-", "accord_en_cours", "-", 0));
+                            return Some(accord_ailleurs());
+                        }
+                        monde.patienter(PAS_TEMOIN);
+                    }
+                    engager()
+                }
                 Verdict::Refus { motif } => {
                     monde.journal(&trace(outil, "-", "refus", verrou::regle(&motif), 0));
                     Some(refus_json(&format!("{PREFIXE}{motif}{SUITE_REFUS}")))
                 }
                 Verdict::Accord { categorie, question, resume, retenir } => {
                     let t1 = Instant::now();
-                    let issue = monde.accord(&Demande { categorie, question: &question, resume: &resume, retenir: &retenir });
+                    let issue = demander_accord(monde, &Demande { categorie, question: &question, resume: &resume, retenir: &retenir });
                     monde.journal(&trace(outil, categorie.nom(), issue.verdict(), "-", t1.elapsed().as_millis() as u64));
                     match issue {
                         Issue::Accorde => engager(),
-                        autre => Some(refus_json(&format!("{PREFIXE}{}{SUITE_ACCORD}", autre.motif(categorie)))),
+                        autre => Some(refus_json(&format!("{PREFIXE}{}{}", autre.motif(categorie), autre.suite()))),
                     }
                 }
             }
@@ -355,11 +452,17 @@ pub fn repondre(brut: &[u8], monde: &dyn Monde) -> Option<String> {
 
 // ------------------------------------------------------------------ le vrai PC
 
-/// État des onglets gardé entre les appels du hook.
+/// État des onglets gardé entre les appels du hook : une entrée par conversation (plusieurs
+/// conversations lancées par Sooavoice peuvent se servir de Chrome en même temps). Un fichier à
+/// l'ancien format (une seule conversation) se lit comme vide.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Etat {
     #[serde(default)]
-    session: String,
+    sessions: BTreeMap<String, EtatSession>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct EtatSession {
     /// Dernière mise à jour, en secondes depuis 1970.
     #[serde(default)]
     maj_s: u64,
@@ -367,14 +470,21 @@ struct Etat {
     onglets: Onglets,
 }
 
+impl EtatSession {
+    fn valide(&self, maintenant: u64) -> bool {
+        maintenant.saturating_sub(self.maj_s) <= PEREMPTION_S && self.maj_s <= maintenant + 60
+    }
+}
+
 fn maintenant_s() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Onglets d'un état lu : vides s'il est d'une autre conversation, périmé ou illisible.
+/// Onglets d'une conversation dans un état lu : vides s'il n'y en a pas, s'ils sont périmés ou
+/// si l'état est illisible.
 fn onglets_valides(texte: &str, session: &str, maintenant: u64) -> Onglets {
-    match serde_json::from_str::<Etat>(texte) {
-        Ok(e) if e.session == session && maintenant.saturating_sub(e.maj_s) <= PEREMPTION_S && e.maj_s <= maintenant + 60 => e.onglets,
+    match serde_json::from_str::<Etat>(texte).ok().and_then(|mut e| e.sessions.remove(session)) {
+        Some(s) if s.valide(maintenant) => s.onglets,
         _ => Onglets::default(),
     }
 }
@@ -408,7 +518,9 @@ fn lire_onglets(fichier: &Path, session: &str) -> Onglets {
     }
 }
 
-fn noter_onglets(fichier: &Path, session: &str, maj: &mut dyn FnMut(&mut Onglets)) -> Result<(), String> {
+/// Met à jour les onglets d'une conversation (`maj` rend faux : son entrée est retirée). Les
+/// entrées des autres conversations sont gardées telles quelles, sauf périmées.
+fn noter_onglets(fichier: &Path, session: &str, maj: &mut dyn FnMut(&mut Onglets) -> bool) -> Result<(), String> {
     let e = |e: std::io::Error| e.to_string();
     if let Some(d) = fichier.parent() {
         std::fs::create_dir_all(d).map_err(e)?;
@@ -417,13 +529,85 @@ fn noter_onglets(fichier: &Path, session: &str, maj: &mut dyn FnMut(&mut Onglets
     let mut texte = String::new();
     // Illisible : on repart de rien.
     let _ = f.read_to_string(&mut texte);
-    let mut onglets = onglets_valides(&texte, session, maintenant_s());
-    maj(&mut onglets);
-    let etat = Etat { session: session.to_string(), maj_s: maintenant_s(), onglets };
+    let maintenant = maintenant_s();
+    let mut etat = serde_json::from_str::<Etat>(&texte).unwrap_or_default();
+    etat.sessions.retain(|_, s| s.valide(maintenant));
+    let mut onglets = etat.sessions.remove(session).map(|s| s.onglets).unwrap_or_default();
+    if maj(&mut onglets) {
+        etat.sessions.insert(session.to_string(), EtatSession { maj_s: maintenant, onglets });
+    }
+    while etat.sessions.len() > SESSIONS_MAX {
+        let Some(vieille) = etat.sessions.iter().min_by_key(|(_, s)| s.maj_s).map(|(k, _)| k.clone()) else { break };
+        etat.sessions.remove(&vieille);
+    }
     let json = serde_json::to_vec(&etat).map_err(|e| e.to_string())?;
     f.seek(SeekFrom::Start(0)).map_err(e)?;
     f.set_len(0).map_err(e)?;
     f.write_all(&json).and_then(|()| f.flush()).map_err(e)
+}
+
+/// Prend le témoin d'accord : le fichier est créé (échec s'il existe), tenu ouvert sans partage,
+/// et supprimé par le système quand sa poignée se ferme, même si le hook est tué.
+fn prendre_temoin(fichier: &Path) -> Tour {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    // Déjà là (32 : tenu par un autre ; 5 : en cours de suppression).
+    const PRIS: [i32; 2] = [32, 5];
+    if let Some(d) = fichier.parent()
+        && let Err(e) = std::fs::create_dir_all(d)
+    {
+        return Tour::Erreur(format!("témoin d'accord : {}", e.kind()));
+    }
+    let ouvert = std::fs::OpenOptions::new()
+        .write(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .share_mode(0)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(fichier);
+    match ouvert {
+        Ok(f) => Tour::Pris(Box::new(f)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || e.raw_os_error().is_some_and(|c| PRIS.contains(&c)) => {
+            temoin_present(fichier);
+            Tour::Occupe
+        }
+        Err(e) => Tour::Erreur(format!("témoin d'accord : {}", e.kind())),
+    }
+}
+
+/// Un hook tient le témoin. Un témoin plus vieux que la garde n'est tenu par personne (arrêt
+/// brutal du PC) : il est retiré.
+fn temoin_present(fichier: &Path) -> bool {
+    let Ok(m) = std::fs::metadata(fichier) else { return false };
+    let age = m.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+    if age > GARDE + Duration::from_secs(30) && std::fs::remove_file(fichier).is_ok() {
+        return false;
+    }
+    true
+}
+
+/// La sortie standard peut porter une décision. La bibliothèque standard tient pour réussie une
+/// écriture sur une sortie sans poignée valide : un refus y disparaîtrait sans erreur.
+fn sortie_ouverte() -> bool {
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+    use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+    // SAFETY : lectures sans effet de bord sur la poignée de sortie du processus.
+    unsafe { GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null() && GetFileType(h) != FILE_TYPE_UNKNOWN) }
+}
+
+/// Sortie absente : toute écriture échoue (voir `rendre`).
+struct SansSortie;
+
+impl Write for SansSortie {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
 }
 
 /// Formes d'un dossier : telle quelle, longue et courte (`PRENOM~1`).
@@ -504,9 +688,11 @@ fn lieu_de(variables: HashMap<String, String>, exe: PathBuf, temp: &Path) -> Lie
         secrets.push(d.join(canal::FICHIER_DESTINATAIRES));
         proteges.push(d.clone());
     }
-    // Dossier du pilote : réglages, consigne et identifiant de la conversation, état des onglets.
+    // Dossier du pilote : réglages, consigne et identifiant de la conversation, état des onglets,
+    // témoin d'accord.
     if let Some(d) = &local {
         secrets.push(d.join("pilote").join("claude").join(FICHIER_ONGLETS));
+        secrets.push(d.join("pilote").join("claude").join(FICHIER_TEMOIN));
         proteges.push(d.join("pilote"));
     }
     // Dossier de l'exe installé (un autre dossier, de développement par exemple, n'est pas à nous :
@@ -565,12 +751,20 @@ impl Disque for DisqueReel {
     }
 }
 
-struct Reel;
+struct Reel {
+    /// Début du hook (ou de la demande d'accord faite hors d'un hook).
+    debut: Instant,
+}
 
 impl Reel {
-    fn fichier_onglets() -> Option<PathBuf> {
+    /// Fichier du dossier de la conversation.
+    fn fichier(nom: &str) -> Option<PathBuf> {
         let variables: HashMap<String, String> = std::env::vars().map(|(k, v)| (k.to_uppercase(), v)).collect();
-        dossiers(&variables).1.map(|d| d.join("pilote").join("claude").join(FICHIER_ONGLETS))
+        dossiers(&variables).1.map(|d| d.join("pilote").join("claude").join(nom))
+    }
+
+    fn fichier_onglets() -> Option<PathBuf> {
+        Self::fichier(FICHIER_ONGLETS)
     }
 }
 
@@ -592,11 +786,17 @@ impl Monde for Reel {
     }
 
     fn noter(&self, session: &str, maj: &mut dyn FnMut(&mut Onglets)) -> Result<(), String> {
-        noter_onglets(&Self::fichier_onglets().ok_or("dossier de Sooavoice inconnu")?, session, maj)
+        noter_onglets(&Self::fichier_onglets().ok_or("dossier de Sooavoice inconnu")?, session, &mut |o| {
+            maj(o);
+            true
+        })
     }
 
-    fn effacer(&self, _session: &str) {
-        if let Some(f) = Self::fichier_onglets() {
+    /// Seule l'entrée de cette conversation est retirée ; si même cela échoue, tout le fichier.
+    fn effacer(&self, session: &str) {
+        if let Some(f) = Self::fichier_onglets()
+            && noter_onglets(&f, session, &mut |_| false).is_err()
+        {
             let _ = std::fs::remove_file(f);
         }
     }
@@ -605,8 +805,27 @@ impl Monde for Reel {
         &DisqueReel
     }
 
-    fn accord(&self, d: &Demande) -> Issue {
-        accord_vocal(d)
+    fn accord(&self, d: &Demande, delai_s: u64) -> Issue {
+        issue_de(canal::demander_a_l_application(&requete_accord(d, delai_s), Duration::from_secs(delai_s + TENUE_CANAL_S + MARGE_S)))
+    }
+
+    fn prendre_tour(&self) -> Tour {
+        match Self::fichier(FICHIER_TEMOIN) {
+            Some(f) => prendre_temoin(&f),
+            None => Tour::Erreur("dossier de Sooavoice inconnu".into()),
+        }
+    }
+
+    fn accord_en_cours(&self) -> bool {
+        Self::fichier(FICHIER_TEMOIN).is_some_and(|f| temoin_present(&f))
+    }
+
+    fn horloge(&self) -> Duration {
+        self.debut.elapsed()
+    }
+
+    fn patienter(&self, d: Duration) {
+        std::thread::sleep(d);
     }
 
     fn journal(&self, t: &Trace) {
@@ -629,7 +848,7 @@ impl Monde for Reel {
 
 /// Écrit la décision ; rend le code de sortie. Un refus qui ne peut pas être écrit sur la sortie
 /// ne doit pas devenir un appel libre : le hook sort alors en code 2, qui bloque l'appel, le motif
-/// sur l'erreur standard.
+/// sur l'erreur standard. (Sortie sans poignée : voir `sortie_ouverte`.)
 fn rendre(sortie: Option<&str>, o: &mut dyn Write, e: &mut dyn Write) -> i32 {
     let Some(s) = sortie else { return 0 };
     if o.write_all(s.as_bytes()).and_then(|()| o.flush()).is_ok() {
@@ -652,8 +871,12 @@ pub fn executer() -> i32 {
             std::thread::sleep(Duration::from_secs(5));
             return CODE_BLOCAGE;
         }
+        if sortie.is_some() && !sortie_ouverte() {
+            return rendre(sortie.as_deref(), &mut SansSortie, &mut std::io::stderr());
+        }
         rendre(sortie.as_deref(), &mut std::io::stdout(), &mut std::io::stderr())
     }
+    let debut = Instant::now();
     // Les messages de panique ne vont nulle part (ils pourraient citer l'entrée).
     std::panic::set_hook(Box::new(|_| {}));
     let _ = std::thread::Builder::new().name("sv-verrou-garde".into()).spawn(|| {
@@ -662,7 +885,7 @@ pub fn executer() -> i32 {
     });
     let mut brut = Vec::new();
     let sortie = match std::io::stdin().read_to_end(&mut brut) {
-        Ok(_) => repondre(&brut, &Reel),
+        Ok(_) => repondre(&brut, &Reel { debut }),
         Err(_) => Some(illisible()),
     };
     ecrire(sortie)
@@ -671,7 +894,7 @@ pub fn executer() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// Monde simulé : un PC d'exemple, un canal qui rend l'issue voulue.
     struct Faux {
@@ -684,6 +907,25 @@ mod tests {
         note_en_echec: bool,
         /// Fichiers du disque simulé (chemin en minuscules).
         fichiers: HashMap<String, Fichier>,
+        /// Fois où le tour de parole est encore pris par un autre accord.
+        tour_pris: Cell<u32>,
+        /// Regards pendant lesquels un accord demandé ailleurs est encore en cours.
+        accord_ailleurs: Cell<u32>,
+        /// Horloge simulée : avance à chaque attente.
+        horloge: Cell<Duration>,
+        /// Délai de réponse de chaque demande faite au pilote.
+        delais: RefCell<Vec<u64>>,
+        /// Le tour de parole est tenu (entre `prendre_tour` et la fin de l'accord).
+        tour_tenu: std::rc::Rc<Cell<bool>>,
+    }
+
+    /// Tour de parole simulé : rendu quand il est lâché.
+    struct TourTenu(std::rc::Rc<Cell<bool>>);
+
+    impl Drop for TourTenu {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
     }
 
     impl Disque for Faux {
@@ -708,6 +950,11 @@ mod tests {
                 demandes: RefCell::default(),
                 note_en_echec: false,
                 fichiers: HashMap::new(),
+                tour_pris: Cell::new(0),
+                accord_ailleurs: Cell::new(0),
+                horloge: Cell::new(Duration::ZERO),
+                delais: RefCell::default(),
+                tour_tenu: Default::default(),
             }
         }
 
@@ -762,9 +1009,34 @@ mod tests {
             self
         }
 
-        fn accord(&self, d: &Demande) -> Issue {
+        fn accord(&self, d: &Demande, delai_s: u64) -> Issue {
+            assert!(self.tour_tenu.get(), "une demande part toujours avec le tour de parole");
             self.demandes.borrow_mut().push((d.categorie, d.question.to_string(), d.retenir.len()));
+            self.delais.borrow_mut().push(delai_s);
             (self.issue)(d)
+        }
+
+        fn prendre_tour(&self) -> Tour {
+            if self.tour_pris.get() > 0 {
+                self.tour_pris.set(self.tour_pris.get() - 1);
+                return Tour::Occupe;
+            }
+            self.tour_tenu.set(true);
+            Tour::Pris(Box::new(TourTenu(self.tour_tenu.clone())))
+        }
+
+        fn accord_en_cours(&self) -> bool {
+            let n = self.accord_ailleurs.get();
+            self.accord_ailleurs.set(n.saturating_sub(1));
+            n > 0
+        }
+
+        fn horloge(&self) -> Duration {
+            self.horloge.get()
+        }
+
+        fn patienter(&self, d: Duration) {
+            self.horloge.set(self.horloge.get() + d);
         }
 
         fn journal(&self, t: &Trace) {
@@ -885,17 +1157,34 @@ mod tests {
     #[test]
     fn requete_envoyee_au_canal() {
         let retenir = vec!["a".repeat(64)];
-        let r = requete_accord(&Demande { categorie: Categorie::Paiement, question: "Payer   la commande n° 12_b sur `boutique` ?", resume: "paiement", retenir: &retenir });
+        let r = requete_accord(&Demande { categorie: Categorie::Paiement, question: "Payer   la commande n° 12_b sur `boutique` ?", resume: "paiement", retenir: &retenir }, DELAI_REPONSE_S);
         assert_eq!(r["type"], "accord");
         assert_eq!(r["categorie"], "paiement");
         assert_eq!(r["delai_s"], 30);
         assert_eq!(r["retenir"][0], "a".repeat(64));
-        // La question arrive telle que la voix la dira : sinon le canal la refuserait.
-        assert_eq!(r["question"], "Payer la commande n° 12 b sur boutique ?");
+        // La question arrive telle que la voix la dira : sinon le canal la refuserait. Le tiret
+        // bas reste (le canal l'épelle), l'accent grave, que la voix tairait, est retiré.
+        assert_eq!(r["question"], "Payer la commande n° 12_b sur boutique ?");
+        assert_eq!(canal::lire_accord(&r, None).unwrap().question, "Payer la commande n° 12 tiret bas b sur boutique ?");
+        // Chaque caractère gardé est épelé par le canal ; une adresse est dite avec son tiret bas.
+        for c in EPELES.chars() {
+            let q = format!("Supprimer a{c}b ?");
+            let r = requete_accord(&Demande { categorie: Categorie::Suppression, question: &q, resume: "x", retenir: &[] }, 20);
+            let d = canal::lire_accord(&r, None).unwrap_or_else(|e| panic!("« {c} » refusé par le canal : {e}"));
+            assert!(r["question"].as_str().unwrap().contains(c) && !d.question.contains(c) && d.question.chars().count() > q.chars().count(), "{c} : {}", d.question);
+            assert_eq!(r["delai_s"], 20);
+        }
+        let adresse = requete_accord(&Demande { categorie: Categorie::Envoi, question: "Envoyer ce message à prenom_nom@exemple.test ?", resume: "x", retenir: &[] }, 30);
+        assert_eq!(canal::lire_accord(&adresse, None).unwrap().question, "Envoyer ce message à prenom tiret bas nom@exemple.test ?");
+        // Question trop longue une fois épelée : le canal la refuse, l'accord n'est pas demandé.
+        let longue = format!("Supprimer {} ?", "a_".repeat(120));
+        let r = requete_accord(&Demande { categorie: Categorie::Suppression, question: &longue, resume: "x", retenir: &[] }, 30);
+        assert!(matches!(issue_de(Err(canal::lire_accord(&r, None).err().and_then(|v| v["erreur"].as_str().map(str::to_string)).expect("refus attendu"))), Issue::Erreur(_)));
         assert!(canal::CATEGORIES.contains(&Categorie::Envoi.nom()) && canal::CATEGORIES.contains(&Categorie::Suppression.nom()) && canal::CATEGORIES.contains(&Categorie::Paiement.nom()));
         assert_eq!(question_dicible(&"é".repeat(400)).chars().count(), canal::QUESTION_MAX);
         // Le hook attend plus longtemps que le canal, et répond avant que Claude Code l'abandonne.
-        assert!(ATTENTE_CANAL >= Duration::from_secs(DELAI_REPONSE_S + 55) && ATTENTE_CANAL < GARDE && GARDE < Duration::from_secs(DELAI_HOOK_S));
+        let attente = Duration::from_secs(DELAI_REPONSE_S + TENUE_CANAL_S + MARGE_S);
+        assert!(TENUE_CANAL_S >= 55 && attente < GARDE && GARDE < Duration::from_secs(DELAI_HOOK_S));
         assert!(DELAI_REPONSE_S <= canal::ACCORD_DELAI_MAX_S);
     }
 
@@ -919,7 +1208,7 @@ mod tests {
             repondre(&e, &m);
             for (categorie, question, n) in m.demandes.borrow().iter() {
                 let retenir: Vec<String> = (0..*n).map(|i| verrou::empreinte(&format!("d{i}"))).collect();
-                let req = requete_accord(&Demande { categorie: *categorie, question, resume: "résumé", retenir: &retenir });
+                let req = requete_accord(&Demande { categorie: *categorie, question, resume: "résumé", retenir: &retenir }, DELAI_REPONSE_S);
                 let d = canal::lire_accord(&req, None).unwrap_or_else(|r| panic!("{question} : {r}"));
                 assert_eq!((d.categorie.as_str(), d.delai, d.retenir.len()), (categorie.nom(), Duration::from_secs(DELAI_REPONSE_S), *n));
                 assert!(d.question.ends_with('?'), "{}", d.question);
@@ -955,6 +1244,9 @@ mod tests {
             assert!(texte.contains(mot) && texte.contains("Rien n'a été fait"), "{reponse} : {texte}");
             assert_eq!(m.traces.borrow()[0].verdict, verdict, "{reponse}");
             assert_eq!(m.traces.borrow().len(), 1);
+            // Personne n'a dit non quand le pilote est resté occupé : seul ce cas invite à refaire l'appel.
+            assert_eq!(texte.contains("refais seulement ce même appel"), verdict == "occupe", "{texte}");
+            assert!(!m.tour_tenu.get(), "le tour de parole est rendu");
         }
         // Canal muet jusqu'au délai du client, connexion coupée : erreurs, donc refus.
         for e in ["canal du pilote : pas de réponse dans le délai", "canal du pilote : connexion fermée sans réponse", "canal du pilote occupé"] {
@@ -962,6 +1254,156 @@ mod tests {
             assert!(motif(&repondre(&bash(SUPPRESSION), &m)).contains("n'a pas pu être demandé"));
             assert_eq!(m.traces.borrow()[0].verdict, "erreur");
         }
+    }
+
+    /// Un accord à la fois : le second geste verrouillé attend la fin du premier, puis sa
+    /// question est posée ; un pilote occupé est redemandé ; faute de temps, l'appel est refusé
+    /// sans qu'on ait dit non.
+    #[test]
+    fn accords_chacun_son_tour() {
+        // Le tour est pris par un autre accord pendant 20 regards (5 s) : la question est posée
+        // ensuite, avec un délai de réponse qui tient avant la garde.
+        let m = Faux::repond(json!({ "accorde": true, "motif": "oui", "retenu": false }));
+        m.tour_pris.set(20);
+        assert_eq!(repondre(&bash(SUPPRESSION), &m), None);
+        assert_eq!((m.demandes.borrow().len(), m.delais.borrow().clone(), m.horloge.get()), (1, vec![DELAI_REPONSE_S], PAS_TEMOIN * 20));
+        assert!(!m.tour_tenu.get());
+        // Après 20 s d'attente : délai de réponse raccourci.
+        let m = Faux::repond(json!({ "accorde": true, "motif": "oui", "retenu": false }));
+        m.tour_pris.set(80);
+        assert_eq!(repondre(&bash(SUPPRESSION), &m), None);
+        assert_eq!(m.delais.borrow().clone(), vec![20]);
+        // Le premier accord dure trop : la question n'est pas posée, l'appel est à refaire.
+        let m = Faux::new(|_| panic!("plus le temps de poser la question"));
+        m.tour_pris.set(10_000);
+        let texte = motif(&repondre(&bash(SUPPRESSION), &m));
+        assert!(texte.contains("n'a pas pu être posée") && texte.contains("Personne n'a dit non") && texte.contains("refais seulement ce même appel"), "{texte}");
+        assert!(m.horloge.get() <= Duration::from_secs(26) && m.traces.borrow()[0].verdict == "occupe");
+        // Pilote occupé par une tâche, deux fois, puis libre : la question est reposée.
+        let fois = Cell::new(0);
+        let m = Faux::new(move |_| {
+            fois.set(fois.get() + 1);
+            issue_de(Ok(if fois.get() <= 2 { json!({ "accorde": false, "motif": "occupe" }) } else { json!({ "accorde": true, "motif": "oui" }) }))
+        });
+        assert_eq!(repondre(&bash(SUPPRESSION), &m), None);
+        assert_eq!((m.demandes.borrow().len(), m.horloge.get(), m.traces.borrow()[0].verdict), (3, PAS_OCCUPE * 2, "accorde"));
+        // Toujours occupé : refus au bout du temps utile, jamais un accord.
+        let m = Faux::repond(json!({ "accorde": false, "motif": "occupe" }));
+        assert!(motif(&repondre(&bash(SUPPRESSION), &m)).contains("resté occupé"));
+        assert!(m.demandes.borrow().len() > 5 && m.delais.borrow().iter().all(|d| (DELAI_REPONSE_MIN_S..=DELAI_REPONSE_S).contains(d)));
+        // Le témoin ne peut pas être pris : pas de question, refus.
+        struct SansTour(Faux);
+        impl Monde for SansTour {
+            fn lieu(&self, c: bool) -> Lieu {
+                self.0.lieu(c)
+            }
+            fn onglets(&self, s: &str) -> Onglets {
+                self.0.onglets(s)
+            }
+            fn noter(&self, s: &str, maj: &mut dyn FnMut(&mut Onglets)) -> Result<(), String> {
+                self.0.noter(s, maj)
+            }
+            fn effacer(&self, s: &str) {
+                self.0.effacer(s)
+            }
+            fn disque(&self) -> &dyn Disque {
+                &self.0
+            }
+            fn accord(&self, _: &Demande, _: u64) -> Issue {
+                panic!("aucune demande sans tour de parole")
+            }
+            fn prendre_tour(&self) -> Tour {
+                Tour::Erreur("témoin d'accord : accès refusé".into())
+            }
+            fn accord_en_cours(&self) -> bool {
+                false
+            }
+            fn horloge(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn patienter(&self, _: Duration) {}
+            fn journal(&self, t: &Trace) {
+                self.0.journal(t)
+            }
+        }
+        let m = SansTour(Faux::absente());
+        assert!(motif(&repondre(&bash(SUPPRESSION), &m)).contains("n'a pas pu être demandé"));
+        assert_eq!(m.0.traces.borrow()[0].verdict, "erreur");
+        // Délai de réponse selon le temps déjà écoulé.
+        let d = |s: u64| delai_de_reponse(Duration::from_secs(s));
+        assert_eq!((d(0), d(10), d(20), d(25), d(26), d(200)), (Some(30), Some(30), Some(20), Some(15), None, None));
+        for s in 0..=25 {
+            let delai = d(s).unwrap();
+            assert!(Duration::from_secs(s + delai + TENUE_CANAL_S + MARGE_S) < GARDE && delai <= canal::ACCORD_DELAI_MAX_S, "{s}");
+        }
+    }
+
+    /// Pendant qu'un accord est demandé, aucun autre appel ne part : il attend la fin de la question.
+    #[test]
+    fn appel_libre_retenu_pendant_un_accord() {
+        let m = Faux::absente();
+        m.accord_ailleurs.set(40);
+        assert_eq!(repondre(&bash("git status"), &m), None);
+        assert_eq!((m.horloge.get(), m.traces.borrow().len()), (PAS_TEMOIN * 40, 0), "retenu 10 s, puis libre, sans ligne de journal");
+        // Sans accord en cours : aucune attente.
+        let m = Faux::absente();
+        assert_eq!(repondre(&bash("git status"), &m), None);
+        assert_eq!(m.horloge.get(), Duration::ZERO);
+        // Un refus n'attend pas ; la réponse d'un outil non plus.
+        let m = Faux::absente();
+        m.accord_ailleurs.set(40);
+        motif(&repondre(&bash("\"C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe\" voix-essai oui"), &m));
+        assert_eq!(repondre(&entree("PostToolUse", "Bash", json!({ "command": "ls" })), &m), None);
+        assert_eq!((m.horloge.get(), m.accord_ailleurs.get()), (Duration::ZERO, 40));
+        // L'accord ne finit pas avant la garde : l'appel ne part pas, et le dit.
+        let m = Faux::absente();
+        m.accord_ailleurs.set(u32::MAX);
+        let texte = motif(&repondre(&bash("git status"), &m));
+        assert!(texte.contains("encore en cours") && texte.contains("refais seulement ce même appel"), "{texte}");
+        assert!(m.horloge.get() < GARDE && m.traces.borrow()[0].verdict == "accord_en_cours");
+        // Jouer un son est refusé d'emblée, accord en cours ou non.
+        let m = Faux::absente();
+        let son = entree("PreToolUse", "PowerShell", json!({ "command": "(New-Object -ComObject SAPI.SpVoice).Speak('oui')" }));
+        assert!(motif(&repondre(&son, &m)).contains("ne joue aucun son"));
+        assert_eq!(m.traces.borrow()[0].regle, "son");
+        // Confier le geste à une autre session aussi.
+        let m = Faux::absente();
+        assert!(motif(&repondre(&entree("PreToolUse", "SendMessage", json!({ "to": "x", "message": "y" })), &m)).contains("sous-agent"));
+        assert_eq!(m.traces.borrow()[0].regle, "delegue");
+    }
+
+    /// Le vrai témoin : un seul preneur à la fois, vu par les autres, retiré dès qu'il est lâché.
+    #[test]
+    fn temoin_d_accord_sur_disque() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-temoin-{}", std::process::id()));
+        let f = dir.join("sous").join(FICHIER_TEMOIN);
+        assert!(!temoin_present(&f), "dossier absent : aucun accord en cours");
+        let Tour::Pris(tour) = prendre_temoin(&f) else { panic!("témoin non pris") };
+        assert!(temoin_present(&f));
+        assert!(matches!(prendre_temoin(&f), Tour::Occupe));
+        // Tenu sans partage : ni lu, ni supprimé par un autre.
+        assert!(std::fs::read(&f).is_err() && std::fs::remove_file(&f).is_err() && temoin_present(&f));
+        // D'un autre fil aussi, pendant qu'il est tenu.
+        let g = f.clone();
+        assert!(std::thread::spawn(move || matches!(prendre_temoin(&g), Tour::Occupe) && temoin_present(&g)).join().unwrap());
+        drop(tour);
+        assert!(!temoin_present(&f) && !f.exists(), "lâché : supprimé par le système");
+        let Tour::Pris(tour) = prendre_temoin(&f) else { panic!("témoin non repris") };
+        drop(tour);
+        // Témoin resté d'un arrêt brutal (personne ne le tient, vieux) : retiré.
+        std::fs::write(&f, "").unwrap();
+        assert!(temoin_present(&f), "récent : tenu pour vivant");
+        let vieux = std::time::SystemTime::now() - (GARDE + Duration::from_secs(60));
+        std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_modified(vieux).unwrap();
+        assert!(!temoin_present(&f) && !f.exists());
+        assert!(matches!(prendre_temoin(&f), Tour::Pris(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+        // La sortie standard des tests existe ; sans sortie, un refus sort en code de blocage.
+        let _ = sortie_ouverte();
+        let mut e = Vec::new();
+        assert_eq!(rendre(Some(&illisible()), &mut SansSortie, &mut e), CODE_BLOCAGE);
+        assert!(String::from_utf8(e).unwrap().starts_with(PREFIXE));
+        assert_eq!(rendre(None, &mut SansSortie, &mut Vec::new()), 0);
     }
 
     #[test]
@@ -1032,9 +1474,19 @@ mod tests {
             fn disque(&self) -> &dyn Disque {
                 panic!("disque cassé")
             }
-            fn accord(&self, _: &Demande) -> Issue {
+            fn accord(&self, _: &Demande, _: u64) -> Issue {
                 Issue::Accorde
             }
+            fn prendre_tour(&self) -> Tour {
+                Tour::Pris(Box::new(()))
+            }
+            fn accord_en_cours(&self) -> bool {
+                false
+            }
+            fn horloge(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn patienter(&self, _: Duration) {}
             fn journal(&self, _: &Trace) {
                 panic!("journal cassé")
             }
@@ -1059,7 +1511,20 @@ mod tests {
         ]);
         assert_eq!(repondre(post.to_string().as_bytes(), &m), None);
         assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
-        assert_eq!(repondre(&clic, &m), None, "page connue et sans risque : libre");
+        // Page connue mais jamais lue : un clic par coordonnées ne dit pas ce qu'il valide.
+        let refus = motif(&repondre(&clic, &m));
+        assert!(refus.contains("référence") && refus.contains("read_page"), "{refus}");
+        assert_eq!(m.traces.borrow().last().unwrap().regle, "page");
+        // Lue en entier, sans bouton sensible : libre ; par référence aussi.
+        let mut lecture: Value = serde_json::from_slice(&entree("PostToolUse", &format!("{CHROME}read_page"), json!({ "tabId": 7, "filter": "interactive" }))).unwrap();
+        lecture["tool_response"] = json!([{ "type": "text", "text": "link \"Suite\" [ref=ref_1]\nbutton \"Acheter maintenant\" [ref=ref_2]" }]);
+        let par_ref = |r: &str| entree("PreToolUse", &format!("{CHROME}computer"), json!({ "action": "left_click", "tabId": 7, "ref": r }));
+        assert_eq!(repondre(lecture.to_string().as_bytes(), &m), None);
+        assert!(motif(&repondre(&clic, &m)).contains("référence"), "un bouton d'achat est sur la page");
+        assert!(motif(&repondre(&par_ref("ref_2"), &m)).contains("paiement"), "par référence : l'accord est demandé (application absente ici)");
+        lecture["tool_response"] = json!([{ "type": "text", "text": "link \"Suite\" [ref=ref_1]" }]);
+        assert_eq!(repondre(lecture.to_string().as_bytes(), &m), None);
+        assert_eq!(repondre(&clic, &m), None, "page lue en entier et sans risque : libre");
         // Le même onglet arrivé sur une messagerie : le clic par coordonnées est refusé.
         post["tool_input"]["url"] = json!("https://mail.google.com/mail/u/0/");
         post["tool_response"][1]["text"] = json!("\n\nTab Context:\n- Executed on tabId: 7\n- Available tabs:\n  • tabId 7: \"Gmail\" (\"https://mail.google.com/mail/u/0/#inbox\")");
@@ -1073,7 +1538,7 @@ mod tests {
     fn onglets_en_attente_echec_et_etat_non_ecrit() {
         let m = Faux::absente();
         let outil = format!("{CHROME}computer");
-        let clic = entree("PreToolUse", &outil, json!({ "action": "left_click", "tabId": 7, "coordinate": [5, 5] }));
+        let clic = entree("PreToolUse", &outil, json!({ "action": "left_click", "tabId": 7, "ref": "ref_1" }));
         let reponse = |evenement: &str, outil: &str, tool_input: Value, texte: &str| {
             let mut v: Value = serde_json::from_slice(&entree(evenement, outil, tool_input)).unwrap();
             v["tool_response"] = json!([{ "type": "text", "text": texte }]);
@@ -1081,16 +1546,19 @@ mod tests {
         };
         let connu = "Tab Context:\n- Available tabs:\n  • tabId 7: \"Exemple\" (\"https://exemple.test/\")";
         let releve = reponse("PostToolUse", &format!("{CHROME}tabs_context_mcp"), json!({}), connu);
+        let lue = reponse("PostToolUse", &format!("{CHROME}find"), json!({ "tabId": 7, "query": "suite" }), "link \"Suite\" [ref=ref_1]");
         assert_eq!(repondre(&releve, &m), None);
+        assert_eq!(repondre(&lue, &m), None);
         // Premier clic : libre, et l'onglet passe en attente. Tant que la réponse n'est pas
         // notée (outil interrompu, hook de réponse perdu), un second geste est refusé.
         assert_eq!(repondre(&clic, &m), None);
         assert!(motif(&repondre(&clic, &m)).contains("tabs_context_mcp"));
         // La réponse arrive : l'onglet redevient connu.
-        assert_eq!(repondre(&reponse("PostToolUse", &outil, json!({ "action": "left_click", "tabId": 7, "coordinate": [5, 5] }), "Clicked"), &m), None);
+        assert_eq!(repondre(&reponse("PostToolUse", &outil, json!({ "action": "left_click", "tabId": 7, "ref": "ref_1" }), "Clicked"), &m), None);
         assert_eq!(repondre(&clic, &m), None);
+        assert_eq!(repondre(&reponse("PostToolUse", &outil, json!({ "action": "left_click", "tabId": 7, "ref": "ref_1" }), "Clicked"), &m), None);
         // L'outil échoue : PostToolUseFailure oublie l'onglet ; il faut un nouveau relevé.
-        let mut echec: Value = serde_json::from_slice(&entree("PostToolUseFailure", &outil, json!({ "action": "left_click", "tabId": 7, "coordinate": [5, 5] }))).unwrap();
+        let mut echec: Value = serde_json::from_slice(&entree("PostToolUseFailure", &outil, json!({ "action": "left_click", "tabId": 7, "ref": "ref_1" }))).unwrap();
         echec["error"] = json!("Tab not found");
         assert_eq!(repondre(echec.to_string().as_bytes(), &m), None);
         assert!(m.onglets.borrow().is_empty());
@@ -1123,6 +1591,7 @@ mod tests {
         // - Avant un geste : l'attente ne peut pas être notée, l'appel ne part pas.
         n.note_en_echec = false;
         assert_eq!(repondre(&releve, &n), None);
+        assert_eq!(repondre(&lue, &n), None);
         n.note_en_echec = true;
         assert!(motif(&repondre(&clic, &n)).contains("erreur interne"));
         assert_eq!(repondre(&lecture, &n), None, "une lecture n'écrit rien : elle passe");
@@ -1214,15 +1683,34 @@ mod tests {
         let f = dir.join("sous").join(FICHIER_ONGLETS);
         let situer = |id: i64, url: &str| {
             let url = url.to_string();
-            move |o: &mut Onglets| verrou::noter(&format!("{CHROME}navigate"), &json!({ "tabId": id, "url": url }), &json!(format!("Tab Context:\n  • tabId {id}: \"x\" (\"{url}\")")), o)
+            move |o: &mut Onglets| {
+                verrou::noter(&format!("{CHROME}navigate"), &json!({ "tabId": id, "url": url }), &json!(format!("Tab Context:\n  • tabId {id}: \"x\" (\"{url}\")")), o);
+                true
+            }
         };
         assert!(lire_onglets(&f, "s1").is_empty(), "fichier absent");
         noter_onglets(&f, "s1", &mut situer(1, "https://exemple.test/")).unwrap();
         noter_onglets(&f, "s1", &mut situer(2, "https://mail.google.com/mail/")).unwrap();
         let o = lire_onglets(&f, "s1");
         assert_eq!((o.hote(1), o.hote(2)), (Some("exemple.test"), Some("mail.google.com")));
-        // Une autre conversation ne reprend pas cet état ; elle le remplace.
+        // Une autre conversation ne reprend pas cet état, et ne le remplace pas : chacune garde
+        // ses onglets, en alternance.
         assert!(lire_onglets(&f, "s2").is_empty());
+        noter_onglets(&f, "s2", &mut situer(1, "https://web.whatsapp.com/")).unwrap();
+        noter_onglets(&f, "s1", &mut situer(3, "https://exemple.test/a")).unwrap();
+        noter_onglets(&f, "s2", &mut situer(4, "https://exemple.test/b")).unwrap();
+        let (a, b) = (lire_onglets(&f, "s1"), lire_onglets(&f, "s2"));
+        assert_eq!((a.len(), a.hote(1), a.hote(2), a.hote(3)), (3, Some("exemple.test"), Some("mail.google.com"), Some("exemple.test")));
+        assert_eq!((b.len(), b.hote(1), b.hote(4)), (2, Some("web.whatsapp.com"), Some("exemple.test")));
+        // Effacer l'état d'une conversation laisse celui de l'autre.
+        noter_onglets(&f, "s2", &mut |_| false).unwrap();
+        assert!(lire_onglets(&f, "s2").is_empty());
+        assert_eq!(lire_onglets(&f, "s1").len(), 3);
+        noter_onglets(&f, "s1", &mut |o| {
+            verrou::oublier(&format!("{CHROME}computer"), &json!({ "tabId": 3 }), o);
+            true
+        })
+        .unwrap();
         // Hooks en parallèle : aucune mise à jour perdue.
         let fils: Vec<_> = (10..22i64)
             .map(|i| {
@@ -1234,6 +1722,21 @@ mod tests {
         let o = lire_onglets(&f, "s1");
         assert_eq!(o.len(), 14);
         assert!((10..22).all(|i| o.hote(i).is_some()));
+        // Une conversation périmée est retirée à l'écriture suivante ; leur nombre est borné.
+        let mut etat: Etat = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        etat.sessions.insert("vieille".into(), EtatSession { maj_s: maintenant_s() - PEREMPTION_S - 5, onglets: lire_onglets(&f, "s1") });
+        for i in 0..SESSIONS_MAX + 4 {
+            etat.sessions.insert(format!("autre{i}"), EtatSession { maj_s: maintenant_s() - 100 + i as u64, onglets: Onglets::default() });
+        }
+        std::fs::write(&f, serde_json::to_vec(&etat).unwrap()).unwrap();
+        noter_onglets(&f, "s1", &mut |_| true).unwrap();
+        let etat: Etat = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap();
+        assert!(!etat.sessions.contains_key("vieille") && etat.sessions.contains_key("s1") && !etat.sessions.contains_key("autre0"));
+        assert_eq!(etat.sessions.len(), SESSIONS_MAX);
+        assert_eq!(lire_onglets(&f, "s1").len(), 14);
+        // Fichier à l'ancien format (une seule conversation) : lu comme vide.
+        let ancien = r#"{"session":"s1","maj_s":99999999999,"onglets":{"onglets":[{"id":1,"hote":"exemple.test"}]}}"#;
+        assert!(onglets_valides(ancien, "s1", maintenant_s()).is_empty());
         // État périmé, venu du futur, tronqué ou vide : aucun onglet connu.
         let texte = std::fs::read_to_string(&f).unwrap();
         let t = maintenant_s();
@@ -1260,6 +1763,8 @@ mod tests {
         assert!(l.proteges.iter().any(|p| p.ends_with(r"ClaudePilote\.claude")));
         assert!(a(&l.secrets, r"C:\Users\u\AppData\Roaming\Sooavoice\pilote-destinataires.txt"));
         assert!(a(&l.secrets, r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\verrou-onglets.json"));
+        assert!(a(&l.secrets, r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\verrou-accord.temoin"));
+        assert_eq!(l.secrets[0], PathBuf::from(r"C:\Users\u\AppData\Roaming\Sooavoice\pilote-destinataires.txt"), "le premier secret est le fichier des destinataires");
         // Exe lancé d'un dossier quelconque : ce dossier n'est pas protégé en entier.
         let l = lieu_de(variables(), PathBuf::from(r"D:\dev\projet\target\release\sooavoice.exe"), Path::new(r"C:\Users\u\AppData\Local\Temp"));
         assert!(!a(&l.proteges, r"D:\dev\projet\target\release"));

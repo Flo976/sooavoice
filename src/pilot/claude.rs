@@ -15,8 +15,9 @@
 //! - Verrou : des hooks `PreToolUse`, `PostToolUse` et `PostToolUseFailure` (`sooavoice claude-verrou`, voir
 //!   `verrou_hook`) classent chaque appel d'outil ; paiement, suppression définitive et envoi à un
 //!   destinataire incertain demandent un oui à voix haute. Une conversation ouverte avec d'autres
-//!   réglages (avant une mise à jour) n'a pas ce verrou : plus aucune demande ne lui est écrite,
-//!   une conversation neuve la remplace.
+//!   réglages (avant une mise à jour) n'a pas ce verrou : à la demande suivante elle est terminée
+//!   (son onglet se ferme avec elle) et une conversation neuve la remplace ; ses réponses, s'il en
+//!   venait encore, ne sont plus remises à l'application.
 //!
 //! Journal : jamais le texte des demandes ni des réponses.
 
@@ -253,9 +254,34 @@ pub struct Session {
     prevenu: bool,
 }
 
-/// Bulle d'une conversation neuve ouverte à la place d'une conversation sans verrou.
+/// Bulle d'une conversation neuve ouverte à la place d'une conversation sans verrou, terminée.
 const RELANCEE: &str = "Claude : nouvelle conversation ouverte, avec le verrou de cette version. L'ancienne n'en avait pas : \
-                        elle ne reçoit plus rien, fermez son onglet. La nouvelle ne connaît pas ce qui s'y est dit.";
+                        elle a été fermée. La nouvelle ne connaît pas ce qui s'y est dit.";
+/// La même, quand l'ancienne conversation n'a pas pu être terminée.
+const RELANCEE_A_FERMER: &str = "Claude : nouvelle conversation ouverte, avec le verrou de cette version. L'ancienne n'en avait pas et n'a pas pu être fermée : \
+                                 elle ne reçoit plus rien, fermez son onglet (le premier de la fenêtre). La nouvelle ne connaît pas ce qui s'y est dit.";
+/// Identifiant de la conversation sans verrou remplacée : ses réponses ne sont plus remises.
+const FICHIER_ECARTEE: &str = "session.ecartee";
+
+/// Termine un processus (code de sortie 0 : Windows Terminal ferme alors son onglet). À n'appeler
+/// que pour un `claude.exe` reconnu par `find_pid` : lancé par Sooavoice, avec cet identifiant.
+fn terminer(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    // SAFETY : poignée ouverte ici, fermée avant de sortir.
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+        let fait = TerminateProcess(h, 0).is_ok();
+        let _ = CloseHandle(h);
+        fait
+    }
+}
+
+/// La réponse vient de la conversation sans verrou qui a été remplacée (son hook `Stop` pointe
+/// sur le même dossier) : elle n'est pas celle du pilote.
+fn ecartee(dir: &Path, session: Option<&str>) -> bool {
+    session.is_some_and(|s| s.len() == 36 && std::fs::read_to_string(dir.join(FICHIER_ECARTEE)).is_ok_and(|e| e.trim() == s))
+}
 
 impl Session {
     pub fn new(dir: PathBuf, pc_md: PathBuf) -> Self {
@@ -306,10 +332,18 @@ impl Session {
                 // Exe introuvable : dans le doute, la conversation ouverte n'est pas sûre.
                 let exe = std::env::current_exe().ok();
                 if alive && exe.as_deref().is_none_or(|e| self.sans_verrou(e)) {
-                    // Sans intervention de l'utilisateur : la demande part dans une conversation
-                    // neuve (nouvel onglet), qui devient la conversation du pilote.
+                    // Sans intervention de l'utilisateur : l'ancienne conversation est terminée
+                    // (lancée avec tout autorisé et sans verrou, elle ne doit rester ni visible ni
+                    // active), et la demande part dans une conversation neuve, qui devient celle
+                    // du pilote. Si elle survit, ses réponses sont écartées (`hook_reply`).
+                    let ancienne = self.uuid();
+                    if let Some(u) = &ancienne {
+                        let _ = std::fs::write(self.dir.join(FICHIER_ECARTEE), u);
+                    }
+                    let fermee = ancienne.as_deref().and_then(find_pid).is_some_and(terminer);
+                    info!(fermee, "pilote : conversation sans verrou remplacée");
                     self.launch(&t)?;
-                    return Ok(RELANCEE.into());
+                    return Ok(if fermee { RELANCEE } else { RELANCEE_A_FERMER }.into());
                 }
                 if alive {
                     self.write("texte", &t)?;
@@ -431,10 +465,14 @@ fn launch_args(dir: &Path, claude: &Path, uuid: &str, settings: &Path, prompt: &
         p(dir),
         p(claude),
         "--dangerously-skip-permissions".into(),
-        // Ses choix s'affichent dans la console : ni bulle ni voix. Suivi d'une autre option, car
-        // celle-ci accepte plusieurs valeurs.
+        // `AskUserQuestion` : ses choix s'affichent dans la console, ni bulle ni voix. Les autres
+        // confient un travail à une autre session ou à plus tard, hors du verrou (le hook les
+        // refuse aussi). Suivi d'une autre option, car celle-ci accepte plusieurs valeurs.
         "--disallowedTools".into(),
         "AskUserQuestion".into(),
+        "SendMessage".into(),
+        "RemoteTrigger".into(),
+        "CronCreate".into(),
         "--session-id".into(),
         uuid.into(),
         "--settings".into(),
@@ -658,6 +696,12 @@ pub fn hook_reply(dir: &Path) -> anyhow::Result<()> {
     let Some(t) = v.get("last_assistant_message").and_then(|t| t.as_str()).filter(|t| !t.trim().is_empty()) else {
         return Ok(());
     };
+    // Conversation sans verrou remplacée après une mise à jour : sa réponse n'est pas celle du
+    // pilote, elle n'est ni affichée ni dite. (Pas de filtre sur la session courante : « efface »
+    // peut changer l'identifiant de session de la conversation du pilote.)
+    if ecartee(dir, v.get("session_id").and_then(|s| s.as_str())) {
+        return Ok(());
+    }
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
     let req = serde_json::json!({ "type": "reponse", "id": ms.to_string(), "texte": t });
     if super::canal::demander(&req, HOOK_WAIT).is_ok_and(|r| r.get("erreur").is_none()) {
@@ -831,7 +875,8 @@ mod tests {
         assert_eq!(&a[..6], ["-w", WINDOW, "nt", "-d", r"C:\A B", r"C:\c.exe"]);
         assert_eq!(a.last().unwrap(), "fais le point");
         let i = a.iter().position(|x| x == "--disallowedTools").unwrap();
-        assert!(a[i + 1] == "AskUserQuestion" && a[i + 2].starts_with("--"), "{a:?}");
+        assert_eq!(a[i + 1..i + 5], ["AskUserQuestion", "SendMessage", "RemoteTrigger", "CronCreate"], "{a:?}");
+        assert!(a[i + 5].starts_with("--"), "option à plusieurs valeurs : suivie d'une autre option, pas de la demande ({a:?})");
         assert!(launch_args(p(r"C:\a;b"), p("c"), "u", p("r"), p("c"), "x").is_err());
         assert!(launch_args(p("a"), p("c"), "u", p("r"), p("c"), " ").is_err());
         let (a, b) = (new_uuid().unwrap(), new_uuid().unwrap());
@@ -913,8 +958,32 @@ mod tests {
         assert!(s.perimee(exe) && s.sans_verrou(exe), "conversation lancée avant le verrou");
         std::fs::write(dir.join("reglages.json"), settings_json(Path::new(r"C:\autre\s.exe"), &dir)).unwrap();
         assert!(s.perimee(exe) && s.sans_verrou(exe), "hooks d'un autre exe");
-        assert!(RELANCEE.contains("verrou") && RELANCEE.contains("fermez"));
+        assert!(RELANCEE.contains("verrou") && RELANCEE.contains("a été fermée") && RELANCEE_A_FERMER.contains("verrou") && RELANCEE_A_FERMER.contains("fermez"));
+        // Réponses de la conversation remplacée : écartées, elles seules.
+        let (ancienne, nouvelle) = ("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002");
+        assert!(!ecartee(&dir, Some(ancienne)), "aucune conversation remplacée");
+        std::fs::write(dir.join(FICHIER_ECARTEE), format!("{ancienne}\n")).unwrap();
+        assert!(ecartee(&dir, Some(ancienne)));
+        assert!(!ecartee(&dir, Some(nouvelle)) && !ecartee(&dir, None) && !ecartee(&dir, Some("")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L'ancienne conversation est terminée par son identifiant de processus, avec le code 0.
+    #[test]
+    fn processus_termine() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut enfant = std::process::Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("processus d'essai");
+        assert!(enfant.try_wait().unwrap().is_none(), "il tourne");
+        assert!(terminer(enfant.id()));
+        assert_eq!(enfant.wait().unwrap().code(), Some(0));
+        // Processus inexistant : rien n'est fait.
+        assert!(!terminer(0));
     }
 
     #[test]
