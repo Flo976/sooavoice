@@ -27,6 +27,7 @@
 //! Une panique du thread ne laisse ni Freefall seul ni la dictée bloquée (`task_active`).
 
 pub mod arrange;
+pub mod canal;
 pub mod chatgpt;
 pub mod claude;
 pub mod confirm;
@@ -39,7 +40,7 @@ pub mod quick;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -314,6 +315,105 @@ pub struct Utterance {
     pub forced_cut: bool,
     /// Dit touche maintenue : adressé au pilote dans tous les états, phrase entière.
     pub ptt: bool,
+    pub origine: Origine,
+    /// Mesures de la transcription (`Transcript`) ; valeurs neutres hors de l'application.
+    pub speech_end_at: Instant,
+    pub transcribed_at: Instant,
+    pub audio_ms: u32,
+    pub inference_ms: u32,
+}
+
+/// D'où vient une phrase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Origine {
+    /// Dite par l'utilisateur au micro.
+    #[default]
+    Micro,
+    /// Injectée sans micro (`pilote-essai`, `pilote-ordre`, canal) : ne donne jamais d'accord.
+    Essai,
+}
+
+impl Origine {
+    pub fn nom(self) -> &'static str {
+        match self {
+            Origine::Micro => "micro",
+            Origine::Essai => "essai",
+        }
+    }
+}
+
+impl Utterance {
+    /// Phrase sans mesure (sous-commandes, essais, tests) : entière, tous ses instants à `at`.
+    pub fn neutre(segment_id: u64, text: impl Into<String>, at: Instant, origine: Origine, ptt: bool) -> Self {
+        Self {
+            segment_id,
+            text: text.into(),
+            detected_at: at,
+            backend: BackendKind::Gpu,
+            forced_cut: false,
+            ptt,
+            origine,
+            speech_end_at: at,
+            transcribed_at: at,
+            audio_ms: 0,
+            inference_ms: 0,
+        }
+    }
+}
+
+/// Accord demandé de l'extérieur (hook de Claude Code, par le canal) : un oui ou un non à la voix.
+#[derive(Debug, Clone)]
+pub struct AccordDemande {
+    /// « paiement », « suppression » ou « envoi » (journal).
+    pub categorie: String,
+    /// Ce qui sera dit et affiché, suivi de « Dites oui ou non. ».
+    pub question: String,
+    /// Court, sans donnée personnelle (journal).
+    pub resume: String,
+    /// Empreintes à mémoriser dans `fichier` si l'accord est donné.
+    pub retenir: Vec<String>,
+    pub fichier: Option<PathBuf>,
+    pub delai: Duration,
+}
+
+/// Réponse à une demande d'accord. Motifs : « oui », « non », « delai », « muet » (la question ne
+/// peut pas être dite), « autre_phrase », « occupe », « abandon » (demandeur parti).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    pub accorde: bool,
+    pub motif: &'static str,
+    /// Les empreintes demandées sont dans la liste persistante.
+    pub retenu: bool,
+}
+
+/// Oui (vrai) ou non (faux) à un accord : phrase entière, mots normalisés. « Ajanony » et « stop »
+/// valent non.
+fn accord_mot(text: &str, d: &Decision) -> Option<bool> {
+    match d {
+        Decision::Control(PilotControl::Yes) => return Some(true),
+        Decision::Control(_) | Decision::Session(claude::Cmd::Interrupt) => return Some(false),
+        _ => {}
+    }
+    match crate::voicecmd::normalize(text).as_str() {
+        "oui" | "oui oui" | "d accord" | "ok" | "okay" | "vas y" | "je confirme" | "confirme" | "c est bon" => Some(true),
+        "non" | "non non" | "annule" | "pas d accord" | "refuse" | "stop" | "arrete" => Some(false),
+        _ => None,
+    }
+}
+
+/// Nom court d'une décision (journal des durées).
+fn decision_name(d: &Decision) -> &'static str {
+    match d {
+        Decision::Control(_) => "controle",
+        Decision::Quick(_) => "quick",
+        Decision::Learn(_) => "apprend",
+        Decision::Delegate(_) => "delegue",
+        Decision::Arrange(_) => "arrange",
+        Decision::Session(_) => "session",
+        Decision::Task(_) => "tache",
+        Decision::TooShort(_) => "court",
+        Decision::Empty => "vide",
+    }
 }
 
 /// Inscription dans l'historique (fournie par l'App : le pilote ne dépend pas de `history`).
@@ -343,6 +443,10 @@ enum Msg {
     SetActive(bool, u64),
     /// Vérifier le modèle (entrée dans le mode pilote) : met à jour la phase.
     Check,
+    /// Accord demandé de l'extérieur (identifiant, demande, canal de la réponse).
+    Accord(u64, AccordDemande, Sender<Verdict>),
+    /// Le demandeur de cet accord est parti.
+    AccordAnnule(u64),
     Shutdown,
 }
 
@@ -353,6 +457,11 @@ pub struct PilotHandle {
     task_active: Arc<AtomicBool>,
     words: Arc<PilotWords>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// La voix peut dire une question maintenant (tenu à jour par l'App) ; faux par défaut.
+    voix_possible: Arc<AtomicBool>,
+    next_accord: Arc<AtomicU64>,
+    /// Observations pour les essais du canal.
+    diffusion: Arc<canal::Diffusion>,
 }
 
 impl PilotHandle {
@@ -361,6 +470,8 @@ impl PilotHandle {
         let task_active = Arc::new(AtomicBool::new(false));
         let (run_tx, run_rx) = unbounded();
         let words = PilotWords::from_settings(&settings);
+        let voix_possible = Arc::new(AtomicBool::new(false));
+        let diffusion = Arc::new(canal::Diffusion::default());
         let mut w = Worker {
             words: words.clone(),
             s: settings,
@@ -381,12 +492,53 @@ impl PilotHandle {
             release_pending: false,
             prev_forced_cut: false,
             pending_delegation: None,
+            accord: None,
+            voix_possible: voix_possible.clone(),
+            diffusion: diffusion.clone(),
+            vers_claude: false,
         };
         let thread = std::thread::Builder::new()
             .name("sv-pilote".into())
             .spawn(move || w.run_guarded())
             .context("création du thread sv-pilote")?;
-        Ok(Self { tx, task_active, words: Arc::new(words), thread: Arc::new(Mutex::new(Some(thread))) })
+        Ok(Self {
+            tx,
+            task_active,
+            words: Arc::new(words),
+            thread: Arc::new(Mutex::new(Some(thread))),
+            voix_possible,
+            next_accord: Arc::new(AtomicU64::new(1)),
+            diffusion,
+        })
+    }
+
+    /// L'App dit si la voix peut poser une question maintenant (voix active, hors réunion, session
+    /// ouverte). Sans cela, un accord demandé est refusé (« muet ») : personne ne l'entendrait.
+    pub fn set_voix_possible(&self, on: bool) {
+        self.voix_possible.store(on, Ordering::SeqCst);
+    }
+
+    pub fn voix_possible(&self) -> bool {
+        self.voix_possible.load(Ordering::SeqCst)
+    }
+
+    /// Observations du pilote pour les essais du canal.
+    pub fn diffusion(&self) -> &Arc<canal::Diffusion> {
+        &self.diffusion
+    }
+
+    /// Demande un accord vocal (un seul à la fois). Rend son identifiant et le canal du verdict ;
+    /// canal fermé sans verdict : pilote arrêté, à prendre pour un refus.
+    pub fn accord(&self, d: AccordDemande) -> (u64, Receiver<Verdict>) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let id = self.next_accord.fetch_add(1, Ordering::SeqCst);
+        let _ = self.tx.send(Msg::Accord(id, d, tx));
+        (id, rx)
+    }
+
+    /// Le demandeur de cet accord est parti : la question est retirée, rien n'est accordé.
+    pub fn annuler_accord(&self, id: u64) {
+        let _ = self.tx.send(Msg::AccordAnnule(id));
     }
 
     /// Phrase dite en mode pilote (non bloquant).
@@ -493,6 +645,26 @@ struct Worker {
     prev_forced_cut: bool,
     /// Demande déléguée pendant une tâche Freefall : envoyée à la fin de la tâche (arrêtée).
     pending_delegation: Option<delegate::Delegation>,
+    /// Accord demandé de l'extérieur, en attente d'un oui ou d'un non à la voix.
+    accord: Option<Accord>,
+    voix_possible: Arc<AtomicBool>,
+    diffusion: Arc<canal::Diffusion>,
+    /// Une demande est partie à la conversation Claude pendant la phrase (ou la fin de tâche) en cours.
+    vers_claude: bool,
+}
+
+/// Accord en attente.
+struct Accord {
+    id: u64,
+    categorie: String,
+    retenir: Vec<String>,
+    fichier: Option<PathBuf>,
+    /// Instant où la question a été posée ; refus automatique à `deadline`.
+    asked: Instant,
+    deadline: Instant,
+    /// Phase à remettre à la réponse.
+    before: PilotPhase,
+    reply: Sender<Verdict>,
 }
 
 impl Worker {
@@ -529,6 +701,11 @@ impl Worker {
     fn recover_from_panic(&mut self) {
         self.task_active.store(false, Ordering::SeqCst);
         self.pending_delegation = None;
+        if let Some(a) = self.accord.take() {
+            // Jamais d'accord après une erreur interne.
+            let _ = a.reply.send(Verdict { accorde: false, motif: "occupe", retenu: false });
+            self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
+        }
         let had_task = if let Some(mut t) = self.task.take() {
             t.run.kill();
             let _ = t.run.child.wait();
@@ -576,6 +753,13 @@ impl Worker {
                         }
                     }
                     Ok(Msg::Check) => self.check(),
+                    Ok(Msg::Accord(id, d, reply)) => self.accord_demande(id, d, reply),
+                    Ok(Msg::AccordAnnule(id)) => {
+                        if self.accord.as_ref().is_some_and(|a| a.id == id) {
+                            self.accord_fin(false, "abandon");
+                            self.notify("Accord abandonné : la demande a été retirée.", ToastKind::Info);
+                        }
+                    }
                     Ok(Msg::Shutdown) | Err(_) => {
                         self.shutdown();
                         break;
@@ -593,7 +777,7 @@ impl Worker {
     /// Attente du prochain tour de boucle : pas court pendant une tâche (ou des touches à
     /// relâcher), sinon jusqu'à la prochaine vérification du modèle, sinon un long sommeil.
     fn wait_time(&self) -> Duration {
-        if self.task.is_some() || self.release_pending {
+        if self.task.is_some() || self.release_pending || self.accord.is_some() {
             return TICK;
         }
         match self.next_check {
@@ -607,6 +791,7 @@ impl Worker {
     fn recheck(&mut self) {
         if self.active
             && self.task.is_none()
+            && self.accord.is_none()
             && self.s.check_model
             && self.next_check.is_some_and(|at| Instant::now() >= at)
         {
@@ -659,7 +844,169 @@ impl Worker {
         }
     }
 
+    /// Accord demandé de l'extérieur : la question est posée à la voix et reste affichée. Refus
+    /// immédiat si un autre accord ou une tâche est en cours (« occupe »), ou si la question ne peut
+    /// pas être dite (« muet » : réunion, session verrouillée, voix coupée).
+    fn accord_demande(&mut self, id: u64, d: AccordDemande, reply: Sender<Verdict>) {
+        info!(categorie = %d.categorie, resume = %d.resume, "pilote : accord demandé");
+        let motif = if self.accord.is_some() || self.task.is_some() {
+            Some("occupe")
+        } else if !self.voix_possible.load(Ordering::SeqCst) || !self.env.desktop.input_ready() {
+            Some("muet")
+        } else {
+            None
+        };
+        if let Some(motif) = motif {
+            info!(categorie = %d.categorie, accorde = false, motif, attente_ms = 0u64, "pilote : accord");
+            let _ = reply.send(Verdict { accorde: false, motif, retenu: false });
+            if motif == "muet" {
+                self.notify(
+                    format!("Accord demandé ({}) : la question ne peut pas être dite maintenant. Refusé, rien n'a été fait.", d.categorie),
+                    ToastKind::Warning,
+                );
+            }
+            return;
+        }
+        let now = Instant::now();
+        self.accord = Some(Accord {
+            id,
+            categorie: d.categorie,
+            retenir: d.retenir,
+            fichier: d.fichier,
+            asked: now,
+            deadline: now + d.delai,
+            before: self.phase,
+            reply,
+        });
+        self.set_phase(PilotPhase::Confirm);
+        self.sink.send(AppEvent::Pilot(PilotEvent::Question(Some(format!("{} Dites oui ou non.", d.question.trim())))));
+    }
+
+    /// Fin de l'accord en attente : empreintes retenues si accordé, question retirée, phase
+    /// d'avant, verdict rendu au demandeur.
+    fn accord_fin(&mut self, accorde: bool, motif: &'static str) {
+        let Some(a) = self.accord.take() else { return };
+        let mut retenu = false;
+        if accorde
+            && !a.retenir.is_empty()
+            && let Some(f) = &a.fichier
+        {
+            match canal::retenir(f, &a.retenir) {
+                Ok(()) => retenu = true,
+                Err(e) => warn!("pilote : destinataires confirmés non enregistrés : {e}"),
+            }
+        }
+        self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
+        self.set_phase(a.before);
+        info!(
+            categorie = %a.categorie,
+            accorde,
+            motif,
+            attente_ms = a.asked.elapsed().as_millis() as u64,
+            "pilote : accord"
+        );
+        let _ = a.reply.send(Verdict { accorde, motif, retenu });
+        // L'icône a pu manquer une vérification du modèle pendant la question.
+        if self.active && self.s.check_model && self.s.cerveau != PilotBrain::Claude {
+            self.next_check = Some(Instant::now());
+        }
+    }
+
+    /// Délai de l'accord en attente, ou question devenue inaudible (session verrouillée, réunion).
+    fn accord_tick(&mut self) {
+        let Some(a) = self.accord.as_ref() else { return };
+        if Instant::now() >= a.deadline {
+            self.accord_fin(false, "delai");
+            self.refuse("Pas de réponse : je n'ai rien fait.", ToastKind::Info);
+        } else if !self.voix_possible.load(Ordering::SeqCst) || !self.env.desktop.input_ready() {
+            self.accord_fin(false, "muet");
+            self.notify("Accord refusé : la question ne peut plus être entendue. Rien n'a été fait.", ToastKind::Warning);
+        }
+    }
+
+    /// Phrase reçue pendant un accord en attente. Some(compte rendu) : la phrase s'arrête là ;
+    /// None : elle suit son chemin normal (l'accord est alors refusé, sauf phrase d'avant la question).
+    ///
+    /// Un oui n'accorde que s'il vient du micro, touche maintenue ou phrase entière du mode pilote,
+    /// et s'il a été dit après la question. Un non refuse d'où qu'il vienne (refuser est sans danger).
+    fn accord_phrase(&mut self, u: &Utterance, d: &Decision, current: bool, fragment: bool) -> Option<String> {
+        let a = self.accord.as_ref()?;
+        let avant = u.detected_at < a.asked + YES_AFTER_QUESTION;
+        match accord_mot(&u.text, d) {
+            Some(true) => {
+                let ignore = if u.origine != Origine::Micro {
+                    Some(("Un essai ne peut pas donner d'accord.", "oui d'un essai ignoré"))
+                } else if avant {
+                    Some(("« Oui » ignoré : dit avant la question. Écoutez-la, puis répondez.", "oui ignoré, dit avant la question"))
+                } else if !(u.ptt || (current && !fragment)) {
+                    Some(("« Oui » ignoré : phrase coupée, ou dite hors du mode pilote. Redites-le.", "oui ignoré, phrase coupée ou hors du mode pilote"))
+                } else {
+                    None
+                };
+                match ignore {
+                    Some((bulle, compte_rendu)) => {
+                        info!(segment = u.segment_id, origine = u.origine.nom(), "pilote : oui ignoré pour l'accord en attente");
+                        self.record(u, false, "→ pilote (accord, oui ignoré)");
+                        self.notify(bulle, ToastKind::Warning);
+                        Some(format!("accord : {compte_rendu}"))
+                    }
+                    None => {
+                        self.record(u, true, "→ pilote (accord)");
+                        self.accord_fin(true, "oui");
+                        self.notify("Accord donné.", ToastKind::Info);
+                        Some("accord : oui".into())
+                    }
+                }
+            }
+            Some(false) => {
+                self.record(u, true, "→ pilote (accord)");
+                self.accord_fin(false, "non");
+                self.notify("Refusé : rien n'a été fait.", ToastKind::Info);
+                Some("accord : non".into())
+            }
+            // Phrase d'avant la question (transcrite en retard) : elle n'y répond pas.
+            None if avant => None,
+            None => {
+                self.accord_fin(false, "autre_phrase");
+                self.notify("Accord refusé : une autre phrase a été dite. Rien n'a été fait.", ToastKind::Info);
+                None
+            }
+        }
+    }
+
+    /// Fin du traitement d'une phrase : UNE ligne de mesure, compte rendu pour l'App et les essais.
+    fn traitee(&mut self, u: &Utterance, decision: &'static str, entree: Instant, outcome: String, task_started: bool) {
+        let fin = Instant::now();
+        let ms = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis() as u64;
+        info!(
+            segment = u.segment_id,
+            decision,
+            origine = u.origine.nom(),
+            ptt = u.ptt,
+            audio_ms = u.audio_ms,
+            inference_ms = u.inference_ms,
+            // Fin réelle de la parole → fin détectée (silence attendu par la détection de voix).
+            detection_ms = ms(u.speech_end_at, u.detected_at),
+            transcription_ms = ms(u.detected_at, u.transcribed_at),
+            attente_ms = ms(u.transcribed_at, entree),
+            action_ms = ms(entree, fin),
+            total_ms = ms(u.detected_at, fin),
+            "pilote : phrase traitée"
+        );
+        self.diffusion.diffuser(canal::Obs::Traite {
+            segment: u.segment_id,
+            resultat: outcome.clone(),
+            tache: task_started,
+            claude: self.vers_claude,
+        });
+        if decision != "vide" {
+            self.sink.send(AppEvent::Pilot(PilotEvent::Handled { segment_id: u.segment_id, outcome, task_started }));
+        }
+    }
+
     fn on_utterance(&mut self, u: Utterance) {
+        let entree = Instant::now();
+        self.vers_claude = false;
         // Index en mémoire (copie partagée) : aucune attente sur SQLite ni sur un scan.
         let index = self.env.kb.as_ref().map(|k| k.index());
         let resolver = quick::Resolver::new(index.as_deref(), &self.s);
@@ -682,11 +1029,25 @@ impl Worker {
         let after_cut = std::mem::replace(&mut self.prev_forced_cut, u.forced_cut);
         let fragment = !u.ptt && (u.forced_cut || after_cut);
         let mut task_started = false;
+        let name = decision_name(&decision);
+        if self.accord.is_some()
+            && decision != Decision::Empty
+            && let Some(outcome) = self.accord_phrase(&u, &decision, current, fragment)
+        {
+            if decision == Decision::Control(PilotControl::Stop) {
+                self.sink.send(AppEvent::Pilot(PilotEvent::Taire));
+            }
+            self.traitee(&u, "accord", entree, outcome, false);
+            return;
+        }
         if matches!(decision, Decision::Control(PilotControl::Stop) | Decision::Session(claude::Cmd::Interrupt)) {
             self.sink.send(AppEvent::Pilot(PilotEvent::Taire));
         }
         let outcome: String = match decision {
-            Decision::Empty => return,
+            Decision::Empty => {
+                self.traitee(&u, name, entree, "vide : rien à faire".into(), false);
+                return;
+            }
             Decision::Control(PilotControl::Stop) => {
                 self.record(&u, self.task.is_some(), "→ pilote");
                 if self.task.is_some() {
@@ -886,8 +1247,7 @@ impl Worker {
                 }
             }
         };
-        debug!(segment = u.segment_id, resultat = %outcome, "pilote : phrase traitée");
-        self.sink.send(AppEvent::Pilot(PilotEvent::Handled { segment_id: u.segment_id, outcome, task_started }));
+        self.traitee(&u, name, entree, outcome, task_started);
     }
 
     /// Ouverture réussie par un ordre simple : score de la cible augmenté (jamais une recherche,
@@ -906,6 +1266,7 @@ impl Worker {
         let (dir, pc_md) = claude_paths(&self.env);
         match self.env.desktop.session(&cmd, dir, pc_md) {
             Ok(msg) => {
+                self.vers_claude |= matches!(cmd, claude::Cmd::Say(_));
                 if let Some(m) = msg {
                     self.notify(m, ToastKind::Info);
                 }
@@ -953,6 +1314,7 @@ impl Worker {
         // Ni dossier nommé ni terminal Claude devant l'utilisateur : la conversation permanente.
         if self.s.cerveau == PilotBrain::Claude && d.agent == Agent::Claude && !cont && d.folder.is_none() && d.folder_missing.is_none() {
             let r = self.env.desktop.session(&claude::Cmd::Say(d.text), dir, pc_md);
+            self.vers_claude |= r.is_ok();
             return r.map(|m| m.unwrap_or_else(|| "Claude : demande transmise".into()));
         }
         let index = self.env.kb.as_ref().map(|k| k.index());
@@ -1046,6 +1408,10 @@ impl Worker {
     /// Entrée dans le mode pilote : l'icône dit tout de suite si le modèle répond, puis le
     /// modèle est préchauffé.
     fn check(&mut self) {
+        // Question d'accord affichée : la phase « confirmation » reste (vérifié à la réponse).
+        if self.accord.is_some() {
+            return;
+        }
         // Claude est le cerveau : le modèle local ne sert qu'à « Freefall, … », vérifié au lancement.
         if self.task.is_some() || self.s.cerveau == PilotBrain::Claude {
             self.next_check = None;
@@ -1354,6 +1720,7 @@ impl Worker {
     fn tick(&mut self) {
         let grace = Duration::from_secs(self.s.stop_grace_s as u64);
         let task_timeout = Duration::from_secs(self.s.task_timeout_s as u64);
+        self.accord_tick();
         let Some(t) = self.task.as_mut() else { return };
         let now = Instant::now();
         if t.exited.is_none()
@@ -1402,6 +1769,7 @@ impl Worker {
     fn finish(&mut self, code: Option<i32>) {
         let Some(t) = self.task.take() else { return };
         self.task_active.store(false, Ordering::SeqCst);
+        self.vers_claude = false;
         // (Fin forcée : `release_pending` posé au moment du kill.)
         if t.confirm.is_some() {
             self.sink.send(AppEvent::Pilot(PilotEvent::Question(None)));
@@ -1439,6 +1807,7 @@ impl Worker {
         } else {
             self.refuse(msg.clone(), kind);
         }
+        self.diffusion.diffuser(canal::Obs::FinTache { ok, claude: self.vers_claude });
         self.sink.send(AppEvent::Pilot(PilotEvent::TaskEnded { ok, summary: msg, status, detail }));
         if self.active && self.s.check_model && !claude {
             self.next_check = Some(Instant::now() + RECHECK_EVERY);
@@ -1461,6 +1830,7 @@ impl Worker {
 
     fn shutdown(&mut self) {
         self.pending_delegation = None;
+        self.accord_fin(false, "occupe");
         // Base de connaissance : arrêt demandé sans attendre un scan en cours (SQLite reste
         // cohérent : chaque source est écrite dans une transaction).
         if let Some(k) = &self.env.kb {
@@ -1694,19 +2064,63 @@ impl Desktop for DryDesktop {
 /// `sooavoice pilote-essai "<phrase>"` : même chemin que le mode pilote, sans micro. Les lignes
 /// tapées ensuite sur l'entrée standard sont dites comme des phrases (« Eny », « Ajanony »…).
 /// `faux` : faux Freefall, sans vérification du modèle ; `sans_action` : ordres simples décrits.
-pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
-    dire(phrase, faux, sans_action, None)
+///
+/// Sans `faux`, `sans_action` ni `local` : la phrase est injectée dans le pilote de l'application
+/// en cours (canal), donc par la voie réelle (voix, historique, journal, conversation Claude), et
+/// l'essai attend la réponse de Claude au plus `attendre_s` secondes. Codes : 0 traité ou répondu,
+/// 1 refus ou échec, 3 délai sans réponse, 4 application absente. Avec l'un de ces drapeaux : un
+/// pilote propre à cette commande, sans voix ni historique. `touche` : phrase dite touche maintenue.
+pub fn essai(phrase: &str, faux: bool, sans_action: bool, touche: bool, attendre_s: u32, local: bool) -> Result<i32> {
+    if faux || sans_action || local {
+        return dire(phrase, faux, sans_action, None, touche).map(|r| r.0);
+    }
+    println!("[phrase] {phrase}");
+    let req = serde_json::json!({ "type": "essai", "texte": phrase, "touche": touche, "attendre_s": attendre_s });
+    // Marge : le canal annonce lui-même le délai écoulé.
+    let delai = Duration::from_secs(u64::from(attendre_s) + 15);
+    match canal::suivre(&req, delai, |v| println!("{}", canal::ligne_essai(v))) {
+        Ok(fin) => Ok(canal::code_essai(&fin)),
+        Err(e) if canal::absent(&e) => {
+            if crate::win::instance::is_running() {
+                println!("Sooavoice tourne, mais sans canal du pilote (pilote indisponible, ou version d'avant le canal) : rien n'a été fait.");
+            } else {
+                println!("Sooavoice ne tourne pas : rien n'a été fait. Lancez-le, ou ajoutez --local pour un essai hors de l'application.");
+            }
+            Ok(4)
+        }
+        Err(e) => {
+            println!("Échec : {e}. L'état de la demande est inconnu.");
+            Ok(1)
+        }
+    }
+}
+
+/// Journal des sous-commandes du pilote : même fichier du jour que l'application (ouvert en
+/// ajout par chaque processus, une ligne par écriture). Le garde vit jusqu'à la fin de la commande.
+fn journal_sous_commande() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    let level = crate::config::config_path().map(|p| crate::config::Config::load_or_default(&p).0.log.level).unwrap_or_else(|_| "info".into());
+    crate::logging::init(&crate::config::logs_dir().ok()?, &level, false).ok()
 }
 
 /// `sooavoice pilote-ordre "<ordre>"` : ouverture, rangement, ChatGPT, ou (`freefall`) tâche de
 /// Freefall, demandés par Claude Code. Jamais renvoyé à Claude (boucle). Code 2 : non reconnu ;
 /// code 1 : refusé, ou tâche de Freefall au statut autre que « done ».
 pub fn ordre(phrase: &str, freefall: bool, sans_action: bool) -> Result<i32> {
-    if freefall && risky(phrase) {
+    let _journal = journal_sous_commande();
+    let t0 = Instant::now();
+    let pid = std::process::id();
+    info!(pid, freefall, sans_action, caracteres = phrase.chars().count(), "pilote-ordre : début");
+    let r = if freefall && risky(phrase) {
         println!("Refusé : Freefall n'envoie, ne paie et ne supprime jamais.");
-        return Ok(2);
+        Ok((2, "risque"))
+    } else {
+        dire(phrase, false, sans_action, Some(freefall), false)
+    };
+    match &r {
+        Ok((code, decision)) => info!(pid, decision, code, duree_ms = t0.elapsed().as_millis() as u64, "pilote-ordre : fin"),
+        Err(e) => warn!(pid, duree_ms = t0.elapsed().as_millis() as u64, "pilote-ordre : erreur : {e:#}"),
     }
-    dire(phrase, false, sans_action, Some(freefall))
+    r.map(|r| r.0)
 }
 
 /// Ordre permis à `pilote-ordre`.
@@ -1723,8 +2137,11 @@ fn allowed_order(d: &Decision, freefall: bool) -> bool {
     }
 }
 
-/// `ordre` : None pour l'essai, Some(Freefall demandé) pour `pilote-ordre`.
-fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Result<i32> {
+/// `ordre` : None pour l'essai, Some(Freefall demandé) pour `pilote-ordre`. `ptt` : phrase dite
+/// touche maintenue. Rend le code de sortie et le nom court de la décision (journal).
+fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>, ptt: bool) -> Result<(i32, &'static str)> {
+    // Essai local : journalisé aussi (sans effet si `pilote-ordre` l'a déjà ouvert).
+    let _journal = journal_sous_commande();
     let (cfg, warnings) = crate::config::Config::load_or_default(&crate::config::config_path()?);
     for w in warnings {
         eprintln!("configuration : {w}");
@@ -1750,15 +2167,18 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
     } else {
         None
     };
+    let mut decision = "essai";
     if let Some(freefall) = ordre {
         s.cerveau = PilotBrain::Freefall;
         // Tâche : ni ordre simple ni apprentissage.
         s.quick_commands = !freefall;
         let index = kb.as_ref().map(|k| k.index());
         let r = quick::Resolver::new(index.as_deref(), &s);
-        if !allowed_order(&classify_with(phrase, &PilotWords::from_settings(&s), s.quick_commands, &r), freefall) {
+        let d = classify_with(phrase, &PilotWords::from_settings(&s), s.quick_commands, &r);
+        decision = decision_name(&d);
+        if !allowed_order(&d, freefall) {
             println!("Ordre non reconnu : rien n'a été fait.");
-            return Ok(2);
+            return Ok((2, decision));
         }
     }
     let (tx, rx) = unbounded();
@@ -1775,9 +2195,7 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
     };
     let pilot = PilotHandle::spawn(s, env, sink)?;
     pilot.set_active(true);
-    let say = |id: u64, text: &str| {
-        pilot.utterance(Utterance { segment_id: id, text: text.to_string(), detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false, ptt: false })
-    };
+    let say = |id: u64, text: &str| pilot.utterance(Utterance::neutre(id, text, Instant::now(), Origine::Essai, ptt));
     println!("[phrase] {phrase}");
     say(1, phrase);
     if ordre.is_none() {
@@ -1787,7 +2205,7 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
             for line in std::io::stdin().lines().map_while(std::result::Result::ok) {
                 id += 1;
                 println!("[phrase] {line}");
-                p.utterance(Utterance { segment_id: id, text: line, detected_at: Instant::now(), backend: BackendKind::Gpu, forced_cut: false, ptt: false });
+                p.utterance(Utterance::neutre(id, line, Instant::now(), Origine::Essai, ptt));
             }
         });
     }
@@ -1833,7 +2251,7 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
         }
     }
     pilot.shutdown();
-    Ok(code)
+    Ok((code, decision))
 }
 
 /// `sooavoice connaissance` : scan complet de la base de connaissance maintenant (base et
@@ -2077,14 +2495,7 @@ mod tests {
         h.say("Regarde aussi les factures.");
         h.until(handled);
         h.id += 1;
-        h.pilot.utterance(Utterance {
-            segment_id: h.id,
-            text: "Eny".into(),
-            detected_at: Instant::now(),
-            backend: BackendKind::Gpu,
-            forced_cut: false,
-            ptt: true,
-        });
+        h.pilot.utterance(Utterance::neutre(h.id, "Eny", Instant::now(), Origine::Micro, true));
         h.until(handled);
         assert_eq!(
             *h.desk.0.lock().unwrap(),
@@ -2455,8 +2866,35 @@ mod tests {
 
         fn say_ex(&mut self, text: &str, forced_cut: bool, detected_at: Instant) {
             self.id += 1;
-            self.pilot.utterance(Utterance { segment_id: self.id, text: text.into(), detected_at, backend: BackendKind::Gpu, forced_cut, ptt: false });
+            self.pilot.utterance(Utterance { forced_cut, ..Utterance::neutre(self.id, text, detected_at, Origine::Micro, false) });
         }
+
+        /// Phrase dite touche maintenue (`ptt`), ou injectée par un essai.
+        fn say_de(&mut self, text: &str, origine: Origine, ptt: bool) {
+            self.id += 1;
+            self.pilot.utterance(Utterance::neutre(self.id, text, Instant::now(), origine, ptt));
+        }
+
+        /// Demande d'accord (envoi, délai en secondes), voix possible ; empreintes dans le dossier du test.
+        fn accord(&self, delai_s: u64, retenir: &[String]) -> Receiver<Verdict> {
+            self.pilot.set_voix_possible(true);
+            let d = AccordDemande {
+                categorie: "envoi".into(),
+                question: "Envoyer le devis au client ?".into(),
+                resume: "envoi".into(),
+                retenir: retenir.to_vec(),
+                fichier: Some(self.dir.join("destinataires.txt")),
+                delai: Duration::from_secs(delai_s),
+            };
+            self.pilot.accord(d).1
+        }
+
+        /// Verdict de l'accord (10 s au plus).
+        fn verdict(rx: &Receiver<Verdict>) -> (bool, &'static str) {
+            let v = rx.recv_timeout(Duration::from_secs(10)).expect("verdict attendu");
+            (v.accorde, v.motif)
+        }
+
 
         /// Événements jusqu'à celui qui satisfait `f` (20 s au plus).
         fn until(&self, f: impl Fn(&AppEvent) -> bool) -> Vec<AppEvent> {
@@ -2916,6 +3354,201 @@ mod tests {
         let l = "task: écris à Paul";
         assert!(!line_for_log(&freefall::parse_line(l), l, false).contains("Paul"));
         assert!(line_for_log(&freefall::parse_line(l), l, true).contains("Paul"));
+    }
+
+    fn asked(e: &AppEvent) -> bool {
+        matches!(e, AppEvent::Pilot(PilotEvent::Question(Some(_))))
+    }
+
+    /// Accord vocal : un oui du micro, dit après la question, accorde ; les empreintes sont
+    /// retenues, la question retirée, la phase d'avant remise.
+    #[test]
+    fn accord_oui_du_micro() {
+        let mut h = Harness::new("accordoui", |_| {});
+        let e = canal::empreinte("destinataire d'essai");
+        let rx = h.accord(20, std::slice::from_ref(&e));
+        let evs = h.until(asked);
+        assert_eq!(question(&evs).as_deref(), Some("Envoyer le devis au client ? Dites oui ou non."));
+        assert!(evs.iter().any(|e| is_phase(e, PilotPhase::Confirm)), "{evs:?}");
+        std::thread::sleep(YES_AFTER_QUESTION + Duration::from_millis(50));
+        h.say("Oui.");
+        let evs = h.until(handled);
+        let v = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(v, Verdict { accorde: true, motif: "oui", retenu: true });
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::Question(None)))), "{evs:?}");
+        assert!(evs.iter().any(|e| is_phase(e, PilotPhase::Ready)), "{evs:?}");
+        assert_eq!(canal::destinataires(&h.dir.join("destinataires.txt")), std::collections::HashSet::from([e]));
+        assert!(h.desk.0.lock().unwrap().is_empty(), "un oui n'est ni tapé ni transmis");
+        // Les autres façons de dire oui, touche maintenue hors du mode pilote comprise.
+        h.pilot.set_active(false);
+        for oui in ["D'accord.", "Vas-y !", "Je confirme.", "C'est bon.", "OK", "Eny"] {
+            let rx = h.accord(20, &[]);
+            h.until(asked);
+            std::thread::sleep(YES_AFTER_QUESTION + Duration::from_millis(50));
+            h.say_de(oui, Origine::Micro, true);
+            assert_eq!(Harness::verdict(&rx), (true, "oui"), "{oui}");
+            h.until(handled);
+        }
+        // Hors du mode pilote sans la touche : la phrase n'est pas adressée au pilote.
+        let rx = h.accord(20, &[]);
+        h.until(asked);
+        std::thread::sleep(YES_AFTER_QUESTION + Duration::from_millis(50));
+        h.say("Oui.");
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("hors du mode pilote")), "{evs:?}");
+        assert!(rx.try_recv().is_err(), "accord toujours en attente");
+        h.say_de("Non.", Origine::Micro, true);
+        assert_eq!(Harness::verdict(&rx), (false, "non"));
+    }
+
+    /// Un oui injecté par un essai n'accorde jamais ; un non d'essai refuse.
+    #[test]
+    fn accord_oui_d_un_essai_refuse() {
+        let mut h = Harness::new("accordessai", |_| {});
+        let e = canal::empreinte("destinataire d'essai");
+        let rx = h.accord(20, std::slice::from_ref(&e));
+        h.until(asked);
+        std::thread::sleep(YES_AFTER_QUESTION + Duration::from_millis(50));
+        for oui in ["Oui.", "Eny", "Je confirme."] {
+            h.say_de(oui, Origine::Essai, true);
+            let evs = h.until(handled);
+            assert!(Harness::notes(&evs).contains(&"Un essai ne peut pas donner d'accord.".to_string()), "{oui} : {evs:?}");
+            assert!(rx.try_recv().is_err(), "{oui} : accord toujours en attente");
+        }
+        h.say_de("Non.", Origine::Essai, false);
+        assert_eq!(Harness::verdict(&rx), (false, "non"));
+        assert!(canal::destinataires(&h.dir.join("destinataires.txt")).is_empty());
+        assert!(h.desk.0.lock().unwrap().is_empty());
+    }
+
+    /// Un oui dont la parole s'est terminée avant la question n'y répond pas ; coupé de force non plus.
+    #[test]
+    fn accord_oui_dit_avant_la_question_ignore() {
+        let mut h = Harness::new("accordavant", |_| {});
+        let rx = h.accord(20, &[]);
+        h.until(asked);
+        h.say_ex("Oui.", false, Instant::now() - Duration::from_secs(2));
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("dit avant la question")), "{evs:?}");
+        assert!(rx.try_recv().is_err(), "accord toujours en attente");
+        // Une autre phrase d'avant la question suit son chemin sans toucher à l'accord.
+        h.say_ex("Onglet suivant.", false, Instant::now() - Duration::from_secs(2));
+        h.until(handled);
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["Ctrl+Tab".to_string()]);
+        assert!(rx.try_recv().is_err(), "accord toujours en attente");
+        std::thread::sleep(YES_AFTER_QUESTION + Duration::from_millis(50));
+        h.say_cut("Oui.", true);
+        let evs = h.until(handled);
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("phrase coupée")), "{evs:?}");
+        assert!(rx.try_recv().is_err(), "accord toujours en attente");
+        h.say_de("Oui.", Origine::Micro, true);
+        assert_eq!(Harness::verdict(&rx), (true, "oui"));
+    }
+
+    /// Sans réponse : refus au délai, dit à voix haute ; question retirée.
+    #[test]
+    fn accord_delai() {
+        let h = Harness::new("accorddelai", |_| {});
+        let rx = h.accord(1, &[canal::empreinte("destinataire d'essai")]);
+        h.until(asked);
+        let evs = h.until(|e| matches!(e, AppEvent::Pilot(PilotEvent::Dire(_))));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Verdict { accorde: false, motif: "delai", retenu: false });
+        assert!(matches!(evs.last(), Some(AppEvent::Pilot(PilotEvent::Dire(t))) if t == "Pas de réponse : je n'ai rien fait."), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, AppEvent::Pilot(PilotEvent::Question(None)))), "{evs:?}");
+        assert!(canal::destinataires(&h.dir.join("destinataires.txt")).is_empty());
+    }
+
+    /// Toute autre phrase pendant l'attente refuse l'accord, puis suit son chemin normal.
+    #[test]
+    fn accord_autre_phrase() {
+        let mut h = Harness::new("accordautre", |_| {});
+        let rx = h.accord(20, &[]);
+        h.until(asked);
+        std::thread::sleep(YES_AFTER_QUESTION + Duration::from_millis(50));
+        h.say("Onglet suivant.");
+        let evs = h.until(handled);
+        assert_eq!(Harness::verdict(&rx), (false, "autre_phrase"));
+        assert!(Harness::notes(&evs).iter().any(|n| n.starts_with("Accord refusé")), "{evs:?}");
+        assert_eq!(*h.desk.0.lock().unwrap(), vec!["Ctrl+Tab".to_string()], "la phrase est exécutée ensuite");
+        // « Oui, mais… » n'est pas un oui.
+        let rx = h.accord(20, &[]);
+        h.until(asked);
+        std::thread::sleep(YES_AFTER_QUESTION + Duration::from_millis(50));
+        h.say_de("Oui mais attends un peu.", Origine::Micro, true);
+        assert_eq!(Harness::verdict(&rx), (false, "autre_phrase"));
+    }
+
+    /// Non, « Tsia », « Ajanony », « stop », « annule » : refus, et rien d'autre n'est fait.
+    #[test]
+    fn accord_non() {
+        let mut h = Harness::new("accordnon", |_| {});
+        for non in ["Non.", "Non, non.", "Tsia", "Ajanony", "Stop.", "Annule.", "Pas d'accord.", "Refuse."] {
+            let rx = h.accord(20, &[canal::empreinte("destinataire d'essai")]);
+            h.until(asked);
+            h.say(non);
+            let evs = h.until(handled);
+            assert_eq!(Harness::verdict(&rx), (false, "non"), "{non}");
+            assert!(Harness::notes(&evs).contains(&"Refusé : rien n'a été fait.".to_string()), "{non} : {evs:?}");
+        }
+        assert!(h.desk.0.lock().unwrap().is_empty(), "« annule » n'est pas Ctrl+Z pendant un accord : {:?}", h.desk.0.lock().unwrap());
+        assert!(canal::destinataires(&h.dir.join("destinataires.txt")).is_empty());
+    }
+
+    /// Une seule demande à la fois ; question impossible à dire : refus « muet » ; demandeur parti :
+    /// question retirée.
+    #[test]
+    fn accord_occupe_muet_abandon() {
+        let mut h = Harness::new("accordoccupe", |_| {});
+        let rx1 = h.accord(20, &[]);
+        h.until(asked);
+        let rx2 = h.accord(20, &[]);
+        assert_eq!(Harness::verdict(&rx2), (false, "occupe"));
+        assert!(rx1.try_recv().is_err(), "le premier accord reste en attente");
+        h.say("Non.");
+        assert_eq!(Harness::verdict(&rx1), (false, "non"));
+        h.until(handled);
+        // Pendant une tâche Freefall : occupé.
+        h.say("Fais une tâche lente");
+        h.until(|e| is_phase(e, PilotPhase::Task));
+        let rx = h.accord(20, &[]);
+        assert_eq!(Harness::verdict(&rx), (false, "occupe"));
+        h.say("Ajanony");
+        h.until(ended);
+        // Voix impossible (réunion, session verrouillée) : refus tout de suite, aucune question.
+        let rx = h.accord(20, &[]);
+        h.until(asked);
+        h.pilot.set_voix_possible(false);
+        assert_eq!(Harness::verdict(&rx), (false, "muet"), "question devenue inaudible");
+        let d = AccordDemande { categorie: "paiement".into(), question: "Payer ?".into(), resume: "paiement".into(), retenir: vec![], fichier: None, delai: Duration::from_secs(20) };
+        let (_, rx) = h.pilot.accord(d.clone());
+        assert_eq!(Harness::verdict(&rx), (false, "muet"));
+        let evs = h.until(|e| matches!(e, AppEvent::Notify { text, .. } if text.starts_with("Accord demandé (paiement)")));
+        assert!(!evs.iter().any(asked), "{evs:?}");
+        // Demandeur parti : abandon ; un autre identifiant ne retire rien.
+        h.pilot.set_voix_possible(true);
+        let (id, rx) = h.pilot.accord(d);
+        h.until(asked);
+        h.pilot.annuler_accord(id + 100);
+        h.pilot.annuler_accord(id);
+        assert_eq!(Harness::verdict(&rx), (false, "abandon"));
+    }
+
+    #[test]
+    fn mots_d_accord() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        let m = |t: &str| accord_mot(t, &classify(t, &w, true));
+        for t in ["Oui.", "oui oui", "D'accord", "OK.", "Okay", "Vas-y", "Je confirme", "Confirme.", "C'est bon !", "Eny"] {
+            assert_eq!(m(t), Some(true), "{t}");
+        }
+        for t in ["Non.", "non non", "Annule", "Pas d'accord", "Refuse", "Tsia", "Ajanony", "Stop", "Arrête."] {
+            assert_eq!(m(t), Some(false), "{t}");
+        }
+        for t in ["Oui mais non", "Oui envoie-le", "Bon d'accord vas-y", "Ouille", "", "Peut-être"] {
+            assert_eq!(m(t), None, "{t}");
+        }
+        assert_eq!(decision_name(&classify("Défile.", &w, true)), "quick");
+        assert_eq!(decision_name(&classify("Kenny.", &w, true)), "court");
+        assert_eq!(decision_name(&classify(" … ", &w, true)), "vide");
     }
 
     /// Traces de Freefall plus vieilles que la rétention de l'historique : supprimées.

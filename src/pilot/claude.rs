@@ -8,18 +8,21 @@
 //!   frappe simulée, aucune autre fenêtre ne peut les recevoir. `claude.exe` est lancé sans shell :
 //!   quand il se termine, rien ne peut donc être pris pour une commande.
 //! - Claude Code met lui-même en file une demande reçue pendant qu'il travaille.
-//! - Fin de réponse : un hook `Stop` (`sooavoice claude-reponse`) dépose le texte dans un fichier,
-//!   affiché en bulle, dit à voix haute (`parole`) puis supprimé.
+//! - Fin de réponse : un hook `Stop` (`sooavoice claude-reponse`) remet le texte à l'application par
+//!   le canal du pilote (`canal`), ou à défaut le dépose dans un fichier relevé ici ; il est affiché
+//!   en bulle et dit à voix haute (`parole`). Chaque réponse porte un identifiant : jamais livrée
+//!   deux fois.
 //!
 //! Journal : jamais le texte des demandes ni des réponses.
 
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{info, warn};
 
 use super::delegate;
@@ -31,7 +34,13 @@ const WINDOW: &str = "sooavoice-pilote";
 const STARTUP: Duration = Duration::from_secs(6);
 /// Attente de l'apparition du processus après le lancement.
 const SPAWN_WAIT: Duration = Duration::from_secs(12);
-const POLL: Duration = Duration::from_millis(700);
+/// Relève des fichiers de réponse (repli : le hook remet d'abord la réponse par le canal).
+const POLL: Duration = Duration::from_millis(250);
+/// Le hook `Stop` attend au plus ce délai l'accusé de l'application avant d'écrire le fichier.
+const HOOK_WAIT: Duration = Duration::from_millis(1500);
+/// Identifiants des dernières réponses livrées (une réponse remise par le canal ET déposée en
+/// fichier n'est livrée qu'une fois).
+const SEEN_KEPT: usize = 32;
 /// Longueur d'une réponse montrée en bulle.
 const BUBBLE_CHARS: usize = 420;
 
@@ -321,8 +330,9 @@ impl Session {
         if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
     }
 
-    /// Réponses déposées par le hook, de la plus ancienne à la plus récente, supprimées à la lecture.
-    fn take_replies(&self) -> Vec<String> {
+    /// Réponses déposées par le hook (identifiant, texte), de la plus ancienne à la plus récente,
+    /// supprimées à la lecture.
+    fn take_replies(&self) -> Vec<(String, String)> {
         let Ok(rd) = std::fs::read_dir(&self.dir) else { return Vec::new() };
         let mut files: Vec<PathBuf> = rd
             .flatten()
@@ -335,7 +345,8 @@ impl Session {
             .filter_map(|p| {
                 let t = std::fs::read_to_string(&p).ok();
                 let _ = std::fs::remove_file(&p);
-                t
+                let id = p.file_stem().map(|n| n.to_string_lossy().trim_start_matches("reponse-").to_string()).unwrap_or_default();
+                t.map(|t| (id, t))
             })
             .collect()
     }
@@ -375,6 +386,64 @@ fn launch_args(dir: &Path, claude: &Path, uuid: &str, settings: &Path, prompt: &
 // ------------------------------------------------------------------ fil sv-claude
 
 static LINK: OnceLock<Sender<Cmd>> = OnceLock::new();
+/// Réponses remises par le hook `Stop` à travers le canal : (identifiant, texte).
+static HANDED: OnceLock<Sender<(String, String)>> = OnceLock::new();
+/// Abonné aux demandes écrites et aux réponses relevées (le canal, pour les essais).
+static SUBSCRIBER: Mutex<Option<Sender<Releve>>> = Mutex::new(None);
+/// Dernière demande écrite dans la conversation : (instant, premier outil déjà journalisé).
+static LAST_REQUEST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+
+/// Ce que le fil `sv-claude` annonce à son abonné.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Releve {
+    /// Demande écrite dans la conversation (ou non : `ok` faux).
+    Demande { ok: bool },
+    /// Réponse de Claude relevée (texte entier).
+    Reponse(String),
+}
+
+/// Enregistre l'abonné (un seul : le canal du pilote).
+pub fn abonner(tx: Sender<Releve>) {
+    *SUBSCRIBER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+}
+
+fn publish(r: Releve) {
+    if let Some(tx) = SUBSCRIBER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(r);
+    }
+}
+
+/// Réponse remise par le hook `Stop` à travers le canal. Faux : aucun fil `sv-claude` ici (le hook
+/// garde alors le fichier).
+pub fn remettre(id: &str, texte: String) -> bool {
+    HANDED.get().is_some_and(|tx| tx.send((id.to_string(), texte)).is_ok())
+}
+
+/// Un hook signale que Claude appelle un outil : seul le PREMIER après chaque demande est
+/// journalisé (délai entre la demande et le début du travail), avec le nom de l'outil seulement.
+pub fn outil_appele(nom: &str) {
+    let mut g = LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, seen)) = g.as_mut()
+        && !std::mem::replace(seen, true)
+    {
+        info!(depuis_demande_ms = t.elapsed().as_millis() as u64, outil = nom, "pilote : premier outil de Claude");
+    }
+}
+
+/// Vrai la première fois que cet identifiant de réponse est vu (identifiant vide : toujours).
+fn first_seen(seen: &mut VecDeque<String>, id: &str) -> bool {
+    if id.is_empty() {
+        return true;
+    }
+    if seen.iter().any(|s| s == id) {
+        return false;
+    }
+    if seen.len() == SEEN_KEPT {
+        seen.pop_front();
+    }
+    seen.push_back(id.to_string());
+    true
+}
 
 /// Démarre le fil `sv-claude` (une fois) : demandes dans l'ordre, réponses en bulles.
 pub fn start(session: Session, sink: EventSink) {
@@ -382,7 +451,9 @@ pub fn start(session: Session, sink: EventSink) {
     if LINK.set(tx).is_err() {
         return;
     }
-    let r = std::thread::Builder::new().name("sv-claude".into()).spawn(move || link_loop(session, rx, sink));
+    let (handed_tx, handed) = unbounded();
+    let _ = HANDED.set(handed_tx);
+    let r = std::thread::Builder::new().name("sv-claude".into()).spawn(move || link_loop(session, rx, handed, sink));
     if let Err(e) = r {
         warn!("pilote : fil sv-claude impossible : {e}");
     }
@@ -397,36 +468,68 @@ pub fn post(cmd: Cmd, dir: PathBuf, pc_md: PathBuf) -> Result<Option<String>, St
     }
 }
 
-fn link_loop(mut session: Session, rx: Receiver<Cmd>, sink: EventSink) {
+fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, String)>, sink: EventSink) {
     // Réponses d'avant ce lancement : périmées.
     session.take_replies();
     let notify = |text: String, kind| sink.send(AppEvent::Notify { text, kind });
+    let mut seen = VecDeque::new();
     loop {
-        match rx.recv_timeout(POLL) {
-            Ok(cmd) => match session.run(&cmd) {
-                Ok(msg) => {
-                    info!(action = cmd.describe(), "pilote : session Claude");
-                    notify(msg, ToastKind::Info);
-                }
-                Err(e) => {
-                    warn!(action = cmd.describe(), "pilote : session Claude : {e}");
-                    if cmd == Cmd::Interrupt {
-                        // Pas dit : « Ajanony » demande aussi le silence.
-                        notify("Aucune tâche en cours.".into(), ToastKind::Warning);
-                    } else {
-                        let msg = format!("Claude : {e}");
-                        sink.send(AppEvent::Pilot(PilotEvent::Dire(msg.clone())));
-                        notify(msg, ToastKind::Warning);
+        // (identifiant, texte, voie) des réponses arrivées à ce tour.
+        let mut replies: Vec<(String, String, &'static str)> = Vec::new();
+        crossbeam_channel::select! {
+            recv(rx) -> cmd => match cmd {
+                Ok(cmd) => {
+                    let (t0, before) = (Instant::now(), session.started);
+                    let said = matches!(cmd, Cmd::Say(_));
+                    match session.run(&cmd) {
+                        Ok(msg) => {
+                            info!(action = cmd.describe(), "pilote : session Claude");
+                            if said {
+                                info!(
+                                    ecriture_ms = t0.elapsed().as_millis() as u64,
+                                    lancement = session.started != before,
+                                    "pilote : demande écrite à Claude"
+                                );
+                                *LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), false));
+                                publish(Releve::Demande { ok: true });
+                            }
+                            notify(msg, ToastKind::Info);
+                        }
+                        Err(e) => {
+                            warn!(action = cmd.describe(), "pilote : session Claude : {e}");
+                            if said {
+                                publish(Releve::Demande { ok: false });
+                            }
+                            if cmd == Cmd::Interrupt {
+                                // Pas dit : « Ajanony » demande aussi le silence.
+                                notify("Aucune tâche en cours.".into(), ToastKind::Warning);
+                            } else {
+                                let msg = format!("Claude : {e}");
+                                sink.send(AppEvent::Pilot(PilotEvent::Dire(msg.clone())));
+                                notify(msg, ToastKind::Warning);
+                            }
+                        }
                     }
                 }
+                Err(_) => break,
             },
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+            recv(handed) -> r => {
+                if let Ok((id, t)) = r {
+                    replies.push((id, t, "canal"));
+                }
+            }
+            default(POLL) => {}
         }
-        for t in session.take_replies() {
-            info!(caracteres = t.chars().count(), "pilote : réponse de Claude");
+        replies.extend(session.take_replies().into_iter().map(|(id, t)| (id, t, "fichier")));
+        for (id, t, voie) in replies {
+            if !first_seen(&mut seen, &id) {
+                continue;
+            }
+            let depuis = LAST_REQUEST.lock().unwrap_or_else(|e| e.into_inner()).map_or(-1, |(at, _)| at.elapsed().as_millis() as i64);
+            info!(caracteres = t.chars().count(), depuis_demande_ms = depuis, voie, "pilote : réponse de Claude");
             notify(bubble(&t), ToastKind::Info);
-            sink.send(AppEvent::Pilot(PilotEvent::Dire(t)));
+            sink.send(AppEvent::Pilot(PilotEvent::Dire(t.clone())));
+            publish(Releve::Reponse(t));
         }
     }
 }
@@ -445,7 +548,9 @@ pub fn bubble(text: &str) -> String {
 
 // ------------------------------------------------------------------ processus auxiliaires
 
-/// `sooavoice claude-reponse <dossier>` (hook `Stop`) : dépose la dernière réponse.
+/// `sooavoice claude-reponse <dossier>` (hook `Stop`) : remet la dernière réponse à l'application
+/// par le canal du pilote ; sans accusé de sa part, la dépose dans un fichier (relevé plus tard).
+/// Le même identifiant sert aux deux voies.
 pub fn hook_reply(dir: &Path) -> anyhow::Result<()> {
     let mut raw = Vec::new();
     std::io::stdin().read_to_end(&mut raw)?;
@@ -454,6 +559,10 @@ pub fn hook_reply(dir: &Path) -> anyhow::Result<()> {
         return Ok(());
     };
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let req = serde_json::json!({ "type": "reponse", "id": ms.to_string(), "texte": t });
+    if super::canal::demander(&req, HOOK_WAIT).is_ok_and(|r| r.get("erreur").is_none()) {
+        return Ok(());
+    }
     let tmp = dir.join(format!("reponse-{ms}.tmp"));
     std::fs::write(&tmp, t)?;
     std::fs::rename(&tmp, tmp.with_extension("txt"))?;
@@ -562,6 +671,30 @@ mod tests {
         for t in ["Ouvre Claude", "arrête la musique", "montre Claude à Paul", ""] {
             assert_eq!(parse_order(t), None, "{t}");
         }
+    }
+
+    #[test]
+    fn reponse_livree_une_seule_fois() {
+        let mut seen = VecDeque::new();
+        assert!(first_seen(&mut seen, "1700000000001"));
+        assert!(!first_seen(&mut seen, "1700000000001"), "remise par le canal puis relevée en fichier");
+        assert!(first_seen(&mut seen, "1700000000002"));
+        // Sans identifiant (ancien hook) : rien à comparer.
+        assert!(first_seen(&mut seen, "") && first_seen(&mut seen, ""));
+        for i in 0..SEEN_KEPT {
+            assert!(first_seen(&mut seen, &format!("n{i}")));
+        }
+        assert_eq!(seen.len(), SEEN_KEPT);
+        // Réponses déposées : identifiant tiré du nom du fichier, dans l'ordre, puis supprimées.
+        let dir = std::env::temp_dir().join(format!("sooavoice-reponses-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("reponse-20.txt"), "seconde").unwrap();
+        std::fs::write(dir.join("reponse-10.txt"), "première").unwrap();
+        std::fs::write(dir.join("reponse-30.tmp"), "en cours d'écriture").unwrap();
+        let s = Session::new(dir.clone(), PathBuf::from("PC.md"));
+        assert_eq!(s.take_replies(), vec![("10".to_string(), "première".to_string()), ("20".to_string(), "seconde".to_string())]);
+        assert!(s.take_replies().is_empty() && dir.join("reponse-30.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

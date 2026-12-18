@@ -10,7 +10,7 @@ use crate::audio::{self, AudioHandle};
 use crate::config::{self, Config};
 use crate::engine::EngineHandle;
 use crate::history::History;
-use crate::pilot::{PilotEnv, PilotHandle, RealDesktop, Recorder, Utterance};
+use crate::pilot::{Origine, PilotEnv, PilotHandle, RealDesktop, Recorder, Utterance};
 use crate::relay::{self, RelayHub, SendResult};
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
@@ -309,6 +309,11 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
                 backend: t.backend,
                 forced_cut: t.forced_cut,
                 ptt: t.ptt,
+                origine: Origine::Micro,
+                speech_end_at: t.speech_end_at,
+                transcribed_at: t.transcribed_at,
+                audio_ms: t.audio_ms,
+                inference_ms: t.inference_ms,
             }),
             None => debug!(segment = t.segment_id, "ordre du pilote ignoré (pilote indisponible)"),
         }
@@ -328,6 +333,11 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
             backend: t.backend,
             forced_cut: false,
             ptt: false,
+            origine: Origine::Micro,
+            speech_end_at: t.speech_end_at,
+            transcribed_at: t.transcribed_at,
+            audio_ms: t.audio_ms,
+            inference_ms: t.inference_ms,
         });
         return String::new();
     }
@@ -1186,6 +1196,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             None
         }
     };
+    // Canal local du pilote (essais par la voie réelle, accords vocaux, hooks de Claude).
+    if let Some(p) = pilot.as_ref() {
+        crate::pilot::canal::demarrer(p.clone());
+    }
     let ctx = OutputCtx {
         pilot: pilot.clone(),
         injection: cfg.injection.clone(),
@@ -1281,6 +1295,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
 
     // 7. Raccourcis, icône, bouton flottant.
     app.init_ui();
+    app.maj_voix_possible();
     for w in cfg_warnings {
         toast::show(&w, ToastKind::Warning);
     }
@@ -1336,6 +1351,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         let mut a = a1.borrow_mut();
         while let Ok(ev) = rx.try_recv() {
             a.handle(ev);
+            a.maj_voix_possible();
         }
         a.refresh_ui();
     };
@@ -1589,6 +1605,10 @@ impl App {
     }
 
     fn handle(&mut self, ev: AppEvent) {
+        // Essais en cours par le canal du pilote : bulles, voix et questions leur sont rendues.
+        if let Some(p) = self.pilot.as_ref() {
+            crate::pilot::canal::observer(p, &ev);
+        }
         match ev {
             AppEvent::TrayClick if self.meeting.live.is_some() => self.dictation_blocked(),
             AppEvent::Hotkey(HotkeyAction::ToggleListening | HotkeyAction::TogglePilot) | AppEvent::Float(FloatEvent::Clicked)
@@ -1776,6 +1796,15 @@ impl App {
             && let Some(t) = crate::pilot::parole::a_dire(texte)
         {
             v.dire(&t);
+        }
+    }
+
+    /// Dit au pilote si une question peut être dite maintenant (mêmes conditions que `dire`, le
+    /// bureau de saisie étant relu par le pilote lui-même) : sinon, un accord vocal demandé est
+    /// refusé au lieu d'attendre une réponse à une question que personne n'a entendue.
+    fn maj_voix_possible(&self) {
+        if let Some(p) = self.pilot.as_ref() {
+            p.set_voix_possible(self.voix.is_some() && self.meeting.live.is_none() && !self.locked);
         }
     }
 
