@@ -3,7 +3,8 @@
 //!
 //! Tout est en pixels physiques : le fil travaille « per-monitor DPI aware » (`DpiGuard`).
 //! Aucune frappe ni clic : uniquement ShowWindow, SetWindowPos, SetWindowPlacement et
-//! SetForegroundWindow.
+//! SetForegroundWindow. Une fenêtre placée est aussi remontée en haut de la pile (sans être
+//! activée) : une colonne ne reste pas sous une autre fenêtre.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -13,9 +14,10 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, 
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -163,6 +165,7 @@ pub fn list() -> Vec<WinInfo> {
                 frame,
                 normal,
                 monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
+                pilot_session: false,
             });
         }
     }
@@ -205,14 +208,18 @@ pub struct Report {
     pub denied: usize,
     /// Autres échecs (fenêtre disparue…).
     pub failed: usize,
+    /// Fenêtres placées « au mieux » : pas exactement dans leur rectangle après `PLACE_TRIES`
+    /// essais (taille minimale de l'application…). Le constat (`plan_effect`) tranche.
+    pub inexact: usize,
 }
 
 /// Essais de placement au plus (une fenêtre qui change d'écran change de DPI et de bordures).
 const PLACE_TRIES: usize = 3;
 
-/// Partie visible de la fenêtre placée exactement dans `target` (restaurée d'abord si agrandie ou
-/// réduite). Err(vrai) : refusé par Windows (fenêtre administrateur).
-fn place(hwnd: HWND, target: Rect, main: bool) -> Result<(), bool> {
+/// Partie visible de la fenêtre placée dans `target` (restaurée d'abord si agrandie ou réduite),
+/// en haut de la pile sans être activée. Ok(vrai) : exactement dans `target` ; Ok(faux) : écart
+/// restant après `PLACE_TRIES` essais ; Err(vrai) : refusé par Windows (fenêtre administrateur).
+fn place(hwnd: HWND, target: Rect, main: bool) -> Result<bool, bool> {
     // SAFETY : appels sur une fenêtre d'un autre processus ; échec sans effet si elle a disparu.
     unsafe {
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
@@ -222,17 +229,33 @@ fn place(hwnd: HWND, target: Rect, main: bool) -> Result<(), bool> {
         for _ in 0..PLACE_TRIES {
             let (rect, frame) = rects(hwnd);
             let o = outer_rect(target, rect, frame);
-            if let Err(e) = SetWindowPos(hwnd, None, o.left, o.top, o.width(), o.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) {
+            if let Err(e) = SetWindowPos(hwnd, Some(HWND_TOP), o.left, o.top, o.width(), o.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER) {
                 return Err(e.code() == E_ACCESSDENIED);
             }
             let (_, f) = rects(hwnd);
             if f.is_empty() || f.near(&target, 1) {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
-    // Taille minimale de l'application, par exemple : placée au mieux.
-    Ok(())
+    // Taille minimale de l'application, par exemple : placée au mieux, et signalé.
+    Ok(false)
+}
+
+/// Remonte la fenêtre en haut de la pile sans l'activer, quand SetWindowPos(HWND_TOP) n'a pas
+/// suffi (Windows le refuse parfois à un processus qui n'est pas au premier plan) : « toujours
+/// visible » un instant, puis de nouveau ordinaire. Une fenêtre déjà « toujours visible » le reste.
+pub fn raise(hwnd_i: isize) {
+    let hwnd = h(hwnd_i);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // SAFETY : appels sur une fenêtre d'un autre processus ; échec sans effet si elle a disparu.
+    unsafe {
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+            return;
+        }
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+    }
 }
 
 /// Applique le plan (fenêtres touchées une à une), puis active la fenêtre principale.
@@ -256,7 +279,8 @@ pub fn apply(plan: &Plan, wins: &[WinInfo]) -> Report {
                 let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
             }
             Action::Place(r) => match place(hwnd, r, main) {
-                Ok(()) => {}
+                Ok(true) => {}
+                Ok(false) => rep.inexact += 1,
                 Err(true) => rep.denied += 1,
                 Err(false) => {
                     let exe = wins.iter().find(|w| w.hwnd == s.hwnd).map(|w| w.exe.as_str()).unwrap_or("");
@@ -295,6 +319,64 @@ pub fn activate(hwnd_i: isize) -> bool {
             let _ = AttachThreadInput(me, fg_tid, false);
         }
         GetForegroundWindow() == hwnd
+    }
+}
+
+// ------------------------------------------------------------------ conversation du pilote
+
+/// Marque (`WinInfo::pilot_session`) la ou les fenêtres qui hébergent la conversation Claude du
+/// pilote : « le terminal » en désigne une autre s'il y en a une. Rien n'est marqué sans
+/// conversation ouverte.
+pub fn mark_pilot_session(wins: &mut [WinInfo]) {
+    let Some(pid) = pilot_claude_pid() else { return };
+    let marked = super::pilot_session_windows(wins, &crate::pilot::delegate::processes(), pid);
+    for w in wins.iter_mut() {
+        w.pilot_session = marked.contains(&w.hwnd);
+    }
+}
+
+/// `claude.exe` de la conversation du pilote : celui dont la ligne de commande porte l'identifiant
+/// de session écrit par `claude::Session` (`pilote\claude\session.id`).
+fn pilot_claude_pid() -> Option<u32> {
+    let file = crate::config::local_data_dir().ok()?.join("pilote").join("claude").join("session.id");
+    let uuid = std::fs::read_to_string(file).ok()?.trim().to_string();
+    if uuid.len() != 36 {
+        return None;
+    }
+    crate::pilot::delegate::processes()
+        .into_iter()
+        .filter(|p| p.exe.eq_ignore_ascii_case("claude.exe"))
+        .find(|p| command_line(p.pid).is_some_and(|c| c.contains(&uuid)))
+        .map(|p| p.pid)
+}
+
+/// Ligne de commande d'un processus (None : terminé ou inaccessible). Même lecture que
+/// `claude::command_line` (privée à ce module).
+fn command_line(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, UNICODE_STRING};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    // Mots de 8 octets : le tampon commence par une UNICODE_STRING (alignement).
+    let mut buf = vec![0u64; 8 * 1024 + 4];
+    // SAFETY : tampon local de la taille déclarée ; la chaîne rendue pointe dans ce tampon et sa
+    // longueur est vérifiée ; poignée fermée avant de sortir.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let size = size_of_val(buf.as_slice());
+        let status = NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), size as u32, std::ptr::null_mut());
+        let _ = CloseHandle(handle);
+        if status < 0 {
+            return None;
+        }
+        let s = &*buf.as_ptr().cast::<UNICODE_STRING>();
+        if s.Buffer.is_null() || s.Length as usize + size_of::<UNICODE_STRING>() > size {
+            return None;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(s.Buffer.0, s.Length as usize / 2)))
     }
 }
 

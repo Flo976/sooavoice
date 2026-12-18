@@ -1814,7 +1814,7 @@ impl App {
             }
             PilotEvent::Dire(t) => self.dire(&t),
             PilotEvent::Taire => crate::voix::poignee().couper(),
-            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) => {}
+            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
         }
     }
 
@@ -3338,9 +3338,9 @@ mod tests {
         use crate::pilot::quick::QuickCommand;
         struct NoDesk(Arc<Mutex<Vec<String>>>);
         impl Desktop for NoDesk {
-            fn quick(&mut self, c: &QuickCommand) -> Result<(), String> {
+            fn quick(&mut self, c: &QuickCommand) -> Result<crate::pilot::quick::Effet, String> {
                 self.0.lock().unwrap().push(c.describe());
-                Ok(())
+                Ok(crate::pilot::quick::Effet::default())
             }
             fn escape_twice(&mut self) {}
         }

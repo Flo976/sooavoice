@@ -504,6 +504,10 @@ pub enum PilotEvent {
     Question(Option<String>),
     /// Confirmation accordée d'office (journal ; pas de bulle pendant une tâche).
     AutoConfirmed(String),
+    /// Résultat réel d'un ordre direct (ouverture, rangement, délégation) : fait ou non, effet
+    /// constaté ou non, détail (motif de l'échec, ce qui reste non vérifiable). Lu par
+    /// `pilote-ordre`.
+    Resultat { segment_id: u64, ok: bool, verifie: bool, note: String },
     /// À dire à voix haute : réponse de Claude, échec ou refus (texte entier, l'App en garde ce
     /// qui se dit).
     Dire(String),

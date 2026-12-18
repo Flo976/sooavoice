@@ -210,7 +210,7 @@ fn to_claude(d: Decision, text: &str, ptt: bool) -> Decision {
     }
     match d {
         Decision::Delegate(g) if g.agent == delegate::Agent::ChatGpt && chained(&g.text) => say(t),
-        Decision::Quick(QuickCommand::Refused { .. }) => say(t),
+        Decision::Quick(QuickCommand::Refused { .. } | QuickCommand::Unknown { .. }) => say(t),
         Decision::TooShort(_) if ptt => say(t),
         Decision::Task(_) => match freefall_request(t) {
             Some(r) if !risky(&r) => Decision::Task(r),
@@ -233,7 +233,8 @@ pub fn claude_paths(env: &PilotEnv) -> (PathBuf, PathBuf) {
 
 /// Actions sur le bureau (enregistreur dans les tests, description seule dans l'essai `--sans-action`).
 pub trait Desktop: Send {
-    fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String>;
+    /// Ordre simple : exécuté, et son effet constaté quand il peut l'être (`quick::Effet`).
+    fn quick(&mut self, cmd: &QuickCommand) -> Result<quick::Effet, String>;
     /// Échap deux fois : arrêt propre d'une tâche Freefall.
     fn escape_twice(&mut self);
     /// Fenêtre visible au premier plan (programme et titre), si elle est connue.
@@ -263,8 +264,9 @@ pub trait Desktop: Send {
     fn session(&mut self, _cmd: &claude::Cmd, _dir: PathBuf, _pc_md: PathBuf) -> Result<Option<String>, String> {
         Err("conversation Claude impossible ici".into())
     }
-    /// Rangement des fenêtres (`arrange::execute` sur le vrai bureau) : rend la bulle de succès.
-    fn arrange(&mut self, _order: &arrange::ArrangeOrder, _ctx: &arrange::Ctx) -> Result<String, String> {
+    /// Rangement des fenêtres (`arrange::execute` sur le vrai bureau) : rend la bulle de succès et
+    /// si l'effet a été constaté.
+    fn arrange(&mut self, _order: &arrange::ArrangeOrder, _ctx: &arrange::Ctx) -> Result<arrange::Outcome, String> {
         Err("rangement impossible ici".into())
     }
 }
@@ -273,7 +275,7 @@ pub trait Desktop: Send {
 pub struct RealDesktop;
 
 impl Desktop for RealDesktop {
-    fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String> {
+    fn quick(&mut self, cmd: &QuickCommand) -> Result<quick::Effet, String> {
         quick::execute(cmd)
     }
     fn escape_twice(&mut self) {
@@ -297,8 +299,8 @@ impl Desktop for RealDesktop {
     fn session(&mut self, cmd: &claude::Cmd, dir: PathBuf, pc_md: PathBuf) -> Result<Option<String>, String> {
         claude::post(cmd.clone(), dir, pc_md)
     }
-    fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
-        arrange::execute(order, ctx, arrange::Run::Apply).map(|o| o.message)
+    fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<arrange::Outcome, String> {
+        arrange::execute(order, ctx, arrange::Run::Apply)
     }
 }
 
@@ -637,6 +639,11 @@ impl Worker {
         self.sink.send(AppEvent::Pilot(PilotEvent::Dire(text.into())));
     }
 
+    /// Résultat réel d'un ordre direct, pour `pilote-ordre` (code de sortie, « vérifié : oui|non »).
+    fn resultat(&self, segment_id: u64, ok: bool, verifie: bool, note: impl Into<String>) {
+        self.sink.send(AppEvent::Pilot(PilotEvent::Resultat { segment_id, ok, verifie, note: note.into() }));
+    }
+
     fn set_phase(&mut self, p: PilotPhase) {
         if p != self.phase {
             self.phase = p;
@@ -736,6 +743,11 @@ impl Worker {
                 }
             }
             Decision::Session(c) if current && !fragment => {
+                // « Ouvre X et … » : X ouvert ici d'abord (vérifié), Claude en est prévenu.
+                let c = match c {
+                    claude::Cmd::Say(t) if self.task.is_none() => claude::Cmd::Say(self.open_before_claude(t)),
+                    c => c,
+                };
                 let r = self.session(c);
                 self.record(&u, !r.contains("refusée"), "→ Claude");
                 r
@@ -789,10 +801,13 @@ impl Worker {
                 self.record(&u, r.is_ok(), &format!("→ {agent}"));
                 match r {
                     Ok(msg) => {
+                        // Seul l'envoi à ChatGPT est relu (`delegate::execute`).
+                        self.resultat(u.segment_id, true, agent == delegate::Agent::ChatGpt.name(), "");
                         self.notify(msg, ToastKind::Info);
                         format!("délégation : {agent}")
                     }
                     Err(e) => {
+                        self.resultat(u.segment_id, false, false, e.clone());
                         self.failed(&u.text, &e, format!("{agent} : demande non envoyée ({e})"));
                         format!("délégation refusée : {agent} ({e})")
                     }
@@ -813,7 +828,8 @@ impl Worker {
                 }
             }
             Decision::Arrange(order) => {
-                let d = order.describe();
+                // Journal et résultat : le type de l'ordre, jamais les noms dits.
+                let d = order.kind();
                 let r = {
                     let index = self.env.kb.as_ref().map(|k| k.index());
                     let ctx = arrange::Ctx { kb: index.as_deref(), threshold: self.s.seuil_correspondance };
@@ -821,25 +837,38 @@ impl Worker {
                 };
                 self.record(&u, r.is_ok(), "→ pilote");
                 match r {
-                    Ok(msg) => {
-                        info!(segment = u.segment_id, ordre = %d, "pilote : rangement fait");
-                        self.notify(msg, ToastKind::Info);
-                        format!("rangement : {d}")
+                    Ok(o) => {
+                        info!(segment = u.segment_id, ordre = d, verifie = o.verified, "pilote : rangement fait");
+                        self.resultat(u.segment_id, true, o.verified, "");
+                        self.notify(o.message, ToastKind::Info);
+                        format!("rangement : {d}{}", if o.verified { " (constaté)" } else { " (non vérifié)" })
                     }
                     Err(e) => {
-                        warn!(segment = u.segment_id, ordre = %d, "pilote : rangement refusé : {e}");
+                        // Le motif nomme les fenêtres dites : au journal seulement si le texte y est permis.
+                        if self.env.log_text {
+                            warn!(segment = u.segment_id, ordre = d, "pilote : rangement refusé : {e}");
+                        } else {
+                            warn!(segment = u.segment_id, ordre = d, motif_caracteres = e.chars().count(), "pilote : rangement refusé");
+                        }
+                        self.resultat(u.segment_id, false, false, e.clone());
                         // Rien à annuler : Claude n'y pourrait rien.
                         if order == arrange::ArrangeOrder::Undo {
                             self.refuse(arrange::capitalize(&e), ToastKind::Warning);
                         } else {
                             self.failed(&u.text, &e, arrange::capitalize(&e));
                         }
-                        format!("rangement refusé : {d} ({e})")
+                        format!("rangement refusé : {d}")
                     }
                 }
             }
             Decision::Quick(q) => {
                 let d = q.describe();
+                // Journal : type de l'ordre et source de la résolution, jamais l'adresse ni le nom.
+                let kind = q.kind();
+                let source = {
+                    let index = self.env.kb.as_ref().map(|k| k.index());
+                    quick::resolution(&u.text, &quick::Resolver::new(index.as_deref(), &self.s))
+                };
                 // « ferme X » : seulement si X est au premier plan (vérifié encore à l'exécution).
                 let r = match &q {
                     QuickCommand::CloseWindow { name: Some(n) }
@@ -848,24 +877,42 @@ impl Worker {
                         Err(quick::not_in_front(n))
                     }
                     QuickCommand::Refused { message } => Err(message.clone()),
+                    QuickCommand::Unknown { name } => Err(format!("« {name} » : nom inconnu, rien n'est ouvert")),
                     _ => self.env.desktop.quick(&q),
                 };
                 self.record(&u, r.is_ok(), "→ pilote");
                 match r {
-                    Ok(()) => {
-                        self.success(&q);
-                        info!(segment = u.segment_id, ordre = %d, "pilote : ordre simple exécuté");
-                        format!("ordre simple : {d}")
+                    Ok(effet) => {
+                        // Le score de la cible ne monte que si l'ouverture a été constatée.
+                        if effet.verifie {
+                            self.success(&q);
+                        }
+                        info!(
+                            segment = u.segment_id,
+                            ordre = kind,
+                            resolution = source,
+                            execution_ms = effet.execution_ms,
+                            fenetre_ms = effet.fenetre_ms,
+                            verifie = effet.verifie,
+                            "pilote : ordre simple exécuté"
+                        );
+                        self.resultat(u.segment_id, true, effet.verifie, effet.note.clone().unwrap_or_default());
+                        format!("ordre simple : {kind} ({})", effet.compte_rendu())
                     }
                     Err(e) => {
-                        warn!(segment = u.segment_id, ordre = %d, "pilote : ordre simple refusé : {e}");
-                        let msg = if matches!(q, QuickCommand::CloseWindow { .. } | QuickCommand::Refused { .. }) {
+                        if self.env.log_text {
+                            warn!(segment = u.segment_id, ordre = kind, resolution = source, "pilote : ordre simple refusé : {e}");
+                        } else {
+                            warn!(segment = u.segment_id, ordre = kind, resolution = source, motif_caracteres = e.chars().count(), "pilote : ordre simple refusé");
+                        }
+                        self.resultat(u.segment_id, false, false, e.clone());
+                        let msg = if matches!(q, QuickCommand::CloseWindow { .. } | QuickCommand::Refused { .. } | QuickCommand::Unknown { .. }) {
                             e.clone()
                         } else {
                             format!("Ordre non exécuté ({d}) : {e}")
                         };
                         self.failed(&u.text, &e, msg);
-                        format!("ordre simple refusé : {d} ({e})")
+                        format!("ordre simple refusé : {kind}")
                     }
                 }
             }
@@ -878,6 +925,7 @@ impl Worker {
                         "tâche Freefall lancée".into()
                     }
                     Err(e) => {
+                        self.resultat(u.segment_id, false, false, e.clone());
                         if claude {
                             self.relay(&claude::Reprise { demande: &text, statut: "non lancée", detail: &e, etapes: &[], refus: false });
                         }
@@ -897,6 +945,44 @@ impl Worker {
             && !kb::privacy::blacklisted(&key, &self.s.sites_liste_noire)
         {
             kb.success(&key);
+        }
+    }
+
+    /// « Ouvre X et <suite> » dit à Claude, avec X connu : X est ouvert ICI d'abord (effet constaté),
+    /// puis Claude reçoit la phrase précédée d'une note factuelle entre crochets (ce qui est ouvert,
+    /// ce qui est constaté, ce qui ne l'est pas ; règle de connexion si la suite en est une).
+    /// Ouverture en échec, nom inconnu, pas de suite : la phrase part telle quelle.
+    fn open_before_claude(&mut self, text: String) -> String {
+        if !self.s.quick_commands {
+            return text;
+        }
+        let index = self.env.kb.as_ref().map(|k| k.index());
+        let prefix = quick::open_prefix_with(&text, &quick::Resolver::new(index.as_deref(), &self.s));
+        drop(index);
+        let Some(quick::Prefix { cmd: q, login }) = prefix else { return text };
+        if !matches!(q, QuickCommand::Open { .. } | QuickCommand::Url { .. } | QuickCommand::Chrome { .. }) {
+            return text;
+        }
+        match self.env.desktop.quick(&q) {
+            Ok(effet) => {
+                if effet.verifie {
+                    self.success(&q);
+                }
+                let login = login || quick::wants_login(&text);
+                info!(
+                    ordre = q.kind(),
+                    execution_ms = effet.execution_ms,
+                    fenetre_ms = effet.fenetre_ms,
+                    verifie = effet.verifie,
+                    connexion = login,
+                    "pilote : ouvert avant la demande à Claude"
+                );
+                format!("{} {text}", quick::note_prefixe(&q, &effet, login))
+            }
+            Err(e) => {
+                warn!(ordre = q.kind(), motif_caracteres = e.chars().count(), "pilote : ouverture avant la demande à Claude en échec, phrase transmise telle quelle");
+                text
+            }
         }
     }
 
@@ -1116,14 +1202,20 @@ impl Worker {
             _ => return with_login(text.to_string(), login),
         };
         let before = self.env.desktop.foreground();
-        if let Err(e) = self.env.desktop.quick(&q) {
-            warn!(ordre = %q.describe(), "pilote : ouverture avant la tâche refusée, Freefall ouvrira : {e}");
-            return with_login(text.to_string(), login);
+        let effet = match self.env.desktop.quick(&q) {
+            Ok(effet) => effet,
+            Err(e) => {
+                warn!(ordre = q.kind(), motif_caracteres = e.chars().count(), "pilote : ouverture avant la tâche refusée, Freefall ouvrira");
+                return with_login(text.to_string(), login);
+            }
+        };
+        if effet.verifie {
+            self.success(&q);
         }
-        self.success(&q);
+        // Fenêtre déjà constatée par l'ordre simple : rien à attendre de plus.
         let deadline = Instant::now() + OPEN_FIRST_WAIT;
-        let mut appeared = false;
-        while Instant::now() < deadline {
+        let mut appeared = effet.verifie;
+        while !appeared && Instant::now() < deadline {
             std::thread::sleep(OPEN_FIRST_POLL);
             let now = self.env.desktop.foreground();
             if now.is_some() && now != before {
@@ -1133,7 +1225,7 @@ impl Worker {
                 break;
             }
         }
-        info!(ordre = %q.describe(), fenetre = appeared, connexion = login, "pilote : ouvert avant la tâche Freefall");
+        info!(ordre = q.kind(), fenetre = appeared, verifie = effet.verifie, connexion = login, "pilote : ouvert avant la tâche Freefall");
         with_login(open_first_text(text, &name), login)
     }
 
@@ -1642,9 +1734,9 @@ pub fn fake_command() -> Vec<String> {
 struct DryDesktop;
 
 impl Desktop for DryDesktop {
-    fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String> {
+    fn quick(&mut self, cmd: &QuickCommand) -> Result<quick::Effet, String> {
         println!("[action] {} (non exécutée : --sans-action)", cmd.describe());
-        Ok(())
+        Ok(quick::Effet::default())
     }
     fn escape_twice(&mut self) {
         println!("[action] Échap Échap (non envoyé : --sans-action)");
@@ -1681,13 +1773,13 @@ impl Desktop for DryDesktop {
         println!("[action] {} (non exécutée : --sans-action)", cmd.describe());
         Ok(None)
     }
-    fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
+    fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<arrange::Outcome, String> {
         println!("[action] {} (non exécutée : --sans-action)", order.describe());
         let o = arrange::execute(order, ctx, arrange::Run::Dry)?;
         for l in &o.lines {
             println!("  {l}");
         }
-        Ok(o.message)
+        Ok(o)
     }
 }
 
@@ -1699,8 +1791,10 @@ pub fn essai(phrase: &str, faux: bool, sans_action: bool) -> Result<i32> {
 }
 
 /// `sooavoice pilote-ordre "<ordre>"` : ouverture, rangement, ChatGPT, ou (`freefall`) tâche de
-/// Freefall, demandés par Claude Code. Jamais renvoyé à Claude (boucle). Code 2 : non reconnu ;
-/// code 1 : refusé, ou tâche de Freefall au statut autre que « done ».
+/// Freefall, demandés par Claude Code. Jamais renvoyé à Claude (boucle). Code 2 : non reconnu, ou
+/// « ouvre <nom inconnu> » (jamais de recherche Google à la place) ; code 1 : échec, ou tâche de
+/// Freefall au statut autre que « done » ; code 0 : fait, et la ligne « vérifié : oui|non » dit si
+/// l'effet a été constaté. Le code vient du résultat réel (`PilotEvent::Resultat`), pas du texte.
 pub fn ordre(phrase: &str, freefall: bool, sans_action: bool) -> Result<i32> {
     if freefall && risky(phrase) {
         println!("Refusé : Freefall n'envoie, ne paie et ne supprime jamais.");
@@ -1721,6 +1815,39 @@ fn allowed_order(d: &Decision, freefall: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// Code de sortie d'une phrase traitée sans tâche. `pilote-ordre` : le résultat réel seul (absent :
+/// rien n'a été fait, code 1). Essai : le résultat réel s'il existe, sinon le texte du traitement.
+fn sortie(ordre: bool, ok: Option<bool>, outcome: &str) -> i32 {
+    match ok {
+        Some(ok) => i32::from(!ok),
+        None if ordre => 1,
+        None => i32::from(outcome.contains("refusé") || outcome.contains("non lancée")),
+    }
+}
+
+/// Lignes de résultat de `pilote-ordre` : « vérifié : oui|non », puis le détail (motif de l'échec,
+/// ce qui reste non vérifiable).
+fn lignes_resultat(r: Option<&(bool, bool, String)>) -> Vec<String> {
+    let mut v = Vec::new();
+    match r {
+        Some((true, verifie, note)) => {
+            v.push(format!("vérifié : {}", if *verifie { "oui" } else { "non" }));
+            if !note.is_empty() {
+                v.push(format!("détail : {note}"));
+            }
+        }
+        Some((false, _, note)) => {
+            v.push("vérifié : non".into());
+            v.push(format!("échec : {note}"));
+        }
+        None => {
+            v.push("vérifié : non".into());
+            v.push("échec : rien n'a été fait".into());
+        }
+    }
+    v
 }
 
 /// `ordre` : None pour l'essai, Some(Freefall demandé) pour `pilote-ordre`.
@@ -1755,8 +1882,15 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
         // Tâche : ni ordre simple ni apprentissage.
         s.quick_commands = !freefall;
         let index = kb.as_ref().map(|k| k.index());
-        let r = quick::Resolver::new(index.as_deref(), &s);
-        if !allowed_order(&classify_with(phrase, &PilotWords::from_settings(&s), s.quick_commands, &r), freefall) {
+        // Nom inconnu : jamais de recherche Google à la place (elle « réussirait » sans rien ouvrir
+        // de ce qui est demandé). Seul « cherche … » en lance une.
+        let r = quick::Resolver::new(index.as_deref(), &s).without_search();
+        let d = classify_with(phrase, &PilotWords::from_settings(&s), s.quick_commands, &r);
+        if matches!(d, Decision::Quick(QuickCommand::Unknown { .. })) {
+            println!("nom inconnu : donne une adresse ou un nom de PC.md");
+            return Ok(2);
+        }
+        if !allowed_order(&d, freefall) {
             println!("Ordre non reconnu : rien n'a été fait.");
             return Ok(2);
         }
@@ -1793,8 +1927,11 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
     }
     let mut code = 0;
     let mut waiting_task = false;
+    // Résultat réel de la première phrase (ok, vérifié, détail).
+    let mut resultat: Option<(bool, bool, String)> = None;
     for ev in rx.iter() {
         match ev {
+            AppEvent::Pilot(PilotEvent::Resultat { segment_id: 1, ok, verifie, note }) => resultat = Some((ok, verifie, note)),
             AppEvent::Notify { text, kind } => println!("[bulle {kind:?}] {text}"),
             AppEvent::Pilot(PilotEvent::Phase(p)) => println!("[état] pilote : {}", p.label()),
             AppEvent::Pilot(PilotEvent::Progress(l)) => println!("  {l}"),
@@ -1814,9 +1951,13 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>) -> Res
                 if task_started {
                     waiting_task = true;
                 } else if segment_id == 1 && !waiting_task {
-                    code = i32::from(outcome.contains("refusé") || outcome.contains("non lancée"));
+                    code = sortie(ordre.is_some(), resultat.as_ref().map(|r| r.0), &outcome);
                     if ordre == Some(true) {
                         println!("statut : non lancée\ndétail : {outcome}");
+                    } else if ordre.is_some() {
+                        for l in lignes_resultat(resultat.as_ref()) {
+                            println!("{l}");
+                        }
                     }
                     break;
                 }
@@ -2324,12 +2465,18 @@ mod tests {
 
     /// Bureau des tests : enregistre sans agir.
     #[derive(Clone, Default)]
-    struct Rec(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<String>>>, Arc<AtomicBool>);
+    /// Champ 3 : sort des ordres simples. None : fait et constaté ; « NON VERIFIE » : fait, effet
+    /// non constaté ; autre texte : échec avec ce motif.
+    struct Rec(Arc<Mutex<Vec<String>>>, Arc<Mutex<Option<String>>>, Arc<AtomicBool>, Arc<Mutex<Option<String>>>);
 
     impl Desktop for Rec {
-        fn quick(&mut self, cmd: &QuickCommand) -> Result<(), String> {
+        fn quick(&mut self, cmd: &QuickCommand) -> Result<quick::Effet, String> {
             self.0.lock().unwrap().push(cmd.describe());
-            Ok(())
+            match self.3.lock().unwrap().clone() {
+                None => Ok(quick::Effet { verifie: true, ..Default::default() }),
+                Some(m) if m == "NON VERIFIE" => Ok(quick::Effet::default()),
+                Some(m) => Err(m),
+            }
         }
         fn escape_twice(&mut self) {
             self.0.lock().unwrap().push("esc esc".into());
@@ -2358,11 +2505,11 @@ mod tests {
             self.0.lock().unwrap().push(format!("session {cmd:?}"));
             Ok(None)
         }
-        fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<String, String> {
+        fn arrange(&mut self, order: &arrange::ArrangeOrder, ctx: &arrange::Ctx) -> Result<arrange::Outcome, String> {
             self.0.lock().unwrap().push(format!("{} (base : {})", order.describe(), ctx.kb.is_some()));
             match order {
                 arrange::ArrangeOrder::Undo => Err("aucun rangement à annuler".into()),
-                _ => Ok("Écran rangé : 3 fenêtres".into()),
+                _ => Ok(arrange::Outcome { message: "Écran rangé : 3 fenêtres".into(), lines: Vec::new(), verified: true }),
             }
         }
     }
@@ -2935,5 +3082,160 @@ mod tests {
         assert!(!old.exists() && new.exists());
         assert_eq!(purge_runs(&dir.join("absent"), 30), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn resultat(evs: &[AppEvent]) -> Option<(bool, bool, String)> {
+        evs.iter().find_map(|e| match e {
+            AppEvent::Pilot(PilotEvent::Resultat { ok, verifie, note, .. }) => Some((*ok, *verifie, note.clone())),
+            _ => None,
+        })
+    }
+
+    fn traite(evs: &[AppEvent]) -> String {
+        evs.iter()
+            .find_map(|e| match e {
+                AppEvent::Pilot(PilotEvent::Handled { outcome, .. }) => Some(outcome.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Ordre simple : le résultat réel (fait, constaté ou non, motif) part avec la phrase traitée ;
+    /// ni l'adresse ni le nom dit dans le texte du traitement (il va au journal).
+    #[test]
+    fn ordre_simple_resultat_reel() {
+        let mut h = Harness::new("resultat", |_| {});
+        h.say("Ouvre Gmail.");
+        let evs = h.until(handled);
+        assert_eq!(resultat(&evs), Some((true, true, String::new())), "{evs:?}");
+        assert_eq!(traite(&evs), "ordre simple : site (fenêtre constatée)");
+        // Exécuté, effet non constaté : dit.
+        *h.desk.3.lock().unwrap() = Some("NON VERIFIE".into());
+        h.say("Ouvre la calculatrice");
+        let evs = h.until(handled);
+        assert_eq!(resultat(&evs), Some((true, false, String::new())), "{evs:?}");
+        assert_eq!(traite(&evs), "ordre simple : ouverture (non vérifié)");
+        // Rien ne s'est ouvert : échec, avec son motif ; bulle d'échec.
+        *h.desk.3.lock().unwrap() = Some("rien ne s'est ouvert pour gmail (aucune fenêtre en 5 s)".into());
+        h.say("Ouvre Gmail.");
+        let evs = h.until(handled);
+        assert_eq!(resultat(&evs), Some((false, false, "rien ne s'est ouvert pour gmail (aucune fenêtre en 5 s)".into())), "{evs:?}");
+        assert_eq!(traite(&evs), "ordre simple refusé : site");
+        assert!(Harness::notes(&evs).iter().any(|n| n.contains("rien ne s'est ouvert")), "{evs:?}");
+        let hist = h.history.lock().unwrap().clone();
+        assert_eq!(hist.iter().map(|e| e.delivered).collect::<Vec<_>>(), vec![true, true, false]);
+        // Rangement : même résultat réel.
+        h.say("Range l'écran");
+        let evs = h.until(handled);
+        assert_eq!(resultat(&evs), Some((true, true, String::new())), "{evs:?}");
+        assert_eq!(traite(&evs), "rangement : mosaïque (constaté)");
+        h.say("Annule le rangement");
+        let evs = h.until(handled);
+        assert_eq!(resultat(&evs), Some((false, false, "aucun rangement à annuler".into())), "{evs:?}");
+        assert_eq!(traite(&evs), "rangement refusé : annulation");
+    }
+
+    /// Une ouverture non constatée ne fait pas monter le score de la cible.
+    #[test]
+    fn succes_compte_seulement_si_constate() {
+        let kb = kb::KbHandle::detached(kb::tests::sample());
+        let mut h = Harness::with_kb("constat", |_| {}, Some(kb.clone()));
+        *h.desk.3.lock().unwrap() = Some("NON VERIFIE".into());
+        h.say("Ouvre la calculatrice");
+        h.until(handled);
+        assert!(kb.index().success.is_empty(), "{:?}", kb.index().success);
+        *h.desk.3.lock().unwrap() = None;
+        h.say("Ouvre la calculatrice");
+        h.until(handled);
+        assert!(!kb.index().success.is_empty());
+    }
+
+    /// Cerveau Claude : « ouvre <inconnu> » n'est plus une recherche Google, la phrase part à
+    /// Claude ; « cherche … sur Google » reste une recherche.
+    #[test]
+    fn nom_inconnu_part_a_claude() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        let r = quick::Resolver::default().without_search();
+        let d = classify_with("Ouvre Spotify.", &w, true, &r);
+        assert!(matches!(d, Decision::Quick(QuickCommand::Unknown { .. })), "{d:?}");
+        assert_eq!(to_claude(d, "Ouvre Spotify.", false), Decision::Session(claude::Cmd::Say("Ouvre Spotify.".into())));
+        let d = classify_with("Cherche Spotify sur Google", &w, true, &r);
+        assert!(matches!(to_claude(d, "Cherche Spotify sur Google", false), Decision::Quick(QuickCommand::Search { .. })));
+        // `pilote-ordre` : jamais permis (code 2, « nom inconnu »).
+        assert!(!allowed_order(&Decision::Quick(QuickCommand::Unknown { name: "Spotify".into() }), false));
+        let mut h = Harness::new("inconnuclaude", |s| s.cerveau = PilotBrain::Claude);
+        h.say("Ouvre Spotify.");
+        h.until(handled);
+        let desk = h.desk.0.lock().unwrap().clone();
+        assert_eq!(desk, vec![r#"session Say("Ouvre Spotify.")"#.to_string()]);
+    }
+
+    /// Cerveau Claude, « ouvre X et <suite> » : X ouvert ici d'abord, Claude reçoit la phrase
+    /// précédée de la note factuelle ; ouverture en échec : la phrase telle quelle.
+    #[test]
+    fn ouverture_avant_claude() {
+        let mut h = Harness::new("avantclaude", |s| s.cerveau = PilotBrain::Claude);
+        h.say("Ouvre la calculatrice et calcule 12 fois 7");
+        h.until(handled);
+        let desk = std::mem::take(&mut *h.desk.0.lock().unwrap());
+        assert_eq!(desk.len(), 2, "{desk:?}");
+        assert_eq!(desk[0], "ouvre calculatrice (calc.exe)");
+        assert_eq!(
+            desk[1],
+            r#"session Say("[Sooavoice a déjà ouvert calculatrice : fenêtre constatée. Ne rouvre pas ; finis la demande.] Ouvre la calculatrice et calcule 12 fois 7")"#
+        );
+        // Suite de connexion : la règle du mot de passe est dans la note.
+        h.say("Ouvre Gmail et connecte-toi");
+        h.until(handled);
+        let desk = std::mem::take(&mut *h.desk.0.lock().unwrap());
+        assert_eq!(desk.len(), 2, "{desk:?}");
+        assert!(desk[1].contains("ne tape jamais de mot de passe") && desk[1].ends_with(r#"] Ouvre Gmail et connecte-toi")"#), "{desk:?}");
+        assert!(!desk[1].contains("http"), "{desk:?}");
+        // Effet non constaté : la note le dit.
+        *h.desk.3.lock().unwrap() = Some("NON VERIFIE".into());
+        h.say("Ouvre la calculatrice et calcule 12 fois 7");
+        h.until(handled);
+        let desk = std::mem::take(&mut *h.desk.0.lock().unwrap());
+        assert!(desk[1].contains("[Sooavoice a déjà ouvert calculatrice : non vérifié."), "{desk:?}");
+        // Ouverture en échec : phrase telle quelle, Claude ouvrira.
+        *h.desk.3.lock().unwrap() = Some("rien ne s'est ouvert".into());
+        h.say("Ouvre la calculatrice et calcule 12 fois 7");
+        h.until(handled);
+        let desk = std::mem::take(&mut *h.desk.0.lock().unwrap());
+        assert_eq!(desk[1], r#"session Say("Ouvre la calculatrice et calcule 12 fois 7")"#, "{desk:?}");
+        // X inconnu, pas de suite, ordres simples désactivés : rien n'est ouvert ici.
+        *h.desk.3.lock().unwrap() = None;
+        h.say("Ouvre Spotify et mets de la musique");
+        h.until(handled);
+        let desk = std::mem::take(&mut *h.desk.0.lock().unwrap());
+        assert_eq!(desk, vec![r#"session Say("Ouvre Spotify et mets de la musique")"#.to_string()]);
+        let mut h = Harness::new("avantclaudesans", |s| {
+            s.cerveau = PilotBrain::Claude;
+            s.quick_commands = false;
+        });
+        h.say("Ouvre la calculatrice et calcule 12 fois 7");
+        h.until(handled);
+        let desk = h.desk.0.lock().unwrap().clone();
+        assert_eq!(desk, vec![r#"session Say("Ouvre la calculatrice et calcule 12 fois 7")"#.to_string()]);
+    }
+
+    /// `pilote-ordre` : code de sortie et lignes d'après le résultat réel, jamais d'après un mot
+    /// du texte.
+    #[test]
+    fn sortie_de_pilote_ordre() {
+        // Résultat réel : il décide, même si le texte contient « refusé ».
+        assert_eq!(sortie(true, Some(true), "ordre simple : site (profil refusé par le passé)"), 0);
+        assert_eq!(sortie(true, Some(false), "ordre simple : site"), 1);
+        // Aucun résultat : rien n'a été fait.
+        assert_eq!(sortie(true, None, "ignorée : phrase coupée"), 1);
+        // Essai : le texte, à défaut de résultat.
+        assert_eq!(sortie(false, None, "tâche Freefall lancée"), 0);
+        assert_eq!(sortie(false, None, "apprentissage refusé"), 1);
+        assert_eq!(sortie(false, Some(false), "x"), 1);
+        assert_eq!(lignes_resultat(Some(&(true, true, String::new()))), vec!["vérifié : oui"]);
+        assert_eq!(lignes_resultat(Some(&(true, true, "profil non vérifiable".into()))), vec!["vérifié : oui", "détail : profil non vérifiable"]);
+        assert_eq!(lignes_resultat(Some(&(true, false, String::new()))), vec!["vérifié : non"]);
+        assert_eq!(lignes_resultat(Some(&(false, false, "rien ne s'est ouvert".into()))), vec!["vérifié : non", "échec : rien ne s'est ouvert"]);
+        assert_eq!(lignes_resultat(None), vec!["vérifié : non", "échec : rien n'a été fait"]);
     }
 }
