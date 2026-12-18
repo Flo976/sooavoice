@@ -21,6 +21,9 @@ struct Ligne {
 pub const LECTURE_MAX: usize = 4000;
 /// Dit à la place de ce qui dépasse [`LECTURE_MAX`].
 const SUITE_A_L_ECRAN: &str = "La suite est à l'écran.";
+/// Dit à la fin d'une lecture dont des lignes (code, tableau) ou des adresses web ont été
+/// retirées : celui qui écoute sans regarder sait qu'il n'a pas tout entendu.
+const PARTIE_A_L_ECRAN: &str = "Une partie du texte ne se lit pas à voix haute : elle est à l'écran.";
 
 /// Tout ce qui se dit d'une réponse, dans l'ordre : sa première ligne, le bloc `[lire]` en entier,
 /// puis la question posée après le bloc. Sans bloc : la première ligne seule (et la question
@@ -40,13 +43,18 @@ pub fn dits(reponse: &str) -> Vec<String> {
 /// Texte entier nettoyé pour la voix (mêmes nettoyages que la première ligne : ni Markdown, ni
 /// adresse web, ni chemin, ni code ; titres et éléments de liste dits comme des phrases), une
 /// ligne par ligne utile. Au-delà de [`LECTURE_MAX`] caractères : coupé en fin de phrase, puis
-/// « La suite est à l'écran. ». None s'il n'y a rien à dire.
+/// « La suite est à l'écran. ». Des lignes de code ou de tableau, ou une adresse web, retirées
+/// d'un texte dit jusqu'au bout : la dernière phrase le dit ([`PARTIE_A_L_ECRAN`]). Une barrière
+/// de code jamais refermée ne fait pas taire la suite : elle seule est ignorée. None s'il n'y a
+/// rien à dire.
 pub fn lecture(texte: &str) -> Option<String> {
-    let place = LECTURE_MAX - SUITE_A_L_ECRAN.chars().count() - 1;
+    let (lignes, retire) = lignes_et_retraits(texte, true);
+    let fin = if retire { PARTIE_A_L_ECRAN } else { SUITE_A_L_ECRAN };
+    let place = LECTURE_MAX - fin.chars().count().max(SUITE_A_L_ECRAN.chars().count()) - 1;
     let mut out = String::new();
     let mut pris = 0;
     let mut coupe = false;
-    'lignes: for l in lignes_utiles(texte) {
+    'lignes: for l in lignes {
         let mut ligne = String::new();
         let mut ps = phrases(&l.texte);
         // Titre ou élément de liste sans ponctuation : une phrase.
@@ -80,10 +88,16 @@ pub fn lecture(texte: &str) -> Option<String> {
         }
         ajouter_ligne(&mut out, &ligne);
     }
+    // Rien de prononçable : None, l'appelant dit lui-même que tout est à l'écran.
+    if !out.chars().any(char::is_alphanumeric) {
+        return None;
+    }
     if coupe {
         ajouter_ligne(&mut out, SUITE_A_L_ECRAN);
+    } else if retire {
+        ajouter_ligne(&mut out, PARTIE_A_L_ECRAN);
     }
-    Some(out).filter(|o| o.chars().any(char::is_alphanumeric))
+    Some(out)
 }
 
 fn ajouter_ligne(out: &mut String, ligne: &str) {
@@ -202,17 +216,35 @@ fn question_finale(lignes: &[Ligne]) -> Option<String> {
 
 /// Lignes prononçables, sans mise en forme : ni blocs de code, ni tableaux, ni traits.
 fn lignes_utiles(reponse: &str) -> Vec<Ligne> {
+    lignes_et_retraits(reponse, false).0
+}
+
+/// Les lignes prononçables, et vrai si quelque chose a été retiré sans pouvoir être dit : ligne
+/// de code ou de tableau non vide, adresse web. `barriere_orpheline` : une barrière de code
+/// jamais refermée est ignorée seule, le texte qui la suit est gardé (sinon il est écarté
+/// jusqu'à la fin, comme du code).
+fn lignes_et_retraits(reponse: &str, barriere_orpheline: bool) -> (Vec<Ligne>, bool) {
+    let nette = |brute: &str| brute.trim().trim_start_matches(['>', ' ']).to_string();
+    let barriere = |l: &str| l.starts_with("```") || l.starts_with("~~~");
+    let barrieres: Vec<usize> = reponse.lines().enumerate().filter(|(_, b)| barriere(&nette(b))).map(|(i, _)| i).collect();
+    let orpheline = if barriere_orpheline && barrieres.len() % 2 == 1 { barrieres.last().copied() } else { None };
     let mut code = false;
+    let mut retire = false;
     let mut out = Vec::new();
-    for brute in reponse.lines() {
-        let l = brute.trim().trim_start_matches(['>', ' ']);
-        if l.starts_with("```") || l.starts_with("~~~") {
-            code = !code;
+    for (i, brute) in reponse.lines().enumerate() {
+        let l = nette(brute);
+        let l = l.as_str();
+        if barriere(l) {
+            if orpheline != Some(i) {
+                code = !code;
+            }
             continue;
         }
         if code || l.starts_with('|') {
+            retire |= l.chars().any(char::is_alphanumeric);
             continue;
         }
+        retire |= l.contains("://") || l.contains("www.");
         let titre = l.starts_with('#');
         let l = l.trim_start_matches(['#', ' ']);
         let item = sans_puce(l);
@@ -221,7 +253,7 @@ fn lignes_utiles(reponse: &str) -> Vec<Ligne> {
             out.push(Ligne { texte, titre, liste: item.is_some() });
         }
     }
-    out
+    (out, retire)
 }
 
 /// Élément de liste sans sa puce ou son numéro.
@@ -489,8 +521,8 @@ mod tests {
         let r = "Voici le brouillon.\n\n[lire]\nBonjour,\n\nLe **devis** est prêt : voir https://exemple.fr/d.\n- premier point\n- second point !\n```\ncode\n```\n[/LIRE]\n\nJe l'envoie ?";
         // Le bloc n'est pas dit deux fois : la première ligne et la question restent seules.
         assert_eq!(dit(r), "Voici le brouillon. Je l'envoie ?");
-        assert_eq!(a_lire(r).unwrap(), "Bonjour,\nLe devis est prêt : voir ce lien.\npremier point.\nsecond point !");
-        assert_eq!(dits(r), ["Voici le brouillon.", "Bonjour,\nLe devis est prêt : voir ce lien.\npremier point.\nsecond point !", "Je l'envoie ?"]);
+        assert_eq!(a_lire(r).unwrap(), "Bonjour,\nLe devis est prêt : voir ce lien.\npremier point.\nsecond point !\nUne partie du texte ne se lit pas à voix haute : elle est à l'écran.");
+        assert_eq!(dits(r), ["Voici le brouillon.", "Bonjour,\nLe devis est prêt : voir ce lien.\npremier point.\nsecond point !\nUne partie du texte ne se lit pas à voix haute : elle est à l'écran.", "Je l'envoie ?"]);
         // Sans bloc : comme avant.
         let simple = "C'est fait.\n\nDétails. Je continue ?";
         assert_eq!(a_lire(simple), None);
@@ -511,7 +543,7 @@ mod tests {
     #[test]
     fn lecture_longue() {
         // Tout est dit sous le plafond, titres et listes compris.
-        assert_eq!(lecture("## Résumé\n1. Le livre parle d'un voyage\n2. Il finit bien.\n\n| a | b |").unwrap(), "Résumé.\nLe livre parle d'un voyage.\nIl finit bien.");
+        assert_eq!(lecture("## Résumé\n1. Le livre parle d'un voyage\n2. Il finit bien.\n\n| a | b |").unwrap(), "Résumé.\nLe livre parle d'un voyage.\nIl finit bien.\nUne partie du texte ne se lit pas à voix haute : elle est à l'écran.");
         let phrase = "Voici une phrase de taille moyenne qui raconte ce qui a été fait. ";
         let court = lecture(&phrase.repeat(40)).unwrap();
         assert_eq!(court.matches("Voici").count(), 40);
@@ -532,6 +564,32 @@ mod tests {
         let dites = crate::voix::phrases(&long);
         assert_eq!(dites.iter().filter(|p| p.starts_with("Voici")).count(), long.matches("Voici").count());
         assert_eq!(dites.last().map(String::as_str), Some("La suite est à l'écran."));
+    }
+
+    #[test]
+    fn lecture_avec_retraits() {
+        const PARTIE: &str = "Une partie du texte ne se lit pas à voix haute : elle est à l'écran.";
+        // Rien de retiré : rien d'ajouté.
+        assert_eq!(lecture("Bonjour,\n\nLe devis est prêt.\n---").unwrap(), "Bonjour,\nLe devis est prêt.");
+        // Tableau dans un brouillon : ses lignes ne sont pas dites, et la voix le dit.
+        let d = lecture("Voici les montants.\n| poste | montant |\n|---|---|\n| étude | 1200 |\nCordialement.").unwrap();
+        assert_eq!(d, format!("Voici les montants.\nCordialement.\n{PARTIE}"));
+        // Bloc de code refermé : retiré, et dit.
+        assert_eq!(lecture("Avant.\n```\nx = 1\n```\nAprès.").unwrap(), format!("Avant.\nAprès.\n{PARTIE}"));
+        // Barrière jamais refermée : elle seule est ignorée, la suite est dite en entier.
+        assert_eq!(lecture("Bonjour,\n```\nLa suite du message.\nCordialement.").unwrap(), "Bonjour,\nLa suite du message.\nCordialement.");
+        // Trois barrières : le bloc refermé est retiré, la dernière est ignorée seule.
+        assert_eq!(lecture("Un.\n```\ncode\n```\nDeux.\n~~~\nTrois.").unwrap(), format!("Un.\nDeux.\nTrois.\n{PARTIE}"));
+        // Adresse web retirée après deux-points, ou dite « ce lien » : signalée.
+        assert_eq!(lecture("Le document est ici : https://exemple.fr/d").unwrap(), format!("Le document est ici.\n{PARTIE}"));
+        // Texte coupé par le plafond : « La suite est à l'écran. » suffit, sous le plafond.
+        let long = lecture(&format!("| a | b |\n{}", "Voici une phrase de taille moyenne qui raconte ce qui a été fait. ".repeat(100))).unwrap();
+        assert!(long.chars().count() <= LECTURE_MAX && long.ends_with("La suite est à l'écran.") && !long.contains(PARTIE));
+        // Juste sous le plafond, avec un retrait : la phrase ajoutée tient dans le plafond.
+        let plein = lecture(&format!("| a | b |\n{}", "Voici une phrase de taille moyenne qui raconte ce qui a été fait. ".repeat(59))).unwrap();
+        assert!(plein.chars().count() <= LECTURE_MAX, "{}", plein.chars().count());
+        // Hors lecture longue (première ligne dite), une barrière ouverte tait toujours la suite.
+        assert_eq!(a_dire("```\nfn main() {}"), None);
     }
 
     #[test]

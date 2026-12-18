@@ -614,11 +614,25 @@ fn fenetres_de_la_conversation_du_pilote() {
 
 #[test]
 fn bulle_de_l_annulation_relue() {
-    assert_eq!(undo_message(3, 3), Ok("Rangement annulé : 3 fenêtres remises comme avant".into()));
-    assert_eq!(undo_message(1, 1), Ok("Rangement annulé : 1 fenêtre remise comme avant".into()));
-    assert_eq!(undo_message(3, 2), Err("annulation incomplète : 2 fenêtres sur 3 remises comme avant".into()));
-    assert_eq!(undo_message(2, 0), Err("annulation incomplète : 0 fenêtre sur 2 remise comme avant".into()));
-    assert!(undo_message(0, 0).is_err());
+    let rien = win::Ajouts::default();
+    assert_eq!(undo_message(3, 3, rien), Ok("Rangement annulé : 3 fenêtres remises comme avant".into()));
+    assert_eq!(undo_message(1, 1, rien), Ok("Rangement annulé : 1 fenêtre remise comme avant".into()));
+    assert_eq!(undo_message(3, 2, rien), Err("annulation incomplète : 2 fenêtres sur 3 remises comme avant".into()));
+    assert_eq!(undo_message(2, 0, rien), Err("annulation incomplète : 0 fenêtre sur 2 remise comme avant".into()));
+    assert!(undo_message(0, 0, rien).is_err());
+    // Onglet détaché ou programme lancé par le rangement : l'annulation ne les défait pas, dit.
+    assert_eq!(
+        undo_message(2, 2, win::Ajouts { onglets: 1, programmes: 0 }),
+        Ok("Rangement annulé : 2 fenêtres remises comme avant ; 1 onglet détaché par le rangement n'est pas rattaché".into())
+    );
+    assert_eq!(
+        undo_message(2, 2, win::Ajouts { onglets: 2, programmes: 1 }),
+        Ok("Rangement annulé : 2 fenêtres remises comme avant ; 2 onglets détachés par le rangement ne sont pas rattachés ; 1 programme lancé par le rangement n'est pas refermé".into())
+    );
+    assert_eq!(
+        undo_message(2, 1, win::Ajouts { onglets: 0, programmes: 2 }),
+        Err("annulation incomplète : 1 fenêtre sur 2 remise comme avant ; 2 programmes lancés par le rangement ne sont pas refermés".into())
+    );
 }
 
 /// Fenêtre de la console lue par le processus auxiliaire : elle seule est marquée, même quand le

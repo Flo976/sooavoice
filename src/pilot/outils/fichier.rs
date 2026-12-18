@@ -480,12 +480,19 @@ pub fn constat_ouverture(avant: &[Vue], premier_plan_avant: Option<isize>, apres
     apres.iter().find(|(_, _, t)| porte(t)).map(|(_, exe, _)| Constat::DejaLa(exe.clone()))
 }
 
-/// Fenêtres utiles du bureau, hors Sooavoice (reconnu à son programme : ce processus court n'a
-/// pas le PID de l'application).
+/// Fenêtre qui peut prouver l'ouverture d'un fichier : ni une fenêtre de Sooavoice (reconnu à son
+/// programme `propre` : ce processus court n'a pas le PID de l'application), ni un terminal — le
+/// titre de celui qui héberge la conversation de Claude reprend le sujet en cours, donc souvent le
+/// nom du fichier demandé, sans rien montrer du fichier.
+fn peut_prouver(w: &arrange::WinInfo, propre: &str) -> bool {
+    !super::fenetre_de_sooavoice(w, propre) && !crate::win::foreground::is_terminal(&w.exe, &w.class)
+}
+
+/// Fenêtres utiles du bureau qui peuvent prouver l'ouverture ([`peut_prouver`]).
 fn vues() -> Vec<Vue> {
     let own = std::process::id();
     let propre = super::exe_propre();
-    arrange::win::list().into_iter().filter(|w| arrange::useful(w, own, true) && !super::fenetre_de_sooavoice(w, &propre)).map(|w| (w.hwnd, w.exe, w.title)).collect()
+    arrange::win::list().into_iter().filter(|w| arrange::useful(w, own, true) && peut_prouver(w, &propre)).map(|w| (w.hwnd, w.exe, w.title)).collect()
 }
 
 fn executer_ouvrir(chemin: &Path) -> i32 {
@@ -743,6 +750,18 @@ mod tests {
         let [resume, chemin] = lignes_resultat(1, &t, r"C:\Profil");
         assert_eq!(resume, r"1. budget.xlsx — ~\Documents\Compta — date inconnue — 24 Ko");
         assert_eq!(chemin, r"   chemin : C:\Profil\Documents\Compta\budget.xlsx");
+    }
+
+    #[test]
+    fn terminal_et_sooavoice_ne_prouvent_rien() {
+        let w = |exe: &str, class: &str| arrange::WinInfo { exe: exe.into(), class: class.into(), title: "ouvrir budget 2026".into(), ..Default::default() };
+        // Le terminal (celui de la conversation de Claude reprend le sujet dans son titre).
+        assert!(!peut_prouver(&w("WindowsTerminal.exe", "CASCADIA_HOSTING_WINDOW_CLASS"), "sooavoice.exe"));
+        assert!(!peut_prouver(&w("autre.exe", "ConsoleWindowClass"), "sooavoice.exe"));
+        // Sooavoice lui-même.
+        assert!(!peut_prouver(&w("Sooavoice.exe", "Classe"), "sooavoice.exe"));
+        // Un programme ordinaire compte.
+        assert!(peut_prouver(&w("tableur.exe", "Classe"), "sooavoice.exe"));
     }
 
     #[test]

@@ -72,6 +72,9 @@ const SANS_SECONDE_PREUVE: &str = "la zone de saisie de ChatGPT s'est vidée, ma
      envoi non vérifié. La demande est probablement partie : ne pas la renvoyer, regarder d'abord la conversation de ChatGPT";
 /// Rendu par la lecture quand l'attente est abandonnée (« Ajanony »).
 pub const ABANDON: &str = "lecture abandonnée";
+/// Rendu par la lecture quand la fenêtre dépasse ce qui se lit ([`MAX_NOEUDS`], [`MAX_PROFONDEUR`]) :
+/// le texte relevé peut s'arrêter au milieu de la réponse, il n'est jamais rendu comme entier.
+const TROP_LONGUE: &str = "conversation trop longue pour être lue en entier : réponse non rendue, la lire dans la fenêtre de ChatGPT";
 
 /// Texte comparable : l'éditeur ajoute des fins de ligne et des espaces insécables.
 fn same_text(a: &str, b: &str) -> bool {
@@ -522,6 +525,8 @@ struct Observation {
     /// Nouvelle réponse (en l'état) et stratégie.
     texte: Option<(String, &'static str)>,
     connexion: bool,
+    /// Le parcours de la fenêtre a été coupé (nombre d'éléments ou profondeur).
+    tronque: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -545,6 +550,8 @@ struct Suivi {
     /// La fenêtre a pu être lue au moins une fois.
     vue: bool,
     patience_dite: bool,
+    /// La dernière lecture était coupée.
+    tronque: bool,
 }
 
 impl Suivi {
@@ -552,6 +559,7 @@ impl Suivi {
         if let Some(o) = obs {
             self.vue = true;
             self.connexion = o.connexion;
+            self.tronque = o.tronque;
             self.arret_vu |= o.arret;
             match o.texte {
                 Some((t, s)) if !o.arret && !provisoire(&t) => {
@@ -564,6 +572,10 @@ impl Suivi {
                     self.debut = Some(t);
                     self.strategie = s;
                     if self.stable >= if self.arret_vu { STABLE } else { STABLE_SANS_ARRET } {
+                        // Lecture coupée : le texte stable n'est peut-être que le début.
+                        if self.tronque {
+                            return Pas::Fini(Err(TROP_LONGUE.into()));
+                        }
                         return Pas::Fini(Ok(self.texte.clone()));
                     }
                 }
@@ -590,6 +602,7 @@ impl Suivi {
                     format!("réponse encore en cours après {s} s (début : {}…)", debut.trim())
                 }
                 None if !self.vue => format!("fenêtre de ChatGPT illisible pendant {s} s"),
+                None if self.tronque => TROP_LONGUE.to_string(),
                 None => format!("aucune réponse en {s} s"),
             }));
         }
@@ -608,6 +621,7 @@ pub fn categorie(erreur: &str) -> &'static str {
         e if e.starts_with("réponse encore en cours") => "réponse inachevée",
         e if e.contains("connexion") => "connexion demandée",
         e if e.starts_with(ABANDON) => "abandon",
+        e if e.starts_with("conversation trop longue") => "conversation trop longue",
         e if e.contains("illisible") => "fenêtre illisible",
         _ => "autre",
     }
@@ -660,6 +674,8 @@ struct Vue {
     arbre: Noeud,
     /// Premier document de la page (TextPattern).
     document: Option<IUIAutomationElement>,
+    /// Parcours coupé : tout n'a pas été lu.
+    tronque: bool,
 }
 
 impl Page {
@@ -704,9 +720,9 @@ impl Page {
             req.SetTreeScope(TreeScope_Subtree).ok()?;
             req.SetTreeFilter(&self.auto.RawViewCondition().ok()?).ok()?;
             let root = self.auto.ElementFromHandleBuildCache(super::arrange::win_handle(self.hwnd), &req).ok()?;
-            let (mut compte, mut document) = (0usize, None);
-            let arbre = noeud(&root, 0, &mut compte, &mut document);
-            Some(Vue { arbre, document })
+            let (mut compte, mut document, mut tronque) = (0usize, None, false);
+            let arbre = noeud(&root, 0, &mut compte, &mut document, &mut tronque);
+            Some(Vue { arbre, document, tronque })
         }
     }
 
@@ -728,6 +744,7 @@ impl Page {
             arret: generation_en_cours(&vue.arbre),
             texte: if let Verdict::Reponse(t, s) = verdict { Some((t, s)) } else { None },
             connexion: demande_connexion(&vue.arbre),
+            tronque: vue.tronque,
         })
     }
 
@@ -767,7 +784,8 @@ impl Page {
 /// Élément mis en cache → [`Noeud`], avec ses descendants.
 ///
 /// SAFETY : `el` vient d'une requête en cache qui porte les cinq propriétés lues et le sous-arbre.
-unsafe fn noeud(el: &IUIAutomationElement, profondeur: usize, compte: &mut usize, document: &mut Option<IUIAutomationElement>) -> Noeud {
+/// `tronque` : mis à vrai si des descendants sont laissés de côté (nombre ou profondeur).
+unsafe fn noeud(el: &IUIAutomationElement, profondeur: usize, compte: &mut usize, document: &mut Option<IUIAutomationElement>, tronque: &mut bool) -> Noeud {
     let texte = |r: windows::core::Result<BSTR>| r.map(|b| b.to_string()).unwrap_or_default();
     // SAFETY : lectures du cache ; une propriété absente donne une erreur, donc une valeur vide.
     let mut n = unsafe {
@@ -783,21 +801,24 @@ unsafe fn noeud(el: &IUIAutomationElement, profondeur: usize, compte: &mut usize
     if n.role == "Document" && document.is_none() {
         *document = Some(el.clone());
     }
-    if profondeur >= MAX_PROFONDEUR {
-        return n;
-    }
     // SAFETY : enfants du cache ; sans enfant, l'appel rend une erreur.
     let Ok(enfants) = (unsafe { el.GetCachedChildren() }) else { return n };
     // SAFETY : tableau COM valide.
-    for i in 0..unsafe { enfants.Length() }.unwrap_or(0) {
+    let nombre = unsafe { enfants.Length() }.unwrap_or(0);
+    if profondeur >= MAX_PROFONDEUR {
+        *tronque |= nombre > 0;
+        return n;
+    }
+    for i in 0..nombre {
         if *compte >= MAX_NOEUDS {
+            *tronque = true;
             break;
         }
         *compte += 1;
         // SAFETY : indice dans les bornes.
         if let Ok(e) = unsafe { enfants.GetElement(i) } {
             // SAFETY : même requête en cache.
-            n.enfants.push(unsafe { noeud(&e, profondeur + 1, compte, document) });
+            n.enfants.push(unsafe { noeud(&e, profondeur + 1, compte, document, tronque) });
         }
     }
     n
@@ -915,11 +936,26 @@ pub fn send_marked(hwnd: isize, text: &str) -> Result<Repere, String> {
     }
 }
 
+/// Avant Ctrl+Maj+O : des messages sont-ils reconnus dans la fenêtre ? `None` : illisible.
+pub fn messages_visibles(hwnd: isize) -> Option<bool> {
+    let _com = super::arrange::tabs::Com::init();
+    Page::open(hwnd).ok()?.capture().map(|v| !conversation_vide(&v.arbre))
+}
+
+/// Le vide vu après Ctrl+Maj+O prouve-t-il la nouvelle conversation (pur) ? Seulement si des
+/// messages étaient reconnus avant (`avant`, de [`messages_visibles`]) : ils ont disparu. Sans
+/// aucun message reconnu avant, « aucun message » ne dit rien : conversation déjà vide, ou
+/// messages que cette version de ChatGPT ne laisse pas reconnaître.
+fn vide_prouve(avant: Option<bool>) -> bool {
+    avant == Some(true)
+}
+
 /// Après Ctrl+Maj+O : attend que plus aucun message ne soit visible. `Err` : des messages sont
 /// encore là à l'échéance (la nouvelle conversation ne s'est pas ouverte), ou la fenêtre est
-/// illisible. Une conversation dont les messages ne sont pas reconnus passe pour vide : ce contrôle
-/// ne prouve pas le vide.
-pub fn new_conversation(hwnd: isize, limite: Duration) -> Result<(), String> {
+/// illisible. `Ok(true)` : nouvelle conversation constatée (des messages étaient reconnus avant
+/// le raccourci, plus aucun après). `Ok(false)` : aucun message reconnu ni avant ni après, le
+/// vide n'est pas prouvé ; l'appelant laisse partir la demande et le dit.
+pub fn new_conversation(hwnd: isize, limite: Duration, avant: Option<bool>) -> Result<bool, String> {
     let _com = super::arrange::tabs::Com::init();
     let page = Page::open(hwnd)?;
     let mut lisible = false;
@@ -929,8 +965,9 @@ pub fn new_conversation(hwnd: isize, limite: Duration) -> Result<(), String> {
         v.and_then(|v| conversation_vide(&v.arbre).then_some(()))
     };
     let r = wait_pas(limite, READ_POLL, vide);
-    info!(lisible, vide = r.is_some(), "pilote : contrôle de la nouvelle conversation de ChatGPT");
-    r.ok_or_else(|| if lisible { "nouvelle conversation non ouverte ; rien écrit" } else { "conversation de ChatGPT illisible par UI Automation ; rien écrit" }.to_string())
+    let prouve = r.is_some() && vide_prouve(avant);
+    info!(lisible, vide = r.is_some(), prouve, "pilote : contrôle de la nouvelle conversation de ChatGPT");
+    r.map(|()| prouve).ok_or_else(|| if lisible { "nouvelle conversation non ouverte ; rien écrit" } else { "conversation de ChatGPT illisible par UI Automation ; rien écrit" }.to_string())
 }
 
 /// Aucun message reconnu dans la fenêtre (pur).
@@ -1094,13 +1131,15 @@ mod tests {
         assert_eq!(nouvelle(&r0, &nu, None), Verdict::Reponse(attendu.into(), "apres_demande"));
         // À voix haute : le code n'est pas dit.
         let dit = crate::pilot::parole::lecture(attendu).unwrap();
-        assert!(dit.contains("Lance cargo ainsi") && dit.ends_with("C'est tout.") && !dit.contains("x =") && !dit.contains('`'), "{dit}");
+        assert!(dit.contains("Lance cargo ainsi") && dit.ends_with("C'est tout.\nUne partie du texte ne se lit pas à voix haute : elle est à l'écran.") && !dit.contains("x =") && !dit.contains('`'), "{dit}");
         // Le texte d'un message (« whitespace-pre-wrap ») n'est pas du code.
         assert!(!est_bloc_de_code(&classe(g(vec![t("Bonjour")]), "whitespace-pre-wrap"), false));
         // Une réponse qui n'est que du code : rien à dire.
         assert_eq!(crate::pilot::parole::lecture("```\nx = 1\n```"), None);
         // Conversation vide ou non, pour le contrôle après Ctrl+Maj+O.
         assert!(conversation_vide(&fenetre(vec![], vec![])) && !conversation_vide(&a));
+        // Le vide n'est une preuve que si des messages étaient reconnus avant le raccourci.
+        assert!(vide_prouve(Some(true)) && !vide_prouve(Some(false)) && !vide_prouve(None));
     }
 
     #[test]
@@ -1222,7 +1261,7 @@ mod tests {
     }
 
     fn obs(texte: Option<&str>, arret: bool) -> Option<Observation> {
-        Some(Observation { arret, texte: texte.map(|x| (x.to_string(), "tours")), connexion: false })
+        Some(Observation { arret, texte: texte.map(|x| (x.to_string(), "tours")), connexion: false, tronque: false })
     }
 
     #[test]
@@ -1268,7 +1307,23 @@ mod tests {
         let mut v = Suivi::default();
         assert_eq!(v.pas(None, s(8), limite), Pas::Patience);
         assert_eq!(v.pas(None, limite, limite), Pas::Fini(Err("fenêtre de ChatGPT illisible pendant 120 s".into())));
+        // Fenêtre lue en partie (conversation très longue) : un texte stable n'est jamais rendu
+        // comme la réponse entière ; sans texte du tout, le motif le dit aussi.
+        let coupe = |texte: Option<&str>| obs(texte, false).map(|o| Observation { tronque: true, ..o });
+        let mut v = Suivi::default();
+        for _ in 0..STABLE_SANS_ARRET - 1 {
+            assert_eq!(v.pas(coupe(Some("Le début seulement")), s(3), limite), Pas::Encore);
+        }
+        assert_eq!(v.pas(coupe(Some("Le début seulement")), s(3), limite), Pas::Fini(Err(TROP_LONGUE.into())));
+        let mut v = Suivi::default();
+        assert_eq!(v.pas(coupe(None), limite, limite), Pas::Fini(Err(TROP_LONGUE.into())));
+        // Lue en entier à la dernière lecture : rendue.
+        let mut v = Suivi { arret_vu: true, ..Default::default() };
+        assert_eq!(v.pas(coupe(Some("Lima.")), s(3), limite), Pas::Encore);
+        assert_eq!(v.pas(obs(Some("Lima."), false), s(3), limite), Pas::Encore);
+        assert_eq!(v.pas(obs(Some("Lima."), false), s(3), limite), Pas::Fini(Ok("Lima.".into())));
         for (e, c) in [
+            (TROP_LONGUE, "conversation trop longue"),
             ("aucune réponse en 120 s", "aucune réponse"),
             ("réponse encore en cours après 120 s (début : x…)", "réponse inachevée"),
             ("ChatGPT demande une connexion", "connexion demandée"),

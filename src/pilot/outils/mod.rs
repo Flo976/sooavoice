@@ -171,6 +171,8 @@ pub struct Choisie {
     pub fenetre: WinInfo,
     /// Fenêtres au même score (1 : seule) ; la plus haute dans la pile a été prise.
     pub egalite: usize,
+    /// Libellés des fenêtres à égalité, celle retenue d'abord ; vide quand elle est seule.
+    pub rivales: Vec<String>,
 }
 
 /// Fenêtre visible, titrée, qui répond, et qui n'est ni Sooavoice ni le shell (dialogues compris).
@@ -198,24 +200,32 @@ pub fn choisir_fenetre(selecteur: &str, wins: &[WinInfo], premier_plan: Option<i
     if matches!(q.as_str(), "active" | "actif" | "fenetre active" | "premier plan") {
         let f = premier_plan.ok_or("aucune fenêtre au premier plan")?;
         let w = wins.iter().find(|w| w.hwnd == f).ok_or("la fenêtre au premier plan n'est pas visible")?;
-        return Ok(Choisie { fenetre: w.clone(), egalite: 1 });
+        return Ok(Choisie { fenetre: w.clone(), egalite: 1, rivales: Vec::new() });
     }
     let utiles: Vec<WinInfo> = wins.iter().filter(|w| arrange::useful(w, own_pid, true)).cloned().collect();
     let autres: Vec<WinInfo> = wins.iter().filter(|w| designable(w, own_pid) && !utiles.iter().any(|u| u.hwnd == w.hwnd)).cloned().collect();
     for groupe in [&utiles, &autres] {
         if let Some(w) = arrange::find_window(&q, &[], groupe, true, SEUIL_FENETRE, &[]) {
             let best = arrange::window_score(&q, &[], w, true);
-            let egalite = groupe.iter().filter(|o| (arrange::window_score(&q, &[], o, true) - best).abs() < 1e-9).count();
-            return Ok(Choisie { fenetre: w.clone(), egalite: egalite.max(1) });
+            let egales: Vec<&WinInfo> = groupe.iter().filter(|o| (arrange::window_score(&q, &[], o, true) - best).abs() < 1e-9).collect();
+            return Ok(Choisie { fenetre: w.clone(), egalite: egales.len().max(1), rivales: rivales(w, &egales) });
         }
     }
     for groupe in [&utiles, &autres] {
         let ok: Vec<&WinInfo> = groupe.iter().filter(|w| tous_les_mots(&q, w)).collect();
         if let Some(w) = ok.first() {
-            return Ok(Choisie { fenetre: (*w).clone(), egalite: ok.len() });
+            return Ok(Choisie { fenetre: (*w).clone(), egalite: ok.len(), rivales: rivales(w, &ok) });
         }
     }
     Err(format!("aucune fenêtre ne correspond à « {} »", tronque(selecteur, 60)))
+}
+
+/// Libellés des fenêtres `egales`, `retenue` d'abord ; vide si elle est seule.
+fn rivales(retenue: &WinInfo, egales: &[&WinInfo]) -> Vec<String> {
+    if egales.len() < 2 {
+        return Vec::new();
+    }
+    std::iter::once(retenue).chain(egales.iter().copied().filter(|o| o.hwnd != retenue.hwnd)).map(libelle).collect()
 }
 
 /// Nom de l'exécutable de ce processus (« sooavoice.exe »). Les sous-commandes tournent dans un
@@ -238,8 +248,9 @@ pub fn hors_sooavoice(wins: Vec<WinInfo>, exe_propre: &str) -> Vec<WinInfo> {
 
 /// Fenêtre désignée maintenant (lecture du bureau), avec la ligne « fenêtre : … » à imprimer.
 /// Les fenêtres de Sooavoice ne sont jamais désignées. En cas d'échec : le motif et la liste des
-/// fenêtres utiles (code 2).
-pub(crate) fn fenetre_designee(selecteur: &str) -> Result<(WinInfo, String), String> {
+/// fenêtres utiles (code 2). Le troisième élément : libellés des fenêtres à égalité avec celle
+/// retenue (vide quand elle est seule) ; un geste ne se fait pas dans une fenêtre tirée au sort.
+pub(crate) fn fenetre_designee(selecteur: &str) -> Result<(WinInfo, String, Vec<String>), String> {
     let propre = exe_propre();
     let toutes = arrange::win::list();
     let premier_plan = arrange::win::foreground_hwnd();
@@ -257,7 +268,7 @@ pub(crate) fn fenetre_designee(selecteur: &str) -> Result<(WinInfo, String), Str
             if c.egalite > 1 {
                 ligne.push_str(&format!(" ({} fenêtres à égalité : la plus haute dans la pile)", c.egalite));
             }
-            Ok((c.fenetre, ligne))
+            Ok((c.fenetre, ligne, c.rivales))
         }
         Err(e) => {
             let mut msg = format!("{e}\nfenêtres ouvertes :");
@@ -558,9 +569,11 @@ mod tests {
         // Programme : deux fenêtres à égalité, la plus haute est prise.
         let c = choisir_fenetre("Chrome", &wins, Some(1), 9).unwrap();
         assert_eq!((c.fenetre.hwnd, c.egalite), (2, 2));
+        assert_eq!(c.rivales, ["chrome.exe « Recettes de saison - Google Chrome »", "chrome.exe « Horaires des marées - Google Chrome »"]);
         // Mots du titre.
         let c = choisir_fenetre("horaires des marées", &wins, Some(1), 9).unwrap();
         assert_eq!((c.fenetre.hwnd, c.egalite), (3, 1));
+        assert!(c.rivales.is_empty());
         // Mots du titre dans le désordre : repli « tous les mots ».
         assert_eq!(choisir_fenetre("marées horaires", &wins, Some(1), 9).unwrap().fenetre.hwnd, 3);
         // Nom dit d'un programme de la table des ordres simples.
