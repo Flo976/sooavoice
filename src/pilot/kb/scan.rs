@@ -200,7 +200,10 @@ pub fn parse_shell_json(json: &str) -> Result<ShellScan, String> {
         if n.is_empty() || id.is_empty() || is_noise_name(n) || id.starts_with("http") {
             continue;
         }
-        out.apps.push(Entry { kind: Kind::App, name: n.to_string(), target: format!(r"shell:AppsFolder\{id}"), source: "store".into(), visits: 0, profile: None });
+        // Jeu ou appli lancé par une adresse de protocole (« steam://rungameid/… ») : l'adresse
+        // elle-même ; sinon l'AppUserModelID dans `shell:AppsFolder`.
+        let target = if id.contains("://") { id.to_string() } else { format!(r"shell:AppsFolder\{id}") };
+        out.apps.push(Entry { kind: Kind::App, name: n.to_string(), target, source: "store".into(), visits: 0, profile: None });
     }
     for q in as_list(v.get("quick")) {
         let Some(p) = q.as_str().map(str::trim) else { continue };
@@ -369,7 +372,9 @@ pub fn full_scan(store: &mut Store, cfg: &ScanSettings) -> ScanReport {
         Ok(s) => {
             put(store, &mut report, "store", "applis (Store compris)", &s.apps);
             put(store, &mut report, "acces-rapide", "accès rapide", &s.quick);
-            put(store, &mut report, "recents", "récents", &s.recent);
+            // Récents : un nom ou un chemin d'un motif de la liste noire (« banque »…) n'entre pas.
+            let recent: Vec<Entry> = s.recent.into_iter().filter(|e| !privacy::blacklisted(&e.target, &cfg.blacklist)).collect();
+            put(store, &mut report, "recents", "récents", &recent);
         }
         Err(e) => report.errors.push(format!("PowerShell : {e}")),
     }
@@ -417,12 +422,13 @@ mod tests {
 
     #[test]
     fn sortie_powershell() {
-        let json = "\u{feff}{\"apps\":[{\"n\":\"Calculatrice\",\"id\":\"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\"},{\"n\":\"Uninstall X\",\"id\":\"x\"},{\"n\":\"Site\",\"id\":\"https://exemple.fr/\"}],\
+        let json = "\u{feff}{\"apps\":[{\"n\":\"Calculatrice\",\"id\":\"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\"},{\"n\":\"Uninstall X\",\"id\":\"x\"},{\"n\":\"Site\",\"id\":\"https://exemple.fr/\"},{\"n\":\"Jeu Exemple\",\"id\":\"jeux://lance/42\"}],\
             \"quick\":[\"C:\\\\Users\\\\x\\\\Documents\",\"::{GUID}\",\"D:\\\\Compta\\\\Factures\\\\\"],\
             \"recent\":[{\"p\":\"D:\\\\Compta\\\\Factures\",\"d\":true},{\"p\":\"C:\\\\Docs\\\\rapport annuel.docx\",\"d\":false},{\"p\":\"\",\"d\":false}]}";
         let s = parse_shell_json(json).unwrap();
-        assert_eq!(s.apps.len(), 1);
+        assert_eq!(s.apps.len(), 2);
         assert_eq!(s.apps[0].target, r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+        assert_eq!(s.apps[1].target, "jeux://lance/42");
         assert_eq!(s.quick.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["Documents", "Factures"]);
         assert_eq!(s.recent.len(), 2);
         assert_eq!((s.recent[0].kind, s.recent[0].name.as_str()), (Kind::Folder, "Factures"));
@@ -483,7 +489,47 @@ mod tests {
             tmp: dir.join("tmp"),
         };
         let r = full_scan(&mut store, &cfg);
+        // Nombres seulement : aucun nom, aucune adresse dans la sortie.
         println!("{}", r.summary());
+        let index = store.load_index(&cfg.blacklist).unwrap();
+        for k in [Kind::App, Kind::Folder, Kind::File, Kind::Site] {
+            println!("{} : {}", k.as_str(), index.entries().filter(|e| e.kind == k).count());
+        }
+        println!("profils : {}, chrome.exe : {}", index.profiles.len(), index.chrome_exe.is_some());
+        // Vie privée : des hôtes seulement, visités assez souvent, hors liste noire.
+        for e in index.entries().filter(|e| e.kind == Kind::Site) {
+            assert!(!e.target.contains(['/', '?', '#', '@', ':']), "adresse complète dans la base");
+            assert!(e.visits >= cfg.min_visits);
+            assert!(!privacy::blacklisted(&e.target, &cfg.blacklist));
+        }
+        let md = super::super::export::render(&index);
+        assert!(!md.contains("http://") && !md.contains("https://"), "adresse complète dans PC.md");
+        // Rapidité de la résolution sur la vraie base.
+        let r = crate::pilot::quick::Resolver { kb: Some(&index), ..Default::default() };
+        let t0 = Instant::now();
+        for t in ["Ouvre Bloc-notes", "Ouvre Truc inconnu", "Ouvre Paramètres", "Ouvre le dossier Documents"] {
+            let _ = crate::pilot::quick::match_quick_with(t, &r);
+        }
+        println!("résolution : {:?} par ordre", t0.elapsed() / 4);
+        // Cohérence (nombres seulement) : chaque application dite par son nom complet s'ouvre
+        // elle-même ; son premier mot seul n'ouvre jamais une application d'un autre nom.
+        let (mut own, mut other, mut first_other) = (0, 0, 0);
+        for e in index.entries().filter(|e| e.kind == Kind::App) {
+            match index.resolve(&e.name, &[], super::super::DEFAULT_THRESHOLD) {
+                Some(x) if x.target == e.target || x.name == e.name => own += 1,
+                Some(_) => other += 1,
+                None => {}
+            }
+            let first = crate::voicecmd::normalize(&e.name);
+            let first = first.split(' ').next().unwrap_or("");
+            if let Some(x) = index.resolve(first, &[Kind::App], super::super::DEFAULT_THRESHOLD)
+                && !crate::voicecmd::normalize(&x.name).starts_with(first)
+            {
+                first_other += 1;
+            }
+        }
+        println!("applications : {own} retrouvées par leur nom, {other} confondues, premier mot vers un autre nom : {first_other}");
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

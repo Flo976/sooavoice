@@ -739,8 +739,11 @@ pub fn execute(cmd: &QuickCommand) -> Result<(), String> {
     match cmd {
         QuickCommand::Keys { keys, .. } => win::chord(keys),
         QuickCommand::Scroll { notches } => win::wheel(*notches),
+        // Cible de la base (raccourci, chemin, adresse de protocole) : jamais de menu Démarrer en
+        // repli, il pourrait lancer autre chose.
+        QuickCommand::Open { target, .. } if target.contains(['\\', '/']) => win::shell_open(target),
         QuickCommand::Open { target, .. } => win::shell_open(target).or_else(|e| {
-            // Application absente de « App Paths » : le menu Démarrer la trouve souvent.
+            // Application de la table absente de « App Paths » : le menu Démarrer la trouve souvent.
             tracing::debug!("ShellExecute {target} : {e} ; recherche du menu Démarrer");
             let name = target.trim_end_matches(".exe").trim_end_matches(':');
             win::start_search(name)

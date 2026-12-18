@@ -176,6 +176,10 @@ pub struct Index {
 /// Seuil par défaut de la correspondance floue (`[pilot] seuil_correspondance`).
 pub const DEFAULT_THRESHOLD: f64 = 0.8;
 
+/// Score d'un nom dérivé identique (sans version, hôte sans « www »…) : décisif, mais sous le nom
+/// complet identique.
+const DERIVED_EXACT: f64 = 0.97;
+
 /// Écart de score sous lequel deux éléments partiels ou flous sont ex aequo (doute).
 const TIE: f64 = 0.02;
 
@@ -280,7 +284,17 @@ impl Index {
             .iter()
             .filter(|i| kinds.is_empty() || kinds.contains(&i.entry.kind))
             .filter_map(|i| {
-                let s = i.keys.iter().map(|k| fuzzy::score(&q, k)).fold(0.0, f64::max);
+                // Nom complet identique : 1 ; nom dérivé identique (sans version, sans « www ») : 0,97,
+                // pour que « Python » préfère l'appli « Python » à « Python 3.12 (64 bits) ».
+                let s = i
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .map(|(n, k)| match fuzzy::score(&q, k) {
+                        s if n > 0 && s >= 1.0 => DERIVED_EXACT,
+                        s => s,
+                    })
+                    .fold(0.0, f64::max);
                 (s >= threshold).then_some((s, &i.entry))
             })
             .collect();
@@ -302,7 +316,21 @@ impl Index {
         let group: Vec<&Entry> = cands.iter().filter(|(s, _)| *s >= top_score - TIE).map(|(_, e)| *e).collect();
         let best = group.iter().copied().max_by_key(|e| self.usage(e)).unwrap_or(top);
         let u = self.usage(best);
-        let contested = group.iter().any(|e| e.target != best.target && !(u >= 5 && u >= self.usage(e).saturating_mul(2)));
+        // Rivaux : les ex aequo, plus les éléments dont le nom COMMENCE par le nom dit, même trop
+        // longs pour le seuil (« Windows » : « Windows PowerShell », « Windows Media Player »… face
+        // à « Outils Windows »).
+        let word_prefix = format!("{q} ");
+        let family = self
+            .entries
+            .iter()
+            .filter(|i| kinds.is_empty() || kinds.contains(&i.entry.kind))
+            .filter(|i| i.keys.iter().any(|k| k.starts_with(&word_prefix)))
+            .map(|i| &i.entry);
+        let contested = group
+            .iter()
+            .copied()
+            .chain(family)
+            .any(|e| e.target != best.target && !(u >= 5 && u >= self.usage(e).saturating_mul(2)));
         if contested {
             return None;
         }
@@ -471,6 +499,18 @@ pub(crate) mod tests {
         assert_eq!(target(&i, "Visual Studio"), Some(r"C:\Menu\VS2022.lnk"));
         // Deux applications aussi proches : doute, rien n'est lancé.
         assert_eq!(target(&i, "Outil Alpha"), None);
+        // Nom au milieu d'un autre (« Acrobat » ~ « Adobe Acrobat ») : seulement si le nom dit ne
+        // commence pas aussi d'autres noms (« Windows » : « Outils Windows », « Windows PowerShell »…).
+        let extra = |more: &[Entry]| Index::new(sample().entries().cloned().chain(more.iter().cloned()).collect(), vec![], vec![], HashMap::new(), None);
+        let outils = app("Outils Vexatron", r"C:\Menu\Outils Vexatron.lnk");
+        let j = extra(&[outils.clone()]);
+        assert_eq!(target(&j, "Vexatron"), Some(r"C:\Menu\Outils Vexatron.lnk"));
+        let j = extra(&[outils, app("Vexatron Studio Pro Max", r"C:\Menu\Vexatron Studio.lnk"), app("Python", r"C:\Menu\Python.lnk"), app("Python 3.12 (64 bits)", r"C:\Menu\Python312.lnk")]);
+        assert_eq!(target(&j, "Vexatron"), None);
+        assert_eq!(target(&j, "Vexatron Studio Pro Max"), Some(r"C:\Menu\Vexatron Studio.lnk"));
+        // Nom complet identique avant un nom sans version identique.
+        assert_eq!(target(&j, "Python"), Some(r"C:\Menu\Python.lnk"));
+        assert_eq!(target(&j, "Python 3.12"), Some(r"C:\Menu\Python312.lnk"));
         // Même nom de domaine, deux sites : le plus visité.
         assert_eq!(target(&i, "sooatek"), Some("app.sooatek.com"));
         assert_eq!(target(&i, "app sooatek"), Some("app.sooatek.com"));

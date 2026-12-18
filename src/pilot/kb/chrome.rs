@@ -142,6 +142,11 @@ pub fn find_chrome_exe() -> Option<PathBuf> {
 /// Heure de Chrome (microsecondes depuis le 1er janvier 1601) d'il y a `days` jours.
 pub fn chrome_time_days_ago(days: u32) -> i64 {
     let unix_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
+    chrome_time(unix_us, days)
+}
+
+/// Heure de Chrome de `days` jours avant l'instant Unix `unix_us` (microsecondes).
+pub fn chrome_time(unix_us: i64, days: u32) -> i64 {
     unix_us + 11_644_473_600_000_000 - days as i64 * 86_400_000_000
 }
 
@@ -239,9 +244,9 @@ mod tests {
 
     #[test]
     fn heure_chrome() {
+        assert_eq!(chrome_time(0, 0), 11_644_473_600_000_000);
+        assert_eq!(chrome_time(1_000, 0) - chrome_time(1_000, 90), 90 * 86_400_000_000);
         let now = chrome_time_days_ago(0);
-        let before = chrome_time_days_ago(90);
-        assert_eq!(now - before, 90 * 86_400_000_000);
         // Après 2020 (1er janvier 2020 ≈ 13 222 368 000 s depuis 1601).
         assert!(now > 13_222_368_000_000_000);
     }
