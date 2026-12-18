@@ -73,9 +73,13 @@ pub fn lecture(texte: &str) -> Option<String> {
             let n = p.chars().count() + 1;
             if pris + n > place {
                 coupe = true;
-                // Une seule phrase démesurée : son début.
-                if pris == 0 {
-                    ligne = raccourcir(&p, place);
+                // Phrase démesurée : son début, dans la place qui reste (si elle en vaut la peine).
+                let reste = place - pris;
+                if p.chars().count() > DIT_MAX && reste > DIT_MAX {
+                    if !ligne.is_empty() {
+                        ligne.push(' ');
+                    }
+                    ligne.push_str(&raccourcir(&p, reste - 1));
                 }
                 if !ligne.is_empty() {
                     ajouter_ligne(&mut out, &ligne);
@@ -518,6 +522,10 @@ mod tests {
         assert!(long.chars().count() > LECTURE_MAX - 200 && long.ends_with("a été fait.\nLa suite est à l'écran."), "{}", &long[long.len() - 80..]);
         let d = lecture(&"mot ".repeat(3000)).unwrap();
         assert!(d.chars().count() <= LECTURE_MAX && d.ends_with("mot…\nLa suite est à l'écran."), "{}", &d[d.len() - 60..]);
+        // Phrase démesurée après un début court : son début est dit, pas seulement « La suite… ».
+        let d = lecture(&format!("Voici le texte. {}", "mot ".repeat(3000))).unwrap();
+        assert!(d.starts_with("Voici le texte. mot mot") && d.chars().count() <= LECTURE_MAX && d.chars().count() > LECTURE_MAX - 100, "{}", d.chars().count());
+        assert!(d.ends_with("mot…\nLa suite est à l'écran."));
         assert_eq!(lecture("```\ncode\n```\n---"), None);
         assert_eq!(lecture(""), None);
         // La voix reçoit tout : ses phrases couvrent les 4000 caractères.
