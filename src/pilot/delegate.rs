@@ -14,8 +14,10 @@
 //! sans shell intermédiaire. Dossier dit à la voix (« Claude, dans Sooavoice, … ») résolu par la
 //! base de connaissance, sinon `%USERPROFILE%\ClaudePilote` (créé au besoin avec un `CLAUDE.md`).
 //!
-//! ChatGPT : l'application est ouverte ou mise au premier plan (`shell:AppsFolder\<AUMID>`),
-//! nouvelle conversation (Ctrl+Maj+O), demande tapée (frappe Unicode), Entrée.
+//! ChatGPT : la fenêtre déjà ouverte est restaurée et activée, sinon l'application est lancée
+//! (`shell:AppsFolder\<AUMID>`) ; nouvelle conversation (Ctrl+Maj+O), demande écrite et envoyée par
+//! UI Automation (`chatgpt`). « … et lis-moi la réponse » ([`read_aloud`]) : la suite n'est pas
+//! écrite dans ChatGPT, la réponse est lue ([`chatgpt_reader`]).
 //!
 //! Continuité : si la fenêtre au premier plan est déjà un terminal où tourne Claude Code (titre
 //! posé par Claude Code, et un claude.exe lancé DANS cette fenêtre : descendant de son processus,
@@ -271,11 +273,82 @@ fn extract_folder(rest: &str, kb: Option<&Index>, threshold: f64, d: &mut Delega
     }
 }
 
+/// Verbes de « lis-moi la réponse » et de « dis-moi ce qu'il répond », formes transcrites comprises
+/// (« lit moi », « lie moi »).
+const READ_VERBS: &[&str] = &["lis", "lit", "lie", "lies", "lisez", "lire", "relis"];
+const TELL_VERBS: &[&str] = &["dis", "dit", "dites"];
+
+/// Nombre de mots de `w` (tout `w`, sinon None) qui demandent de lire la réponse à voix haute :
+/// « (et) lis(-moi) (la|sa) réponse », « lis-la-moi », « dis-moi ce qu'il répond », « (réponds) à
+/// voix haute ».
+fn read_suffix(w: &[&str]) -> bool {
+    // Mange les mots de `opts` en tête de `w`, un de chaque liste au plus, dans l'ordre.
+    fn skip<'a, 'b>(mut w: &'a [&'b str], opts: &[&[&str]]) -> &'a [&'b str] {
+        for o in opts {
+            if w.first().is_some_and(|x| o.contains(x)) {
+                w = &w[1..];
+            }
+        }
+        w
+    }
+    const TO_ME: &[&str] = &["moi", "nous"];
+    let aloud = |w: &[&str]| w.is_empty() || w == ["a", "voix", "haute"];
+    // « et », « puis », « ensuite », « et puis », « et ensuite ».
+    let w = skip(w, &[&["et"], &["puis", "ensuite"]]);
+    let Some((verb, rest)) = w.split_first() else { return false };
+    if READ_VERBS.contains(verb) {
+        // « lis(-moi) (la|sa) réponse », « lis-la(-moi) », « lis(-moi) ce qu'il répond ».
+        let r = skip(rest, &[TO_ME]);
+        let answer = skip(r, &[&["la", "sa", "ta"]]);
+        if answer.first() == Some(&"reponse") && aloud(&answer[1..]) {
+            return true;
+        }
+        if r.first().is_some_and(|x| ["la", "le", "les"].contains(x)) && aloud(skip(&r[1..], &[TO_ME])) {
+            return true;
+        }
+        return what_it_says(r).is_some_and(aloud);
+    }
+    if TELL_VERBS.contains(verb) {
+        let r = skip(rest, &[TO_ME]);
+        let answer = skip(r, &[&["la", "sa"]]);
+        if answer.len() < r.len() && answer.first() == Some(&"reponse") && aloud(&answer[1..]) {
+            return true;
+        }
+        return what_it_says(r).is_some_and(aloud);
+    }
+    // « (réponds(-moi)) à voix haute ».
+    let r = skip(w, &[&["reponds", "repond", "reponde", "repondez"], TO_ME]);
+    r == ["a", "voix", "haute"]
+}
+
+/// « ce qu'il répond », « ce qu'elle dit », « ce qu'il a répondu », « ce qu'il en pense » : le reste.
+fn what_it_says<'a, 'b>(w: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    let r = w.strip_prefix(&["ce", "qu"]).or_else(|| w.strip_prefix(&["ce", "que"]))?;
+    let (who, r) = r.split_first()?;
+    if !["il", "elle", "chatgpt", "ca"].contains(who) {
+        return None;
+    }
+    [&["a", "repondu"][..], &["en", "pense"], &["en", "dit"], &["repond"], &["dit"], &["ecrit"]].iter().find_map(|v| r.strip_prefix(*v))
+}
+
+/// « Demande à ChatGPT un résumé de … et lis-moi la réponse » : la demande sans sa suite, si elle
+/// finit par une demande de lecture à voix haute. None : rien à lire (ou rien d'autre que la suite).
+pub fn read_aloud(text: &str) -> Option<String> {
+    let toks = tokens(text);
+    let words: Vec<&str> = toks.iter().map(|t| t.norm.as_str()).collect();
+    // La suite la plus longue d'abord (« et lis… » plutôt que « lis… »).
+    let at = (1..words.len()).find(|&i| read_suffix(&words[i..]))?;
+    let rest = text[..toks[at].start].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '–' | '—' | '.' | '…'));
+    rest.chars().any(char::is_alphanumeric).then(|| rest.to_string())
+}
+
 // ------------------------------------------------------------------ continuité
 
 /// Exécutable de ChatGPT Desktop (paquet OpenAI du Store).
 pub const CHATGPT_EXE: &str = "ChatGPT.exe";
-/// Application ChatGPT du Store si la base ne la connaît pas.
+/// Application ChatGPT du Store si la base ne la connaît pas. Le paquet s'appelle bien
+/// « OpenAI.Codex » : c'est lui que le Store installe sous le nom « ChatGPT », et son application
+/// « App » lance `ChatGPT.exe` (vérifié dans son manifeste, décembre 2026).
 pub const CHATGPT_DEFAULT_APP: &str = r"shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App";
 
 /// Cible de ChatGPT Desktop : une application du paquet OpenAI du Store (celle qui lance
@@ -634,10 +707,35 @@ fn launch_claude(plan: &Plan) -> Result<(), String> {
 /// (premier démarrage : une vingtaine de secondes).
 const CHATGPT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 
+/// Fenêtre principale de ChatGPT Desktop parmi `wins` (ordre Z : la plus haute d'abord), réduite
+/// ou non ; ni fenêtre d'un autre bureau, ni palette, ni dialogue (pur).
+pub fn chatgpt_window(wins: &[super::arrange::WinInfo]) -> Option<isize> {
+    wins.iter().find(|w| w.exe.eq_ignore_ascii_case(CHATGPT_EXE) && w.visible && !w.cloaked && !w.owned && !w.tool && !w.title.trim().is_empty()).map(|w| w.hwnd)
+}
+
+/// Attente de la fenêtre de ChatGPT déjà ouverte, une fois activée.
+const CHATGPT_ACTIVATE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Attente d'une conversation vide après Ctrl+Maj+O.
+const NEW_CONVERSATION_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// ChatGPT Desktop ouvert ou mis au premier plan, nouvelle conversation, demande envoyée.
 fn open_chatgpt(plan: &Plan) -> Result<(), String> {
     use std::time::{Duration, Instant};
     let in_front = || super::quick::visible_foreground().is_some_and(|f| f.exe.eq_ignore_ascii_case(CHATGPT_EXE));
+    // Fenêtre déjà ouverte (derrière une autre, ou réduite) : restaurée et activée, sans relancer
+    // l'application.
+    if !in_front()
+        && let Some(hwnd) = chatgpt_window(&super::arrange::win::list())
+        && super::arrange::win::activate(hwnd)
+    {
+        let deadline = Instant::now() + CHATGPT_ACTIVATE_WAIT;
+        while !in_front() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        tracing::info!(devant = in_front(), "pilote : fenêtre de ChatGPT déjà ouverte, activée");
+        // Fenêtre restaurée : la page se redessine.
+        std::thread::sleep(Duration::from_millis(300));
+    }
     if !in_front() {
         super::quick::shell_open(&plan.chatgpt_app).map_err(|e| format!("ChatGPT non ouvert : {e}"))?;
         let deadline = Instant::now() + CHATGPT_WAIT;
@@ -662,17 +760,45 @@ fn open_chatgpt(plan: &Plan) -> Result<(), String> {
         super::quick::chord(&[Key::Ctrl, Key::Shift, Key::Char('O')])?;
     }
     std::thread::sleep(Duration::from_millis(700));
+    // La demande ne doit pas partir dans la conversation précédente.
+    super::chatgpt::new_conversation(chatgpt_hwnd()?, NEW_CONVERSATION_WAIT)?;
     send_chatgpt(&plan.text)
 }
 
-/// Saisie et envoi vérifiés dans la fenêtre ChatGPT au premier plan.
-fn send_chatgpt(text: &str) -> Result<(), String> {
-    let hwnd = super::quick::visible_foreground()
+/// Fenêtre de ChatGPT, si elle est au premier plan.
+fn chatgpt_hwnd() -> Result<isize, String> {
+    Ok(super::quick::visible_foreground()
         .filter(|f| f.exe.eq_ignore_ascii_case(CHATGPT_EXE))
         .and_then(|_| crate::win::foreground::foreground_window())
         .ok_or("ChatGPT n'est plus au premier plan")?
-        .hwnd;
-    super::chatgpt::send(hwnd, text)
+        .hwnd)
+}
+
+/// Dernière demande envoyée à ChatGPT : sa fenêtre et l'état de la conversation juste avant, pour
+/// lire la réponse ensuite ([`chatgpt_reader`]).
+static LAST_CHATGPT: std::sync::Mutex<Option<(isize, super::chatgpt::Repere)>> = std::sync::Mutex::new(None);
+
+/// Saisie et envoi vérifiés dans la fenêtre ChatGPT au premier plan.
+fn send_chatgpt(text: &str) -> Result<(), String> {
+    let slot = || LAST_CHATGPT.lock().unwrap_or_else(|e| e.into_inner());
+    // Un envoi en échec ne laisse pas la réponse d'une demande plus ancienne à lire.
+    *slot() = None;
+    let hwnd = chatgpt_hwnd()?;
+    let avant = super::chatgpt::send_marked(hwnd, text)?;
+    *slot() = Some((hwnd, avant));
+    Ok(())
+}
+
+/// Lecture de la réponse de ChatGPT, à lancer dans un fil à part : attend la réponse finie et la
+/// rend. Premier argument : mis à vrai, il abandonne l'attente ; second : appelé une fois si rien
+/// n'arrive après quelques secondes.
+pub type Lecteur = Box<dyn FnOnce(&std::sync::atomic::AtomicBool, &dyn Fn()) -> Result<String, String> + Send>;
+
+/// Lecteur de la réponse à la demande que `execute` vient d'envoyer à ChatGPT (une seule fois par
+/// envoi). `Err` : aucun envoi réussi à lire.
+pub fn chatgpt_reader() -> Result<Lecteur, String> {
+    let (hwnd, avant) = LAST_CHATGPT.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("aucune demande envoyée à ChatGPT dont lire la réponse")?;
+    Ok(Box::new(move |abandon, patience| super::chatgpt::read_reply_until(hwnd, &avant, super::chatgpt::REPLY_WAIT, abandon, patience)))
 }
 
 /// Tape la demande dans la fenêtre au premier plan puis Entrée, seulement si c'est bien la
@@ -949,6 +1075,62 @@ mod tests {
         let boucle = vec![proc(60, 61, "pwsh.exe"), proc(61, 60, "cmd.exe"), proc(62, 61, "claude.exe")];
         assert!(claude_in_window(&boucle, 60));
         assert!(!claude_in_window(&boucle, 70));
+    }
+
+    /// « … et lis-moi la réponse » : la demande sans sa suite ; les autres suites restent entières.
+    #[test]
+    fn suite_de_lecture() {
+        let r = |t: &str| read_aloud(t);
+        for (dit, demande) in [
+            ("un résumé de Germinal et lis-moi la réponse.", "un résumé de Germinal"),
+            ("un résumé de Germinal, puis lis la réponse", "un résumé de Germinal"),
+            ("un résumé de Germinal et ensuite lit moi sa réponse", "un résumé de Germinal"),
+            ("la capitale du Pérou, lie moi la réponse à voix haute.", "la capitale du Pérou"),
+            ("la capitale du Pérou et lis-nous la réponse", "la capitale du Pérou"),
+            ("une idée de titre et dis-moi ce qu'il répond", "une idée de titre"),
+            ("une idée de titre et dis-moi ce qu'il en pense.", "une idée de titre"),
+            ("une idée de titre et puis lis-la-moi", "une idée de titre"),
+            ("un poème sur la pluie et lis-le à voix haute", "un poème sur la pluie"),
+            ("quelle heure est-il à Tokyo ? Réponds à voix haute.", "quelle heure est-il à Tokyo ?"),
+            ("la météo de demain à voix haute", "la météo de demain"),
+            ("si le musée est ouvert et dis-moi la réponse", "si le musée est ouvert"),
+        ] {
+            assert_eq!(r(dit).as_deref(), Some(demande), "{dit}");
+        }
+        for dit in [
+            "un résumé de Germinal.",
+            "un résumé et copie la réponse dans Word",
+            "lis-moi la réponse",
+            "un texte sur la réponse à voix haute du client et rien d'autre",
+            "pourquoi je lis la réponse trop vite",
+            "ce que dit la loi et dis-moi",
+            "de lire la réponse du client et de la résumer",
+            "",
+        ] {
+            assert_eq!(r(dit), None, "{dit}");
+        }
+        // Dans la phrase entière : la demande garde sa ponctuation interne.
+        let d = parse("Demande à ChatGPT un résumé de Germinal, en trois lignes, et lis-moi la réponse.", None, kb::DEFAULT_THRESHOLD).unwrap();
+        assert_eq!(read_aloud(&d.text).as_deref(), Some("un résumé de Germinal, en trois lignes"));
+    }
+
+    /// Fenêtre de ChatGPT déjà ouverte : la plus haute, même réduite ; jamais une palette.
+    #[test]
+    fn fenetre_chatgpt_deja_ouverte() {
+        use crate::pilot::arrange::WinInfo;
+        let w = |hwnd: isize, exe: &str, title: &str| WinInfo { hwnd, exe: exe.into(), title: title.into(), visible: true, ..Default::default() };
+        let wins = vec![
+            w(1, "chrome.exe", "ChatGPT - Google Chrome"),
+            WinInfo { tool: true, ..w(2, "ChatGPT.exe", "ChatGPT") },
+            WinInfo { cloaked: true, ..w(3, "ChatGPT.exe", "ChatGPT") },
+            w(4, "ChatGPT.exe", ""),
+            WinInfo { minimized: true, ..w(5, "chatgpt.exe", "ChatGPT") },
+            w(6, "ChatGPT.exe", "ChatGPT"),
+        ];
+        assert_eq!(chatgpt_window(&wins), Some(5));
+        assert_eq!(chatgpt_window(&wins[..4]), None);
+        // Sans envoi réussi, rien à lire.
+        assert!(LAST_CHATGPT.lock().unwrap().is_none() && chatgpt_reader().is_err());
     }
 
     /// ChatGPT Desktop : l'appli du paquet OpenAI, jamais une application web au même nom.
