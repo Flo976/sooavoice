@@ -28,8 +28,6 @@ const SCORE_NET: f64 = 0.9;
 const ECART_NET: f64 = 0.1;
 /// Attente de la fenêtre d'un fichier ouvert.
 const ATTENTE_FENETRE: Duration = Duration::from_secs(5);
-/// Après une fenêtre nouvelle sans le nom du fichier, attente d'un titre qui le porte.
-const ATTENTE_TITRE: Duration = Duration::from_millis(1500);
 
 /// Dossiers jamais parcourus (noms en minuscules).
 const DOSSIERS_SAUTES: &[&str] = &["node_modules", "target", "appdata", "$recycle.bin", "system volume information", "__pycache__"];
@@ -156,7 +154,8 @@ pub struct Bilan {
     pub vues: usize,
     /// Limite atteinte (« temps », « nombre d'entrées ») : la recherche est incomplète.
     pub limite: Option<&'static str>,
-    /// Le premier résultat domine nettement.
+    /// Le premier résultat domine nettement toutes les correspondances (pas seulement celles
+    /// gardées), et la recherche est complète.
     pub net: bool,
 }
 
@@ -194,15 +193,21 @@ pub fn chercher(racines: &[PathBuf], r: &Recherche) -> Bilan {
     let mut trouves: Vec<Trouve> = Vec::new();
     let mut file: VecDeque<PathBuf> = racines.iter().cloned().collect();
     'parcours: while let Some(dir) = file.pop_front() {
+        // Le temps est regardé à chaque dossier (un dossier synchronisé peut être lent à lister),
+        // et avant le nombre d'entrées.
+        if debut.elapsed() >= r.duree_max {
+            bilan.limite = Some("temps");
+            break 'parcours;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let parent = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         for e in rd.flatten() {
-            if bilan.vues >= r.entrees_max {
-                bilan.limite = Some("nombre d'entrées");
+            if bilan.vues % 64 == 0 && debut.elapsed() >= r.duree_max {
+                bilan.limite = Some("temps");
                 break 'parcours;
             }
-            if bilan.vues % 256 == 0 && debut.elapsed() >= r.duree_max {
-                bilan.limite = Some("temps");
+            if bilan.vues >= r.entrees_max {
+                bilan.limite = Some("nombre d'entrées");
                 break 'parcours;
             }
             bilan.vues += 1;
@@ -249,8 +254,10 @@ pub fn chercher(racines: &[PathBuf], r: &Recherche) -> Bilan {
         }
     }
     trouves.sort_by(ordre);
+    // Avant de couper à `max` (avec `--max 1`, le second à égalité ne se verrait plus), et jamais
+    // sur une recherche incomplète : un meilleur fichier peut être au-delà de la limite.
+    bilan.net = bilan.limite.is_none() && candidat_net(&trouves);
     trouves.truncate(r.max);
-    bilan.net = candidat_net(&trouves);
     bilan.resultats = trouves;
     bilan
 }
@@ -398,13 +405,13 @@ pub fn lignes_resultat(rang: usize, t: &Trouve, profil: &str) -> [String; 2] {
 fn executer_chercher(mots: &[String], dans: Option<&Path>, types: Option<&str>, max: usize) -> i32 {
     let cherches = mots_cherches(mots);
     if cherches.is_empty() {
-        println!("échec : aucun mot à chercher");
+        dire!("échec : aucun mot à chercher");
         return CODE_ECHEC;
     }
     if let Some(d) = dans
         && !d.is_dir()
     {
-        println!("introuvable : le dossier « {} » n'existe pas", d.display());
+        dire!("introuvable : le dossier « {} » n'existe pas", d.display());
         return CODE_AMBIGU;
     }
     let r = Recherche { mots: cherches, types: types.map(types_depuis).unwrap_or_default(), max: max.clamp(1, 50), duree_max: DUREE_MAX, entrees_max: ENTREES_MAX };
@@ -412,20 +419,20 @@ fn executer_chercher(mots: &[String], dans: Option<&Path>, types: Option<&str>, 
     let b = chercher(&racines(dans), &r);
     let profil = std::env::var("USERPROFILE").unwrap_or_default();
     let duree = format!("{:.1}", debut.elapsed().as_secs_f64()).replace('.', ",");
-    println!("{} correspondance(s) pour « {} », {} entrées vues en {duree} s", b.correspondances, r.mots.join(" "), b.vues);
+    dire!("{} correspondance(s) pour « {} », {} entrées vues en {duree} s", b.correspondances, r.mots.join(" "), b.vues);
     for (i, t) in b.resultats.iter().enumerate() {
         for l in lignes_resultat(i + 1, t, &profil) {
-            println!("{l}");
+            dire!("{l}");
         }
     }
     if let Some(l) = b.limite {
-        println!("(recherche incomplète : limite de {l} atteinte ; préciser --dans <dossier>)");
+        dire!("(recherche incomplète : limite de {l} atteinte ; préciser --dans <dossier>)");
     }
     if b.resultats.is_empty() {
-        println!("introuvable : aucun nom de fichier ne contient ces mots");
+        dire!("introuvable : aucun nom de fichier ne contient ces mots");
         return CODE_AMBIGU;
     }
-    println!("candidat net : {}", if b.net { "oui" } else { "non" });
+    dire!("candidat net : {}", if b.net { "oui" } else { "non" });
     CODE_FAIT
 }
 
@@ -434,86 +441,103 @@ fn executer_chercher(mots: &[String], dans: Option<&Path>, types: Option<&str>, 
 /// Fenêtre vue pendant l'attente : poignée, programme, titre.
 pub type Vue = (isize, String, String);
 
-/// Preuve qu'un fichier s'est ouvert.
+/// Ce que montrent les fenêtres après l'ouverture d'un fichier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Constat {
-    /// Une fenêtre porte le nom du fichier dans son titre (programme).
+    /// Preuve : une fenêtre porte le nom du fichier dans son titre, et elle est nouvelle, ou son
+    /// titre vient de changer, ou elle vient de passer au premier plan (programme).
     Titre(String),
-    /// Une fenêtre nouvelle est apparue, sans le nom du fichier dans son titre (programme).
+    /// Pas une preuve : une fenêtre nouvelle est apparue, sans le nom du fichier dans son titre
+    /// (programme) — une notification ou un autre programme fait de même.
     Nouvelle(String),
+    /// Pas une preuve : une fenêtre portait déjà ce nom avant l'appel et rien n'a changé
+    /// (programme) — un onglet de navigateur au même titre, ou le document déjà affiché.
+    DejaLa(String),
 }
 
-/// Ce que montrent les fenêtres `apres` l'ouverture d'un fichier de nom `nom` (sans extension) :
-/// un titre qui contient ce nom — dans une fenêtre nouvelle, ou dans la fenêtre passée au premier
-/// plan (document déjà ouvert) — sinon une fenêtre nouvelle. `avant` : fenêtres d'avant.
-pub fn constat_ouverture(avant: &[isize], apres: &[Vue], premier_plan: Option<isize>, nom: &str) -> Option<Constat> {
+/// Ce que montrent les fenêtres `apres` l'ouverture d'un fichier de nom `nom` (sans extension),
+/// comparées à celles d'`avant` l'appel (`premier_plan_avant` : la fenêtre alors au premier plan).
+/// Un titre qui contient ce nom ne prouve l'ouverture que dans une fenêtre nouvelle, dans une
+/// fenêtre dont le titre ne le portait pas avant, ou dans une fenêtre passée au premier plan
+/// depuis (document déjà ouvert).
+pub fn constat_ouverture(avant: &[Vue], premier_plan_avant: Option<isize>, apres: &[Vue], premier_plan: Option<isize>, nom: &str) -> Option<Constat> {
     let n = normalize(nom);
     let porte = |titre: &str| n.chars().count() >= 2 && format!(" {} ", normalize(titre)).contains(&format!(" {n} "));
-    let nouvelle = |h: &isize| !avant.contains(h);
-    if let Some((_, exe, _)) = apres.iter().find(|(h, _, t)| porte(t) && (nouvelle(h) || Some(*h) == premier_plan)) {
+    let ancienne = |h: isize| avant.iter().find(|(a, _, _)| *a == h);
+    let prouve = |(h, _, t): &&Vue| {
+        porte(t)
+            && match ancienne(*h) {
+                None => true,
+                Some((_, _, titre_avant)) => !porte(titre_avant) || (Some(*h) == premier_plan && premier_plan_avant != Some(*h)),
+            }
+    };
+    if let Some((_, exe, _)) = apres.iter().find(prouve) {
         return Some(Constat::Titre(exe.clone()));
     }
-    apres.iter().find(|(h, _, _)| nouvelle(h)).map(|(_, exe, _)| Constat::Nouvelle(exe.clone()))
+    if let Some((_, exe, _)) = apres.iter().find(|(h, _, _)| ancienne(*h).is_none()) {
+        return Some(Constat::Nouvelle(exe.clone()));
+    }
+    apres.iter().find(|(_, _, t)| porte(t)).map(|(_, exe, _)| Constat::DejaLa(exe.clone()))
 }
 
+/// Fenêtres utiles du bureau, hors Sooavoice (reconnu à son programme : ce processus court n'a
+/// pas le PID de l'application).
 fn vues() -> Vec<Vue> {
     let own = std::process::id();
-    arrange::win::list().into_iter().filter(|w| arrange::useful(w, own, true)).map(|w| (w.hwnd, w.exe, w.title)).collect()
+    let propre = super::exe_propre();
+    arrange::win::list().into_iter().filter(|w| arrange::useful(w, own, true) && !super::fenetre_de_sooavoice(w, &propre)).map(|w| (w.hwnd, w.exe, w.title)).collect()
 }
 
 fn executer_ouvrir(chemin: &Path) -> i32 {
     let chemin = std::path::absolute(chemin).unwrap_or_else(|_| chemin.to_path_buf());
     let Ok(md) = std::fs::metadata(&chemin) else {
-        println!("introuvable : « {} » n'existe pas", chemin.display());
+        dire!("introuvable : « {} » n'existe pas", chemin.display());
         return CODE_AMBIGU;
     };
     let texte = chemin.to_string_lossy().to_string();
     if !md.is_dir() && scan::risky_file(&texte) {
-        println!("refusé : Sooavoice n'ouvre pas un programme, un script, un raccourci ni un fichier sans extension");
+        dire!("refusé : Sooavoice n'ouvre pas un programme, un script, un raccourci ni un fichier sans extension");
         return CODE_REFUSE;
     }
     if !crate::win::foreground::input_desktop_is_default() {
-        println!("échec : session verrouillée ou bureau sécurisé, rien n'a été ouvert");
+        dire!("échec : session verrouillée ou bureau sécurisé, rien n'a été ouvert");
         return CODE_ECHEC;
     }
     let nom = chemin.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let (base, _) = nom_et_extension(&nom, md.is_dir());
-    let avant: Vec<isize> = arrange::win::list().iter().map(|w| w.hwnd).collect();
+    // Toutes les fenêtres d'avant (pas seulement les utiles) : une fenêtre qui devient utile
+    // n'est pas une fenêtre nouvelle.
+    let avant: Vec<Vue> = arrange::win::list().into_iter().map(|w| (w.hwnd, w.exe, w.title)).collect();
+    let premier_plan_avant = arrange::win::foreground_hwnd();
     if let Err(e) = super::super::quick::shell_open(&texte) {
-        println!("échec : {e} ; rien n'a été ouvert");
+        dire!("échec : {e} ; rien n'a été ouvert");
         return CODE_ECHEC;
     }
     let fin = Instant::now() + ATTENTE_FENETRE;
-    let mut nouvelle: Option<(String, Instant)> = None;
+    let mut dernier = None;
     loop {
         std::thread::sleep(Duration::from_millis(200));
-        match constat_ouverture(&avant, &vues(), arrange::win::foreground_hwnd(), base) {
+        match constat_ouverture(&avant, premier_plan_avant, &vues(), arrange::win::foreground_hwnd(), base) {
             Some(Constat::Titre(exe)) => {
-                println!("ouvert et constaté : {exe} (une fenêtre porte le nom du fichier)");
+                dire!("ouvert et constaté : {exe} (une fenêtre porte le nom du fichier)");
                 return CODE_FAIT;
             }
-            Some(Constat::Nouvelle(exe)) => {
-                let (_, depuis) = nouvelle.get_or_insert((exe, Instant::now()));
-                if depuis.elapsed() >= ATTENTE_TITRE {
-                    break;
-                }
-            }
-            None => {}
+            autre => dernier = autre.or(dernier),
         }
         if Instant::now() >= fin {
             break;
         }
     }
-    match nouvelle {
-        Some((exe, _)) => {
-            println!("ouvert et constaté : {exe} (fenêtre nouvelle, sans le nom du fichier dans son titre)");
-            CODE_FAIT
+    match dernier {
+        Some(Constat::Nouvelle(exe)) => {
+            dire!("lancé, fenêtre non constatée : une fenêtre nouvelle est apparue ({exe}), mais sans le nom du fichier dans son titre. Non vérifié : regarder l'écran avant de dire que c'est ouvert.")
         }
-        None => {
-            println!("lancé, fenêtre non constatée");
-            CODE_ECHEC
+        Some(Constat::DejaLa(exe)) => {
+            dire!("lancé, fenêtre non constatée : une fenêtre portait déjà ce nom avant l'appel ({exe}) et rien n'a changé depuis. Non vérifié : le fichier y est peut-être déjà affiché.")
         }
+        _ => dire!("lancé, fenêtre non constatée"),
     }
+    CODE_ECHEC
 }
 
 /// `sooavoice pilote-fichier <action>`.
@@ -724,24 +748,54 @@ mod tests {
     #[test]
     fn ouverture_constatee() {
         let v = |h: isize, exe: &str, titre: &str| (h, exe.to_string(), titre.to_string());
-        let avant = [1, 2];
+        let avant = [v(1, "terminal.exe", "Console"), v(2, "tableur.exe", "Autre classeur - Tableur")];
         // Fenêtre nouvelle au nom du fichier.
         let apres = [v(1, "terminal.exe", "Console"), v(3, "tableur.exe", "Budget 2026.xlsx - Tableur")];
-        assert_eq!(constat_ouverture(&avant, &apres, Some(3), "budget 2026"), Some(Constat::Titre("tableur.exe".into())));
-        // Document déjà ouvert : sa fenêtre est passée au premier plan.
-        let apres = [v(2, "tableur.exe", "budget 2026 - Tableur"), v(1, "terminal.exe", "Console")];
-        assert_eq!(constat_ouverture(&avant, &apres, Some(2), "Budget 2026"), Some(Constat::Titre("tableur.exe".into())));
-        // Titre au nom du fichier dans une fenêtre ancienne restée derrière : pas une preuve.
-        assert_eq!(constat_ouverture(&avant, &apres, Some(1), "Budget 2026"), None);
-        // Fenêtre nouvelle sans le nom : preuve plus faible, dite comme telle.
+        assert_eq!(constat_ouverture(&avant, Some(1), &apres, Some(3), "budget 2026"), Some(Constat::Titre("tableur.exe".into())));
+        // Fenêtre ancienne dont le titre vient de prendre le nom (le document s'y est chargé).
+        let apres = [v(1, "terminal.exe", "Console"), v(2, "tableur.exe", "budget 2026 - Tableur")];
+        assert_eq!(constat_ouverture(&avant, Some(1), &apres, Some(1), "Budget 2026"), Some(Constat::Titre("tableur.exe".into())));
+        // Document déjà ouvert derrière : sa fenêtre est passée au premier plan.
+        let ouvert = [v(1, "terminal.exe", "Console"), v(2, "tableur.exe", "budget 2026 - Tableur")];
+        assert_eq!(constat_ouverture(&ouvert, Some(1), &ouvert, Some(2), "Budget 2026"), Some(Constat::Titre("tableur.exe".into())));
+        // Restée derrière : pas une preuve.
+        assert_eq!(constat_ouverture(&ouvert, Some(1), &ouvert, Some(1), "Budget 2026"), Some(Constat::DejaLa("tableur.exe".into())));
+        // Fenêtre ancienne DÉJÀ au premier plan dont le titre portait déjà ces mots (onglet de
+        // navigateur du même nom) : rien n'a changé, pas une preuve.
+        let onglet = [v(1, "navigateur.exe", "Budget – Notes en ligne"), v(2, "tableur.exe", "Autre classeur - Tableur")];
+        assert_eq!(constat_ouverture(&onglet, Some(1), &onglet, Some(1), "budget"), Some(Constat::DejaLa("navigateur.exe".into())));
+        // … jusqu'à ce que le tableur montre le fichier.
+        let puis = [v(2, "tableur.exe", "budget.xlsx - Tableur"), v(1, "navigateur.exe", "Budget – Notes en ligne")];
+        assert_eq!(constat_ouverture(&onglet, Some(1), &puis, Some(2), "budget"), Some(Constat::Titre("tableur.exe".into())));
+        // Fenêtre nouvelle sans le nom (notification, autre programme) : pas une preuve.
         let apres = [v(1, "terminal.exe", "Console"), v(4, "visionneuse.exe", "Visionneuse")];
-        assert_eq!(constat_ouverture(&avant, &apres, Some(4), "plage"), Some(Constat::Nouvelle("visionneuse.exe".into())));
+        assert_eq!(constat_ouverture(&avant, Some(1), &apres, Some(4), "plage"), Some(Constat::Nouvelle("visionneuse.exe".into())));
         // Le titre l'emporte sur une autre fenêtre nouvelle.
         let apres = [v(5, "bulle.exe", "Notification"), v(6, "visionneuse.exe", "plage.jpg")];
-        assert_eq!(constat_ouverture(&avant, &apres, None, "plage"), Some(Constat::Titre("visionneuse.exe".into())));
+        assert_eq!(constat_ouverture(&avant, Some(1), &apres, None, "plage"), Some(Constat::Titre("visionneuse.exe".into())));
         // Rien de nouveau.
-        assert_eq!(constat_ouverture(&avant, &[v(1, "terminal.exe", "Console")], Some(1), "plage"), None);
+        assert_eq!(constat_ouverture(&avant, Some(1), &[v(1, "terminal.exe", "Console")], Some(1), "plage"), None);
         // Mots entiers : « plan » n'est pas « planning ».
-        assert_eq!(constat_ouverture(&avant, &[v(1, "tableur.exe", "planning.xlsx")], Some(1), "plan"), None);
+        assert_eq!(constat_ouverture(&[v(1, "tableur.exe", "Console")], Some(1), &[v(1, "tableur.exe", "planning.xlsx")], Some(1), "plan"), None);
+    }
+
+    #[test]
+    fn candidat_net_avant_la_coupe_et_recherche_complete() {
+        let t = Temp::creer("net");
+        t.poser("A/budget.xlsx", 100);
+        t.poser("B/budget.xlsx", 200);
+        t.poser("C/notes.txt", 300);
+        let racine = [t.0.clone()];
+        // Deux fichiers à égalité : avec un seul résultat gardé, le premier ne domine pas pour autant.
+        let b = chercher(&racine, &recherche("budget", "", 1));
+        assert_eq!((b.resultats.len(), b.correspondances), (1, 2));
+        assert!(!b.net);
+        // Un seul fichier : net.
+        let b = chercher(&racine, &recherche("notes", "", 1));
+        assert!(b.net && b.limite.is_none());
+        // Recherche incomplète : jamais net, même avec un seul résultat parfait.
+        let b = chercher(&racine, &Recherche { entrees_max: 4, ..recherche("budget", "", 8) });
+        assert_eq!(b.limite, Some("nombre d'entrées"));
+        assert!(!b.resultats.is_empty() && !b.net, "{b:?}");
     }
 }
