@@ -1022,9 +1022,10 @@ contexte d'une demande à l'autre.
   première phrase dit le résultat et son degré : fait et constaté ; fait, non vérifié (et quoi) ;
   pas pu (et pourquoi).
 - Il ne vous demande pas de confirmation, sauf pour une décision qui vous revient (deux contacts du
-  même nom, un texte à valider). Paiement, suppression définitive, envoi à un destinataire
-  incertain : ce sont des **verrous** de Sooavoice, pas une consigne (voir « Verrous »). Il ne tape
-  jamais de mot de passe.
+  même nom, un texte que vous lui avez demandé de préparer). Paiement, suppression définitive,
+  envoi à un destinataire incertain : votre accord est exigé (voir « Verrous »). Un mail dont vous
+  dictez le contenu, à un destinataire certain, part sans question. Il ne tape jamais de mot de
+  passe.
 - Fermer la fenêtre termine la conversation ; la demande suivante en ouvre une autre. Quitter
   Sooavoice ne la ferme pas : elle est retrouvée au lancement suivant. Après une mise à jour de
   Sooavoice, **fermez-la** : une conversation garde la consigne de son ouverture (« Nouvelle
@@ -1298,8 +1299,10 @@ reste de cette section décrit les onglets séparés.
   devient “ ”, `%` devient `％` ; `&`, `|`, `<`, `>` restent tels quels (aucun shell).
 - **Dossier par défaut** : `%USERPROFILE%\ClaudePilote`, créé au premier usage avec un `CLAUDE.md`
   (lancé à la voix depuis Sooavoice, tout autorisé, réponses courtes en français, description du PC
-  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md`). Ce `CLAUDE.md` n'est jamais réécrit :
-  modifiez-le à votre goût. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
+  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md`, accord demandé avant un paiement, une
+  suppression définitive ou un envoi à un destinataire incertain). Ce `CLAUDE.md` n'est jamais
+  réécrit : modifiez-le à votre goût. Conséquence : après une mise à jour de Sooavoice, un
+  `CLAUDE.md` déjà présent garde son ancien texte ; supprimez-le pour recevoir le nouveau. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
   signalé dans la bulle, la demande entière est passée à Claude.
 - **Dossiers acceptés** (Claude y travaille « tout autorisé ») : projets `%USERPROFILE%\dev\*`,
   accès rapide de l'Explorateur, et dossiers appris par alias (« Retiens : compta, c'est le
@@ -1345,13 +1348,23 @@ page…), adapte et vérifie. Après trois essais différents, il s'arrête et v
 
 ### Verrous : paiement, suppression définitive, envoi incertain
 
-Claude agit seul, sauf pour trois gestes, gardés par un **mécanisme** de Sooavoice et non par une
-consigne :
+Claude agit seul, sauf pour trois gestes, qui exigent votre accord :
 
 - un **paiement** (achat, commande, abonnement, don) ;
 - une **suppression définitive** (fichier hors du dossier temporaire, corbeille vidée, compte,
   données d'une base) ;
 - un **envoi** à un destinataire pas encore confirmé, ou depuis une messagerie web.
+
+**État de cette version : le verrou n'est pas encore branché sur la conversation Claude.** Le
+classement des appels existe et il est testé, mais rien ne l'appelle encore. D'ici là, ces trois
+gestes ne sont gardés que par la **consigne** : Claude demande lui-même l'accord avant d'agir. Ce
+qui suit décrit le mécanisme prévu, à relire une fois le branchement fait ; un test de la consigne
+échoue tant que le texte et le branchement ne disent pas la même chose.
+<!-- à vérifier après fusion du hook -->
+
+Les onglets ouverts par « Claude, … » (voir « Déléguer à Claude Code ou ChatGPT ») ne passent pas par
+ce verrou : leur seul garde-fou est le `CLAUDE.md` du dossier, qui demande à Claude votre accord avant ces
+trois gestes. <!-- à vérifier après fusion du hook -->
 
 Principe : chaque appel d'outil de la conversation Claude passe devant Sooavoice avant d'être
 exécuté. <!-- à vérifier après fusion du hook --> Sooavoice le laisse passer, le **refuse** (Claude
@@ -1380,13 +1393,18 @@ réponse.
 refusé tout de suite, avec une bulle (« la question ne peut pas être dite maintenant. Refusé, rien
 n'a été fait. »). De même si la voix ne se tait pas en 5 s ou si la question n'a pas commencé en
 15 s. Pendant une tâche Freefall ou un autre accord : refus aussi. Claude doit alors vous dire que
-le geste n'a pas été fait, sans le tenter autrement.
+le geste n'a pas été fait, sans le tenter autrement ni relancer le même appel de lui-même :
+redemandez-le si vous le voulez toujours.
 
 Limites à connaître : le verrou lit le nom de l'outil et ce qu'on lui passe, pas son effet. Un
 script écrit dans un fichier puis lancé, des frappes simulées, Freefall ou un autre outil
-d'automatisation lui échappent (la consigne de Claude les interdit pour ces gestes, mais ce n'est
-alors qu'une consigne). `pilote-ui` a son propre verrou sur le nom du bouton et ce qui l'entoure :
-dans cette version il **refuse toujours** un geste verrouillé (code 3), sans demander l'accord.
+d'automatisation lui échappent. La consigne de Claude lui interdit ces moyens pour les trois
+gestes, dès le départ et pas seulement après un refus (connecteur, clic par référence dans Chrome
+ou commande en clair, rien d'autre) ; ce n'est alors qu'une consigne, pas un mécanisme. `pilote-ui`
+a son propre verrou sur le nom du bouton et ce qui l'entoure : dans cette version il **refuse
+toujours** un geste verrouillé (code 3), sans demander l'accord. Claude passe alors par un
+connecteur ou par un clic par référence dans Chrome ; s'il n'y a ni l'un ni l'autre, il vous dit de
+faire le geste vous-même.
 
 ### Les outils que Sooavoice donne à Claude
 
@@ -1408,9 +1426,11 @@ sortie ce qui a été **constaté**. Vous pouvez les lancer à la main pour voir
 
 - `<fenêtre>` : « active », un programme (chrome, terminal, excel…) ou des mots du titre. Les
   fenêtres de Sooavoice ne se pilotent pas.
-- Codes de `pilote-ecran`, `pilote-ui` et `pilote-fichier` : **0** fait et constaté ; **1** échec
+- Codes de `pilote-ecran`, `pilote-ui` et `pilote-fichier` : **0** le geste a agi, constat à
+  l'appui (pour un clic : ce qui a changé, pas la preuve que le but est atteint) ; **1** échec
   ou effet non constaté ; **2** ambigu ou introuvable (candidats listés, rien n'est fait) ; **3**
-  refusé (geste verrouillé, mot de passe, fichier exécutable).
+  refusé, rien n'est fait : geste verrouillé ou mot de passe (`pilote-ui`), fenêtre de Sooavoice,
+  programme, script, raccourci ou fichier sans extension (`pilote-fichier ouvrir`).
 - Codes de `pilote-ordre` : **0** l'ordre est parti, et la ligne « vérifié » dit si l'effet est
   constaté ; **1** échec (ou tâche Freefall non finie, ou réponse de ChatGPT non lue) ; **2** rien
   n'a été fait : ordre non reconnu, ou « nom inconnu » pour « ouvre <nom> » (jamais de recherche

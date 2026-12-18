@@ -492,7 +492,9 @@ sous-commandes et jusqu'à la consigne de Claude.
   `Stop` (`claude-reponse`) dépose chaque réponse pour la bulle et la voix. Une conversation ouverte
   avant une mise à jour garde son ancienne consigne (`Session::perimee`, bulle). Le `CLAUDE.md` du
   dossier (`delegate::claude_md`) reprend l'essentiel de la consigne ; il n'est jamais réécrit s'il
-  existe.
+  existe (un ancien texte reste donc en place après une mise à jour). Il est aussi le seul
+  garde-fou des onglets « Claude, … » (`delegate::wt_args` : ni réglages ni hook) : il y fait
+  demander l'accord avant paiement, suppression définitive et envoi incertain.
 - **Ouvertures constatées** (`pilot/quick.rs`) : après le lancement, `constate` compare les
   fenêtres d'avant et d'après (`Attendu::Programme` ou `Navigateur`), 5 s au plus. Fenêtre venue
   devant sans être reconnue : `Ok` non vérifié avec une note. Le profil Chrome d'une fenêtre ne se
@@ -530,9 +532,14 @@ sous-commandes et jusqu'à la consigne de Claude.
   phrase dite. Un oui d'`Origine::Essai` ne vaut jamais accord.
 - **Verrous** (`pilot/verrou.rs`) : `classer(outil, entrée, contexte)` rend `Libre`, `Accord`
   (paiement, suppression définitive, envoi à un destinataire non confirmé) ou `Refus { motif }` ;
-  `noter` suit les onglets du navigateur d'un appel à l'autre. Fonctions pures, sans effet. Elles
-  sont appelées par un hook de la conversation Claude (avant et après chaque outil), qui demande
-  l'accord par le canal et renvoie le refus à Claude. <!-- à vérifier après fusion du hook -->
+  `noter` suit les onglets du navigateur d'un appel à l'autre. Fonctions pures, sans effet. Dans
+  cet état du code, rien ne les appelle : `claude::settings_json` ne pose que le hook `Stop`.
+  Elles doivent être appelées par un hook de la conversation Claude (avant et après chaque outil),
+  qui demande l'accord par le canal et renvoie le refus à Claude, motif précédé de « Verrou
+  Sooavoice : ». <!-- à vérifier après fusion du hook --> Tant que ce hook manque, la consigne
+  fait demander l'accord par Claude lui-même ; le test `lancement_de_la_session` lie les deux :
+  sans `PreToolUse` dans les réglages, la consigne doit porter cette règle écrite, avec lui elle ne
+  doit plus la porter, et le préfixe doit exister dans le code.
   Les limites du classement (analyse lexicale ; scripts écrits puis lancés, frappes simulées et
   Freefall non vus) sont en tête de `verrou.rs`. `pilote-ui cliquer` a son propre verrou
   (`outils::geste_verrouille_dans`), dont le point d'accord (`demander_accord`) refuse toujours

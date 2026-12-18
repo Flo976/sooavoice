@@ -781,8 +781,30 @@ mod tests {
         assert!(c.contains(r#""C:/A B/s.exe" pilote-ordre"#) && c.contains(r"C:\PC.md") && !c.contains("{exe}") && !c.contains("{pc_md}"), "{c}");
         // La confiance passe avant l'autonomie ; verrous, lecture longue et outils y sont décrits.
         let rang = |t: &str| c.find(t).unwrap_or_else(|| panic!("consigne sans « {t} »"));
-        assert!(rang("## Confiance") < rang("## Autonomie") && rang("## Autonomie") < rang("## Verrous"));
-        for t in ["Verrou Sooavoice :", "[lire]", "[/lire]", "vérifié : oui", "nom inconnu", "pilote-ecran --sans-image", "pilote-ui lire", "pilote-fichier chercher", "--lire", "Ordre à reprendre", "Tâche Freefall à reprendre"] {
+        let prefixe = concat!("Verrou Sooavoice", " :");
+        assert!(rang("## Confiance") < rang("## Autonomie") && rang("## Autonomie") < rang("## Paiement, suppression définitive, envoi incertain"));
+        // Ce que la consigne dit du verrou doit être vrai dans le code. Sans hook `PreToolUse`
+        // dans les réglages, elle garde la règle écrite (Claude demande lui-même l'accord) ; avec
+        // lui, cette règle ferait une double confirmation.
+        let repli = "Le verrou de Sooavoice n'est pas branché sur cette conversation : demande toi-même l'accord";
+        let branche = j["hooks"].get("PreToolUse").is_some();
+        assert_eq!(
+            c.contains(repli),
+            !branche,
+            "verrou branché : {branche}. Sans hook, la consigne doit garder « {repli} ». Avec le hook, remplace cette puce par : \
+             « Sooavoice surveille tes appels d'outil et demande lui-même cet accord à voix haute : ton appel attend la réponse. \
+             Ne le demande donc pas toi-même. »"
+        );
+        // Les gestes que le verrou ne sait pas lire sont interdits d'emblée, pas seulement après un refus.
+        assert!(rang("Jamais par un script écrit puis lancé") < rang(prefixe) && c.contains("ne relance pas le même appel"), "{c}");
+        if branche {
+            // Écrit en deux morceaux : ce fichier ne doit pas se suffire à lui-même.
+            let sources = [include_str!("verrou.rs"), include_str!("claude.rs"), include_str!("mod.rs"), include_str!("canal.rs"), include_str!("../main.rs")];
+            assert!(sources.iter().any(|s| s.contains(prefixe)), "le hook doit refuser avec le préfixe « {prefixe} » promis par la consigne");
+        }
+        // Un code 3 n'est pas une impasse : chaque outil dit par où passer.
+        assert!(!c.contains("refus du même ordre") && c.contains("un raccourci ou un fichier sans extension") && c.contains("le geste a agi, pas que le but est atteint"), "{c}");
+        for t in [prefixe, "[lire]", "[/lire]", "vérifié : oui", "nom inconnu", "pilote-ecran --sans-image", "pilote-ui lire", "pilote-fichier chercher", "--lire", "Ordre à reprendre", "Tâche Freefall à reprendre"] {
             rang(t);
         }
         // Plus de capture par script : `pilote-ecran` la remplace.
