@@ -34,6 +34,7 @@ pub mod delegate;
 pub mod freefall;
 pub mod kb;
 pub mod magnitude;
+pub mod outils;
 pub mod parole;
 pub mod quick;
 pub mod verrou;

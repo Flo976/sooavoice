@@ -88,6 +88,22 @@ enum Cmd {
         #[arg(long)]
         sans_action: bool,
     },
+    /// Ce que montre le bureau, pour Claude Code : fenêtres, écrans et session en texte, puis une
+    /// capture PNG dans %TEMP%\sooavoice-pilote-ecran (supprimée après 10 minutes)
+    PiloteEcran(pilot::outils::EcranArgs),
+    /// UI Automation sur une fenêtre, pour Claude Code, sans souris ni clavier simulés et sans
+    /// prendre le premier plan. Codes : 0 fait et constaté, 1 échec, 2 ambigu ou introuvable,
+    /// 3 refusé (envoi, paiement, suppression définitive, mot de passe)
+    PiloteUi {
+        #[command(subcommand)]
+        action: pilot::outils::UiAction,
+    },
+    /// Fichiers de l'utilisateur, pour Claude Code : recherche par le nom (lecture seule),
+    /// ouverture constatée. Codes : 0 fait, 1 échec, 2 introuvable, 3 refusé (exécutable, script)
+    PiloteFichier {
+        #[command(subcommand)]
+        action: pilot::outils::FichierAction,
+    },
     /// Écrit dans la console de la conversation Claude du pilote (texte sur l'entrée standard)
     #[command(hide = true)]
     ClaudeEcrire { session: String, quoi: String },
@@ -454,6 +470,9 @@ fn real_main() -> Result<i32> {
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
         Some(Cmd::PiloteEssai { phrase, faux, sans_action }) => return pilot::essai(&phrase, faux, sans_action),
         Some(Cmd::PiloteOrdre { ordre, freefall, sans_action }) => return pilot::ordre(&ordre, freefall, sans_action),
+        Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
+        Some(Cmd::PiloteUi { action }) => return Ok(pilot::outils::ui::executer(&action)),
+        Some(Cmd::PiloteFichier { action }) => return Ok(pilot::outils::fichier::executer(&action)),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
         Some(Cmd::Connaissance) => return pilot::connaissance(),
