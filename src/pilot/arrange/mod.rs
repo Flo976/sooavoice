@@ -1266,14 +1266,23 @@ pub fn tile_message(effect: &Effect, skipped_admin: usize) -> Result<String, Str
 
 /// Bulle de l'annulation d'après ce qui est relu : `total` fenêtres encore ouvertes à remettre,
 /// `back` revenues à leur état d'avant. Toutes : Ok ; sinon l'erreur qui donne les comptes.
-pub fn undo_message(total: usize, back: usize) -> Result<String, String> {
+/// `ajouts` : ce que le rangement avait ouvert (onglet détaché, programme lancé) ; l'annulation
+/// ne le défait pas, et le message le dit au lieu de laisser croire que tout est comme avant.
+pub fn undo_message(total: usize, back: usize, ajouts: win::Ajouts) -> Result<String, String> {
     if total == 0 {
         return Err("les fenêtres du dernier rangement sont fermées : rien à remettre".into());
     }
-    if back >= total {
-        return Ok(format!("Rangement annulé : {total} fenêtre{} remise{} comme avant", plural(total), plural(total)));
+    let mut reste = String::new();
+    for (k, quoi, fait, defait) in [(ajouts.onglets, "onglet", "détaché", "rattaché"), (ajouts.programmes, "programme", "lancé", "refermé")] {
+        if k > 0 {
+            let (p, verbe) = (plural(k), if k > 1 { "ne sont" } else { "n'est" });
+            reste.push_str(&format!(" ; {k} {quoi}{p} {fait}{p} par le rangement {verbe} pas {defait}{p}"));
+        }
     }
-    Err(format!("annulation incomplète : {back} fenêtre{} sur {total} remise{} comme avant", plural(back), plural(back)))
+    if back >= total {
+        return Ok(format!("Rangement annulé : {total} fenêtre{} remise{} comme avant{reste}", plural(total), plural(total)));
+    }
+    Err(format!("annulation incomplète : {back} fenêtre{} sur {total} remise{} comme avant{reste}", plural(back), plural(back)))
 }
 
 /// Fenêtres qui hébergent (peut-être) la conversation Claude du pilote, dont le processus
@@ -1415,6 +1424,7 @@ fn run_order(order: &ArrangeOrder, ctx: &Ctx, run: Run, tm: &mut Timing) -> Resu
     let _dpi = win::DpiGuard::per_monitor();
     let own_pid = std::process::id();
     let self_elevated = crate::win::foreground::current_process_elevated();
+    win::oublier_ajouts();
     match order {
         ArrangeOrder::Undo => match run {
             Run::Dry => {
@@ -1430,8 +1440,8 @@ fn run_order(order: &ArrangeOrder, ctx: &Ctx, run: Run, tm: &mut Timing) -> Resu
                 let t = Instant::now();
                 let r = win::undo();
                 tm.verification_ms += ms(t);
-                let (total, back) = r?;
-                undo_message(total, back).map(|message| Outcome { message, lines: Vec::new(), verified: true })
+                let (total, back, ajouts) = r?;
+                undo_message(total, back, ajouts).map(|message| Outcome { message, lines: Vec::new(), verified: true })
             }
         },
         ArrangeOrder::Tile => {
@@ -1519,6 +1529,7 @@ fn launch_and_wait(target: &Target, cmd: &super::quick::QuickCommand, names: &[S
         let wins = win::list();
         if let Some(w) = launched_window(&target.name, names, &before, &wins, ctx.threshold, own_pid) {
             std::thread::sleep(LAUNCH_SETTLE);
+            win::noter_programme_lance();
             return Ok(w.hwnd);
         }
         if Instant::now() >= deadline {
@@ -1689,6 +1700,7 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
                 let r = uia.detach(tab);
                 tm.onglets_ms += ms(t_tabs);
                 hwnds.push(r.map_err(|e| detach_error(spoken, &e))?);
+                win::noter_onglet_detache();
             }
         }
     }

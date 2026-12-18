@@ -487,6 +487,36 @@ struct Saved {
 struct Snapshot {
     windows: Vec<Saved>,
     foreground: Option<isize>,
+    /// Ce que le rangement a ouvert et que l'annulation ne défait pas.
+    ajouts: Ajouts,
+}
+
+/// Ce qu'un rangement a ouvert avant de placer les fenêtres : l'annulation remet les fenêtres à
+/// leur place, mais ne rattache pas un onglet et ne referme pas un programme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ajouts {
+    /// Onglets détachés dans une nouvelle fenêtre.
+    pub onglets: usize,
+    /// Programmes lancés parce qu'ils n'étaient pas ouverts.
+    pub programmes: usize,
+}
+
+/// Ajouts du rangement en cours, pris par [`save`] dans l'instantané.
+static AJOUTS: Mutex<Ajouts> = Mutex::new(Ajouts { onglets: 0, programmes: 0 });
+
+/// Début d'un rangement : les ajouts d'un rangement interrompu ne passent pas au suivant.
+pub fn oublier_ajouts() {
+    *AJOUTS.lock().unwrap_or_else(|e| e.into_inner()) = Ajouts::default();
+}
+
+/// Le rangement en cours vient de détacher un onglet.
+pub fn noter_onglet_detache() {
+    AJOUTS.lock().unwrap_or_else(|e| e.into_inner()).onglets += 1;
+}
+
+/// Le rangement en cours vient de lancer un programme.
+pub fn noter_programme_lance() {
+    AJOUTS.lock().unwrap_or_else(|e| e.into_inner()).programmes += 1;
 }
 
 // SAFETY : seulement des entiers (poignées de fenêtres en isize, structures Win32 sans pointeur).
@@ -495,7 +525,8 @@ unsafe impl Send for Snapshot {}
 /// Dernier rangement (un seul niveau).
 static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
 
-/// Mémorise l'état (position, taille, agrandie / réduite / normale) des fenêtres `hwnds`.
+/// Mémorise l'état (position, taille, agrandie / réduite / normale) des fenêtres `hwnds`, avec
+/// les ajouts notés depuis le début du rangement.
 pub fn save(hwnds: &[isize], foreground: Option<isize>) {
     let mut windows = Vec::new();
     for &hw in hwnds {
@@ -506,7 +537,8 @@ pub fn save(hwnds: &[isize], foreground: Option<isize>) {
             windows.push(Saved { hwnd: hw, placement: p, rect: rects(h(hw)).0 });
         }
     }
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot { windows, foreground });
+    let ajouts = std::mem::take(&mut *AJOUTS.lock().unwrap_or_else(|e| e.into_inner()));
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot { windows, foreground, ajouts });
 }
 
 /// Fenêtres mémorisées pour l'annulation.
@@ -516,8 +548,9 @@ pub fn saved_count() -> usize {
 
 /// Remet chaque fenêtre du dernier rangement comme avant, puis la fenêtre active d'alors au
 /// premier plan. Rend (fenêtres encore ouvertes à remettre, fenêtres RELUES à leur état d'avant :
-/// réduite, agrandie, ou à son rectangle à `PLACE_TOLERANCE` près).
-pub fn undo() -> Result<(usize, usize), String> {
+/// réduite, agrandie, ou à son rectangle à `PLACE_TOLERANCE` près, ce que le rangement avait
+/// ouvert et qui n'est pas défait).
+pub fn undo() -> Result<(usize, usize, Ajouts), String> {
     let snap = LAST.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("aucun rangement à annuler")?;
     let mut n = 0;
     let mut total = 0;
@@ -563,5 +596,5 @@ pub fn undo() -> Result<(usize, usize), String> {
     if let Some(f) = snap.foreground {
         activate(f);
     }
-    Ok((total, n))
+    Ok((total, n, snap.ajouts))
 }

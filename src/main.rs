@@ -107,8 +107,10 @@ enum Cmd {
     /// capture PNG dans %TEMP%\sooavoice-pilote-ecran (supprimée après 10 minutes)
     PiloteEcran(pilot::outils::EcranArgs),
     /// UI Automation sur une fenêtre, pour Claude Code, sans souris ni clavier simulés et sans
-    /// prendre le premier plan. Codes : 0 fait et constaté, 1 échec, 2 ambigu ou introuvable,
-    /// 3 refusé (envoi, paiement, suppression définitive, mot de passe)
+    /// prendre le premier plan. Codes : 0 fait et constaté, 1 échec ou effet non constaté,
+    /// 2 ambigu ou introuvable (élément, ou plusieurs fenêtres à égalité pour cliquer ou écrire),
+    /// 3 rien n'a été fait : accord vocal non donné ou impossible à demander (envoi, paiement,
+    /// suppression définitive), ou mot de passe à saisir
     PiloteUi {
         #[command(subcommand)]
         action: pilot::outils::UiAction,

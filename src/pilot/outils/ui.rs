@@ -43,8 +43,10 @@ const MAX_NOM: usize = 300;
 /// Attente avant de constater l'effet d'un clic, puis seconde lecture si rien n'a changé.
 const ATTENTE_EFFET: Duration = Duration::from_millis(600);
 const ATTENTE_EFFET_LENT: Duration = Duration::from_millis(900);
-/// Attente entre les deux lectures d'avant le geste (une fenêtre qui change seule s'y trahit).
-const ATTENTE_TEMOIN: Duration = Duration::from_millis(300);
+/// Attente entre les deux lectures d'avant le geste (une fenêtre qui change seule s'y trahit) :
+/// aussi longue que l'observation d'après le geste, sinon un contenu qui bouge moins vite que le
+/// témoin (compteur, message entrant) passerait pour stable.
+const ATTENTE_TEMOIN: Duration = Duration::from_millis(1500);
 /// Attente du retour de l'application actionnée (un dialogue modal retient l'appel).
 const ATTENTE_ACTION: Duration = Duration::from_secs(3);
 /// Attente avant de relire un champ écrit.
@@ -509,8 +511,10 @@ pub struct Effet {
 /// `pid`. `temoin` : lecture antérieure à `avant`, sans geste entre les deux ; ce qui a bougé de
 /// l'une à l'autre (titre animé, horloge, page encore en construction) change seul et ne prouve
 /// rien. Sont des preuves : l'état de l'élément, sa disparition, la fermeture de la fenêtre, son
-/// titre ou son contenu s'ils étaient stables, une fenêtre du même programme apparue ou fermée.
-/// Une fenêtre d'un autre programme et un changement de premier plan n'en sont pas.
+/// titre s'il était stable, une fenêtre du même programme apparue ou fermée. Une fenêtre d'un
+/// autre programme et un changement de premier plan n'en sont pas. Le contenu de la fenêtre qui
+/// change (empreinte), même stable avant, n'appuie qu'une autre preuve : seul, rien ne le lie à
+/// la cible (un message entrant, une page qui finit de charger le changent aussi).
 pub fn constat(temoin: &Instantane, avant: &Instantane, apres: &Instantane, pid: u32) -> Effet {
     let mut e = Effet::default();
     let connue = |h: isize| avant.fenetres.iter().chain(&temoin.fenetres).any(|f| f.hwnd == h);
@@ -565,7 +569,12 @@ pub fn constat(temoin: &Instantane, avant: &Instantane, apres: &Instantane, pid:
     }
     if avant.empreinte != apres.empreinte && !(avant.tronque || apres.tronque) {
         if temoin.empreinte == avant.empreinte && !temoin.tronque {
-            e.preuves.push(format!("le contenu de la fenêtre a changé ({} éléments avant, {} après ; il ne bougeait pas avant le geste)", avant.elements, apres.elements));
+            let l = format!("le contenu de la fenêtre a changé ({} éléments avant, {} après ; il ne bougeait pas avant le geste)", avant.elements, apres.elements);
+            if e.preuves.is_empty() {
+                e.autres.push(format!("{l} : cela seul ne prouve pas le geste"));
+            } else {
+                e.preuves.push(l);
+            }
         } else {
             e.autres.push("le contenu de la fenêtre a changé, mais il changeait déjà avant le geste".to_string());
         }
@@ -890,18 +899,28 @@ fn lire_arbre(s: &uia::Session, w: &WinInfo, profondeur: usize) -> Result<uia::A
 }
 
 /// Fenêtre désignée, lisible par UI Automation ; sinon le code et le motif.
-fn fenetre(selecteur: &str) -> Result<WinInfo, i32> {
+/// `pour_agir` (cliquer, écrire) : plusieurs fenêtres à égalité valent un refus, le geste ne se
+/// fait pas dans une fenêtre prise par son rang dans la pile.
+fn fenetre(selecteur: &str, pour_agir: bool) -> Result<WinInfo, i32> {
     if !crate::win::foreground::input_desktop_is_default() {
         dire!("échec : session verrouillée ou bureau sécurisé, rien n'a été fait");
         return Err(CODE_ECHEC);
     }
-    let (w, ligne) = match super::fenetre_designee(selecteur) {
+    let (w, ligne, rivales) = match super::fenetre_designee(selecteur) {
         Ok(x) => x,
         Err(e) => {
             dire!("introuvable : {e}");
             return Err(CODE_AMBIGU);
         }
     };
+    if pour_agir && rivales.len() > 1 {
+        dire!("ambigu : {} fenêtres correspondent à « {} », rien n'a été fait :", rivales.len(), tronque(selecteur, 60));
+        for l in &rivales {
+            dire!("  {l}");
+        }
+        dire!("Préciser par des mots du titre, ou désigner « active » la fenêtre au premier plan.");
+        return Err(CODE_AMBIGU);
+    }
     dire!("{ligne}");
     if super::fenetre_de_sooavoice(&w, &super::exe_propre()) {
         dire!("refusé : Sooavoice ne pilote pas ses propres fenêtres ; rien n'a été fait");
@@ -939,7 +958,7 @@ fn lire(sel: &str, filtre: Option<&str>, max: usize, profondeur: usize, roles: O
             return CODE_ECHEC;
         }
     };
-    let w = match fenetre(sel) {
+    let w = match fenetre(sel, false) {
         Ok(w) => w,
         Err(c) => return c,
     };
@@ -1061,7 +1080,7 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
         dire!("échec : un nom d'élément est exigé (Sooavoice n'actionne pas un élément sans savoir ce qu'il est)");
         return CODE_ECHEC;
     }
-    let w = match fenetre(sel) {
+    let w = match fenetre(sel, true) {
         Ok(w) => w,
         Err(c) => return c,
     };
@@ -1094,7 +1113,8 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
             }
         }
     }
-    // Deux lectures avant le geste : ce qui change de l'une à l'autre change seul.
+    // Deux lectures avant le geste, aussi espacées que l'observation qui le suit : ce qui change
+    // de l'une à l'autre change seul.
     let temoin = instantane(w.hwnd, Some(&a), &cible);
     std::thread::sleep(ATTENTE_TEMOIN);
     let Ok(relu) = s.arbre(w.hwnd, &limites(PROFONDEUR)) else {
@@ -1153,7 +1173,7 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
 }
 
 fn ecrire(sel: &str, champ: &str, texte: &str, role: Option<&str>, n: Option<usize>) -> i32 {
-    let w = match fenetre(sel) {
+    let w = match fenetre(sel, true) {
         Ok(w) => w,
         Err(c) => return c,
     };
@@ -1209,7 +1229,7 @@ fn attendre(sel: &str, texte: &str, delai: u64) -> i32 {
         dire!("échec : texte à attendre vide");
         return CODE_ECHEC;
     }
-    let w = match fenetre(sel) {
+    let w = match fenetre(sel, false) {
         Ok(w) => w,
         Err(c) => return c,
     };
@@ -1469,6 +1489,12 @@ mod tests {
         assert_eq!(e.preuves[0], "l'élément n'est plus coché");
         assert!(e.preuves[1].starts_with("le contenu de la fenêtre a changé (20 éléments avant, 20 après"));
         assert!(e.autres.is_empty());
+        // Le contenu seul a changé (message entrant, page qui finit de charger) : pas une preuve.
+        let mut seul = a.clone();
+        seul[5].valeur = Some("https://boutique.example/suite".into());
+        let e = vu(&photo(&seul, &cible, Some("Boutique")));
+        assert!(e.preuves.is_empty(), "{e:?}");
+        assert_eq!(e.autres, ["le contenu de la fenêtre a changé (20 éléments avant, 20 après ; il ne bougeait pas avant le geste) : cela seul ne prouve pas le geste"]);
         // Le titre a changé.
         let e = vu(&photo(&a, &cible, Some("Paiement")));
         assert_eq!(e.preuves, ["le titre de la fenêtre est maintenant « Paiement »"]);
