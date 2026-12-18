@@ -1,0 +1,1082 @@
+//! Voix du pilote : un texte français dit dans les haut-parleurs.
+//!
+//! - **Synthèse locale** Supertonic-3 par sherpa-onnx, sur CPU (Whisper garde la carte graphique).
+//!   Secours, ou choix « Windows » : la voix française de Windows (SAPI).
+//! - **Lecture** séparée de la synthèse : un flux cpal sur la sortie par défaut, fermé deux
+//!   secondes après la dernière phrase (un flux ouvert empêche la mise en veille du PC).
+//! - **Coupure nette** : [`Poignee::couper`] n'envoie aucun message, il avance un compteur
+//!   atomique lu par le rappel audio à chaque bloc (fondu de 5 ms, puis silence).
+//!
+//! Le texte dit n'est jamais écrit dans le journal.
+
+use anyhow::{Context, Result, anyhow, bail};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
+use sherpa_onnx::{GenerationConfig, OfflineTts, OfflineTtsConfig, OfflineTtsModelConfig, OfflineTtsSupertonicModelConfig};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// Voix proposées. Les dix premières sont celles de Supertonic-3, dans l'ordre de ses locuteurs
+/// (`voice.bin` comparé aux styles publiés par l'éditeur : F1 à F5 = 0 à 4, M1 à M5 = 5 à 9).
+pub const VOIX: [&str; 11] = ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5", "Windows"];
+const SUPERTONIC_DOSSIER: &str = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11";
+/// Pas de débruitage (5 = défaut de sherpa).
+const SUPERTONIC_PAS: i32 = 5;
+/// Laisse de la marge à Whisper.
+const THREADS_SYNTHESE: i32 = 2;
+/// Au-delà, une phrase est coupée à une virgule : la première partie sort plus vite.
+const PHRASE_MAX: usize = 160;
+/// Respiration entre deux phrases.
+const PAUSE_MS: u32 = 200;
+const FONDU_MS: u32 = 5;
+/// La voix est dite « en cours » encore un peu après le dernier son (écho de la pièce).
+const TRAINE: Duration = Duration::from_millis(300);
+/// Flux fermé ce temps après la fin prévue (aussi quand la sortie est bloquée).
+const FERMETURE: Duration = Duration::from_secs(2);
+
+// =========================================================================== texte
+
+/// Phrases prêtes à synthétiser : une par fin de phrase ou de ligne, caractères imprononçables
+/// retirés, nombres en lettres. Vide s'il n'y a rien à dire.
+pub fn phrases(texte: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for ligne in texte.lines() {
+        for p in decouper(&nettoyer(ligne)) {
+            let p = en_lettres(&p);
+            let p = p.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '-') || c.is_whitespace());
+            if p.chars().any(char::is_alphanumeric) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Ne garde que ce que la voix sait lire (surtout pas de NUL : il ferait paniquer sherpa).
+fn nettoyer(ligne: &str) -> String {
+    let mut s = String::with_capacity(ligne.len());
+    for c in ligne.chars() {
+        match c {
+            '’' => s.push('\''),
+            '–' | '—' => s.push_str(", "),
+            '&' => s.push_str(" et "),
+            '@' => s.push_str(" arobase "),
+            c if c.is_alphanumeric() => s.push(c),
+            '.' | ',' | ';' | ':' | '!' | '?' | '…' | '\'' | '"' | '«' | '»' | '(' | ')' | '-' | '/' | '+' | '=' | '%' | '€'
+            | '$' | '°' => s.push(c),
+            _ => s.push(' '),
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",").replace(" .", ".")
+}
+
+/// Coupe aux fins de phrase, et à une virgule (à défaut une espace) au-delà de [`PHRASE_MAX`].
+fn decouper(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for mot in s.split(' ') {
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(mot);
+        let nu = mot.trim_end_matches(['»', '"', ')']);
+        let abrege = matches!(nu, "M." | "MM." | "Mr." | "Dr." | "Me." | "St." | "n°.");
+        if nu.ends_with(['.', '!', '?', '…']) && !abrege {
+            out.push(std::mem::take(&mut cur));
+        } else if cur.chars().count() > PHRASE_MAX {
+            let fin = cur.rfind([',', ';', ':']).or_else(|| cur.rfind(' ')).map_or(cur.len(), |i| i + 1);
+            let suite = cur.split_off(fin).trim_start().to_string();
+            out.push(std::mem::replace(&mut cur, suite));
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Nombres en lettres, morceaux séparés par une espace réunis d'abord (« 12 500 € », « 14 h 30 »).
+fn en_lettres(s: &str) -> String {
+    let sans_suite = |r: &str| !r.starts_with(char::is_alphanumeric);
+    let mut mots: Vec<String> = Vec::new();
+    // Le dernier mot peut recevoir un groupe de milliers / des minutes.
+    let (mut milliers, mut minutes) = (false, false);
+    for m in s.split_whitespace() {
+        let n = m.chars().take_while(char::is_ascii_digit).count();
+        let reste = &m[n..];
+        let avant = mots.last().map(String::as_str).unwrap_or("");
+        let avant_nombre = !avant.is_empty() && avant.chars().all(|c| c.is_ascii_digit());
+        let signe = ["%", "€", "$", "k€", "M€"].iter().any(|x| m.strip_prefix(x).is_some_and(sans_suite));
+        let heure = avant_nombre && avant.len() <= 2 && m.strip_prefix('h').is_some_and(sans_suite);
+        let colle = (milliers && n == 3 && sans_suite(reste))
+            || (minutes && n == 2 && sans_suite(reste))
+            || (signe && avant.ends_with(|c: char| c.is_ascii_digit()))
+            || heure;
+        if colle {
+            mots.last_mut().expect("mot précédent").push_str(m);
+            milliers = milliers && n == 3 && reste.is_empty();
+            minutes = heure && m == "h";
+            continue;
+        }
+        // Après un autre nombre ou avec un zéro en tête : un numéro de téléphone, pas des milliers.
+        milliers = (1..=3).contains(&n) && reste.is_empty() && !m.starts_with('0') && !avant_nombre;
+        minutes = false;
+        mots.push(m.to_string());
+    }
+    mots.iter().map(|m| lettres_du_mot(m)).collect::<Vec<_>>().join(" ")
+}
+
+fn lettres_du_mot(m: &str) -> String {
+    if !m.contains(|c: char| c.is_ascii_digit()) {
+        return m.to_string();
+    }
+    let utile = |c: char| c.is_alphanumeric() || matches!(c, '%' | '€' | '$' | '°');
+    let debut = m.find(utile).unwrap_or(0);
+    let fin = debut + m[debut..].trim_end_matches(|c| !utile(c)).len();
+    let (avant, coeur, apres) = (&m[..debut], &m[debut..fin], &m[fin..]);
+    let avant = avant.strip_suffix('-').map_or(avant.to_string(), |a| format!("{a}moins "));
+    let dit = heure(coeur)
+        .or_else(|| date(coeur))
+        .or_else(|| montant(coeur))
+        .or_else(|| ordinal(coeur))
+        .unwrap_or_else(|| nombres_du_mot(coeur));
+    format!("{avant}{dit}{apres}")
+}
+
+/// Chiffres seuls, `max` au plus.
+fn chiffres(s: &str, max: usize) -> Option<u64> {
+    if s.is_empty() || s.len() > max || !s.bytes().all(|b| b.is_ascii_digit()) { None } else { s.parse().ok() }
+}
+
+/// « 14h30 », « 9h », « 14:30 ».
+fn heure(s: &str) -> Option<String> {
+    let (h, min) = s.split_once(['h', 'H']).or_else(|| s.split_once(':').filter(|(_, m)| m.len() == 2))?;
+    let h = chiffres(h, 2)?;
+    let mut t = nombre_en_lettres(h);
+    if matches!(h, 1 | 21) {
+        t.push('e');
+    }
+    t.push_str(if h > 1 { " heures" } else { " heure" });
+    if !min.is_empty() {
+        let min = chiffres(min, 2).filter(|&m| m < 60)?;
+        if min > 0 {
+            t.push(' ');
+            t.push_str(&nombre_en_lettres(min));
+        }
+    }
+    Some(t)
+}
+
+/// « 18/12/2026 », « 18/12 » (mois sur deux chiffres : « 7/7 » et « 1/2 » n'en sont pas).
+fn date(s: &str) -> Option<String> {
+    const MOIS: [&str; 12] =
+        ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
+    let p: Vec<&str> = s.split('/').collect();
+    let jour = chiffres(p[0], 2).filter(|j| (1..=31).contains(j))?;
+    let mois = p.get(1).filter(|m| m.len() == 2).and_then(|m| chiffres(m, 2)).filter(|m| (1..=12).contains(m))?;
+    let jour = if jour == 1 { "premier".into() } else { nombre_en_lettres(jour) };
+    let t = format!("{jour} {}", MOIS[mois as usize - 1]);
+    match p.len() {
+        2 => Some(t),
+        3 if p[2].len() == 4 => Some(format!("{t} {}", nombre_en_lettres(chiffres(p[2], 4)?))),
+        _ => None,
+    }
+}
+
+/// « 12,50€ » : « douze euros cinquante ».
+fn montant(s: &str) -> Option<String> {
+    let (euros, cents) = s.strip_suffix('€')?.split_once(',').filter(|(_, c)| c.len() == 2)?;
+    let (euros, cents) = (chiffres(euros, 12)?, chiffres(cents, 2)?);
+    let t = format!("{} {}", nombre_en_lettres(euros), if euros > 1 { "euros" } else { "euro" });
+    Some(if cents == 0 { t } else { format!("{t} {}", nombre_en_lettres(cents)) })
+}
+
+/// « 1er », « 1re », « 2e », « 3ème ».
+fn ordinal(s: &str) -> Option<String> {
+    let n = s.bytes().take_while(u8::is_ascii_digit).count();
+    match (chiffres(&s[..n], 4)?, &s[n..]) {
+        (1, "er") => Some("premier".into()),
+        (1, "re" | "ère") => Some("première".into()),
+        (v @ 2.., "e" | "ème" | "eme") => {
+            let mut t = sans_s_final(nombre_en_lettres(v));
+            if t.ends_with('e') {
+                t.pop();
+            } else if t.ends_with("cinq") {
+                t.push('u');
+            } else if t.ends_with("neuf") {
+                t.pop();
+                t.push('v');
+            }
+            Some(t + "ième")
+        }
+        _ => None,
+    }
+}
+
+/// Remplace chaque nombre du mot, et les signes qui suivent (« 40k€ », « 3,5% », « F1 »).
+fn nombres_du_mot(m: &str) -> String {
+    let mut out = String::new();
+    let mut r = m;
+    let mut apres_nombre = false;
+    while let Some(c) = r.chars().next() {
+        let n = r.bytes().take_while(u8::is_ascii_digit).count();
+        if n > 0 {
+            if out.ends_with(|c: char| c.is_alphanumeric() || c == '°') {
+                out.push(' ');
+            }
+            out.push_str(&chaine_en_lettres(&r[..n]));
+            r = &r[n..];
+            apres_nombre = true;
+            continue;
+        }
+        let suivi_chiffre = r[c.len_utf8()..].starts_with(|c: char| c.is_ascii_digit());
+        let (mot, saut) = match c {
+            ',' if apres_nombre && suivi_chiffre => (" virgule ", 1),
+            '.' if apres_nombre && suivi_chiffre => (" point ", 1),
+            _ if apres_nombre && r.starts_with("k€") => (" mille euros", "k€".len()),
+            _ if apres_nombre && r.starts_with("M€") => (" millions d'euros", "M€".len()),
+            '%' => (" pour cent", 1),
+            '€' => (" euros", c.len_utf8()),
+            '$' => (" dollars", 1),
+            '°' if apres_nombre => (" degrés", c.len_utf8()),
+            _ => ("", 0),
+        };
+        if saut > 0 {
+            out.push_str(mot);
+            r = &r[saut..];
+        } else {
+            if apres_nombre && c.is_alphabetic() {
+                out.push(' ');
+            }
+            out.push(c);
+            r = &r[c.len_utf8()..];
+        }
+        apres_nombre = false;
+    }
+    out.replace("n°", "numéro").replace("N°", "numéro")
+}
+
+/// Zéros de tête dits un par un (« 06 », « 0,05 ») ; au-delà de 999 milliards, chiffre par chiffre.
+fn chaine_en_lettres(s: &str) -> String {
+    let reste = s.trim_start_matches('0');
+    let mut mots = vec!["zéro".to_string(); s.len() - reste.len()];
+    match reste.parse::<u64>() {
+        Ok(n) if n < 1_000_000_000_000 => mots.push(nombre_en_lettres(n)),
+        _ => mots.extend(reste.bytes().map(|b| nombre_en_lettres((b - b'0') as u64))),
+    }
+    mots.join(" ")
+}
+
+/// Entier en lettres (« vingt et un », « quatre-vingts », « deux cent mille »).
+fn nombre_en_lettres(n: u64) -> String {
+    const UNITES: [&str; 17] = [
+        "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze", "douze", "treize",
+        "quatorze", "quinze", "seize",
+    ];
+    const DIZAINES: [&str; 7] = ["", "dix", "vingt", "trente", "quarante", "cinquante", "soixante"];
+    fn moins_de_cent(n: u64) -> String {
+        match n {
+            0..=16 => UNITES[n as usize].into(),
+            17..=19 => format!("dix-{}", UNITES[n as usize - 10]),
+            71 => "soixante et onze".into(),
+            70..=79 => format!("soixante-{}", moins_de_cent(n - 60)),
+            80 => "quatre-vingts".into(),
+            81.. => format!("quatre-vingt-{}", moins_de_cent(n - 80)),
+            _ => {
+                let d = DIZAINES[n as usize / 10];
+                match n % 10 {
+                    0 => d.into(),
+                    1 => format!("{d} et un"),
+                    u => format!("{d}-{}", UNITES[u as usize]),
+                }
+            }
+        }
+    }
+    fn moins_de_mille(n: u64) -> String {
+        match (n / 100, n % 100) {
+            (0, r) => moins_de_cent(r),
+            (1, 0) => "cent".into(),
+            (1, r) => format!("cent {}", moins_de_cent(r)),
+            (c, 0) => format!("{} cents", UNITES[c as usize]),
+            (c, r) => format!("{} cent {}", UNITES[c as usize], moins_de_cent(r)),
+        }
+    }
+    if n == 0 {
+        return UNITES[0].into();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (taille, nom) in [(1_000_000_000, "milliard"), (1_000_000, "million")] {
+        let v = n / taille % 1000;
+        if v > 0 {
+            parts.push(format!("{} {nom}{}", moins_de_mille(v), if v > 1 { "s" } else { "" }));
+        }
+    }
+    match n / 1000 % 1000 {
+        0 => {}
+        1 => parts.push("mille".into()),
+        v => parts.push(format!("{} mille", sans_s_final(moins_de_mille(v)))),
+    }
+    if n % 1000 > 0 {
+        parts.push(moins_de_mille(n % 1000));
+    }
+    parts.join(" ")
+}
+
+/// « deux cents », « quatre-vingts » : sans s devant « mille » ou « ième ».
+fn sans_s_final(mut s: String) -> String {
+    if s.ends_with("cents") || s.ends_with("vingts") {
+        s.pop();
+    }
+    s
+}
+
+// =========================================================================== synthèse
+
+/// Voix choisie. `locuteur` : `None` = voix de Windows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reglage {
+    locuteur: Option<i32>,
+    vitesse: f32,
+}
+
+impl Reglage {
+    /// Nom inconnu : F1. Vitesse ramenée entre 0,7 et 1,5.
+    pub fn new(nom: &str, vitesse: f32) -> Self {
+        let i = VOIX.iter().position(|v| v.eq_ignore_ascii_case(nom.trim())).unwrap_or(0);
+        Self {
+            locuteur: (i < VOIX.len() - 1).then_some(i as i32),
+            vitesse: if vitesse.is_finite() { vitesse.clamp(0.7, 1.5) } else { 1.0 },
+        }
+    }
+}
+
+/// Son synthétisé (mono).
+pub struct Audio {
+    pub echantillons: Vec<f32>,
+    pub frequence: u32,
+}
+
+impl Audio {
+    pub fn duree(&self) -> Duration {
+        Duration::from_secs_f64(self.echantillons.len() as f64 / self.frequence.max(1) as f64)
+    }
+}
+
+/// Synthèse sans lecture. Supertonic est chargé au premier besoin, une seule fois.
+#[derive(Default)]
+pub struct Synthetiseur {
+    /// `Some(None)` : chargement essayé, en échec.
+    supertonic: Option<Option<OfflineTts>>,
+}
+
+impl Synthetiseur {
+    /// Charge ce que demande `r`.
+    pub fn preparer(&mut self, r: &Reglage) {
+        if r.locuteur.is_some() && self.supertonic.is_none() {
+            let t0 = Instant::now();
+            let tts = charger_supertonic();
+            match &tts {
+                Ok(_) => info!("voix : Supertonic chargé en {} ms", t0.elapsed().as_millis()),
+                Err(e) => warn!("voix : Supertonic indisponible, voix de Windows à la place : {e:#}"),
+            }
+            self.supertonic = Some(tts.ok());
+        }
+    }
+
+    /// Une phrase rendue par [`phrases`].
+    pub fn synthetiser(&mut self, r: &Reglage, phrase: &str) -> Result<Audio> {
+        self.preparer(r);
+        let brut = match (r.locuteur, &self.supertonic) {
+            (Some(sid), Some(Some(tts))) => supertonic(tts, sid, r.vitesse, phrase).or_else(|e| {
+                warn!("voix : {e:#}, voix de Windows à la place");
+                windows_sapi(r.vitesse, phrase)
+            }),
+            _ => windows_sapi(r.vitesse, phrase),
+        }?;
+        let echantillons = rogner_silences(&brut.echantillons, brut.frequence);
+        if echantillons.is_empty() {
+            bail!("synthèse vide");
+        }
+        Ok(Audio { echantillons, ..brut })
+    }
+}
+
+fn charger_supertonic() -> Result<OfflineTts> {
+    // Sans ses DLL, tout appel à sherpa arrêterait le processus ; un fichier manquant aussi.
+    crate::meeting::diarize::sherpa_status().map_err(|e| anyhow!("sherpa-onnx indisponible : {e}"))?;
+    let dossier = crate::config::models_dir()?.join(SUPERTONIC_DOSSIER);
+    let f = |n: &str| -> Result<Option<String>> {
+        let p = dossier.join(n);
+        if !p.is_file() {
+            bail!("{} manque (scripts\\fetch-models.ps1)", p.display());
+        }
+        Ok(Some(crate::win::ansi_safe_path(&p)?))
+    };
+    let model = OfflineTtsModelConfig {
+        num_threads: THREADS_SYNTHESE,
+        provider: Some("cpu".into()),
+        supertonic: OfflineTtsSupertonicModelConfig {
+            duration_predictor: f("duration_predictor.int8.onnx")?,
+            text_encoder: f("text_encoder.int8.onnx")?,
+            vector_estimator: f("vector_estimator.int8.onnx")?,
+            vocoder: f("vocoder.int8.onnx")?,
+            tts_json: f("tts.json")?,
+            unicode_indexer: f("unicode_indexer.bin")?,
+            voice_style: f("voice.bin")?,
+        },
+        ..Default::default()
+    };
+    let config = OfflineTtsConfig { model, max_num_sentences: 1, silence_scale: 0.2, ..Default::default() };
+    OfflineTts::create(&config).ok_or_else(|| anyhow!("modèle refusé par sherpa-onnx"))
+}
+
+fn supertonic(tts: &OfflineTts, sid: i32, vitesse: f32, phrase: &str) -> Result<Audio> {
+    if phrase.contains('\0') {
+        bail!("texte invalide");
+    }
+    let g = GenerationConfig {
+        sid,
+        speed: vitesse,
+        num_steps: SUPERTONIC_PAS,
+        extra: Some(HashMap::from([("lang".to_string(), serde_json::Value::from("fr"))])),
+        ..Default::default()
+    };
+    let a = tts
+        .generate_with_config(phrase, &g, None::<fn(&[f32], f32) -> bool>)
+        .ok_or_else(|| anyhow!("synthèse Supertonic en échec"))?;
+    Ok(Audio { echantillons: a.samples().to_vec(), frequence: a.sample_rate().max(1) as u32 })
+}
+
+/// Voix française de Windows, rendue en mémoire : même lecture et même coupure que l'autre.
+fn windows_sapi(vitesse: f32, phrase: &str) -> Result<Audio> {
+    use windows::Win32::Media::Audio::{WAVE_FORMAT_PCM, WAVEFORMATEX};
+    use windows::Win32::Media::Speech::{
+        ISpObjectToken, ISpObjectTokenCategory, ISpStream, ISpVoice, SPF_IS_NOT_XML, SpObjectTokenCategory, SpStream, SpVoice,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, STREAM_SEEK_SET};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+    use windows::core::{GUID, HSTRING, PCWSTR, w};
+    const SPDFID_WAVEFORMATEX: GUID = GUID::from_u128(0xc31adbae_527f_4ff5_a230_f62bb61ff70c);
+    const FREQUENCE: u32 = 22_050;
+    // Voix de bureau d'abord, puis celles des réglages de Windows.
+    const CATEGORIES: [PCWSTR; 2] = [
+        w!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices"),
+        w!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices"),
+    ];
+    // SAFETY : COM initialisé sur ce fil (déjà fait, même autrement : sans effet) ; chaînes,
+    // format et tampons locaux valides pendant chaque appel, flux en mémoire compté par COM.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let francaise = |id: PCWSTR| -> windows::core::Result<ISpObjectToken> {
+            let c: ISpObjectTokenCategory = CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL)?;
+            c.SetId(id, false)?;
+            c.EnumTokens(w!("Language=40C"), None)?.Item(0)
+        };
+        let jeton =
+            CATEGORIES.into_iter().find_map(|c| francaise(c).ok()).ok_or_else(|| anyhow!("aucune voix française dans Windows"))?;
+        let memoire = SHCreateMemStream(None).ok_or_else(|| anyhow!("mémoire insuffisante"))?;
+        let format = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: 1,
+            nSamplesPerSec: FREQUENCE,
+            nAvgBytesPerSec: FREQUENCE * 2,
+            nBlockAlign: 2,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        let flux: ISpStream = CoCreateInstance(&SpStream, None, CLSCTX_ALL)?;
+        flux.SetBaseStream(&memoire, &SPDFID_WAVEFORMATEX, &format)?;
+        let voix: ISpVoice = CoCreateInstance(&SpVoice, None, CLSCTX_ALL)?;
+        voix.SetVoice(&jeton)?;
+        voix.SetOutput(&flux, false)?;
+        // Échelle de SAPI : −10 à 10, soit du tiers au triple de la vitesse.
+        voix.SetRate((10.0 * vitesse.ln() / 3f32.ln()).round() as i32)?;
+        voix.Speak(&HSTRING::from(phrase), SPF_IS_NOT_XML.0 as u32, None)?;
+        memoire.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut octets = Vec::new();
+        let mut bloc = [0u8; 16 * 1024];
+        loop {
+            let mut lus = 0u32;
+            memoire.Read(bloc.as_mut_ptr().cast(), bloc.len() as u32, Some(&mut lus)).ok()?;
+            if lus == 0 {
+                break;
+            }
+            octets.extend_from_slice(&bloc[..lus as usize]);
+        }
+        let echantillons = octets.chunks_exact(2).map(|o| i16::from_le_bytes([o[0], o[1]]) as f32 / 32_768.0).collect();
+        Ok(Audio { echantillons, frequence: FREQUENCE })
+    }
+}
+
+/// Retire le silence de tête et de queue (Supertonic en met plus d'une demi-seconde de chaque
+/// côté) : seuil à 2 % de la crête, 20 ms gardées avant, 60 ms après.
+fn rogner_silences(ech: &[f32], frequence: u32) -> Vec<f32> {
+    let crete = ech.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let seuil = (crete * 0.02).max(0.005);
+    let (Some(debut), Some(fin)) = (ech.iter().position(|v| v.abs() > seuil), ech.iter().rposition(|v| v.abs() > seuil)) else {
+        return Vec::new();
+    };
+    let ms = |n: usize| frequence as usize * n / 1000;
+    ech[debut.saturating_sub(ms(20))..(fin + 1 + ms(60)).min(ech.len())].to_vec()
+}
+
+// =========================================================================== lecture
+
+struct Partage {
+    /// Numéro du dernier texte demandé.
+    seq: AtomicU64,
+    /// Tout texte de numéro ≤ `coupe` est coupé, ou ne commence pas.
+    coupe: AtomicU64,
+    /// Une phrase est confiée à la sortie, ou la suivante du même texte se prépare.
+    suite: AtomicBool,
+    /// Fin du son audible, traîne comprise (ms depuis `origine`).
+    jusqua: AtomicU64,
+    origine: Instant,
+}
+
+/// Coupure et état de la voix, sans verrou : à donner aux fils du micro et du clavier. Peut
+/// exister avant la voix, et lui survivre.
+#[derive(Clone)]
+pub struct Poignee(Arc<Partage>);
+
+impl Default for Poignee {
+    fn default() -> Self {
+        Self(Arc::new(Partage {
+            seq: AtomicU64::new(0),
+            coupe: AtomicU64::new(0),
+            suite: AtomicBool::new(false),
+            jusqua: AtomicU64::new(0),
+            origine: Instant::now(),
+        }))
+    }
+}
+
+impl Poignee {
+    /// Fait taire la voix au prochain bloc audio (≈ 10 ms) et vide la file. Ce qui est coupé
+    /// n'est jamais repris ; ce qui est demandé ensuite est dit.
+    pub fn couper(&self) {
+        self.0.coupe.fetch_max(self.0.seq.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Vrai de la première à la dernière donnée audible, plus 300 ms.
+    pub fn parle(&self) -> bool {
+        self.0.suite.load(Ordering::SeqCst) || self.maintenant() < self.0.jusqua.load(Ordering::SeqCst)
+    }
+
+    fn maintenant(&self) -> u64 {
+        self.0.origine.elapsed().as_millis() as u64
+    }
+
+    fn coupee(&self, n: u64) -> bool {
+        self.0.coupe.load(Ordering::SeqCst) >= n
+    }
+
+    fn poser_suite(&self, oui: bool) {
+        self.0.suite.store(oui, Ordering::SeqCst);
+    }
+
+    /// Du son sort, entendu jusque dans `retard`.
+    fn son(&self, retard: Duration) {
+        self.0.jusqua.store(self.maintenant() + (retard + TRAINE).as_millis() as u64, Ordering::SeqCst);
+    }
+}
+
+enum Ordre {
+    Dire { n: u64, texte: String },
+    Regler(Reglage),
+    Arreter,
+}
+
+/// Fil `sv-voix` : synthèse phrase par phrase, lecture sur la sortie par défaut.
+pub struct Voix {
+    ordres: Sender<Ordre>,
+    poignee: Poignee,
+    /// Dernier texte entièrement synthétisé et confié à la sortie.
+    traite: Arc<AtomicU64>,
+    fil: Option<JoinHandle<()>>,
+}
+
+impl Voix {
+    /// Rien de bloquant : le modèle est chargé dans le fil.
+    pub fn demarrer(reglage: Reglage, poignee: Poignee) -> Result<Self> {
+        let (ordres, rx) = unbounded();
+        let traite = Arc::new(AtomicU64::new(0));
+        let (p, t) = (poignee.clone(), traite.clone());
+        let fil = std::thread::Builder::new()
+            .name("sv-voix".into())
+            .spawn(move || boucle(reglage, rx, p, t))
+            .context("création du fil sv-voix")?;
+        Ok(Self { ordres, poignee, traite, fil: Some(fil) })
+    }
+
+    /// Dit `texte` après ce qui est déjà en file. Non bloquant.
+    pub fn dire(&self, texte: &str) {
+        let n = self.poignee.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.ordres.send(Ordre::Dire { n, texte: texte.into() });
+    }
+
+    /// Change de voix et de vitesse pour les textes demandés ensuite.
+    #[allow(dead_code)] // menu « Voix » (branchement au pilote)
+    pub fn regler(&self, reglage: Reglage) {
+        let _ = self.ordres.send(Ordre::Regler(reglage));
+    }
+
+    /// Attend que tout soit dit (sous-commande d'essai).
+    pub fn attendre(&self) {
+        let vivant = || self.fil.as_ref().is_some_and(|f| !f.is_finished());
+        let demande = self.poignee.0.seq.load(Ordering::SeqCst);
+        while vivant() && (self.traite.load(Ordering::SeqCst) < demande || self.poignee.parle()) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Voix {
+    fn drop(&mut self) {
+        self.poignee.couper();
+        let _ = self.ordres.send(Ordre::Arreter);
+        if let Some(f) = self.fil.take() {
+            let _ = f.join();
+        }
+    }
+}
+
+/// Phrase confiée au rappel, à la fréquence de la sortie. Vide = fin du texte `n`.
+struct Lecture {
+    n: u64,
+    echantillons: Vec<f32>,
+}
+
+struct Sortie {
+    _flux: cpal::Stream,
+    vers_rappel: Sender<Lecture>,
+    erreur: Arc<AtomicBool>,
+    frequence: u32,
+    /// Fin prévue de tout ce qui a été confié.
+    fin: Instant,
+}
+
+fn boucle(mut reglage: Reglage, ordres: Receiver<Ordre>, poignee: Poignee, traite: Arc<AtomicU64>) {
+    let mut synth = Synthetiseur::default();
+    synth.preparer(&reglage);
+    let mut sortie: Option<Sortie> = None;
+    loop {
+        let attente = sortie
+            .as_ref()
+            .map_or(Duration::from_secs(3600), |s| (s.fin + FERMETURE).saturating_duration_since(Instant::now()));
+        match ordres.recv_timeout(attente) {
+            Ok(Ordre::Dire { n, texte }) => {
+                if let Err(e) = dire(n, &texte, &mut synth, &reglage, &mut sortie, &poignee) {
+                    warn!("voix : {e:#}");
+                    sortie = None;
+                    poignee.poser_suite(false);
+                }
+                traite.store(n, Ordering::SeqCst);
+            }
+            Ok(Ordre::Regler(r)) => {
+                reglage = r;
+                synth.preparer(&reglage);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                sortie = None;
+                poignee.poser_suite(false);
+            }
+            Ok(Ordre::Arreter) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(sortie);
+    poignee.poser_suite(false);
+}
+
+fn dire(
+    n: u64,
+    texte: &str,
+    synth: &mut Synthetiseur,
+    reglage: &Reglage,
+    sortie: &mut Option<Sortie>,
+    poignee: &Poignee,
+) -> Result<()> {
+    let t0 = Instant::now();
+    for (i, phrase) in phrases(texte).iter().enumerate() {
+        if poignee.coupee(n) {
+            break;
+        }
+        if sortie.as_ref().is_none_or(|s| s.erreur.load(Ordering::SeqCst)) {
+            *sortie = None;
+            *sortie = Some(ouvrir_sortie(poignee.clone())?);
+        }
+        let s = sortie.as_mut().expect("sortie ouverte");
+        let a = synth.synthetiser(reglage, phrase)?;
+        let mut ech = vec![0.0; if i > 0 { (s.frequence * PAUSE_MS / 1000) as usize } else { 0 }];
+        ech.extend(crate::audio::resample(&a.echantillons, a.frequence, s.frequence)?);
+        s.fin = s.fin.max(Instant::now()) + Duration::from_secs_f64(ech.len() as f64 / s.frequence as f64);
+        if i == 0 {
+            info!("voix : première phrase prête en {} ms", t0.elapsed().as_millis());
+        }
+        poignee.poser_suite(true);
+        let _ = s.vers_rappel.send(Lecture { n, echantillons: ech });
+    }
+    if let Some(s) = sortie {
+        let _ = s.vers_rappel.send(Lecture { n, echantillons: Vec::new() });
+    }
+    Ok(())
+}
+
+/// Sortie par défaut, à son format ; blocs de 10 ms si le pilote audio les accepte.
+fn ouvrir_sortie(poignee: Poignee) -> Result<Sortie> {
+    use cpal::SampleFormat as F;
+    let device = cpal::default_host().default_output_device().ok_or_else(|| anyhow!("aucune sortie audio"))?;
+    let defaut = device.default_output_config().context("configuration de la sortie audio")?;
+    let (format, base): (_, cpal::StreamConfig) = (defaut.sample_format(), defaut.config());
+    let frequence = base.sample_rate;
+    let erreur = Arc::new(AtomicBool::new(false));
+    let mut echec = None;
+    for taille in [cpal::BufferSize::Fixed(frequence / 100), cpal::BufferSize::Default] {
+        let config = cpal::StreamConfig { buffer_size: taille, ..base.clone() };
+        let (vers_rappel, rx) = unbounded();
+        let rappel = Rappel::new(rx, poignee.clone(), frequence);
+        let e = erreur.clone();
+        let flux = match format {
+            F::F32 => flux::<f32>(&device, &config, rappel, e),
+            F::I16 => flux::<i16>(&device, &config, rappel, e),
+            F::I32 => flux::<i32>(&device, &config, rappel, e),
+            F::U8 => flux::<u8>(&device, &config, rappel, e),
+            autre => bail!("format de sortie non pris en charge : {autre}"),
+        };
+        match flux {
+            Ok(f) => {
+                f.play().context("démarrage de la sortie audio")?;
+                return Ok(Sortie { _flux: f, vers_rappel, erreur, frequence, fin: Instant::now() });
+            }
+            Err(e) => echec = Some(e),
+        }
+    }
+    Err(anyhow!("ouverture de la sortie audio : {}", echec.map(|e| e.to_string()).unwrap_or_default()))
+}
+
+fn flux<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    mut rappel: Rappel,
+    erreur: Arc<AtomicBool>,
+) -> std::result::Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let canaux = config.channels.max(1) as usize;
+    device.build_output_stream::<T, _, _>(
+        config.clone(),
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            let t = info.timestamp();
+            let bloc = Duration::from_secs_f64((data.len() / canaux) as f64 / rappel.frequence as f64);
+            rappel.debut_de_bloc(t.playback.duration_since(t.callback) + bloc);
+            for trame in data.chunks_mut(canaux) {
+                trame.fill(T::from_sample(rappel.suivant()));
+            }
+        },
+        move |e| {
+            // Le flux continue malgré ces trois-là.
+            if !matches!(e.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged) {
+                warn!("voix : erreur de la sortie audio : {e}");
+                erreur.store(true, Ordering::SeqCst);
+            }
+        },
+        Some(Duration::from_secs(2)),
+    )
+}
+
+/// État du rappel audio : ni verrou ni attente.
+struct Rappel {
+    rx: Receiver<Lecture>,
+    poignee: Poignee,
+    frequence: u32,
+    cur: Option<Lecture>,
+    pos: usize,
+    /// Échantillons de fondu restants, une fois la coupure vue.
+    fondu: Option<u32>,
+}
+
+impl Rappel {
+    fn new(rx: Receiver<Lecture>, poignee: Poignee, frequence: u32) -> Self {
+        Self { rx, poignee, frequence, cur: None, pos: 0, fondu: None }
+    }
+
+    fn fondu_total(&self) -> u32 {
+        (self.frequence * FONDU_MS / 1000).max(1)
+    }
+
+    /// Voit les coupures et prend la phrase suivante. `retard` : délai avant que la fin de ce
+    /// bloc soit entendue.
+    fn debut_de_bloc(&mut self, retard: Duration) {
+        if self.fondu.is_none() && self.cur.as_ref().is_some_and(|l| self.poignee.coupee(l.n)) {
+            self.fondu = Some(self.fondu_total());
+        }
+        while self.cur.is_none() {
+            let Ok(l) = self.rx.try_recv() else { break };
+            let jouer = !l.echantillons.is_empty() && !self.poignee.coupee(l.n);
+            self.poignee.poser_suite(jouer);
+            if jouer {
+                (self.cur, self.pos, self.fondu) = (Some(l), 0, None);
+            }
+        }
+        if self.cur.is_some() {
+            self.poignee.son(retard);
+        }
+    }
+
+    fn suivant(&mut self) -> f32 {
+        let Some(v) = self.cur.as_ref().and_then(|l| l.echantillons.get(self.pos)).copied() else {
+            self.cur = None;
+            return 0.0;
+        };
+        self.pos += 1;
+        match self.fondu {
+            None => v,
+            Some(0) => {
+                self.cur = None;
+                self.poignee.poser_suite(false);
+                0.0
+            }
+            Some(r) => {
+                self.fondu = Some(r - 1);
+                v * r as f32 / self.fondu_total() as f32
+            }
+        }
+    }
+}
+
+// =========================================================================== essai
+
+/// `sooavoice voix-essai` : dit le texte, ou l'écrit dans `wav` sans rien jouer.
+pub fn essai(texte: &str, nom: &str, vitesse: f32, wav: Option<&Path>) -> Result<()> {
+    if !VOIX.iter().any(|v| v.eq_ignore_ascii_case(nom.trim())) {
+        bail!("voix inconnue : {nom} (au choix : {})", VOIX.join(", "));
+    }
+    let reglage = Reglage::new(nom, vitesse);
+    let phrases = phrases(texte);
+    if phrases.is_empty() {
+        bail!("rien à dire");
+    }
+    let Some(wav) = wav else {
+        let voix = Voix::demarrer(reglage, Poignee::default())?;
+        voix.dire(texte);
+        voix.attendre();
+        return Ok(());
+    };
+    let mut synth = Synthetiseur::default();
+    let t0 = Instant::now();
+    synth.preparer(&reglage);
+    println!("Chargement : {} ms", t0.elapsed().as_millis());
+    if matches!(synth.supertonic, Some(None)) {
+        eprintln!("Supertonic indisponible : voix de Windows à la place (scripts\\fetch-models.ps1)");
+    }
+    let mut tout = Audio { echantillons: Vec::new(), frequence: 0 };
+    for p in &phrases {
+        let t = Instant::now();
+        let a = synth.synthetiser(&reglage, p)?;
+        println!("{} ms pour {:.2} s : {p}", t.elapsed().as_millis(), a.duree().as_secs_f64());
+        if tout.frequence == 0 {
+            tout.frequence = a.frequence;
+        } else {
+            tout.echantillons.resize(tout.echantillons.len() + (tout.frequence * PAUSE_MS / 1000) as usize, 0.0);
+        }
+        // Une phrase passée au secours n'a pas la même fréquence.
+        tout.echantillons.extend(crate::audio::resample(&a.echantillons, a.frequence, tout.frequence)?);
+    }
+    let e = &tout.echantillons;
+    let crete = e.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let rms = (e.iter().map(|v| (v * v) as f64).sum::<f64>() / e.len() as f64).sqrt();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: tout.frequence,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(wav, spec).with_context(|| format!("création de {}", wav.display()))?;
+    for v in e {
+        w.write_sample((v.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
+    }
+    w.finalize()?;
+    println!(
+        "{:.2} s à {} Hz, crête {crete:.2}, niveau moyen {:.0} dBFS : {}",
+        tout.duree().as_secs_f64(),
+        tout.frequence,
+        20.0 * rms.log10(),
+        wav.display()
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dit(s: &str) -> String {
+        phrases(s).join(" | ")
+    }
+
+    #[test]
+    fn decoupage_et_nettoyage() {
+        assert_eq!(dit("C'est fait. Je l'envoie ?\nOui"), "C'est fait. | Je l'envoie ? | Oui");
+        assert_eq!(dit("M. Dupont a répondu."), "M. Dupont a répondu.");
+        assert_eq!(dit("Atten\0tion\u{7}, le **devis** change 🙂."), "Atten tion, le devis change.");
+        assert_eq!(dit("Word — l’autre"), "Word, l'autre");
+        assert!(phrases("\0 \n ... \u{7}").is_empty());
+        assert!(phrases("a\0b").iter().all(|p| !p.contains('\0')));
+        let p = phrases(&"un morceau de phrase assez long, ".repeat(12));
+        assert!(p.len() > 1 && p.iter().all(|p| p.chars().count() <= PHRASE_MAX + 10), "{p:?}");
+        assert_eq!(p.join(", ").matches("morceau").count(), 12);
+        assert_eq!(phrases(&"x".repeat(500)).len(), 1);
+    }
+
+    #[test]
+    fn nombres_en_lettres() {
+        for (n, attendu) in [
+            (0, "zéro"),
+            (17, "dix-sept"),
+            (21, "vingt et un"),
+            (70, "soixante-dix"),
+            (71, "soixante et onze"),
+            (75, "soixante-quinze"),
+            (80, "quatre-vingts"),
+            (81, "quatre-vingt-un"),
+            (99, "quatre-vingt-dix-neuf"),
+            (200, "deux cents"),
+            (201, "deux cent un"),
+            (1999, "mille neuf cent quatre-vingt-dix-neuf"),
+            (80_000, "quatre-vingt mille"),
+            (200_000, "deux cent mille"),
+            (2_300_000, "deux millions trois cent mille"),
+            (200_000_000, "deux cents millions"),
+            (3_000_000_000, "trois milliards"),
+        ] {
+            assert_eq!(nombre_en_lettres(n), attendu, "{n}");
+        }
+    }
+
+    #[test]
+    fn nombres_dans_le_texte() {
+        for (brut, attendu) in [
+            ("Le devis de 12 500 €.", "Le devis de douze mille cinq cents euros."),
+            ("Soit 1 234,50 €, net", "Soit mille deux cent trente-quatre euros cinquante, net"),
+            ("Marge à 3,5 % seulement", "Marge à trois virgule cinq pour cent seulement"),
+            ("Budget 40k€", "Budget quarante mille euros"),
+            ("à 14h30.", "à quatorze heures trente."),
+            ("à 14 h 05, ou 9 h", "à quatorze heures cinq, ou neuf heures"),
+            ("vers 21:00 ou 1h", "vers vingt et une heures ou une heure"),
+            ("le 18/12/2026", "le dix-huit décembre deux mille vingt-six"),
+            ("le 01/03.", "le premier mars."),
+            ("ouvert 7/7", "ouvert sept/sept"),
+            ("le 1er et le 21e, la 5ème", "le premier et le vingt et unième, la cinquième"),
+            ("Appelez le 034 12 345 67", "Appelez le zéro trente-quatre douze trois cent quarante-cinq soixante-sept"),
+            ("Taux 0,05", "Taux zéro virgule zéro cinq"),
+            ("version 5.5.1", "version cinq point cinq point un"),
+            ("touche F1, 4K, n°3", "touche F un, quatre K, numéro trois"),
+            ("il fait -5°", "il fait moins cinq degrés"),
+            ("En 2024 100 clients", "En deux mille vingt-quatre cent clients"),
+            ("Total 1 234 567 unités", "Total un million deux cent trente-quatre mille cinq cent soixante-sept unités"),
+            ("(3 fichiers)", "(trois fichiers)"),
+        ] {
+            assert_eq!(dit(brut), attendu);
+        }
+    }
+
+    #[test]
+    fn reglage_tolere_l_inconnu() {
+        assert_eq!(Reglage::new("M1", 1.0), Reglage { locuteur: Some(5), vitesse: 1.0 });
+        assert_eq!(Reglage::new(" f5 ", 9.0), Reglage { locuteur: Some(4), vitesse: 1.5 });
+        assert_eq!(Reglage::new("windows", f32::NAN), Reglage { locuteur: None, vitesse: 1.0 });
+        assert_eq!(Reglage::new("?", 0.1), Reglage { locuteur: Some(0), vitesse: 0.7 });
+    }
+
+    #[test]
+    fn silences_rognes() {
+        let mut v = vec![0.0f32; 1000];
+        v.extend([0.5; 100]);
+        v.extend([0.001; 2000]);
+        assert_eq!(rogner_silences(&v, 1000).len(), 20 + 100 + 60);
+        assert!(rogner_silences(&[0.0; 50], 1000).is_empty());
+    }
+
+    /// Rappel audio hors sortie réelle : blocs de 10 ms à 48 kHz.
+    struct Banc {
+        tx: Sender<Lecture>,
+        rappel: Rappel,
+        p: Poignee,
+    }
+
+    impl Banc {
+        fn new() -> Self {
+            let (tx, rx) = unbounded();
+            let p = Poignee::default();
+            Self { tx, rappel: Rappel::new(rx, p.clone(), 48_000), p }
+        }
+        /// Première phrase d'un nouveau texte ; rend le numéro du texte.
+        fn dire(&self, ech: Vec<f32>) -> u64 {
+            let n = self.p.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            self.tx.send(Lecture { n, echantillons: ech }).unwrap();
+            n
+        }
+        fn bloc(&mut self) -> Vec<f32> {
+            self.rappel.debut_de_bloc(Duration::ZERO);
+            (0..480).map(|_| self.rappel.suivant()).collect()
+        }
+    }
+
+    #[test]
+    fn coupure_nette_et_file_videe() {
+        let mut b = Banc::new();
+        b.dire(vec![0.5; 48_000]);
+        b.dire(vec![0.4; 48_000]);
+        assert!(b.bloc().iter().all(|&v| v == 0.5));
+        b.p.couper();
+        let v = b.bloc();
+        assert!(v[0] > 0.0 && v[0] <= 0.5 && v[239] < 0.01, "fondu de 5 ms");
+        assert!(v[240..].iter().all(|&v| v == 0.0));
+        assert!(b.bloc().iter().all(|&v| v == 0.0), "ni reprise, ni texte en file");
+        b.dire(vec![0.25; 100]);
+        let v = b.bloc();
+        assert!(v[..100].iter().all(|&v| v == 0.25) && v[100..].iter().all(|&v| v == 0.0), "un texte demandé après est dit");
+    }
+
+    #[test]
+    fn parle_jusqu_a_la_traine() {
+        let mut b = Banc::new();
+        b.p.couper(); // rien en cours : sans effet sur la suite
+        assert!(!b.p.parle());
+        let n = b.dire(vec![0.5; 100]);
+        b.bloc();
+        b.bloc();
+        std::thread::sleep(TRAINE + Duration::from_millis(50));
+        assert!(b.p.parle(), "la phrase suivante du même texte se prépare");
+        b.tx.send(Lecture { n, echantillons: vec![0.5; 100] }).unwrap();
+        b.tx.send(Lecture { n, echantillons: Vec::new() }).unwrap();
+        b.bloc();
+        b.bloc();
+        assert!(b.p.parle(), "traîne");
+        std::thread::sleep(TRAINE + Duration::from_millis(50));
+        assert!(!b.p.parle());
+    }
+
+    /// Joue vraiment du son : phrase entière, puis coupure en route.
+    #[test]
+    #[ignore]
+    fn voix_reelle() {
+        let p = Poignee::default();
+        let v = Voix::demarrer(Reglage::new("F1", 1.0), p.clone()).unwrap();
+        v.dire("C'est fait. Le devis part à 14h30.");
+        v.attendre();
+        v.dire("Cette phrase est assez longue pour être coupée bien avant sa fin, normalement.");
+        while !p.parle() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let t = Instant::now();
+        p.couper();
+        v.attendre();
+        assert!(t.elapsed() < Duration::from_millis(600), "{:?}", t.elapsed());
+    }
+}

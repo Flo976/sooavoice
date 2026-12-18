@@ -1431,6 +1431,8 @@ sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # f
 sooavoice.exe pilote-essai "Ouvre Gmail et écris un brouillon à Paul"         # pour de vrai
 sooavoice.exe pilote-essai "Claude, dans Sooavoice, lance les tests" --sans-action  # dossier et ligne de commande
 sooavoice.exe pilote-essai "Range l'écran" --sans-action                 # plan : fenêtre → rectangle
+sooavoice.exe voix-essai "Rendez-vous à 14h30." --voix M1 --vitesse 1.1         # dit le texte (voix F1 à F5, M1 à M5, Windows)
+sooavoice.exe voix-essai "Rendez-vous à 14h30." --wav essai.wav                 # l'écrit sans rien jouer
 ```
 
 Même chemin qu'en mode pilote ; les lignes tapées ensuite sont dites comme des phrases

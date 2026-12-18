@@ -24,6 +24,7 @@ mod ui;
 mod vad;
 mod vocab;
 mod voicecmd;
+mod voix;
 mod wer;
 mod win;
 
@@ -96,6 +97,18 @@ enum Cmd {
     /// Base de connaissance du mode pilote : scan complet maintenant (applications, sites
     /// fréquents, profils Chrome, dossiers), puis %LOCALAPPDATA%\Sooavoice\connaissance\PC.md
     Connaissance,
+    /// Dit un texte avec la voix du pilote, ou l'écrit dans un WAV sans rien jouer
+    VoixEssai {
+        texte: String,
+        /// F1 à F5, M1 à M5, ou Windows
+        #[arg(long, default_value = "F1")]
+        voix: String,
+        /// De 0.7 à 1.5
+        #[arg(long, default_value_t = 1.0)]
+        vitesse: f32,
+        #[arg(long)]
+        wav: Option<PathBuf>,
+    },
     /// Essai de bout en bout : WAV → VAD → moteur → frappe dans une zone de texte de test
     #[command(hide = true)]
     EssaiSaisie {
@@ -444,6 +457,7 @@ fn real_main() -> Result<i32> {
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
         Some(Cmd::Connaissance) => return pilot::connaissance(),
+        Some(Cmd::VoixEssai { texte, voix, vitesse, wav }) => voix::essai(&texte, &voix, vitesse, wav.as_deref())?,
         Some(Cmd::ApprendreCommandes { depuis_menu }) => apprendre::run(depuis_menu)?,
         Some(Cmd::EssaiSaisie { wav, reference, cpu, collage }) => {
             let opts = bench::BenchOpts { cpu, ..Default::default() };

@@ -494,6 +494,7 @@ src/win/instance.rs        agent 3
 src/win/synergy.rs         ajout « Sooa colle » — écran Synergy actif
 src/voicecmd.rs            ajout « Sooa colle » / « Sooaclean » — reconnaissance des commandes
 src/erase.rs               ajout « Sooaclean » — tampon de ce qui a été tapé, calcul de l'effacement
+src/voix.rs                mode pilote — réponses à voix haute (Supertonic-3, secours SAPI)
 src/pilot/mod.rs           mode pilote — fil du pilote, classement des phrases, tâche Freefall
 src/pilot/quick.rs         mode pilote — ordres simples (touches, molette, « ouvre X »)
 src/pilot/freefall.rs      mode pilote — processus Freefall et lecture de sa sortie

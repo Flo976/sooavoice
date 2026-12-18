@@ -1,6 +1,11 @@
 ﻿<#
 .SYNOPSIS
-  Télécharge les modèles ggml dans %LOCALAPPDATA%\Sooavoice\models et vérifie taille + SHA-256.
+  Télécharge les modèles dans %LOCALAPPDATA%\Sooavoice\models et vérifie taille + SHA-256.
+
+.DESCRIPTION
+  Fichiers simples (ggml, ONNX) posés à plat ; archives .tar.bz2 (voix du pilote) vérifiées puis
+  extraites dans un sous-dossier du même nom, marqué par `.archive-sha256` (l'archive est ensuite
+  supprimée). Toute entrée d'archive hors de ce sous-dossier fait refuser l'extraction.
 
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
@@ -17,6 +22,7 @@ $whisper = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main'
 $vad     = 'https://huggingface.co/ggml-org/whisper-vad/resolve/main'
 $seg     = 'https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main'
 $spk     = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main'
+$ttsrel  = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models'
 
 # Nom, URL de base, taille (octets), SHA-256 (valeurs de l'API Hugging Face, LFS)
 $models = @(
@@ -30,6 +36,12 @@ $models = @(
     @{ Name = 'pyannote-segmentation-3-0.onnx'; Src = 'model.onnx'; Base = $seg; Size = 5992913; Sha = '220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079' }
     # Mode réunion : empreinte de locuteur 3D-Speaker CAM++ (diarisation et empreintes mémorisées)
     @{ Name = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'; Base = $spk; Size = 28281164; Sha = 'aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2' }
+)
+# Archives .tar.bz2 extraites dans <dest>\<Name>\ (taille et SHA-256 publiés par la release GitHub)
+$archives = @(
+    # Voix du pilote : Supertonic-3 int8, 31 langues dont le français, 10 voix, 44,1 kHz,
+    # modèle sous licence BigScience OpenRAIL-M (usage commercial permis, restrictions d'usage).
+    @{ Name = 'sherpa-onnx-supertonic-3-tts-int8-2026-05-11'; Base = $ttsrel; Size = 128774318; Sha = '82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427' }
 )
 if ($Candidates) {
     $models += @(
@@ -49,18 +61,50 @@ function Test-Model($path, $m) {
     return ((Get-FileHash -Algorithm SHA256 $path).Hash.ToLower() -eq $m.Sha)
 }
 
+# Télécharge $url vers $path (reprise par .part), puis vérifie taille + SHA-256.
+function Get-Verified($path, $url, $m) {
+    Write-Host "Téléchargement $($m.Name) ($([math]::Round($m.Size / 1MB)) Mo)..."
+    $tmp = "$path.part"
+    & curl.exe -L --fail --retry 3 -C - -o $tmp $url
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Échec du téléchargement : $($m.Name)"; return $false }
+    Move-Item -Force $tmp $path
+    if (Test-Model $path $m) { return $true }
+    Write-Warning "Taille ou SHA-256 incorrect : $($m.Name)"
+    Remove-Item $path
+    return $false
+}
+
 $failed = 0
 foreach ($m in $models) {
     $path = Join-Path $dest $m.Name
     if (Test-Model $path $m) { Write-Host "OK (déjà présent) $($m.Name)"; continue }
-    Write-Host "Téléchargement $($m.Name) ($([math]::Round($m.Size / 1MB)) Mo)..."
-    $tmp = "$path.part"
     $src = if ($m.Src) { $m.Src } else { $m.Name }
-    & curl.exe -L --fail --retry 3 -C - -o $tmp "$($m.Base)/$src"
-    if ($LASTEXITCODE -ne 0) { Write-Warning "Échec du téléchargement : $($m.Name)"; $failed++; continue }
-    Move-Item -Force $tmp $path
-    if (Test-Model $path $m) { Write-Host "OK (vérifié) $($m.Name)" }
-    else { Write-Warning "Taille ou SHA-256 incorrect : $($m.Name)"; Remove-Item $path; $failed++ }
+    if (Get-Verified $path "$($m.Base)/$src" $m) { Write-Host "OK (vérifié) $($m.Name)" } else { $failed++ }
+}
+
+# tar de Windows (bsdtar : .tar.bz2 natif, refuse les chemins absolus) ; pas celui de Git.
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+foreach ($m in $archives) {
+    $dir = Join-Path $dest $m.Name
+    $marker = Join-Path $dir '.archive-sha256'
+    if ((Test-Path $marker) -and ((Get-Content -Raw $marker).Trim() -eq $m.Sha)) {
+        Write-Host "OK (déjà extrait) $($m.Name)"; continue
+    }
+    $arc = Join-Path $dest "$($m.Name).tar.bz2"
+    if (-not (Test-Model $arc $m)) {
+        if (-not (Get-Verified $arc "$($m.Base)/$($m.Name).tar.bz2" $m)) { $failed++; continue }
+    }
+    # Chaque entrée doit rester sous <Name>/ (ni chemin absolu, ni « .. »).
+    $entries = & $tar -tf $arc
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Archive illisible : $($m.Name)"; $failed++; continue }
+    $bad = @($entries | Where-Object { -not ($_ -eq "$($m.Name)/" -or $_.StartsWith("$($m.Name)/")) -or $_ -match '(^|[\\/])\.\.([\\/]|$)' })
+    if ($bad.Count -gt 0) { Write-Warning "Entrée hors du dossier $($m.Name) : $($bad[0])"; $failed++; continue }
+    if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+    & $tar -xf $arc -C $dest
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Échec de l'extraction : $($m.Name)"; $failed++; continue }
+    Set-Content -Path $marker -Value $m.Sha -Encoding ascii
+    Remove-Item $arc
+    Write-Host "OK (vérifié, extrait) $($m.Name)"
 }
 Write-Host "Modèles dans : $dest"
 exit $failed
