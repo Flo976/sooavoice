@@ -78,6 +78,7 @@ struct Shared {
 pub struct KbHandle {
     shared: Arc<Shared>,
     tx: Sender<KbMsg>,
+    #[allow(dead_code)] // lu par `shutdown`.
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -101,6 +102,7 @@ impl KbHandle {
     }
 
     /// Base fixe, sans fil ni enregistrement (tests, essais) : ce qui est appris reste en mémoire.
+    #[allow(dead_code)] // API pour les essais et la partie B (délégation).
     pub fn detached(index: Index) -> Self {
         let (tx, _rx) = unbounded();
         let shared = Arc::new(Shared { index: RwLock::new(Arc::new(index)), swap: Mutex::new(()), dir: None, loaded: std::sync::atomic::AtomicBool::new(true) });
@@ -175,6 +177,7 @@ impl KbHandle {
     }
 
     /// Arrête le fil (attend la fin du scan en cours).
+    #[allow(dead_code)] // API pour les essais et la partie B (délégation).
     pub fn shutdown(&self) {
         let _ = self.tx.send(KbMsg::Shutdown);
         let t = self.thread.lock().ok().and_then(|mut g| g.take());

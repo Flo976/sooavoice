@@ -36,6 +36,7 @@ impl Store {
     }
 
     /// Base en mémoire (tests).
+    #[cfg(test)]
     pub fn in_memory() -> rusqlite::Result<Self> {
         Self::init(Connection::open_in_memory()?)
     }

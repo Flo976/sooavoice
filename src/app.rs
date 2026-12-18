@@ -1134,7 +1134,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     let kb = if cfg.pilot.connaissance {
         let kb_dir = config::local_data_dir()?.join("connaissance");
         match crate::pilot::kb::KbHandle::spawn(crate::pilot::kb::KbConfig::from_settings(&cfg.pilot, &kb_dir), kb_dir) {
-            Ok(k) => Some(k),
+            Ok(k) => {
+                if let Some(md) = k.pc_md_path() {
+                    info!("base de connaissance : {}", md.display());
+                }
+                Some(k)
+            }
             Err(e) => {
                 error!("base de connaissance indisponible : {e:#}");
                 None

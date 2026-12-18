@@ -100,6 +100,7 @@ pub fn open_first_text(text: &str, name: &str) -> String {
 pub const MIN_TASK_WORDS: usize = 3;
 
 /// Classement d'une phrase (pur, sans état), sans base de connaissance.
+#[cfg(test)]
 pub fn classify(text: &str, words: &PilotWords, quick_enabled: bool) -> Decision {
     classify_with(text, words, quick_enabled, &quick::Resolver::default())
 }

@@ -352,6 +352,7 @@ fn resolve_named(words: &[&str], original: &str, said_site: bool, r: &Resolver) 
 
 /// L'ordre simple, si la phrase ENTIÈRE en est un ; None : la phrase part à Freefall. Sans base
 /// de connaissance (contexte par défaut).
+#[cfg(test)]
 pub fn match_quick(text: &str) -> Option<QuickCommand> {
     match_quick_with(text, &Resolver::default())
 }
@@ -558,6 +559,7 @@ fn profile_command(site_words: &[&str], profile_words: &[&str], original: &str, 
 /// l'ouverture de X, que Sooavoice fait lui-même avant de passer la phrase à Freefall. Sinon
 /// Freefall ouvrirait X par Win, le nom, Entrée, et Entrée dans la recherche Windows est toujours
 /// demandée à la voix. X inconnu : None, la phrase part telle quelle. Sans base de connaissance.
+#[cfg(test)]
 pub fn open_prefix(text: &str) -> Option<QuickCommand> {
     open_prefix_with(text, &Resolver::default()).map(|p| p.cmd)
 }

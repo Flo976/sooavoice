@@ -308,6 +308,7 @@ fn base64(data: &[u8]) -> String {
 /// Sites fréquents (Chrome tous profils + Edge) et profils Chrome avec leurs visites.
 /// Erreur si des profils existent mais qu'aucun historique n'a pu être lu (base gardée).
 pub fn scan_history(cfg: &ScanSettings) -> Result<(Vec<Entry>, Vec<Profile>), String> {
+    remove_stale_copies(&cfg.tmp);
     let (chrome_dir, edge_dir) = chrome::user_data_dirs();
     let mut visits = Vec::new();
     let mut profiles: Vec<Profile> = Vec::new();
@@ -349,6 +350,18 @@ pub fn scan_history(cfg: &ScanSettings) -> Result<(Vec<Entry>, Vec<Profile>), St
         .map(|s| Entry { kind: Kind::Site, name: s.title.unwrap_or_else(|| s.host.clone()), target: s.host, source: "historique".into(), visits: s.visits, profile: s.profile })
         .collect();
     Ok((entries, profiles))
+}
+
+/// Copies d'historique laissées par un scan interrompu (arrêt brutal du PC) : supprimées si
+/// elles ont plus de 10 minutes (une copie en cours de lecture est plus récente).
+fn remove_stale_copies(tmp: &Path) {
+    let Ok(rd) = std::fs::read_dir(tmp) else { return };
+    for e in rd.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(600));
+        if old && e.file_name().to_string_lossy().starts_with("historique-") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// Scan du menu Démarrer seul (surveillance des dossiers) : enregistré dans la base.
