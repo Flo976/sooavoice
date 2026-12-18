@@ -778,7 +778,15 @@ mod tests {
         let j: serde_json::Value = serde_json::from_str(&settings_json(p(r"C:\A B\s.exe"), p(r"C:\d e"))).unwrap();
         assert_eq!(j["hooks"]["Stop"][0]["hooks"][0]["command"], r#""C:/A B/s.exe" claude-reponse "C:/d e""#);
         let c = consigne(p(r"C:\A B\s.exe"), p(r"C:\PC.md"));
-        assert!(c.contains(r#""C:/A B/s.exe" pilote-ordre"#) && c.contains(r"C:\PC.md") && !c.contains("{exe}"), "{c}");
+        assert!(c.contains(r#""C:/A B/s.exe" pilote-ordre"#) && c.contains(r"C:\PC.md") && !c.contains("{exe}") && !c.contains("{pc_md}"), "{c}");
+        // La confiance passe avant l'autonomie ; verrous, lecture longue et outils y sont décrits.
+        let rang = |t: &str| c.find(t).unwrap_or_else(|| panic!("consigne sans « {t} »"));
+        assert!(rang("## Confiance") < rang("## Autonomie") && rang("## Autonomie") < rang("## Verrous"));
+        for t in ["Verrou Sooavoice :", "[lire]", "[/lire]", "vérifié : oui", "nom inconnu", "pilote-ecran --sans-image", "pilote-ui lire", "pilote-fichier chercher", "--lire", "Ordre à reprendre", "Tâche Freefall à reprendre"] {
+            rang(t);
+        }
+        // Plus de capture par script : `pilote-ecran` la remplace.
+        assert!(!c.contains("CopyFromScreen"));
     }
 
     #[test]
