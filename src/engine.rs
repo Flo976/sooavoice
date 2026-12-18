@@ -91,7 +91,10 @@ impl Backend {
 pub struct Device {
     pub name: String,
     pub description: String,
+    /// Carte graphique, dédiée ou intégrée au processeur.
     pub is_gpu: bool,
+    /// Circuit graphique intégré (type IGPU de ggml) : il travaille dans la RAM du PC.
+    pub integrated: bool,
     pub free_bytes: u64,
     pub total_bytes: u64,
 }
@@ -120,8 +123,12 @@ pub fn list_devices() -> Vec<Device> {
             out.push(Device {
                 name: cstr(sys::ggml_backend_dev_name(dev)),
                 description: cstr(sys::ggml_backend_dev_description(dev)),
-                is_gpu: sys::ggml_backend_dev_type(dev)
-                    == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU,
+                // whisper.cpp compte les deux types pour `gpu_device` : même filtre ici.
+                is_gpu: matches!(
+                    sys::ggml_backend_dev_type(dev),
+                    sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU | sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU
+                ),
+                integrated: sys::ggml_backend_dev_type(dev) == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU,
                 free_bytes: free as u64,
                 total_bytes: total as u64,
             });
@@ -135,6 +142,8 @@ pub fn list_devices() -> Vec<Device> {
 pub struct GpuProbe {
     /// Rang parmi les GPU de ggml (`gpu_device` de whisper.cpp).
     pub index: i32,
+    /// Circuit intégré : pas de mémoire à lui, il travaille dans la RAM.
+    pub integrated: bool,
     pub name: String,
     pub free_mb: u64,
     pub total_mb: u64,
@@ -145,7 +154,8 @@ pub struct GpuProbe {
 fn integrated_gpu(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let dedicated = n.contains("arc") || n.contains(" rx ") || n.contains("rtx") || n.contains("gtx");
-    !dedicated && (n.contains("intel") || n.ends_with("radeon(tm) graphics") || n.ends_with("radeon graphics") || n.contains("vega"))
+    // « AMD Radeon(TM) 880M Graphics », « AMD Radeon(TM) Graphics », « Radeon Vega 8 »…
+    !dedicated && (n.contains("intel") || (n.contains("radeon") && n.ends_with("graphics")) || n.contains("vega"))
 }
 
 /// None si pas de GPU NVIDIA / pilote, ou binaire compilé sans CUDA.
@@ -159,10 +169,18 @@ pub fn probe_gpu() -> Option<GpuProbe> {
     // Vulkan liste aussi le circuit graphique du processeur : une carte dédiée passe devant
     // (tri stable, l'ordre de ggml est gardé sinon). CUDA : la première carte.
     if cfg!(feature = "vulkan") {
-        gpus.sort_by_key(|(_, d)| integrated_gpu(&d.description));
+        gpus.sort_by_key(|(_, d)| d.integrated || integrated_gpu(&d.description));
+    }
+    // Plusieurs cartes : `SOOAVOICE_CARTE=<bout du nom>` choisit (« Intel », « RX 7600 »…).
+    if let Ok(want) = std::env::var("SOOAVOICE_CARTE")
+        && !want.trim().is_empty()
+    {
+        let want = want.trim().to_lowercase();
+        gpus.sort_by_key(|(_, d)| !d.description.to_lowercase().contains(&want));
     }
     gpus.into_iter().next().map(|(i, d)| GpuProbe {
         index: i as i32,
+        integrated: d.integrated || integrated_gpu(&d.description),
         name: d.description,
         free_mb: d.free_bytes / MIB,
         total_mb: d.total_bytes / MIB,
@@ -444,7 +462,10 @@ fn gpu_check(model: &Path, min_free_vram_mb: u32) -> std::result::Result<GpuProb
         return Err("aucun GPU utilisable détecté".into());
     };
     let need = vram_needed_mb(size, min_free_vram_mb);
-    if gpu.free_mb < need {
+    // Circuit graphique intégré (Vulkan) : il travaille dans la RAM du PC et n'annonce presque pas
+    // de mémoire à lui. On tente le chargement ; trop lent, le moteur repasse seul sur le CPU.
+    let shared = cfg!(feature = "vulkan") && gpu.integrated;
+    if !shared && gpu.free_mb < need {
         return Err(format!(
             "VRAM insuffisante sur {} : {} Mo libres, {} Mo nécessaires",
             gpu.name, gpu.free_mb, need
@@ -698,7 +719,7 @@ impl Core {
             (e, kind)
         })?;
         let mut model = Model::load(&path, BackendKind::Gpu, &self.settings, probe.name.clone())
-            .map_err(|e| (format!("échec de l'initialisation CUDA : {e:#}"), FallbackKind::Other))?;
+            .map_err(|e| (format!("échec de l'initialisation du GPU : {e:#}"), FallbackKind::Other))?;
         // Segment de chauffe (1 s de silence) : premier appel CUDA plus lent, et vérifie que tout marche.
         let silence = vec![0.0f32; SAMPLE_RATE as usize];
         let lang = self.settings.language.clone();
@@ -711,6 +732,21 @@ impl Core {
             let _ = std::fs::remove_file(m);
         }
         r.map_err(|e| (format!("échec de l'inférence de chauffe GPU : {e:#}"), FallbackKind::Other))?;
+        // Circuit intégré : certains sont bien plus lents que le processeur. Un second passage,
+        // chronométré (le premier compile les shaders), décide tout de suite au lieu d'attendre
+        // cinq phrases lentes.
+        let limit = self.settings.gpu_slow_ms as u128;
+        if probe.integrated && limit > 0 {
+            let t = std::time::Instant::now();
+            let r = model.run(&silence, "", &lang);
+            let ms = t.elapsed().as_millis();
+            if r.is_err() || ms > limit {
+                return Err((
+                    format!("circuit graphique intégré trop lent ({ms} ms pour une phrase) : le processeur fera mieux"),
+                    FallbackKind::Other,
+                ));
+            }
+        }
         self.gpu = Some(model);
         Ok(probe.name)
     }
@@ -752,10 +788,13 @@ impl Core {
     }
 
     fn set_force_cpu(&mut self, on: bool) {
-        if on == self.force_cpu {
+        // Vaut aussi pour le réglage `prefer_gpu` (menu « Utiliser le processeur »).
+        let was = self.force_cpu || !self.settings.prefer_gpu;
+        self.force_cpu = on;
+        self.settings.prefer_gpu = !on;
+        if on == was {
             return;
         }
-        self.force_cpu = on;
         if on {
             self.to_cpu("CPU demandé".into(), FallbackKind::Other);
         } else {
@@ -1277,7 +1316,7 @@ fn engine_thread(
 mod tests {
     #[test]
     fn carte_dediee_avant_circuit_integre() {
-        assert!(integrated_gpu("Intel(R) Graphics") && integrated_gpu("Intel(R) UHD Graphics 770") && integrated_gpu("AMD Radeon(TM) Graphics"));
+        assert!(integrated_gpu("Intel(R) Graphics") && integrated_gpu("Intel(R) UHD Graphics 770") && integrated_gpu("AMD Radeon(TM) Graphics") && integrated_gpu("AMD Radeon(TM) 880M Graphics"));
         assert!(!integrated_gpu("NVIDIA GeForce RTX 5070 Ti") && !integrated_gpu("AMD Radeon RX 7800 XT") && !integrated_gpu("Intel(R) Arc(TM) A770 Graphics"));
     }
 
@@ -1456,7 +1495,9 @@ mod tests {
     #[test]
     #[ignore]
     fn engine_real_models() {
-        let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tts/onecore-julie_01.wav");
+        let wav = std::env::var_os("SOOAVOICE_TEST_WAV")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tts/onecore-julie_01.wav"));
         let samples = crate::audio::load_wav_16k_mono(&wav).unwrap();
         let vocab = VocabSnapshot::default();
         for force_cpu in [false, true] {

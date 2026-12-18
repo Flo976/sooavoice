@@ -539,6 +539,8 @@ pub struct MenuState {
     pub voix_nom: String,
     pub float_visible: bool,
     pub autostart: bool,
+    /// Transcription sur le processeur demandée (`[engine] prefer_gpu = false`).
+    pub cpu_only: bool,
     pub devices: Vec<InputDeviceInfo>,
     /// `None` = « Par défaut ».
     pub selected_device: Option<DeviceId>,
@@ -603,6 +605,8 @@ pub enum MenuAction {
     Hotkeys,
     ToggleFloat,
     ToggleAutostart,
+    /// « Utiliser le processeur (sans carte graphique) ».
+    ToggleCpuOnly,
     SelectDevice(Option<DeviceId>),
     RetryGpu,
     OpenDataDir,

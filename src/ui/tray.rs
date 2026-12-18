@@ -29,6 +29,7 @@ pub const ID_HISTORY: &str = "history";
 pub const ID_HOTKEYS: &str = "hotkeys";
 pub const ID_FLOAT: &str = "float";
 pub const ID_AUTOSTART: &str = "autostart";
+pub const ID_CPU_ONLY: &str = "cpu_only";
 pub const ID_RETRY_GPU: &str = "retry_gpu";
 pub const ID_OPEN_DATA: &str = "open_data";
 pub const ID_PASTE_CMD: &str = "paste_cmd";
@@ -65,6 +66,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_HOTKEYS => MenuAction::Hotkeys,
         ID_FLOAT => MenuAction::ToggleFloat,
         ID_AUTOSTART => MenuAction::ToggleAutostart,
+        ID_CPU_ONLY => MenuAction::ToggleCpuOnly,
         ID_RETRY_GPU => MenuAction::RetryGpu,
         ID_OPEN_DATA => MenuAction::OpenDataDir,
         ID_PASTE_CMD => MenuAction::TogglePasteCommand,
@@ -239,6 +241,7 @@ struct Built {
     meeting_pause: MenuItem,
     float: CheckMenuItem,
     autostart: CheckMenuItem,
+    cpu_only: CheckMenuItem,
     keywords: MenuItem,
     paste_cmd: CheckMenuItem,
     clean_cmd: CheckMenuItem,
@@ -361,6 +364,7 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.meeting_pause.set_enabled(menu.meeting.active);
     b.float.set_checked(menu.float_visible);
     b.autostart.set_checked(menu.autostart);
+    b.cpu_only.set_checked(menu.cpu_only);
     b.keywords.set_text(keywords_text(menu));
     b.paste_cmd.set_checked(menu.paste_command);
     b.clean_cmd.set_text(clean_cmd_text(menu));
@@ -430,6 +434,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let hotkeys = MenuItem::with_id(ID_HOTKEYS, "Raccourcis…", true, None);
     let float = CheckMenuItem::with_id(ID_FLOAT, "Bouton flottant", true, menu.float_visible, None);
     let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Démarrer avec Windows", true, menu.autostart, None);
+    let cpu_only = CheckMenuItem::with_id(ID_CPU_ONLY, "Utiliser le processeur (sans carte graphique)", true, menu.cpu_only, None);
     let keywords = MenuItem::with_id(ID_KEYWORDS, keywords_text(menu), false, None);
     let paste_cmd =
         CheckMenuItem::with_id(ID_PASTE_CMD, "Commande « Apetaho » (coller)", true, menu.paste_command, None);
@@ -474,7 +479,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart])?;
+    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &cpu_only])?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&keywords, &paste_cmd, &clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd])?;
     if menu.legacy_sooa {
@@ -502,6 +507,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         meeting_pause,
         float,
         autostart,
+        cpu_only,
         keywords,
         paste_cmd,
         clean_cmd,
@@ -532,6 +538,7 @@ mod tests {
             voix_nom: "F1".into(),
             float_visible: true,
             autostart: false,
+            cpu_only: false,
             devices: vec![
                 InputDeviceInfo { id: DeviceId("{a}".into()), name: "Micro USB".into(), is_default: true },
                 InputDeviceInfo { id: DeviceId("{b}".into()), name: "Casque R&D".into(), is_default: false },
@@ -567,6 +574,7 @@ mod tests {
             (ID_HOTKEYS, MenuAction::Hotkeys),
             (ID_FLOAT, MenuAction::ToggleFloat),
             (ID_AUTOSTART, MenuAction::ToggleAutostart),
+            (ID_CPU_ONLY, MenuAction::ToggleCpuOnly),
             (ID_RETRY_GPU, MenuAction::RetryGpu),
             (ID_OPEN_DATA, MenuAction::OpenDataDir),
             (ID_PASTE_CMD, MenuAction::TogglePasteCommand),

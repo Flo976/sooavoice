@@ -1543,6 +1543,7 @@ impl App {
             voix_nom: self.cfg.pilot.voix_nom.clone(),
             float_visible: self.cfg.ui.float_visible,
             autostart: self.autostart,
+            cpu_only: !self.cfg.engine.prefer_gpu,
             devices: self.devices.clone(),
             selected_device: self.cfg.audio.device.clone(),
             hotkey_toggle: if self.active_hotkeys.toggle.trim().is_empty() {
@@ -2032,6 +2033,18 @@ impl App {
                 {
                     a.start(CaptureSource::Microphone(d));
                 }
+            }
+            MenuAction::ToggleCpuOnly => {
+                let cpu = self.cfg.engine.prefer_gpu;
+                self.cfg.engine.prefer_gpu = !cpu;
+                self.save_config();
+                if let Some(e) = self.engine.as_ref() {
+                    e.force_cpu(cpu);
+                }
+                info!(processeur = cpu, "choix du processeur ou de la carte graphique");
+                let msg = if cpu { "Transcription sur le processeur." } else { "Transcription sur la carte graphique, si elle convient." };
+                toast::show(msg, ToastKind::Info);
+                userinput::restore_foreground_after_menu();
             }
             MenuAction::RetryGpu => {
                 if let Some(e) = self.engine.as_ref() {

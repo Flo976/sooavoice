@@ -60,8 +60,8 @@ Dites à Claude Code :
 
 | Votre carte graphique | Installateur | Taille |
 |:--|:--|--:|
-| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.1.exe` | 528 Mo |
-| 🔴 **AMD Radeon** ou 🔵 **Intel Arc** | `Sooavoice-Setup-0.1.1-vulkan.exe` | 15 Mo |
+| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.2.exe` | 528 Mo |
+| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-0.1.2-vulkan.exe` | 15 Mo |
 
 La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque.
 
@@ -201,6 +201,7 @@ Le journal doit contenir `prêt (écoute coupée)` puis `modèle chargé sur GPU
 | `SHA-256 incorrect` | téléchargement abîmé | relancer la commande |
 | `Modeles incomplets` | connexion coupée | relancer `scripts\fetch-models.ps1` (reprise automatique) |
 | Journal : `modèle chargé sur CPU`, icône au cadre ambre | pas de carte graphique utilisable, pilote trop ancien, ou mauvaise variante (Radeon avec l'installateur standard) | mettre à jour le pilote ; sur Radeon ou Arc, réinstaller avec `$env:SOOAVOICE_VARIANTE = 'vulkan'` ; sinon le processeur suffit, en plus lent |
+| Cadre ambre sur un circuit intégré Radeon ou Intel avec une version 0.1.1 | la 0.1.1 refusait les circuits sans mémoire dédiée | installer la 0.1.2 ou plus récente |
 | L'installateur vulkan dit « Vulkan est absent de ce PC » | pilote graphique sans Vulkan | mettre à jour le pilote, ou prendre l'installateur standard |
 | Journal : `modèle introuvable` | modèles absents | `scripts\fetch-models.ps1` |
 | Rien n'est tapé dans un terminal | protection par défaut | `allow_terminals` dans `config.toml`, voir le guide |
@@ -332,6 +333,14 @@ Chargement du modèle : 0,95 s (turbo f16, GPU), 0,14 s (small-q5_1, CPU).
 </details>
 
 **Variante Vulkan** (Radeon, Arc) : mesurée faute de Radeon sur la même RTX 5070 Ti, elle donne **169 ms** de médiane contre 96 ms pour CUDA sur les trois mêmes phrases, sans erreur de transcription. Sur une vraie Radeon, le chiffre dépendra de la carte.
+
+**Circuits graphiques intégrés** (Radeon 780M, 880M, Intel Arc intégré) : ils n'ont pas de mémoire à eux et travaillent dans la RAM du PC. Depuis la 0.1.2, Sooavoice y charge quand même le gros modèle. Selon le PC, le processeur avec le petit modèle peut rester plus rapide, mais moins juste. Pour trancher sur votre machine :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Sooavoice\scripts\comparer.ps1"
+```
+
+Le script affiche le temps par phrase et le taux d'erreurs des deux. Pour rester sur le processeur : menu de l'icône > **Utiliser le processeur (sans carte graphique)**. Avec plusieurs cartes, `$env:SOOAVOICE_CARTE = 'bout du nom'` choisit celle à utiliser.
 
 > [!NOTE]
 > Ces chiffres viennent de voix de synthèse Windows. L'objectif (< 5 % de WER) reste à vérifier sur une vraie voix avec le banc intégré : `sooavoice bench`.

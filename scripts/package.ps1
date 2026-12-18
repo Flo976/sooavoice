@@ -64,6 +64,7 @@ foreach ($f in $files) {
     Copy-Item -Force $f $stage
 }
 Copy-Item -Force (Join-Path $PSScriptRoot 'fetch-models.ps1') (Join-Path $stage 'scripts')
+Copy-Item -Force (Join-Path $PSScriptRoot 'comparer.ps1') (Join-Path $stage 'scripts')
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') |
     Where-Object { Test-Path $_ } | Select-Object -First 1
