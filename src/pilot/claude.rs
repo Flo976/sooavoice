@@ -15,9 +15,10 @@
 //! - Verrou : des hooks `PreToolUse`, `PostToolUse` et `PostToolUseFailure` (`sooavoice claude-verrou`, voir
 //!   `verrou_hook`) classent chaque appel d'outil ; paiement, suppression définitive et envoi à un
 //!   destinataire incertain demandent un oui à voix haute. Une conversation ouverte avec d'autres
-//!   réglages (avant une mise à jour) n'a pas ce verrou : à la demande suivante elle est terminée
-//!   (son onglet se ferme avec elle) et une conversation neuve la remplace ; ses réponses, s'il en
-//!   venait encore, ne sont plus remises à l'application.
+//!   réglages (avant une mise à jour) n'a pas ce verrou : elle est terminée (son onglet se ferme
+//!   avec elle) dès le démarrage de l'application, sinon au premier ordre qui la vise (demande,
+//!   « montre Claude », interruption, effacement) ; une demande ouvre alors une conversation
+//!   neuve. Ses réponses, s'il en venait encore, ne sont plus remises à l'application.
 //!
 //! Journal : jamais le texte des demandes ni des réponses.
 
@@ -260,6 +261,13 @@ const RELANCEE: &str = "Claude : nouvelle conversation ouverte, avec le verrou d
 /// La même, quand l'ancienne conversation n'a pas pu être terminée.
 const RELANCEE_A_FERMER: &str = "Claude : nouvelle conversation ouverte, avec le verrou de cette version. L'ancienne n'en avait pas et n'a pas pu être fermée : \
                                  elle ne reçoit plus rien, fermez son onglet (le premier de la fenêtre). La nouvelle ne connaît pas ce qui s'y est dit.";
+/// Bulle d'un ordre (montrer, interrompre, effacer) ou d'un démarrage qui a trouvé une conversation
+/// sans verrou : elle est fermée, rien d'autre n'est fait.
+const FERMEE: &str = "Claude : la conversation ouverte datait d'avant la mise à jour et n'avait pas le verrou de cette version : elle a été fermée. \
+                      Votre prochaine demande en ouvrira une neuve.";
+/// La même, quand elle n'a pas pu être terminée (dite après « Claude : »).
+const A_FERMER: &str = "la conversation ouverte date d'avant la mise à jour et n'a pas le verrou de cette version. Elle n'a pas pu être fermée : \
+                        fermez son onglet (le premier de la fenêtre). Votre prochaine demande en ouvrira une neuve.";
 /// Identifiant de la conversation sans verrou remplacée : ses réponses ne sont plus remises.
 const FICHIER_ECARTEE: &str = "session.ecartee";
 
@@ -275,6 +283,11 @@ fn terminer(pid: u32) -> bool {
         let _ = CloseHandle(h);
         fait
     }
+}
+
+/// Bulle d'une conversation sans verrou écartée sans être remplacée : fermée, ou à fermer à la main.
+fn bulle_fermee(fermee: bool) -> Result<String, String> {
+    if fermee { Ok(FERMEE.into()) } else { Err(A_FERMER.into()) }
 }
 
 /// La réponse vient de la conversation sans verrou qui a été remplacée (son hook `Stop` pointe
@@ -315,6 +328,33 @@ impl Session {
         std::fs::read_to_string(self.dir.join("reglages.json")).map_or(true, |r| r != settings_json(exe, &self.dir))
     }
 
+    /// Écarte la conversation ouverte : ses réponses ne seront plus remises (`hook_reply`), et son
+    /// processus est terminé. Vrai si elle est terminée.
+    fn ecarter(&self, pid_de: &dyn Fn(&str) -> Option<u32>, tuer: &dyn Fn(u32) -> bool) -> bool {
+        let Some(u) = self.uuid() else { return false };
+        let _ = std::fs::write(self.dir.join(FICHIER_ECARTEE), &u);
+        pid_de(&u).is_some_and(tuer)
+    }
+
+    /// La conversation ouverte n'a pas le verrou de cette version (exe introuvable : dans le
+    /// doute, elle n'est pas sûre) : lancée avec tout autorisé, elle ne doit rester ni visible ni
+    /// active. Elle est écartée. None : rien à écarter ; sinon, si elle a pu être terminée.
+    fn ecarter_sans_verrou(&self, alive: bool) -> Option<bool> {
+        let exe = std::env::current_exe().ok();
+        if !alive || !exe.as_deref().is_none_or(|e| self.sans_verrou(e)) {
+            return None;
+        }
+        let fermee = self.ecarter(&find_pid, &terminer);
+        info!(fermee, "pilote : conversation sans verrou écartée");
+        Some(fermee)
+    }
+
+    /// Au démarrage de l'application : une conversation sans verrou restée ouverte (mise à jour)
+    /// est fermée sans attendre le premier ordre. Rend la bulle à montrer, s'il y en a une.
+    pub fn fermer_sans_verrou(&self) -> Option<Result<String, String>> {
+        self.ecarter_sans_verrou(self.alive()).map(bulle_fermee)
+    }
+
     /// Exécute la demande (peut attendre le démarrage de Claude Code). Rend la bulle de succès.
     pub fn run(&mut self, cmd: &Cmd) -> Result<String, String> {
         let mut alive = self.alive();
@@ -329,19 +369,10 @@ impl Session {
                 if t.is_empty() {
                     return Err("demande vide".into());
                 }
-                // Exe introuvable : dans le doute, la conversation ouverte n'est pas sûre.
-                let exe = std::env::current_exe().ok();
-                if alive && exe.as_deref().is_none_or(|e| self.sans_verrou(e)) {
-                    // Sans intervention de l'utilisateur : l'ancienne conversation est terminée
-                    // (lancée avec tout autorisé et sans verrou, elle ne doit rester ni visible ni
-                    // active), et la demande part dans une conversation neuve, qui devient celle
-                    // du pilote. Si elle survit, ses réponses sont écartées (`hook_reply`).
-                    let ancienne = self.uuid();
-                    if let Some(u) = &ancienne {
-                        let _ = std::fs::write(self.dir.join(FICHIER_ECARTEE), u);
-                    }
-                    let fermee = ancienne.as_deref().and_then(find_pid).is_some_and(terminer);
-                    info!(fermee, "pilote : conversation sans verrou remplacée");
+                // Sans intervention de l'utilisateur : l'ancienne conversation sans verrou est
+                // terminée, et la demande part dans une conversation neuve, qui devient celle du
+                // pilote. Si l'ancienne survit, ses réponses sont écartées (`hook_reply`).
+                if let Some(fermee) = self.ecarter_sans_verrou(alive) {
                     self.launch(&t)?;
                     return Ok(if fermee { RELANCEE } else { RELANCEE_A_FERMER }.into());
                 }
@@ -360,6 +391,21 @@ impl Session {
                 }
             }
             _ if !alive => Err("aucune conversation ouverte".into()),
+            // Montrer, interrompre ou effacer une conversation sans verrou : elle est fermée, pas
+            // servie (ni montrée, ni gardée ouverte sous un autre identifiant).
+            _ => {
+                if let Some(fermee) = self.ecarter_sans_verrou(alive) {
+                    return bulle_fermee(fermee);
+                }
+                self.ordre(cmd)
+            }
+        }
+    }
+
+    /// Ordre sur la conversation ouverte (elle a le verrou de cette version).
+    fn ordre(&self, cmd: &Cmd) -> Result<String, String> {
+        match cmd {
+            Cmd::Say(_) => Err("demande hors de propos".into()),
             Cmd::Interrupt => self.write("echap", "").map(|_| "Claude : interrompu".into()),
             Cmd::Clear => self.write("efface", "").map(|_| "Claude : nouvelle conversation".into()),
             Cmd::Show => {
@@ -596,6 +642,12 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, 
     // Réponses d'avant ce lancement : périmées.
     session.take_replies();
     let notify = |text: String, kind| sink.send(AppEvent::Notify { text, kind });
+    // Conversation d'avant une mise à jour, sans le verrou de cette version : fermée tout de suite.
+    match session.fermer_sans_verrou() {
+        Some(Ok(msg)) => notify(msg, ToastKind::Info),
+        Some(Err(e)) => notify(format!("Claude : {e}"), ToastKind::Warning),
+        None => {}
+    }
     let mut seen = VecDeque::new();
     // Numéro de la dernière demande traitée (même compte que `POSTED`), demandes sans réponse.
     let (mut seq, mut pending) = (0u64, 0u32);
@@ -635,7 +687,7 @@ fn link_loop(mut session: Session, rx: Receiver<Cmd>, handed: Receiver<(String, 
                             if said {
                                 publish(Releve::Demande { ok: false, seq, attente: pending });
                             }
-                            if cmd == Cmd::Interrupt {
+                            if cmd == Cmd::Interrupt && e != A_FERMER {
                                 // Pas dit : « Ajanony » demande aussi le silence.
                                 notify("Aucune tâche en cours.".into(), ToastKind::Warning);
                             } else {
@@ -965,6 +1017,41 @@ mod tests {
         std::fs::write(dir.join(FICHIER_ECARTEE), format!("{ancienne}\n")).unwrap();
         assert!(ecartee(&dir, Some(ancienne)));
         assert!(!ecartee(&dir, Some(nouvelle)) && !ecartee(&dir, None) && !ecartee(&dir, Some("")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Une conversation écartée : son identifiant est noté (ses réponses ne seront plus remises)
+    /// et c'est son processus, lui seul, qui est terminé. Les bulles disent ce qui a été fait.
+    #[test]
+    fn conversation_sans_verrou_ecartee() {
+        use std::cell::RefCell;
+        let dir = std::env::temp_dir().join(format!("sooavoice-ecartee-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Session::new(dir.clone(), PathBuf::from(r"C:\PC.md"));
+        let tues: RefCell<Vec<u32>> = RefCell::new(Vec::new());
+        let tuer = |pid: u32| {
+            tues.borrow_mut().push(pid);
+            true
+        };
+        // Aucune conversation connue : rien n'est noté, rien n'est terminé.
+        assert!(!s.ecarter(&|_| Some(7), &tuer));
+        assert!(tues.borrow().is_empty() && !dir.join(FICHIER_ECARTEE).exists());
+        assert_eq!(s.ecarter_sans_verrou(false), None, "aucune conversation ouverte");
+        let uuid = "00000000-0000-4000-8000-000000000003";
+        std::fs::write(s.uuid_file(), uuid).unwrap();
+        // Processus introuvable : écartée quand même, mais pas dite fermée.
+        assert!(!s.ecarter(&|_| None, &tuer));
+        assert!(tues.borrow().is_empty() && ecartee(&dir, Some(uuid)));
+        std::fs::remove_file(dir.join(FICHIER_ECARTEE)).unwrap();
+        // Processus trouvé par l'identifiant de la conversation : terminé.
+        assert!(s.ecarter(&|u| (u == uuid).then_some(4242), &tuer));
+        assert_eq!(*tues.borrow(), [4242]);
+        assert!(ecartee(&dir, Some(uuid)));
+        // Terminaison refusée par le système : dite telle quelle.
+        assert!(!s.ecarter(&|_| Some(1), &|_| false));
+        assert_eq!(bulle_fermee(true), Ok(FERMEE.to_string()));
+        assert_eq!(bulle_fermee(false), Err(A_FERMER.to_string()));
+        assert!(FERMEE.contains("a été fermée") && FERMEE.contains("verrou") && A_FERMER.contains("fermez son onglet") && !A_FERMER.contains("a été fermée"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

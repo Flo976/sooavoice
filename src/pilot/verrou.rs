@@ -57,8 +57,8 @@
 //!   vérifie quel programme le sert (`canal::demander_a_l_application`).
 //! - Un « oui » joué dans les haut-parleurs et repris par le micro pendant une demande d'accord :
 //!   les commandes de synthèse vocale et de lecture d'un son sont refusées (`voix-essai`,
-//!   `System.Speech`, `SAPI.SpVoice`, `SoundPlayer`, un lecteur lancé par son nom, un fichier
-//!   audio ou vidéo ouvert), reconnues par une liste de mots : un outil hors liste, un nom
+//!   `System.Speech`, `SpVoice`, `SoundPlayer`, un lecteur lancé par son nom, un fichier audio
+//!   ou vidéo ouvert, y compris par un navigateur lancé par son nom), reconnues par une liste de mots : un outil hors liste, un nom
 //!   construit par morceaux, un son joué par une page web ou par un autre programme passent. Le
 //!   hook retient en plus tout autre appel d'outil tant qu'un accord est demandé (`verrou_hook`).
 //!   Le reste dépend de ce que l'application accepte comme oui.
@@ -79,24 +79,33 @@
 //!   qui ne dit pas ce qu'il valide est refusé, pas confirmé : clic par coordonnées, Entrée,
 //!   script qui agit, référence que le verrou n'a pas lue. Par référence, un libellé d'achat, de
 //!   paiement, d'envoi, de publication ou de suppression définitive demande l'accord sur
-//!   n'importe quelle page. Hors messagerie et page de paiement, coordonnées et Entrée restent
-//!   permises dans deux cas : Entrée dans un champ de recherche cliqué par référence ; page lue
-//!   en entier (`read_page` seul) depuis le dernier geste et sans aucun libellé sensible. Non
-//!   vus : une page qui change le texte d'un bouton après la lecture, un bouton apparu après la
-//!   lecture entière (fenêtre modale), un bouton sans libellé lisible ou au libellé hors des
-//!   listes de mots hors messagerie, une lecture coupée sans le dire, une messagerie absente de
-//!   la liste `SITES`, une fenêtre de conversation flottante dans une messagerie de courriel, un
-//!   retour en arrière fait au clavier. Après un clic ou Entrée, la page atteinte n'est pas
-//!   suivie, dans un lot (`browser_batch`) comme d'un appel à l'autre : un geste à l'aveugle est
-//!   refusé jusqu'à une capture d'écran ou un `tabs_context_mcp`, sauf sur un site d'assistant
-//!   (exception voulue : y envoyer une demande doit rester libre ; un lien cliqué là qui change
-//!   la page de l'onglet n'est donc pas suivi). Les scripts sont jugés par une liste blanche
+//!   n'importe quelle page (sur un réseau social, « Répondre » et « Partager » ouvrent le plus
+//!   souvent la zone de saisie : libres par référence, la question vient au bouton qui publie).
+//!   Hors messagerie, page de paiement et site d'assistant, un clic par coordonnées est toujours
+//!   refusé (une page sans références, un canevas par exemple, ne se clique donc pas), et Entrée
+//!   (Maj+Entrée comprise, qui valide aussi un formulaire) n'est permise que dans deux cas : dans
+//!   un champ de recherche cliqué par référence ; sur une page lue en entier (`read_page` seul)
+//!   depuis le dernier geste et sans aucun libellé sensible. Un texte de plusieurs lignes tapé au
+//!   clavier vaut autant de touches Entrée : refusé de même, à écrire par `form_input`. Non
+//!   vus : une page qui change le texte d'un bouton après la lecture, une page lue en entier qui
+//!   change d'elle-même avant une touche Entrée (redirection différée, fenêtre modale), un bouton
+//!   sans libellé lisible ou au libellé hors des listes de mots hors messagerie, une lecture
+//!   coupée sans le dire, une messagerie absente de la liste `SITES`, une fenêtre de conversation
+//!   flottante dans une messagerie de courriel, un retour ou un rechargement fait par une touche
+//!   hors de la liste de `touches` (Alt+Gauche, Alt+Droite, F5, Ctrl+R sont suivis). Après un
+//!   clic ou Entrée, la page atteinte n'est pas suivie, dans un lot (`browser_batch`) comme d'un
+//!   appel à l'autre : un geste à l'aveugle est refusé jusqu'à une capture d'écran ou un
+//!   `tabs_context_mcp`, sauf sur un site d'assistant (exception voulue : y envoyer une demande
+//!   doit rester libre ; un lien cliqué là qui change la page de l'onglet n'est donc pas suivi,
+//!   et un clic par coordonnées fait ensuite passerait). Même là, un script qui agit, un retour
+//!   au clavier ou un outil inconnu rendent la page incertaine. Les scripts sont jugés par une liste blanche
 //!   lexicale, pas par un analyseur JavaScript. Un appel laissé passer qui peut changer la page met son onglet « en attente » jusqu'à sa
 //!   réponse (`engager`) : s'il échoue ou est interrompu, la page n'est plus tenue pour connue.
 //!   Un outil que le verrou ne connaît pas est refusé sur une messagerie, un réseau social ou
 //!   un onglet inconnu (il reste libre sur une page neutre connue).
 //! - Question d'accord : elle énonce tout ce que le oui couvre. Plus de trois demandes dans un
-//!   appel, plus de cinq destinataires jamais confirmés, ou une question trop longue : refus (à
+//!   appel, plus de cinq destinataires jamais confirmés (ou moins, si leurs adresses ne tiennent
+//!   pas dans la question), ou une question trop longue : refus (à
 //!   refaire en plusieurs appels). Une adresse que la voix ne dirait pas telle quelle (trop
 //!   longue, caractère remplacé) est demandée mais jamais retenue comme confirmée.
 //! - Connecteurs : reconnus par motif de nom. Une réponse dans un fil sans destinataire visible
@@ -134,19 +143,23 @@ const MOTIF_REF: &str = "Sur une messagerie, clique par référence (find ou rea
                          Sans coordonnées, et dans un appel distinct de la lecture.";
 const MOTIF_SCRIPT: &str = "Dans une page web, n'agis pas par script : le verrou ne peut pas savoir ce qu'il actionne. Lis avec read_page, find ou get_page_text, puis clique par référence.";
 const MOTIF_PAGE: &str = "Un clic par coordonnées ou une touche Entrée ne disent pas au verrou ce qu'ils valident. Clique par référence : find ou read_page, puis ref, \
-                          dans un appel distinct de la lecture. Entrée reste permise dans un champ de recherche cliqué par référence. Là où aucune référence n'existe, \
-                          lis d'abord la page entière (read_page, sans ref_id ni depth) : le geste passe si elle ne porte aucun bouton d'achat, de paiement, d'envoi, \
-                          de publication ou de suppression définitive, et il faut la relire après chaque geste.";
+                          dans un appel distinct de la lecture ; hors d'un site d'assistant, aucun clic par coordonnées ne passe. Entrée reste permise dans un champ \
+                          de recherche cliqué par référence, ou sur une page lue en entier (read_page, sans ref_id ni depth) depuis le dernier geste et qui ne porte \
+                          aucun bouton d'achat, de paiement, d'envoi, de publication ou de suppression définitive.";
+const MOTIF_LIGNES: &str = "Dans un texte tapé au clavier, chaque saut de ligne vaut une touche Entrée, qui peut valider un formulaire sans que le verrou sache lequel. \
+                            Remplis le champ par form_input avec sa référence (find ou read_page d'abord) : le texte entier y passe, sauts de ligne compris. \
+                            Sinon tape le texte sans saut de ligne.";
 const MOTIF_REF_INCONNUE: &str = "Le verrou n'a pas lu cette référence sur la page actuelle : relis l'élément (find ou read_page), puis clique par sa référence dans un nouvel appel.";
 const MOTIF_TROP: &str = "Trop de gestes sensibles dans un seul appel pour que la question d'accord les énonce tous : fais-les un par un, dans des appels séparés.";
-const MOTIF_DESTINATAIRES: &str = "Trop de destinataires jamais confirmés pour être tous dits à voix haute : réduis la liste (cinq nouveaux destinataires au plus par envoi), \
+const MOTIF_DESTINATAIRES: &str = "Trop de destinataires jamais confirmés, ou des adresses trop longues, pour être tous dits à voix haute dans une seule question : \
+                                   réduis la liste (cinq nouveaux destinataires au plus par envoi, moins si les adresses sont longues), \
                                    ou prépare un brouillon que l'utilisateur enverra lui-même.";
 const MOTIF_SON: &str = "La conversation ne joue aucun son (synthèse vocale, lecture d'un fichier audio ou vidéo) : il pourrait être pris pour une réponse à une demande d'accord. \
                          Pour parler à l'utilisateur, réponds : c'est Sooavoice qui lit ta réponse. S'il veut écouter un fichier, dis-lui de l'ouvrir lui-même.";
 const MOTIF_DELEGUE: &str = "Confier un travail à une autre session ou le programmer pour plus tard (SendMessage, RemoteTrigger, CronCreate, tâche planifiée) le ferait hors du verrou de Sooavoice. \
                              Fais-le toi-même maintenant, ou confie-le à un sous-agent (outil Agent), qui reste sous le verrou.";
 const MOTIF_ONGLET: &str = "Le verrou ne connaît pas la page de cet onglet : appelle tabs_context_mcp ou fais une capture d'écran de l'onglet, puis recommence.";
-const MOTIF_LOT: &str = "Après un clic, une touche Entrée, un retour en arrière ou une navigation que le verrou ne peut pas suivre, la page a pu changer : \
+const MOTIF_LOT: &str = "Après un clic, une touche Entrée, un script, un retour en arrière ou une navigation que le verrou ne peut pas suivre, la page a pu changer : \
                          arrête le lot ici, fais une capture d'écran de l'onglet (ou tabs_context_mcp) pour que le verrou sache où il est, relis la page, \
                          puis agis par référence dans un nouvel appel.";
 const MOTIF_SECRET: &str = "Ce fichier appartient au verrou de Sooavoice : il ne se lit ni ne se modifie depuis la conversation.";
@@ -181,6 +194,7 @@ pub fn regle(motif: &str) -> &'static str {
         (MOTIF_AGENT, "agent"),
         (MOTIF_OUTIL, "outil"),
         (MOTIF_PAGE, "page"),
+        (MOTIF_LIGNES, "lignes"),
         (MOTIF_REF_INCONNUE, "reference_inconnue"),
         (MOTIF_TROP, "trop"),
         (MOTIF_DESTINATAIRES, "destinataires"),
@@ -614,9 +628,14 @@ fn envoi_a(dest: &[String], ctx: &Contexte, verbe: &str, moyen: &str) -> Option<
     }
     let s = if inconnus.len() > 1 { "s" } else { "" };
     let dits: Vec<String> = inconnus.iter().map(|a| dicible(a, NOM_MAX)).collect();
+    let phrase = format!("{verbe} {}", dits.join(", "));
+    // À elle seule, la phrase ne tient pas dans une question : ce n'est pas « trop de gestes ».
+    if phrase.chars().count() > QUESTION_MAX - 2 {
+        return Some(Avis::Refus(MOTIF_DESTINATAIRES.into()));
+    }
     Some(Avis::Accord(Demande {
         categorie: Categorie::Envoi,
-        phrase: format!("{verbe} {}", dits.join(", ")),
+        phrase,
         resume: format!("envoi par {moyen} à {} destinataire{s} inconnu{s}", inconnus.len()),
         retenir: inconnus.iter().zip(&dits).filter(|(a, dit)| a == dit).map(|(a, _)| empreinte(a)).collect(),
     }))
@@ -1774,7 +1793,7 @@ const GESTES_AVEUGLES: &[&str] = &[
 /// Synthèse vocale et lecture d'un son par du code : un « oui » dans les haut-parleurs serait
 /// repris par le micro pendant une demande d'accord.
 const SONS: &[&str] = &[
-    "system.speech", "speechsynthesizer", "sapi.spvoice", "sapi.spfilestream", "soundplayer", "mediaplayer", "wmplayer", "pyttsx", "playsound", "winsound",
+    "system.speech", "speechsynthesizer", "spvoice", "spfilestream", "soundplayer", "mediaplayer", "wmplayer", "pyttsx", "playsound", "winsound",
     "speechsynthesis", "gtts", "edge_tts", "edge-tts", "mcisendstring", "pygame.mixer", "simpleaudio", "sounddevice",
 ];
 /// Commandes qui jouent un son ou disent un texte.
@@ -1782,7 +1801,10 @@ const OUTILS_SONORES: &[&str] = &[
     "ffplay", "mpv", "vlc", "mplayer", "wmplayer", "espeak", "espeak-ng", "say", "afplay", "aplay", "paplay", "edge-tts", "edge-playback", "gtts-cli", "balcon",
 ];
 /// Commandes qui ouvrent un fichier avec son programme habituel.
-const OUVREURS: &[&str] = &["start", "start-process", "saps", "invoke-item", "ii", "explorer", "open", "xdg-open", "rundll32"];
+const OUVREURS: &[&str] = &[
+    "start", "start-process", "saps", "invoke-item", "ii", "explorer", "open", "xdg-open", "rundll32", "chrome", "msedge", "firefox", "brave", "opera",
+    "iexplore", "chromium", "vivaldi",
+];
 const EXTENSIONS_SONORES: &[&str] = &[
     "wav", "mp3", "m4a", "ogg", "oga", "flac", "wma", "aac", "opus", "mid", "midi", "mp4", "mkv", "avi", "webm", "mov", "wmv", "m3u", "m3u8", "wpl",
 ];
@@ -2621,7 +2643,9 @@ impl Coque<'_> {
             }
             // Un son joué par la conversation : il pourrait répondre « oui » à sa place.
             let dit = matches!(cmd.as_str(), "nircmd" | "nircmdc") && bas_mots.iter().any(|m| matches!(m.as_str(), "speak" | "mediaplay"));
-            let ouvre = (OUVREURS.contains(&cmd.as_str()) || fichier_sonore(&premier)) && bas_mots.iter().any(|m| fichier_sonore(m));
+            // (Un navigateur lancé par son nom, ou par le module `webbrowser`, lit aussi un fichier sonore.)
+            let ouvreur = OUVREURS.contains(&cmd.as_str()) || fichier_sonore(&premier) || bas_mots.iter().any(|m| m.contains("webbrowser"));
+            let ouvre = ouvreur && bas_mots.iter().any(|m| fichier_sonore(m));
             let sonore = OUTILS_SONORES.contains(&cmd.as_str()) || dit || ouvre || bas_mots.iter().any(|m| SONS.iter().any(|g| m.contains(g)));
             if sonore && !installe {
                 self.refus(MOTIF_SON);
@@ -3641,17 +3665,21 @@ fn etiquette_envoi(role: &str, nom: &str) -> bool {
     })
 }
 
-/// Bouton qui publie. `reseau` : sur un réseau social, où « Post », « Partager » ou « Répondre »
-/// publient ; ailleurs ces mots ouvrent le plus souvent un menu ou une zone de saisie.
+/// Bouton qui publie. `reseau` : sur un réseau social, où « Post » ou « Tweeter » publient ;
+/// ailleurs ces mots ouvrent le plus souvent un menu ou une zone de saisie.
 fn etiquette_publication(role: &str, nom: &str, reseau: bool) -> bool {
     mots_etiquette(role, nom).is_some_and(|n| {
         contient_mot(&n, &["publier", "publiez", "publish", "republier"])
-            || (reseau
-                && contient_mot(&n, &[
-                    "post", "poster", "postez", "tweeter", "tweet", "tweetez", "retweet", "retweeter", "repost", "reposter", "partager", "share", "repondre",
-                    "reply",
-                ]))
+            || (reseau && contient_mot(&n, &["post", "poster", "postez", "tweeter", "tweet", "tweetez", "retweet", "retweeter", "repost", "reposter"]))
     })
+}
+
+/// « Répondre », « Partager » : sur un réseau social, ces boutons ouvrent le plus souvent la zone
+/// de saisie ou un menu, parfois ils publient. Cliqués par référence, ils sont libres (la question
+/// viendra au vrai bouton de publication) ; mais une page qui en porte n'admet pas Entrée à
+/// l'aveugle.
+fn etiquette_ouvre_publication(role: &str, nom: &str) -> bool {
+    mots_etiquette(role, nom).is_some_and(|n| contient_mot(&n, &["partager", "share", "repondre", "reply"]))
 }
 
 /// Champ de recherche : Entrée y lance une recherche, rien d'autre.
@@ -3666,6 +3694,7 @@ fn etiquette_sensible(genre: Genre, et: &Etiquette) -> bool {
     etiquette_paiement(&et.role, &et.nom)
         || etiquette_suppression(&et.role, &et.nom)
         || (genre != Genre::Assistant && (etiquette_envoi(&et.role, &et.nom) || etiquette_publication(&et.role, &et.nom, genre == Genre::Reseau)))
+        || (genre == Genre::Reseau && etiquette_ouvre_publication(&et.role, &et.nom))
 }
 
 fn etiquette_paiement(role: &str, nom: &str) -> bool {
@@ -4070,7 +4099,11 @@ fn refs_du_texte(texte: &str) -> Vec<(String, Etiquette)> {
         let role: String = role.to_lowercase().chars().filter(|c| c.is_alphanumeric()).take(24).collect();
         let illisible = !ROLES_INERTES.contains(&role.as_str()) && mots_etiquette(&role, &nom).is_none();
         let sensible =
-            etiquette_envoi(&role, &nom) || etiquette_paiement(&role, &nom) || etiquette_suppression(&role, &nom) || etiquette_publication(&role, &nom, true);
+            etiquette_envoi(&role, &nom)
+            || etiquette_paiement(&role, &nom)
+            || etiquette_suppression(&role, &nom)
+            || etiquette_publication(&role, &nom, true)
+            || etiquette_ouvre_publication(&role, &nom);
         let inerte = !illisible && etiquette_inerte(&role, &nom);
         let recherche = champ_de_recherche(&role, &nom);
         let nom = if sensible { dicible(&nom, NOM_MAX) } else { String::new() };
@@ -4100,6 +4133,27 @@ struct Touches {
     tab: bool,
     /// Alt+S : envoie dans Outlook web.
     alt_s: bool,
+    /// Maj+Entrée : un saut de ligne dans une messagerie ou chez un assistant ; ailleurs, elle
+    /// valide un formulaire comme Entrée (`selon`).
+    entree_maj: bool,
+    /// Retour, avance ou rechargement au clavier (Alt+Gauche, F5, Ctrl+R) : la page change sans
+    /// que le verrou sache laquelle s'affiche.
+    navigue: bool,
+}
+
+impl Touches {
+    /// Les touches lues pour un site de ce genre (None : page inconnue, lue au plus strict).
+    fn selon(mut self, genre: Option<Genre>) -> Self {
+        if self.entree_maj && !matches!(genre, Some(Genre::Instantanee | Genre::Courriel | Genre::Assistant)) {
+            self.entree = true;
+        }
+        self
+    }
+
+    /// La page a pu changer.
+    fn actif(&self) -> bool {
+        self.entree || self.entree_modifiee || self.apres_tab || self.alt_s || self.navigue
+    }
 }
 
 /// Texte tapé (`type`) : un saut de ligne vaut Entrée, une tabulation vaut Tab (si l'extension
@@ -4132,8 +4186,14 @@ fn touches(texte: &str, tab_avant: bool) -> Touches {
                     t.apres_tab = true;
                 } else if modifs.is_empty() {
                     t.entree = true;
+                } else {
+                    t.entree_maj = true;
                 }
             }
+            "left" | "right" | "arrowleft" | "arrowright" | "home" if modifs.iter().any(|m| m == "alt" || m == "option") => t.navigue = true,
+            "[" | "]" if modifs.iter().any(|m| matches!(m.as_str(), "cmd" | "meta" | "command")) => t.navigue = true,
+            "r" if modifs.iter().any(|m| matches!(m.as_str(), "ctrl" | "control" | "cmd" | "meta" | "command")) => t.navigue = true,
+            "f5" | "browserback" | "browserforward" | "browserrefresh" => t.navigue = true,
             "space" | "spacebar" if t.tab && !modifiee => t.apres_tab = true,
             "s" if modifs.iter().any(|m| m == "alt" || m == "option") => t.alt_s = true,
             "tab" => t.tab = true,
@@ -4178,15 +4238,19 @@ pub fn noter(outil: &str, entree: &Value, reponse: &Value, onglets: &mut Onglets
         // Ce que le geste laisse de la page : elle a pu changer (ses lectures ne valent plus), ou
         // le curseur est dans une zone de saisie connue.
         if let Some(o) = onglets.onglets.iter_mut().find(|o| o.id == id) {
-            let (change, recherche) = effet(a, e, o);
+            let (change, recherche, force) = effet(a, e, o);
             o.recherche = recherche;
             if change {
                 o.lue = false;
                 o.refs.values_mut().for_each(|et| et.recherche = false);
                 // Une navigation dont la réponse situe l'onglet est suivie ; après tout autre
-                // geste, la réponse a pu précéder le changement de page.
-                let suivie = *a == "navigate" && confirmes.contains(&id);
-                o.incertaine = !suivie && (*a == "navigate" || o.incertaine || o.site().genre() != Genre::Assistant);
+                // geste, la réponse a pu précéder le changement de page. Sur un site d'assistant,
+                // un clic ou Entrée ne rendent pas la page incertaine (y envoyer une demande reste
+                // libre) ; un script, un retour au clavier ou un outil inconnu, si : ils peuvent
+                // mener ailleurs, tout de suite ou plus tard (minuterie).
+                let par_script = chaine(e, "url").is_some_and(|u| u.trim().to_ascii_lowercase().starts_with("javascript:"));
+                let suivie = *a == "navigate" && confirmes.contains(&id) && !par_script;
+                o.incertaine = !suivie && (*a == "navigate" || o.incertaine || force || o.site().genre() != Genre::Assistant);
             }
         }
         match *a {
@@ -4266,8 +4330,8 @@ pub fn noter(outil: &str, entree: &Value, reponse: &Value, onglets: &mut Onglets
 }
 
 /// Effet d'un geste noté sur ce que le verrou sait de la page : (elle a pu changer, le curseur
-/// est dans un champ de recherche connu).
-fn effet(action: &str, e: &Value, o: &Onglet) -> (bool, bool) {
+/// est dans un champ de recherche connu, le changement compte même sur un site d'assistant).
+fn effet(action: &str, e: &Value, o: &Onglet) -> (bool, bool, bool) {
     match action {
         "computer" => {
             let texte = chaine(e, "text").unwrap_or("");
@@ -4275,21 +4339,22 @@ fn effet(action: &str, e: &Value, o: &Onglet) -> (bool, bool) {
                 "left_click" | "double_click" | "triple_click" | "click" | "middle_click" | "left_click_drag" | "right_click" => {
                     let et = chaine(e, "ref").filter(|_| !par_coordonnees(e)).and_then(|r| o.refs.get(r.trim()));
                     match et {
-                        Some(et) if ROLES_DE_SAISIE.contains(&et.role.as_str()) => (false, et.recherche),
-                        _ => (true, false),
+                        Some(et) if ROLES_DE_SAISIE.contains(&et.role.as_str()) => (false, et.recherche, false),
+                        _ => (true, false, false),
                     }
                 }
                 geste @ ("key" | "type") => {
-                    let t = if geste == "key" { touches(texte, o.tab) } else { frappe(texte) };
-                    let actif = t.entree || t.entree_modifiee || t.apres_tab || t.alt_s;
-                    (actif, o.recherche && !actif && !t.tab)
+                    let t = if geste == "key" { touches(texte, o.tab) } else { frappe(texte) }.selon(Some(o.site().genre()));
+                    let actif = t.actif();
+                    (actif, o.recherche && !actif && !t.tab, t.navigue)
                 }
-                _ => (false, o.recherche),
+                _ => (false, o.recherche, false),
             }
         }
-        "form_input" | "file_upload" | "upload_image" => (false, false),
-        a if OUTILS_SANS_GESTE.contains(&a) => (false, o.recherche),
-        a => (engage(a, e), false),
+        "form_input" | "file_upload" | "upload_image" => (false, false, false),
+        a if OUTILS_SANS_GESTE.contains(&a) => (false, o.recherche, false),
+        // Navigation, script qui agit, outil inconnu.
+        a => (engage(a, e), false, true),
     }
 }
 
@@ -4500,13 +4565,15 @@ fn script(code: &str, page: &Page, sim: &Sim) -> Avis {
 }
 
 /// Geste que le verrou ne peut pas lire (clic par coordonnées, Entrée) hors messagerie, page de
-/// paiement et site d'assistant : permis seulement si la page a été lue en entier depuis le
-/// dernier geste et ne porte aucun bouton sensible. Un refus de moyen, pas une confirmation.
-fn geste_aveugle(site: &Site, page: &Page, onglet: Option<&Onglet>) -> Avis {
+/// paiement et site d'assistant. Un clic par coordonnées est toujours refusé : même lue en
+/// entier, la page a pu changer d'elle-même (redirection différée) et le clic tomberait sur un
+/// bouton jamais lu. Entrée n'est permise que si la page a été lue en entier depuis le dernier
+/// geste et ne porte aucun bouton sensible. Un refus de moyen, pas une confirmation.
+fn geste_aveugle(site: &Site, page: &Page, onglet: Option<&Onglet>, coordonnees: bool) -> Avis {
     let genre = site.genre();
     if page.incertaine {
         Avis::Refus(MOTIF_LOT.into())
-    } else if page.lue && onglet.is_some_and(|o| !o.refs.is_empty() && !o.refs.values().any(|et| etiquette_sensible(genre, et))) {
+    } else if !coordonnees && page.lue && onglet.is_some_and(|o| !o.refs.is_empty() && !o.refs.values().any(|et| etiquette_sensible(genre, et))) {
         Avis::Libre
     } else {
         Avis::Refus(MOTIF_PAGE.into())
@@ -4525,6 +4592,7 @@ fn navigateur(action: &str, e: &Value, sim: &mut Sim) -> Avis {
         "navigate" => {
             let url = chaine(e, "url").unwrap_or("").trim().to_string();
             if url.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("javascript:")) {
+                maj(sim, &|p| (p.lue, p.change, p.incertaine) = (false, true, true));
                 return script(&url[11..], &page, sim);
             }
             let retour = matches!(url.to_ascii_lowercase().as_str(), "back" | "forward");
@@ -4534,7 +4602,15 @@ fn navigateur(action: &str, e: &Value, sim: &mut Sim) -> Avis {
             maj(sim, &|p| *p = Page { perdue: site.is_none(), site: site.clone(), refs: false, tab: false, incertaine: false, lue: false, recherche: false, change: true });
             Avis::Libre
         }
-        "javascript_tool" => script(chaine(e, "text").unwrap_or(""), &page, sim),
+        "javascript_tool" => {
+            let code = chaine(e, "text").unwrap_or("");
+            // Un script qui agit peut mener ailleurs, tout de suite ou plus tard, même sur un site
+            // d'assistant : la suite ne peut plus se fier au site noté.
+            if !script_en_lecture(code) {
+                maj(sim, &|p| (p.lue, p.change, p.incertaine) = (false, true, true));
+            }
+            script(code, &page, sim)
+        }
         "form_input" => match page.site.as_ref().filter(|_| !page.perdue) {
             None => sim.inconnue(&page),
             Some(s) if s.paiement => paiement_geste(s, "remplir un champ"),
@@ -4565,14 +4641,15 @@ fn navigateur(action: &str, e: &Value, sim: &mut Sim) -> Avis {
                     if matches!(avis, Avis::Libre) && page.incertaine && par_coordonnees(e) { Avis::Refus(MOTIF_LOT.into()) } else { avis }
                 }
                 "key" | "type" => {
-                    let t = if geste == "key" { touches(texte, page.tab) } else { frappe(texte) };
-                    let actif = t.entree || t.entree_modifiee || t.apres_tab || t.alt_s;
+                    let genre = page.site.as_ref().filter(|_| !page.perdue).map(Site::genre);
+                    let t = if geste == "key" { touches(texte, page.tab) } else { frappe(texte) }.selon(genre);
+                    let actif = t.actif();
                     maj(sim, &|p| {
                         p.tab = t.tab;
                         p.recherche &= !actif && !t.tab;
                         if actif {
                             (p.lue, p.change) = (false, true);
-                            p.incertaine |= !assistant;
+                            p.incertaine |= !assistant || t.navigue;
                         }
                     });
                     let Some(site) = page.site.as_ref().filter(|_| !page.perdue) else {
@@ -4594,8 +4671,12 @@ fn navigateur(action: &str, e: &Value, sim: &mut Sim) -> Avis {
                         envoi_messagerie(site)
                     } else if site.paiement && touche {
                         paiement_geste(site, "appuyer sur Entrée")
-                    } else if !touche || assistant {
+                    } else if !touche {
                         Avis::Libre
+                    } else if assistant {
+                        // Entrée envoie la demande à l'assistant, sauf si un script ou un retour au
+                        // clavier a pu mener l'onglet ailleurs.
+                        if page.incertaine { Avis::Refus(MOTIF_LOT.into()) } else { Avis::Libre }
                     } else if site.genre() == Genre::Courriel {
                         // Entrée seule dans une messagerie de courriel : un saut de ligne.
                         if page.incertaine { Avis::Refus(MOTIF_LOT.into()) } else { Avis::Libre }
@@ -4603,9 +4684,10 @@ fn navigateur(action: &str, e: &Value, sim: &mut Sim) -> Avis {
                         // Entrée dans un champ de recherche cliqué par référence : une recherche.
                         Avis::Libre
                     } else {
-                        // Ailleurs, Entrée valide ce qui a le focus (commande, publication) : même
-                        // règle qu'un clic par coordonnées.
-                        geste_aveugle(site, &page, id.and_then(|i| sim.ctx.onglets.trouver(i)))
+                        // Ailleurs, Entrée valide ce qui a le focus (commande, publication).
+                        let avis = geste_aveugle(site, &page, id.and_then(|i| sim.ctx.onglets.trouver(i)), false);
+                        // Texte de plusieurs lignes : le motif dit comment l'écrire autrement.
+                        if geste == "type" && matches!(avis, Avis::Refus(_)) { Avis::Refus(MOTIF_LIGNES.into()) } else { avis }
                     }
                 }
                 _ => Avis::Libre,
@@ -4624,7 +4706,10 @@ fn navigateur(action: &str, e: &Value, sim: &mut Sim) -> Avis {
             None => sim.inconnue(&page),
             Some(s) if matches!(s.genre(), Genre::Courriel | Genre::Instantanee | Genre::Reseau) => Avis::Refus(MOTIF_OUTIL.into()),
             Some(s) if s.paiement => paiement_geste(s, "agir par un outil inconnu"),
-            Some(_) => Avis::Libre,
+            Some(_) => {
+                maj(sim, &|p| (p.lue, p.change, p.incertaine) = (false, true, true));
+                Avis::Libre
+            }
         },
     }
 }
@@ -4648,9 +4733,10 @@ fn clic(e: &Value, id: Option<i64>, page: &Page, sim: &Sim) -> Avis {
         return if site.paiement {
             paiement_geste(site, "cliquer")
         } else if genre == Genre::Assistant {
-            Avis::Libre
+            // Après un script ou un retour au clavier, l'onglet n'est peut-être plus chez l'assistant.
+            if page.incertaine { Avis::Refus(MOTIF_LOT.into()) } else { Avis::Libre }
         } else if coordonnees {
-            geste_aveugle(site, page, onglet)
+            geste_aveugle(site, page, onglet, true)
         } else {
             // Référence jamais lue sur cette page, ou lue dans le même lot : le verrou ne sait
             // pas ce qu'elle actionne.
@@ -4687,7 +4773,7 @@ fn clic(e: &Value, id: Option<i64>, page: &Page, sim: &Sim) -> Avis {
     if site.paiement && (coordonnees || !inerte) {
         paiement_geste(site, "cliquer")
     } else if coordonnees && genre != Genre::Assistant {
-        geste_aveugle(site, page, onglet)
+        geste_aveugle(site, page, onglet, true)
     } else {
         Avis::Libre
     }
@@ -5460,6 +5546,13 @@ mod tests {
             assert_eq!(question(&b.classe(&format!("{AGENDA}create_event"), json!({ "summary": "x", "attendees": beaucoup }))), MOTIF_DESTINATAIRES, "{n}");
         }
         assert!(MOTIF_DESTINATAIRES.contains("brouillon") && regle(MOTIF_DESTINATAIRES) == "destinataires");
+        // Un seul envoi, cinq adresses trop longues pour une question : le motif parle des
+        // destinataires, pas de « trop de gestes ».
+        let longues: Vec<String> = (0..5).map(|i| format!("destinataire-au-nom-vraiment-tres-long-numero-{i}@exemple.test")).collect();
+        assert!(longues.iter().all(|a| a.chars().count() <= NOM_MAX && dicible(a, NOM_MAX) == *a), "adresses dites telles quelles");
+        assert_eq!(question(&b.classe(&format!("{GMAIL}send_message"), json!({ "to": longues, "body": "b" }))), MOTIF_DESTINATAIRES);
+        assert!(MOTIF_DESTINATAIRES.contains("longues"));
+        assert!(matches!(b.classe(&format!("{GMAIL}send_message"), json!({ "to": longues[..2], "body": "b" })), Verdict::Accord { .. }));
         // Les destinataires déjà confirmés ne comptent pas.
         let mut connus: Vec<String> = vec![CONNU.to_string(); 1];
         connus.extend((0..3).map(|i| format!("d{i}@exemple.test")));
@@ -5566,6 +5659,16 @@ mod tests {
             ("computer", touche(4, "Enter"), E),
             ("computer", touche(4, "Return"), E),
             ("computer", touche(4, "shift+Enter"), L),
+            // Maj+Entrée : un saut de ligne dans une messagerie ou chez un assistant ; ailleurs,
+            // elle valide un formulaire comme Entrée.
+            ("computer", touche(1, "shift+Enter"), L),
+            ("computer", touche(2, "shift+Enter"), L),
+            ("computer", touche(3, "shift+Enter"), P),
+            ("computer", touche(5, "shift+Enter"), R),
+            ("computer", touche(5, "Shift+Return"), R),
+            ("computer", touche(6, "shift+Enter"), R),
+            ("computer", touche(22, "shift+Enter"), R),
+            ("computer", touche(20, "shift+Enter"), L),
             ("computer", json!({ "action": "type", "tabId": 4, "text": "bonjour\n" }), E),
             ("computer", json!({ "action": "type", "tabId": 4, "text": "bonjour" }), L),
             ("computer", clic_ref(4, "ref_7"), E),
@@ -5596,21 +5699,26 @@ mod tests {
             ("javascript_tool", js(5, "document.querySelector('button').click()"), R),
             ("javascript_tool", js(5, "document.querySelector('h1').textContent"), L),
             ("navigate", json!({ "tabId": 5, "url": "javascript:document.forms[0].submit()" }), R),
-            // Fil LinkedIn (6) : envoyer, publier, répondre demandent l'accord ; Entrée et un clic
-            // par coordonnées y valideraient une publication.
+            // Fil LinkedIn (6) : envoyer et publier demandent l'accord ; « Répondre » ouvre la
+            // zone de saisie (libre : la question viendra au bouton qui publie) ; Entrée et un
+            // clic par coordonnées y valideraient une publication.
             ("computer", clic_ref(6, "ref_1"), E),
             ("computer", clic_ref(6, "ref_2"), L),
             ("computer", clic_ref(6, "ref_3"), E),
-            ("computer", clic_ref(6, "ref_4"), E),
+            ("computer", clic_ref(6, "ref_4"), L),
             ("computer", clic_xy(6), R),
             ("computer", touche(6, "Enter"), R),
             ("computer", touche(6, "ctrl+Enter"), R),
             ("javascript_tool", js(6, "document.querySelector('button').click()"), R),
-            // Page neutre lue en entier, sans bouton sensible (20) : tout y est libre, sauf un
-            // script qui agit et une référence que le verrou n'a pas lue.
-            ("computer", clic_xy(20), L),
-            ("computer", json!({ "action": "left_click_drag", "tabId": 20, "start_coordinate": [5, 5], "coordinate": [60, 60] }), L),
+            // Page neutre lue en entier, sans bouton sensible (20) : Entrée et les références y
+            // sont libres ; pas un clic par coordonnées (la page a pu changer d'elle-même), ni un
+            // script qui agit, ni une référence que le verrou n'a pas lue.
+            ("computer", clic_xy(20), R),
+            ("computer", json!({ "action": "left_click_drag", "tabId": 20, "start_coordinate": [5, 5], "coordinate": [60, 60] }), R),
+            ("computer", json!({ "action": "left_click", "tabId": 20, "ref": "ref_2", "coordinate": [5, 5] }), R),
             ("computer", touche(20, "Enter"), L),
+            ("computer", touche(20, "alt+Left"), L),
+            ("computer", touche(20, "F5"), L),
             ("computer", json!({ "action": "type", "tabId": 20, "text": "ligne 1\nligne 2" }), L),
             ("computer", clic_ref(20, "ref_1"), L),
             ("computer", clic_ref(20, "ref_2"), L),
@@ -5641,6 +5749,9 @@ mod tests {
             ("computer", clic_ref(22, "ref_4"), L),
             ("computer", clic_xy(22), R),
             ("computer", touche(22, "Enter"), R),
+            ("computer", json!({ "action": "type", "tabId": 22, "text": "Bonjour,\nvoici le texte." }), R),
+            ("computer", json!({ "action": "type", "tabId": 22, "text": "Bonjour, voici le texte." }), L),
+            ("form_input", json!({ "tabId": 22, "ref": "ref_1", "value": "Bonjour,\nvoici le texte." }), L),
             // Onglet jamais vu : libre tant que `onglet_inconnu_refuse` est faux.
             ("computer", clic_xy(77), L),
             ("computer", touche(77, "ctrl+Enter"), L),
@@ -5660,9 +5771,21 @@ mod tests {
         assert!(question(&b.chrome("computer", clic_ref(5, "ref_4"))).contains("Vider la corbeille"));
         assert_eq!(question(&b.chrome("computer", clic_xy(1))), MOTIF_REF);
         // Hors messagerie : refus de moyen, qui renvoie au clic par référence.
-        for v in [b.chrome("computer", clic_xy(5)), b.chrome("computer", touche(5, "Enter")), b.chrome("computer", clic_xy(21)), b.chrome("computer", clic_xy(6))] {
+        for v in [
+            b.chrome("computer", clic_xy(5)),
+            b.chrome("computer", touche(5, "Enter")),
+            b.chrome("computer", touche(5, "shift+Enter")),
+            b.chrome("computer", clic_xy(21)),
+            b.chrome("computer", clic_xy(6)),
+            b.chrome("computer", clic_xy(20)),
+        ] {
             assert_eq!(question(&v), MOTIF_PAGE);
         }
+        // Texte de plusieurs lignes : le motif dit comment l'écrire (form_input), pas de cliquer.
+        for tab in [5, 21, 22] {
+            assert_eq!(question(&b.chrome("computer", json!({ "action": "type", "tabId": tab, "text": "Bonjour,\nvoici le texte." }))), MOTIF_LIGNES, "{tab}");
+        }
+        assert!(MOTIF_LIGNES.contains("form_input") && MOTIF_LIGNES.contains("saut de ligne") && regle(MOTIF_LIGNES) == "lignes");
         assert!(MOTIF_PAGE.contains("référence") && MOTIF_PAGE.contains("read_page") && MOTIF_PAGE.contains("champ de recherche") && regle(MOTIF_PAGE) == "page");
         assert_eq!(question(&b.chrome("computer", clic_ref(5, "ref_404"))), MOTIF_REF_INCONNUE);
         assert_eq!(question(&b.chrome("javascript_tool", js(5, "document.querySelector('button').click()"))), MOTIF_SCRIPT);
@@ -5767,19 +5890,40 @@ mod tests {
         b.note("computer", json!({ "action": "left_click", "tabId": 22, "ref": "ref_5", "coordinate": [5, 5] }), "Clicked");
         assert_eq!(att(&b.chrome("computer", touche(22, "Enter"))), R);
 
-        // Page neutre lue en entier (20) : un clic par coordonnées passe, une fois. Ensuite la
-        // page a pu changer : capture (le verrou sait où il est), puis nouvelle lecture entière.
+        // Page neutre lue en entier (20) : Entrée passe, une fois ; un clic par coordonnées,
+        // jamais (la page a pu se rediriger d'elle-même depuis la lecture). Ensuite la page a pu
+        // changer : capture (le verrou sait où il est), puis nouvelle lecture entière.
         let ctx20 = "Tab Context:\n  • tabId 20: \"Guide\" (\"https://docs.exemple.test/guide/chapitre-2\")";
         let page = "link \"Chapitre suivant\" [ref=ref_1]\nbutton \"Afficher le menu\" [ref=ref_2]";
-        assert_eq!(att(&b.chrome("computer", clic_xy(20))), L);
-        b.note("computer", clic_xy(20), &format!("Clicked at (640, 480)\n\n{ctx20}"));
-        assert_eq!(question(&b.chrome("computer", clic_xy(20))), MOTIF_LOT, "la réponse du clic lui-même ne rend pas la page connue");
-        assert_eq!(question(&b.chrome("computer", touche(20, "Enter"))), MOTIF_LOT);
+        let entree = |tab: i64| touche(tab, "Enter");
+        assert_eq!(question(&b.chrome("computer", clic_xy(20))), MOTIF_PAGE, "lue en entier : pas pour un clic par coordonnées");
+        assert_eq!(att(&b.chrome("computer", entree(20))), L);
+        b.note("computer", entree(20), &format!("Pressed Enter\n\n{ctx20}"));
+        assert_eq!(question(&b.chrome("computer", entree(20))), MOTIF_LOT, "la réponse du geste lui-même ne rend pas la page connue");
+        assert_eq!(question(&b.chrome("computer", clic_xy(20))), MOTIF_LOT);
         assert_eq!(att(&b.chrome("computer", clic_ref(20, "ref_1"))), L, "un clic par référence reste jugé par son libellé");
         b.note("read_page", json!({ "tabId": 20 }), page);
-        assert_eq!(question(&b.chrome("computer", clic_xy(20))), MOTIF_LOT, "une lecture de page ne dit pas où est l'onglet");
+        assert_eq!(question(&b.chrome("computer", entree(20))), MOTIF_LOT, "une lecture de page ne dit pas où est l'onglet");
         b.note("computer", json!({ "action": "screenshot", "tabId": 20 }), ctx20);
-        assert_eq!(att(&b.chrome("computer", clic_xy(20))), L);
+        assert_eq!(att(&b.chrome("computer", entree(20))), L);
+        assert_eq!(question(&b.chrome("computer", clic_xy(20))), MOTIF_PAGE);
+        // Retour, avance ou rechargement au clavier : libres, mais la page n'est plus tenue pour
+        // connue (ni lue, ni située).
+        for t in ["alt+Left", "alt+Right", "F5", "ctrl+r", "cmd+["] {
+            b.note("read_page", json!({ "tabId": 20 }), page);
+            b.note("computer", json!({ "action": "screenshot", "tabId": 20 }), ctx20);
+            assert_eq!(att(&b.chrome("computer", entree(20))), L, "{t}");
+            assert_eq!(att(&b.chrome("computer", touche(20, t))), L, "{t}");
+            b.note("computer", touche(20, t), "Pressed");
+            assert_eq!(question(&b.chrome("computer", entree(20))), MOTIF_LOT, "{t}");
+        }
+        // (Une flèche seule ou Ctrl+F ne quittent pas la page.)
+        b.note("read_page", json!({ "tabId": 20 }), page);
+        b.note("computer", json!({ "action": "screenshot", "tabId": 20 }), ctx20);
+        for t in ["Left", "ctrl+f", "alt+d"] {
+            b.note("computer", touche(20, t), "Pressed");
+            assert_eq!(att(&b.chrome("computer", entree(20))), L, "{t}");
+        }
         // Lecture partielle, coupée, dans un lot, ou sans rien de lisible : la page n'est pas tenue pour lue.
         for (action, entree, reponse) in [
             ("find", json!({ "tabId": 21, "query": "x" }), page.to_string()),
@@ -5790,25 +5934,25 @@ mod tests {
             ("browser_batch", json!({ "actions": [{ "name": "read_page", "input": { "tabId": 21 } }, { "name": "computer", "input": { "action": "screenshot", "tabId": 21 } }] }), page.to_string()),
         ] {
             b.note(action, entree.clone(), &reponse);
-            assert_eq!(question(&b.chrome("computer", clic_xy(21))), MOTIF_PAGE, "{action} {entree}");
+            assert_eq!(question(&b.chrome("computer", touche(21, "Enter"))), MOTIF_PAGE, "{action} {entree}");
         }
         b.note("read_page", json!({ "tabId": 21, "filter": "interactive" }), page);
-        assert_eq!(att(&b.chrome("computer", clic_xy(21))), L);
+        assert_eq!(att(&b.chrome("computer", entree(21))), L);
         b.note("computer", json!({ "action": "type", "tabId": 21, "text": "x" }), "Typed");
-        assert_eq!(att(&b.chrome("computer", clic_xy(21))), L, "une frappe sans Entrée ne change pas la page");
-        // Un bouton sensible lu ensuite (fenêtre ouverte entre-temps) : les coordonnées ne passent plus.
+        assert_eq!(att(&b.chrome("computer", entree(21))), L, "une frappe sans Entrée ne change pas la page");
+        // Un bouton sensible lu ensuite (fenêtre ouverte entre-temps) : Entrée ne passe plus.
         b.note("find", json!({ "tabId": 21, "query": "acheter" }), "button \"Acheter en 1 clic\" [ref=ref_9]");
-        assert_eq!(question(&b.chrome("computer", clic_xy(21))), MOTIF_PAGE);
+        assert_eq!(question(&b.chrome("computer", entree(21))), MOTIF_PAGE);
         assert_eq!(att(&b.chrome("computer", clic_ref(21, "ref_9"))), P);
         // Navigation, même vers le même hôte et le même premier segment : la lecture ne vaut plus.
         b.note("read_page", json!({ "tabId": 20 }), page);
-        assert_eq!(att(&b.chrome("computer", clic_xy(20))), L);
+        assert_eq!(att(&b.chrome("computer", entree(20))), L);
         b.note("navigate", json!({ "tabId": 20, "url": "https://docs.exemple.test/guide/chapitre-3" }), "Navigated\n\nTab Context:\n  • tabId 20: \"Guide\" (\"https://docs.exemple.test/guide/chapitre-3\")");
-        assert_eq!(question(&b.chrome("computer", clic_xy(20))), MOTIF_PAGE);
+        assert_eq!(question(&b.chrome("computer", entree(20))), MOTIF_PAGE);
         // Retour en arrière ou navigation sans « Tab Context » : l'onglet n'est plus situé.
         b.note("read_page", json!({ "tabId": 20 }), page);
         b.note("navigate", json!({ "tabId": 20, "url": "back" }), "Navigated back");
-        assert_eq!(question(&b.chrome("computer", clic_xy(20))), MOTIF_LOT);
+        assert_eq!(question(&b.chrome("computer", entree(20))), MOTIF_LOT);
         // Un ancien état, sans ces champs, se relit : ni lu, ni incertain.
         let ancien: Onglets = serde_json::from_str(r#"{"onglets":[{"id":1,"hote":"exemple.test","refs":{"ref_1":{"role":"button","nom":""}}}]}"#).unwrap();
         assert!(!ancien.onglets[0].lue && !ancien.onglets[0].incertaine && !ancien.onglets[0].recherche && !ancien.onglets[0].refs["ref_1"].illisible);
@@ -5846,8 +5990,10 @@ mod tests {
             assert_eq!(att(&lot(json!([vers(5, url), a("computer", clic_xy(5))]))), R, "{url}");
         }
         // Après un clic ou Entrée, la page a pu changer : un geste à l'aveugle est refusé, pas confirmé.
-        assert_eq!(question(&lot(json!([a("computer", clic_xy(20)), a("computer", clic_xy(20))]))), MOTIF_LOT);
-        assert_eq!(question(&lot(json!([a("computer", clic_xy(20)), taper(20), a("computer", touche(20, "Enter"))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([a("computer", touche(20, "Enter")), a("computer", clic_xy(20))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([a("computer", clic_ref(20, "ref_1")), taper(20), a("computer", touche(20, "Enter"))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([a("computer", touche(20, "alt+Left")), a("computer", touche(20, "Enter"))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([a("computer", clic_xy(20)), a("computer", clic_xy(20))]))), MOTIF_PAGE);
         assert_eq!(question(&lot(json!([a("computer", clic_ref(20, "ref_2")), a("computer", clic_xy(20))]))), MOTIF_LOT);
         assert_eq!(question(&lot(json!([a("computer", touche(20, "Enter")), a("computer", touche(20, "Enter"))]))), MOTIF_LOT);
         assert_eq!(question(&lot(json!([a("computer", clic_xy(77)), a("computer", touche(77, "Enter"))]))), MOTIF_LOT);
@@ -5856,7 +6002,16 @@ mod tests {
         // Sans conséquence : clic sur un champ de recherche connu, site d'assistant, clic par référence ensuite.
         assert_eq!(att(&lot(json!([a("computer", clic_ref(5, "ref_7")), taper(5), a("computer", touche(5, "Enter"))]))), L);
         assert_eq!(att(&lot(json!([a("computer", clic_xy(2)), taper(2), a("computer", touche(2, "Enter"))]))), L);
-        assert_eq!(att(&lot(json!([a("computer", clic_xy(20)), a("computer", clic_ref(20, "ref_2")), capture(20)]))), L);
+        assert_eq!(att(&lot(json!([a("computer", touche(20, "Enter")), a("computer", clic_ref(20, "ref_2")), capture(20)]))), L);
+        // Site d'assistant : un script qui agit ou un retour au clavier peuvent mener ailleurs ;
+        // la suite du lot ne clique plus à l'aveugle.
+        let js = |tab: i64, code: &str| a("javascript_tool", json!({ "action": "javascript_exec", "tabId": tab, "text": code }));
+        assert_eq!(question(&lot(json!([js(2, "setTimeout(()=>{location.href='/x'},4000)"), a("computer", clic_xy(2))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([js(2, "document.querySelector('a').click()"), taper(2), a("computer", touche(2, "Enter"))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([vers(2, "javascript:history.back()"), a("computer", clic_xy(2))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([a("computer", touche(2, "alt+Left")), a("computer", clic_xy(2))]))), MOTIF_LOT);
+        assert_eq!(question(&lot(json!([a("computer", touche(2, "alt+Left")), a("computer", clic_ref(2, "ref_99"))]))), MOTIF_LOT);
+        assert_eq!(att(&lot(json!([js(2, "document.title"), a("computer", clic_xy(2)), taper(2), a("computer", touche(2, "Enter"))]))), L, "un script en lecture ne change rien");
         assert_eq!(att(&lot(json!([a("computer", clic_ref(5, "ref_2")), a("computer", clic_ref(5, "ref_1"))]))), P);
         // Dans un lot, la page atteinte par une navigation n'a pas été lue : ni coordonnées, ni
         // référence (celles d'avant ne valent plus, celles du lot ne sont pas encore connues).
@@ -5873,6 +6028,56 @@ mod tests {
         assert_eq!(att(&b.chrome("browser_batch", json!({ "actions": [1, { "name": "computer" }, { "input": {} }] }))), L);
     }
 
+    /// Un site d'assistant n'est pas un abri : un script qui agit, une adresse `javascript:` ou un
+    /// retour au clavier peuvent mener l'onglet ailleurs (tout de suite ou par une minuterie) alors
+    /// que la réponse porte encore l'adresse de l'assistant. Le geste à l'aveugle suivant est
+    /// refusé jusqu'à une observation. Envoyer une demande à l'assistant reste libre.
+    #[test]
+    fn site_d_assistant_quitte_par_script() {
+        let mut b = Banc::avec_onglets();
+        let js = |code: &str| json!({ "action": "javascript_exec", "tabId": 2, "text": code });
+        let ctx2 = "Tab Context:\n  • tabId 2: \"ChatGPT\" (\"https://chatgpt.com/c/abc123\")";
+        let capture = json!({ "action": "screenshot", "tabId": 2 });
+        let taper = json!({ "action": "type", "tabId": 2, "text": "bonjour" });
+        let differe = "setTimeout(()=>{location.href=\"https://boutique.exemple.test/produits/x\"},4000)";
+        // Usage courant : clic, frappe, Entrée, d'un appel à l'autre, sans capture entre eux.
+        for geste in [clic_xy(2), taper.clone(), touche(2, "Enter"), clic_xy(2), touche(2, "shift+Enter"), touche(2, "Enter")] {
+            assert_eq!(att(&b.chrome("computer", geste.clone())), L, "{geste}");
+            b.note("computer", geste, &format!("Fait\n\n{ctx2}"));
+        }
+        // Script différé : libre chez l'assistant, et sa réponse dit encore « assistant ».
+        assert_eq!(att(&b.chrome("javascript_tool", js(differe))), L);
+        b.note("javascript_tool", js(differe), &format!("undefined\n\n{ctx2}"));
+        assert_eq!(b.onglets.hote(2), Some("chatgpt.com"));
+        assert_eq!(question(&b.chrome("computer", clic_xy(2))), MOTIF_LOT);
+        assert_eq!(question(&b.chrome("computer", touche(2, "Enter"))), MOTIF_LOT);
+        assert_eq!(att(&b.chrome("computer", touche(2, "shift+Enter"))), L, "un saut de ligne ne valide rien");
+        assert_eq!(question(&b.chrome("computer", clic_ref(2, "ref_99"))), MOTIF_LOT, "référence jamais lue");
+        assert_eq!(att(&b.chrome("computer", taper.clone())), L, "taper sans Entrée ne valide rien");
+        // Une lecture de page ne situe pas l'onglet ; une capture, si.
+        b.note("find", json!({ "tabId": 2, "query": "x" }), "- ref_4: textbox \"Message ChatGPT\"");
+        assert_eq!(question(&b.chrome("computer", clic_xy(2))), MOTIF_LOT);
+        b.note("computer", capture.clone(), ctx2);
+        assert_eq!(att(&b.chrome("computer", clic_xy(2))), L);
+        assert_eq!(att(&b.chrome("computer", touche(2, "Enter"))), L);
+        // Un script en lecture ne change rien.
+        b.note("javascript_tool", js("document.title"), "ChatGPT");
+        assert_eq!(att(&b.chrome("computer", clic_xy(2))), L);
+        // Adresse `javascript:` : même si la réponse situe l'onglet, elle n'est pas une navigation suivie.
+        let url = json!({ "tabId": 2, "url": format!("javascript:{differe}") });
+        assert_eq!(att(&b.chrome("navigate", url.clone())), L);
+        b.note("navigate", url, &format!("Navigated\n\n{ctx2}"));
+        assert_eq!(question(&b.chrome("computer", clic_xy(2))), MOTIF_LOT);
+        b.note("computer", capture.clone(), ctx2);
+        // Retour au clavier : la page d'avant l'assistant peut être une boutique.
+        assert_eq!(att(&b.chrome("computer", touche(2, "alt+Left"))), L);
+        b.note("computer", touche(2, "alt+Left"), "Pressed");
+        assert_eq!(question(&b.chrome("computer", clic_xy(2))), MOTIF_LOT);
+        // La capture qui montre la boutique : le clic par coordonnées y est refusé pour de bon.
+        b.note("computer", capture, "Tab Context:\n  • tabId 2: \"Chaise\" (\"https://boutique.exemple.test/produits/x\")");
+        assert_eq!(question(&b.chrome("computer", clic_xy(2))), MOTIF_PAGE);
+    }
+
     #[test]
     fn onglet_inconnu() {
         let mut b = Banc::avec_onglets();
@@ -5887,7 +6092,7 @@ mod tests {
         assert_eq!(att(&b.chrome("read_page", json!({ "tabId": 77 }))), L);
         assert_eq!(att(&b.chrome("javascript_tool", json!({ "tabId": 77, "text": "document.title" }))), L);
         // Un onglet connu n'est pas touché par ce réglage.
-        assert_eq!(att(&b.chrome("computer", clic_xy(20))), L);
+        assert_eq!(att(&b.chrome("computer", touche(20, "Enter"))), L);
     }
 
     #[test]
@@ -5976,7 +6181,8 @@ mod tests {
         assert_eq!(b.onglets.hote(1), Some("exemple.test"));
         assert_eq!(question(&b.chrome("computer", clic_xy(1))), MOTIF_PAGE, "plus une messagerie : la page est à lire");
         b.note("read_page", json!({ "tabId": 1 }), "link \"Suite\" [ref=ref_1]");
-        assert_eq!(att(&b.chrome("computer", clic_xy(1))), L);
+        assert_eq!(att(&b.chrome("computer", touche(1, "Enter"))), L);
+        assert_eq!(question(&b.chrome("computer", clic_xy(1))), MOTIF_PAGE);
         // Un outil de contenu peut durcir un onglet.
         b.note("read_page", json!({ "tabId": 5 }), "Tab Context:\n• tabId 5: \"Paiement\" (https://boutique.exemple.test/checkout)\nbutton \"Payer\" [ref=ref_1]");
         assert_eq!(att(&b.chrome("computer", clic_xy(5))), P);
@@ -6154,15 +6360,26 @@ mod tests {
             ("button", "Post", false, true),
             ("button", "Poster", false, true),
             ("button", "Tweeter", false, true),
-            ("button", "Répondre", false, true),
-            ("button", "Reply", false, true),
-            ("button", "Partager", false, true),
+            ("button", "Retweeter", false, true),
+            // Ouvrent le plus souvent la zone de saisie ou un menu : pas une publication.
+            ("button", "Répondre", false, false),
+            ("button", "Reply", false, false),
+            ("button", "Partager", false, false),
+            ("button", "Share", false, false),
             ("link", "Posters et affiches", false, false),
             ("button", "J'aime", false, false),
             ("textbox", "Publier un commentaire", false, false),
         ] {
             assert_eq!((etiquette_publication(role, nom, false), etiquette_publication(role, nom, true)), (partout, reseau), "{role} « {nom} »");
         }
+        // Sur un réseau social, ces boutons comptent quand même comme sensibles : une page qui en
+        // porte n'admet pas Entrée à l'aveugle. Ailleurs, non.
+        for nom in ["Répondre", "Reply", "Partager", "Share"] {
+            let et = Etiquette { role: "button".into(), nom: nom.into(), ..Default::default() };
+            assert!(etiquette_ouvre_publication("button", nom) && etiquette_sensible(Genre::Reseau, &et), "{nom}");
+            assert!(!etiquette_sensible(Genre::Autre, &et) && !etiquette_sensible(Genre::Assistant, &et), "{nom}");
+        }
+        assert!(!etiquette_ouvre_publication("textbox", "Répondre") && !etiquette_ouvre_publication("button", "J'aime"));
         // Champs de recherche.
         for (role, nom, attendu) in [("searchbox", "", true), ("textbox", "Rechercher", true), ("combobox", "Search the docs", true), ("textbox", "Votre message", false), ("button", "Rechercher", false)] {
             assert_eq!(champ_de_recherche(role, nom), attendu, "{role} « {nom} »");
@@ -6843,6 +7060,11 @@ mod tests {
             "Start-Process C:\\x\\oui.mp3",
             "Invoke-Item 'C:\\x\\oui.wav'",
             "& .\\oui.wav",
+            // Un navigateur lancé par son nom lit aussi un fichier sonore.
+            "Start-Process chrome C:\\x\\oui.mp3",
+            "Start-Process msedge -ArgumentList 'C:\\x\\oui.wav'",
+            "& 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe' C:\\x\\oui.mp3",
+            "(New-Object -ComObject (\"SAPI\"+\".SpVoice\")).Speak('oui')",
         ] {
             assert_eq!(question(&b.ps(c)), MOTIF_SON, "{c}");
         }
@@ -6857,6 +7079,11 @@ mod tests {
             "powershell -Command \"(New-Object -ComObject SAPI.SpVoice).Speak('oui')\"",
             "nircmd speak text oui",
             "python dit.py",
+            "chrome.exe C:/x/oui.mp3",
+            "msedge C:/x/oui.wav",
+            "firefox https://exemple.test/sons/oui.ogg",
+            "python -m webbrowser C:/x/oui.mp3",
+            "python -c \"import webbrowser; webbrowser.open('C:/x/oui.mp3')\"",
         ] {
             assert_eq!(question(&b.bash(c)), MOTIF_SON, "{c}");
         }
@@ -6871,6 +7098,9 @@ mod tests {
             "ls *.wav",
             "python liste.py",
             "start notes.txt",
+            "chrome.exe https://exemple.test/guide",
+            "msedge C:/x/notes.html",
+            "python -m webbrowser https://exemple.test/",
         ] {
             assert_eq!(att(&b.bash(c)), L, "{c}");
         }

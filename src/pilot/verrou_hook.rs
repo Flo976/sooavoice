@@ -560,32 +560,43 @@ fn prendre_temoin(fichier: &Path) -> Tour {
     {
         return Tour::Erreur(format!("témoin d'accord : {}", e.kind()));
     }
-    let ouvert = std::fs::OpenOptions::new()
-        .write(true)
-        .access_mode(GENERIC_WRITE | DELETE)
-        .share_mode(0)
-        .create_new(true)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(fichier);
-    match ouvert {
+    let ouvrir = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_WRITE | DELETE)
+            .share_mode(0)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(fichier)
+    };
+    let pris = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AlreadyExists || e.raw_os_error().is_some_and(|c| PRIS.contains(&c));
+    match ouvrir() {
         Ok(f) => Tour::Pris(Box::new(f)),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || e.raw_os_error().is_some_and(|c| PRIS.contains(&c)) => {
-            temoin_present(fichier);
-            Tour::Occupe
-        }
+        // Déjà là : tenu par un autre hook, ou resté d'un arrêt brutal (alors retiré, et repris).
+        Err(e) if pris(&e) => match temoin_present(fichier) {
+            true => Tour::Occupe,
+            false => match ouvrir() {
+                Ok(f) => Tour::Pris(Box::new(f)),
+                Err(e) if pris(&e) => Tour::Occupe,
+                Err(e) => Tour::Erreur(format!("témoin d'accord : {}", e.kind())),
+            },
+        },
         Err(e) => Tour::Erreur(format!("témoin d'accord : {}", e.kind())),
     }
 }
 
-/// Un hook tient le témoin. Un témoin plus vieux que la garde n'est tenu par personne (arrêt
-/// brutal du PC) : il est retiré.
+/// Un hook tient le témoin. Jugé par le système, pas par l'âge du fichier : tenu sans partage, le
+/// témoin ne peut pas être supprimé par un autre ; s'il se laisse supprimer, personne ne le tient
+/// (resté d'un arrêt brutal du PC) et il est retiré. Absent (le cas du chemin libre) : rien n'est
+/// tenté.
 fn temoin_present(fichier: &Path) -> bool {
-    let Ok(m) = std::fs::metadata(fichier) else { return false };
-    let age = m.modified().ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
-    if age > GARDE + Duration::from_secs(30) && std::fs::remove_file(fichier).is_ok() {
+    if std::fs::symlink_metadata(fichier).is_err() {
         return false;
     }
-    true
+    match std::fs::remove_file(fichier) {
+        Ok(()) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// La sortie standard peut porter une décision. La bibliothèque standard tient pour réussie une
@@ -1390,13 +1401,20 @@ mod tests {
         assert!(!temoin_present(&f) && !f.exists(), "lâché : supprimé par le système");
         let Tour::Pris(tour) = prendre_temoin(&f) else { panic!("témoin non repris") };
         drop(tour);
-        // Témoin resté d'un arrêt brutal (personne ne le tient, vieux) : retiré.
+        // Témoin resté d'un arrêt brutal (personne ne le tient) : retiré tout de suite, quel que
+        // soit son âge, même daté du futur. Aucun appel n'attend un accord que personne ne demande.
         std::fs::write(&f, "").unwrap();
-        assert!(temoin_present(&f), "récent : tenu pour vivant");
-        let vieux = std::time::SystemTime::now() - (GARDE + Duration::from_secs(60));
-        std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_modified(vieux).unwrap();
-        assert!(!temoin_present(&f) && !f.exists());
-        assert!(matches!(prendre_temoin(&f), Tour::Pris(_)));
+        assert!(!temoin_present(&f) && !f.exists(), "récent mais tenu par personne");
+        std::fs::write(&f, "").unwrap();
+        let futur = std::time::SystemTime::now() + Duration::from_secs(86_400);
+        std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_modified(futur).unwrap();
+        assert!(!temoin_present(&f) && !f.exists(), "daté du futur");
+        // Et il ne barre pas le tour : pris malgré le fichier resté là.
+        std::fs::write(&f, "").unwrap();
+        let Tour::Pris(tour) = prendre_temoin(&f) else { panic!("témoin orphelin non repris") };
+        assert!(temoin_present(&f), "repris : tenu");
+        drop(tour);
+        assert!(!f.exists());
         let _ = std::fs::remove_dir_all(&dir);
         // La sortie standard des tests existe ; sans sortie, un refus sort en code de blocage.
         let _ = sortie_ouverte();
@@ -1515,7 +1533,7 @@ mod tests {
         let refus = motif(&repondre(&clic, &m));
         assert!(refus.contains("référence") && refus.contains("read_page"), "{refus}");
         assert_eq!(m.traces.borrow().last().unwrap().regle, "page");
-        // Lue en entier, sans bouton sensible : libre ; par référence aussi.
+        // Lue en entier : un clic par coordonnées reste refusé ; par référence, il est jugé.
         let mut lecture: Value = serde_json::from_slice(&entree("PostToolUse", &format!("{CHROME}read_page"), json!({ "tabId": 7, "filter": "interactive" }))).unwrap();
         lecture["tool_response"] = json!([{ "type": "text", "text": "link \"Suite\" [ref=ref_1]\nbutton \"Acheter maintenant\" [ref=ref_2]" }]);
         let par_ref = |r: &str| entree("PreToolUse", &format!("{CHROME}computer"), json!({ "action": "left_click", "tabId": 7, "ref": r }));
@@ -1524,7 +1542,8 @@ mod tests {
         assert!(motif(&repondre(&par_ref("ref_2"), &m)).contains("paiement"), "par référence : l'accord est demandé (application absente ici)");
         lecture["tool_response"] = json!([{ "type": "text", "text": "link \"Suite\" [ref=ref_1]" }]);
         assert_eq!(repondre(lecture.to_string().as_bytes(), &m), None);
-        assert_eq!(repondre(&clic, &m), None, "page lue en entier et sans risque : libre");
+        assert!(motif(&repondre(&clic, &m)).contains("référence"), "même lue en entier et sans bouton sensible : pas par coordonnées");
+        assert_eq!(repondre(&par_ref("ref_1"), &m), None, "par référence, sur un lien neutre : libre");
         // Le même onglet arrivé sur une messagerie : le clic par coordonnées est refusé.
         post["tool_input"]["url"] = json!("https://mail.google.com/mail/u/0/");
         post["tool_response"][1]["text"] = json!("\n\nTab Context:\n- Executed on tabId: 7\n- Available tabs:\n  • tabId 7: \"Gmail\" (\"https://mail.google.com/mail/u/0/#inbox\")");
