@@ -27,6 +27,7 @@ pub mod ui;
 use std::path::PathBuf;
 
 use super::arrange::{self, WinInfo};
+use super::verrou_hook::{Demande, Issue};
 use crate::voicecmd::normalize;
 
 /// Fait et constaté.
@@ -270,14 +271,8 @@ pub(crate) fn fenetre_designee(selecteur: &str) -> Result<(WinInfo, String), Str
 
 // ------------------------------------------------------------------ verrou des gestes
 
-/// Geste qui demande un accord vocal avant d'être fait. (Définie ici le temps de la fusion avec
-/// le canal d'accord de l'application.)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Categorie {
-    Paiement,
-    Suppression,
-    Envoi,
-}
+/// Geste qui demande un accord vocal avant d'être fait : les catégories du verrou.
+pub use crate::pilot::verrou::Categorie;
 
 /// Verbes (mots entiers, normalisés) qui paient, achètent, commandent ou abonnent par eux-mêmes.
 /// « pay » compris, même dans « Google Pay » : sur une page de paiement, ce bouton paie.
@@ -506,11 +501,21 @@ pub fn geste_verrouille_dans(nom: &str, programme: &str, porteurs: &[String], ca
     Some((c, question(nom, &prog, c, ", d'après ce qui l'entoure")))
 }
 
-/// Point d'appel unique de l'accord vocal avant un geste verrouillé. Le canal vers l'application
-/// n'existe pas encore dans cette version : refuse toujours. `Ok(true)` : accordé ; `Ok(false)` :
-/// refusé par l'utilisateur ; `Err` : accord impossible à demander.
-fn demander_accord(_categorie: Categorie, _question: &str) -> Result<bool, String> {
-    Err("accord vocal indisponible dans cette version".into())
+/// Point d'appel unique de l'accord vocal avant un geste verrouillé : la question est posée à la
+/// voix par l'application, par le même canal que le hook du verrou. `Ok(true)` : accordé (un oui
+/// venu du micro) ; `Ok(false)` : pas de oui ; `Err` : accord impossible à demander.
+fn demander_accord(categorie: Categorie, question: &str) -> Result<bool, String> {
+    let d = Demande { categorie, question, resume: "geste verrouillé dans une fenêtre (pilote-ui)", retenir: &[] };
+    accord_en_resultat(crate::pilot::verrou_hook::accord_vocal(&d), categorie)
+}
+
+/// Seul `Issue::Accorde` vaut un accord.
+fn accord_en_resultat(issue: Issue, categorie: Categorie) -> Result<bool, String> {
+    match issue {
+        Issue::Accorde => Ok(true),
+        Issue::Non | Issue::SansReponse => Ok(false),
+        autre => Err(autre.motif(categorie).trim_end_matches('.').to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -785,8 +790,16 @@ mod tests {
         assert!(q.contains("« Payer 12,90 € »") && q.contains("dans chrome") && q.contains("paiement") && q.ends_with('?'), "{q}");
         let (_, q) = geste_verrouille("Envoyer", "").unwrap();
         assert!(q.contains("cette fenêtre"), "{q}");
-        // Dans cette version, l'accord ne peut pas être demandé : toujours refusé.
-        assert_eq!(demander_accord(c, &q), Err("accord vocal indisponible dans cette version".to_string()));
+        // Seul un oui réel actionne ; le reste refuse (le vrai canal n'est pas appelé ici).
+        assert_eq!(accord_en_resultat(Issue::Accorde, c), Ok(true));
+        assert_eq!(accord_en_resultat(Issue::Non, c), Ok(false));
+        assert_eq!(accord_en_resultat(Issue::SansReponse, c), Ok(false));
+        for i in [Issue::Muet, Issue::Occupe, Issue::Absente, Issue::Erreur("canal coupé".into())] {
+            let e = accord_en_resultat(i.clone(), c).unwrap_err();
+            assert!(e.contains("paiement") && !e.ends_with('.'), "{i:?} : {e}");
+        }
+        // La question passe telle quelle la barrière du canal (caractères que la voix dit).
+        assert_eq!(crate::pilot::verrou_hook::question_dicible(&q), q);
         // Question d'un geste verrouillé par ce qui l'entoure.
         let (_, q) = geste_verrouille_dans("12,90 €", "chrome.exe", &["Payer".to_string()], &[]).unwrap();
         assert!(q.contains("« 12,90 € »") && q.contains("il est dans « Payer »"), "{q}");

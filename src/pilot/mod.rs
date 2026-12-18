@@ -39,6 +39,7 @@ pub mod outils;
 pub mod parole;
 pub mod quick;
 pub mod verrou;
+pub mod verrou_hook;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;

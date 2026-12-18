@@ -125,6 +125,10 @@ enum Cmd {
     /// Hook « Stop » de cette conversation : dépose la réponse pour la bulle
     #[command(hide = true)]
     ClaudeReponse { dossier: PathBuf },
+    /// Hooks « PreToolUse » et « PostToolUse » de cette conversation : le verrou (entrée du hook
+    /// sur l'entrée standard, décision sur la sortie standard)
+    #[command(hide = true)]
+    ClaudeVerrou,
     /// Écrit la fenêtre qui affiche la console d'un processus (rangement : « le terminal »)
     #[command(hide = true)]
     ConsoleFenetre { pid: u32 },
@@ -411,6 +415,11 @@ fn setup_console(interactive: bool) -> bool {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Verrou : lancé avant CHAQUE outil de la conversation Claude. Au plus court, sans console ni
+    // analyse des arguments.
+    if args.len() == 1 && args[0] == "claude-verrou" {
+        return std::process::ExitCode::from(pilot::verrou_hook::executer() as u8);
+    }
     let app_mode = args.is_empty()
         || args.iter().all(|a| a == "--autostart" || a.starts_with("--apres-plantage"))
         || args.first().map(String::as_str) == Some("run");
@@ -495,6 +504,7 @@ fn real_main() -> Result<i32> {
         Some(Cmd::PiloteFichier { action }) => return Ok(pilot::outils::fichier::executer(&action)),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
+        Some(Cmd::ClaudeVerrou) => return Ok(pilot::verrou_hook::executer()),
         Some(Cmd::ConsoleFenetre { pid }) => pilot::arrange::win::console_window_command(pid).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::Connaissance) => return pilot::connaissance(),
         Some(Cmd::VoixEssai { texte, voix, vitesse, wav }) => voix::essai(&texte, &voix, vitesse, wav.as_deref())?,
