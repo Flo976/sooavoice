@@ -1035,8 +1035,8 @@ défaut de Windows). La voix est fabriquée sur le PC.
 
 - **Ce qui est dit** : la première ligne de la réponse de Claude, et sa question finale s'il en pose
   une, au plus 300 caractères environ. Le reste est dans la bulle et dans la conversation. Sont
-  dits aussi : les confirmations demandées par Freefall, les échecs et les ordres refusés ou non
-  compris. Un ordre réussi n'est pas annoncé, ni une tâche Freefall finie : la bulle suffit.
+  dits aussi : les confirmations demandées par Freefall, les échecs, les ordres refusés, et
+  « Freefall pense avoir fini » (il n'a pas vérifié). Un ordre simple réussi n'est pas annoncé.
 - **Répondre** : maintenez Ctrl droit et parlez. L'appui fait **taire la voix tout de suite**, et ce
   qu'elle avait encore à dire est abandonné. « Ajanony » la fait taire aussi.
 - **Pendant que la voix parle, le micro est sourd** (dictée et mains libres), sinon elle serait prise
