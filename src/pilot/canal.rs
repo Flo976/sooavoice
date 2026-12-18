@@ -193,9 +193,12 @@ pub fn empreinte_valide(e: &str) -> Option<String> {
     (e.len() == 64 && e.bytes().all(|b| b.is_ascii_hexdigit())).then(|| e.to_ascii_lowercase())
 }
 
+/// Nom du fichier des destinataires confirmés, dans `%APPDATA%\Sooavoice`.
+pub const FICHIER_DESTINATAIRES: &str = "pilote-destinataires.txt";
+
 /// `%APPDATA%\Sooavoice\pilote-destinataires.txt` : une empreinte par ligne.
 pub fn fichier_destinataires() -> Option<PathBuf> {
-    crate::config::data_dir().ok().map(|d| d.join("pilote-destinataires.txt"))
+    crate::config::data_dir().ok().map(|d| d.join(FICHIER_DESTINATAIRES))
 }
 
 /// Empreintes déjà confirmées à la voix (fichier absent : aucune).
@@ -276,14 +279,14 @@ pub fn echec(resultat: &str) -> bool {
 
 /// Caractère que la voix dit ou respecte (lettres, chiffres, ponctuation courante). Même liste que
 /// le nettoyage de `voix::phrases` : tout autre caractère y est remplacé par une espace, donc tu.
-fn dicible(c: char) -> bool {
+pub(crate) fn dicible(c: char) -> bool {
     c.is_alphanumeric()
         || c == ' '
         || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '…' | '\'' | '’' | '"' | '«' | '»' | '(' | ')' | '-' | '–' | '—' | '/' | '+' | '=' | '%' | '€' | '$' | '°' | '&' | '@')
 }
 
 /// Demande d'accord lue d'une requête (Err : réponse de refus à renvoyer telle quelle).
-fn lire_accord(req: &Value, fichier: Option<PathBuf>) -> Result<AccordDemande, Value> {
+pub(crate) fn lire_accord(req: &Value, fichier: Option<PathBuf>) -> Result<AccordDemande, Value> {
     let texte = |c: &str| req.get(c).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
     let categorie = texte("categorie");
     if !CATEGORIES.contains(&categorie.as_str()) {

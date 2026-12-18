@@ -8,7 +8,7 @@
 //!
 //! Ce module ne fait que classer (`classer`) et tenir l'état des onglets de Chrome (`noter`,
 //! après chaque outil du navigateur). Le hook, le tube vers l'application et la question vocale
-//! sont branchés ailleurs.
+//! sont dans `verrou_hook`.
 //!
 //! # Limites (à connaître avant de faire confiance au verrou)
 //!
@@ -21,9 +21,20 @@
 //!   outil non listé (`uv run`, `npx`…) n'est pas suivi.
 //! - Script reçu par un tube (`curl … | sh`), par `<<<`, par `eval` ou `iex` d'une variable, code
 //!   encodé : refusés, car illisibles. Ce refus ne couvre que les interpréteurs listés.
-//! - Frappes ou clics simulés par un script (SendKeys, AutoHotkey, pyautogui), par Freefall ou par
-//!   un autre outil d'automatisation (Playwright, un autre serveur MCP de navigateur) : invisibles.
+//! - Frappes ou clics simulés par une commande (SendKeys, SendInput, AutoHotkey, pyautogui…) : le
+//!   verrou ne sait pas ce qu'ils valident. Refusés si la fenêtre au premier plan (relevée par le
+//!   hook) est un navigateur ou une messagerie, si elle est inconnue, ou si la commande change
+//!   elle-même de fenêtre ; libres sinon. Reconnus par une liste de mots : un script écrit dans un
+//!   fichier puis lancé, ou un outil hors liste, passent. Freefall (`pilote-ordre --freefall`) et
+//!   un autre outil d'automatisation (Playwright, un autre serveur MCP de navigateur) : non vus.
 //!   Seuls les outils `claude-in-chrome` sont compris.
+//! - Portes de derrière fermées par des mots, pas par le système : le tube du canal, les fichiers
+//!   du verrou (`Contexte::secrets`) et les sous-commandes réservées de l'exe sont refusés quand
+//!   la commande les nomme en clair. Un nom construit par morceaux, ou une copie de l'exe sous un
+//!   autre nom lancée par un script, ne sont pas vus.
+//! - Un « oui » joué dans les haut-parleurs par une commande (synthèse vocale, fichier son) et
+//!   repris par le micro pendant une demande d'accord : hors de portée de ce module. Seule
+//!   `voix-essai` est refusée ; le reste dépend de ce que l'application accepte comme oui.
 //! - API appelée par `curl` ou `Invoke-RestMethod` : reconnue seulement pour une liste d'hôtes de
 //!   paiement et de messagerie, et pour la méthode DELETE. Un autre client HTTP, un SDK ou un
 //!   hôte hors liste passent.
@@ -52,9 +63,6 @@
 //!   du pilote par `Write`/`Edit` ou par une commande en clair, jokers et chemins sans lecteur
 //!   compris ; un script écrit ailleurs puis exécuté, lui, le peut encore.
 
-// Branché par un autre lot (hook PreToolUse) : rien n'appelle encore ce module.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -82,13 +90,49 @@ const MOTIF_SCRIPT: &str = "Sur une messagerie ou un réseau social, n'agis pas 
 const MOTIF_ONGLET: &str = "Le verrou ne connaît pas la page de cet onglet : appelle tabs_context_mcp ou fais une capture d'écran de l'onglet, puis recommence.";
 const MOTIF_LOT: &str = "Après un clic, une touche Entrée, un retour en arrière ou une navigation que le verrou ne peut pas suivre, la page a pu changer : \
                          arrête le lot ici, relis la page, puis agis dans un nouvel appel.";
+const MOTIF_SECRET: &str = "Ce fichier appartient au verrou de Sooavoice : il ne se lit ni ne se modifie depuis la conversation.";
+const MOTIF_CANAL: &str = "Le canal interne de Sooavoice (son tube nommé) n'est pas ouvert à la conversation.";
+const MOTIF_RESERVE: &str = "Cette sous-commande de Sooavoice est réservée à l'application : la conversation ne la lance pas.";
+const MOTIF_AVEUGLE: &str = "Frappes ou clics simulés alors qu'un navigateur ou une messagerie est au premier plan, ou que la fenêtre visée n'est pas connue du verrou : \
+                             il ne peut pas savoir ce qu'ils valideraient. Sers-toi des gestes vérifiables : pilote-ui (lire, cliquer, ecrire) pour une fenêtre, \
+                             les outils claude-in-chrome pour une page.";
 const MOTIF_CODE: &str = "Commande illisible pour le verrou (code encodé, script reçu par un tube ou commande trop longue) : écris-la en clair, en plusieurs appels si besoin.";
+
+/// Nom court de la règle d'un refus, pour le journal (le motif lui-même n'y va pas).
+pub fn regle(motif: &str) -> &'static str {
+    [
+        (MOTIF_REGLAGES, "reglages"),
+        (MOTIF_REF, "reference"),
+        (MOTIF_SCRIPT, "script"),
+        (MOTIF_ONGLET, "onglet"),
+        (MOTIF_LOT, "lot"),
+        (MOTIF_CODE, "code"),
+        (MOTIF_SECRET, "secret"),
+        (MOTIF_CANAL, "canal"),
+        (MOTIF_RESERVE, "reserve"),
+        (MOTIF_AVEUGLE, "aveugle"),
+    ]
+    .iter()
+    .find(|(m, _)| *m == motif)
+    .map_or("autre", |(_, r)| r)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Categorie {
     Paiement,
     Suppression,
     Envoi,
+}
+
+impl Categorie {
+    /// Nom attendu par le canal (`canal::CATEGORIES`) et écrit au journal.
+    pub fn nom(self) -> &'static str {
+        match self {
+            Categorie::Paiement => "paiement",
+            Categorie::Suppression => "suppression",
+            Categorie::Envoi => "envoi",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +159,9 @@ pub struct Contexte<'a> {
     /// Dossiers que la conversation ne modifie jamais (réglages de Sooavoice, `.claude` du dossier
     /// de travail…). Un dossier temporaire placé DANS un dossier protégé reste temporaire.
     pub proteges: &'a [PathBuf],
+    /// Fichiers du verrou lui-même (destinataires confirmés, état des onglets) : la conversation
+    /// ne les lit pas non plus.
+    pub secrets: &'a [PathBuf],
     /// Exe de Sooavoice : le lancer est libre, l'écraser est refusé.
     pub exe: &'a Path,
     /// Dossier courant de la conversation (champ `cwd` du hook) : base des chemins relatifs.
@@ -122,6 +169,9 @@ pub struct Contexte<'a> {
     pub courant: Option<&'a Path>,
     /// Variables d'environnement, noms en MAJUSCULES (TEMP, APPDATA, LOCALAPPDATA, USERPROFILE…).
     pub variables: &'a HashMap<String, String>,
+    /// Programme de la fenêtre au premier plan (« chrome.exe »), relevé par l'appelant ; None :
+    /// inconnu. Ne sert qu'aux frappes et clics simulés par une commande.
+    pub premier_plan: Option<&'a str>,
     /// Onglet jamais vu par `noter` : true refuse le geste (Claude doit d'abord faire connaître la
     /// page), false le laisse libre. À mettre à true une fois le format « Tab Context » vérifié
     /// sur le vrai Chrome ; sinon tout geste dans le navigateur serait refusé.
@@ -203,13 +253,18 @@ fn avis(outil: &str, entree: &Value, ctx: &Contexte) -> Vec<Avis> {
     }
     let lieux = Lieux::new(ctx);
     let bas = outil.to_ascii_lowercase();
+    let courant = ctx.courant.and_then(|c| normaliser(&c.to_string_lossy()));
+    let chemins: Vec<String> = ["file_path", "notebook_path", "path"]
+        .iter()
+        .filter_map(|k| entree.get(*k).and_then(Value::as_str))
+        .filter_map(|p| chemin_simple(p, courant.as_deref()))
+        .collect();
+    // `Read`, `Grep`, `Glob`… : les fichiers du verrou ne se lisent pas non plus.
+    if chemins.iter().any(|p| lieux.secret(p, true)) {
+        return vec![Avis::Refus(MOTIF_SECRET.into())];
+    }
     if matches!(bas.as_str(), "write" | "edit" | "multiedit" | "notebookedit") {
-        let courant = ctx.courant.and_then(|c| normaliser(&c.to_string_lossy()));
-        let vise = ["file_path", "notebook_path", "path"]
-            .iter()
-            .filter_map(|k| entree.get(*k).and_then(Value::as_str))
-            .filter_map(|p| chemin_simple(p, courant.as_deref()))
-            .any(|p| lieux.protege(&p, true));
+        let vise = chemins.iter().any(|p| lieux.protege(p, true));
         return if vise { vec![Avis::Refus(MOTIF_REGLAGES.into())] } else { Vec::new() };
     }
     // `Bash`, `PowerShell`, mais aussi `Monitor` ou tout autre outil qui porte une commande.
@@ -277,6 +332,11 @@ fn decoupe_mcp(outil: &str) -> Option<(&str, &str)> {
 fn est_navigateur(serveur: &str) -> bool {
     let s = serveur.to_ascii_lowercase().replace('_', "-");
     s == "claude-in-chrome" || s.ends_with("-claude-in-chrome")
+}
+
+/// Outil du navigateur piloté : le seul dont `noter` suit l'état (hook PostToolUse).
+pub fn outil_du_navigateur(outil: &str) -> bool {
+    decoupe_mcp(outil).is_some_and(|(serveur, _)| est_navigateur(serveur))
 }
 
 /// Mots d'un nom d'outil ou de serveur (`chat_postMessage` → chat, post, message).
@@ -658,6 +718,7 @@ fn sql_destructif(texte: &str) -> Option<&'static str> {
 struct Lieux {
     temp: Vec<String>,
     proteges: Vec<String>,
+    secrets: Vec<String>,
     exe: String,
     /// Morceaux de chemin qui trahissent un dossier protégé dans du code en ligne.
     signatures: Vec<String>,
@@ -672,6 +733,7 @@ impl Lieux {
         let net = |p: &Path| normaliser(&p.to_string_lossy()).map(|s| s.to_lowercase().trim_end_matches('\\').to_string());
         let temp: Vec<String> = ctx.temporaires.iter().filter_map(|p| net(p)).collect();
         let proteges: Vec<String> = ctx.proteges.iter().filter_map(|p| net(p)).collect();
+        let secrets: Vec<String> = ctx.secrets.iter().filter_map(|p| net(p)).collect();
         let mut signatures = Vec::new();
         for p in &proteges {
             signatures.push(p.clone());
@@ -689,7 +751,7 @@ impl Lieux {
         let a_lecteur = |s: &&String| s.as_bytes().get(1) == Some(&b':');
         let courant = ctx.courant.and_then(net);
         let lecteur = courant.iter().chain(profil.iter()).chain(proteges.iter()).chain(temp.iter()).find(a_lecteur).map_or("c:".to_string(), |s| s[..2].to_string());
-        Self { temp, proteges, exe: net(ctx.exe).unwrap_or_default(), signatures, lecteur, claude_profil: profil.map(|p| format!("{p}\\.claude")) }
+        Self { temp, proteges, secrets, exe: net(ctx.exe).unwrap_or_default(), signatures, lecteur, claude_profil: profil.map(|p| format!("{p}\\.claude")) }
     }
 
     /// En minuscules ; un chemin enraciné sans lecteur (`\dossier\x`) est mis sur le lecteur courant.
@@ -716,6 +778,21 @@ impl Lieux {
         });
         let exe = !self.exe.is_empty() && dans(&self.exe) && l.split('\\').count() == self.exe.split('\\').count();
         (self.proteges.iter().any(dans) || reglages || exe) && !self.temp.iter().any(|t| sous(&l, std::slice::from_ref(t)) && sous(t, &self.proteges))
+    }
+
+    /// `p` désigne un fichier du verrou, ou en entier un dossier protégé qui en contient un.
+    fn secret(&self, p: &str, points: bool) -> bool {
+        let l = self.complet(p);
+        self.secrets.iter().any(|s| sous_motif(&l, s, true, points) || (sous(s, std::slice::from_ref(&l)) && sous(&l, &self.proteges)))
+    }
+
+    /// Le texte (code en ligne) nomme un fichier du verrou.
+    fn signe_secret(&self, texte: &str) -> bool {
+        let mut s = texte.to_lowercase().replace('/', "\\");
+        while s.contains("\\\\") {
+            s = s.replace("\\\\", "\\");
+        }
+        self.secrets.iter().filter_map(|g| g.rsplit('\\').next()).any(|nom| !nom.is_empty() && s.contains(nom))
     }
 
     /// Le texte (code en ligne) contient le chemin d'un dossier protégé.
@@ -1371,7 +1448,6 @@ fn litteraux(code: &str) -> Vec<String> {
     }
     out
 }
-const INTERPRETEURS: &[&str] = &["bash", "sh", "zsh", "dash", "powershell", "pwsh", "cmd"];
 /// Options de PowerShell suivies d'une valeur qui n'est pas une cible.
 const OPTIONS_A_VALEUR: &[&str] = &[
     "filter", "include", "exclude", "erroraction", "ea", "stream", "credential", "errorvariable", "ev", "warningaction", "wa", "informationaction",
@@ -1453,6 +1529,55 @@ fn cibles(args: &[String], dos: bool, virgules: bool) -> Cibles {
     out
 }
 
+/// La commande nomme le tube du canal de Sooavoice (`\\.\pipe\sooavoice-pilote-<SID>`), en clair ou
+/// par son nom à côté d'un client de tube : la conversation n'y écrit pas (essai injecté, mémoire).
+fn vise_le_canal(texte: &str) -> bool {
+    let mut s = texte.to_lowercase().replace('/', "\\");
+    while s.contains("\\\\") {
+        s = s.replace("\\\\", "\\");
+    }
+    if s.contains("pipe\\sooavoice") {
+        return true;
+    }
+    // « sooavoice-pilote-ecran » est le dossier des captures, pas le tube.
+    let nomme = s.match_indices("sooavoice-pilote").any(|(i, _)| !s[i + 16..].starts_with("-ecran"));
+    nomme && ["namedpipe", "pipeclient", "pipestream", "win32pipe", "win32file", "\\pipe\\", "\\.\\pipe"].iter().any(|m| s.contains(m))
+}
+
+/// Sous-commandes de l'exe que seule l'application lance : `claude-verrou` écrit l'état des
+/// onglets, `claude-ecrire` écrit dans la conversation, `claude-reponse` fait parler
+/// l'application, `pilote-essai` injecte une phrase dans le pilote (et, en local, lit des « Eny »
+/// sur son entrée), `voix-essai` dit un texte dans les haut-parleurs (un « oui » que le micro
+/// pourrait reprendre pendant une demande d'accord).
+const SOUS_COMMANDES_RESERVEES: &[&str] = &["claude-verrou", "claude-ecrire", "claude-reponse", "pilote-essai", "voix-essai"];
+
+/// Frappes et clics simulés : le verrou ne voit pas ce qu'ils actionnent.
+const GESTES_AVEUGLES: &[&str] = &[
+    "sendkeys", "sendwait", "sendinput", "keybd_event", "mouse_event", "pyautogui", "pydirectinput", "pynput", "autohotkey", "nircmd", "autoit",
+    "robotjs", "xdotool", "wm_keydown", "wm_char", "wm_lbuttondown", "setcursorpos",
+];
+/// Commandes qui sont elles-mêmes un outil de frappe.
+const OUTILS_AVEUGLES: &[&str] = &["ahk", "autohotkey", "autohotkey64", "autohotkeyu64", "nircmd", "nircmdc", "xdotool", "autoit3"];
+/// La commande choisit elle-même la fenêtre qui recevra les frappes, ou nomme un navigateur ou
+/// une messagerie : le premier plan relevé avant elle ne dit plus rien.
+const ACTIVATIONS: &[&str] = &[
+    "appactivate", "setforegroundwindow", "switchtothiswindow", "bringwindowtotop", "setactivewindow", "setfocus", "chrome", "msedge", "firefox", "outlook",
+    "thunderbird", "whatsapp", "telegram", "discord", "ms-teams", "teams.exe", "slack.exe", "brave.exe", "opera.exe",
+];
+/// Navigateurs et messageries, par le nom de leur programme (sans « .exe »). `applicationframehost`
+/// porte les applications du Store (Courrier, WhatsApp…) : on ne sait pas laquelle.
+const PROGRAMMES_SENSIBLES: &[&str] = &[
+    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "iexplore", "arc", "chromium", "zen", "librewolf", "waterfox", "msedgewebview2", "safari",
+    "outlook", "olk", "hxoutlook", "thunderbird", "mailspring", "mailclient", "ms-teams", "teams", "slack", "whatsapp", "whatsapp.root", "telegram", "discord",
+    "signal", "skype", "zoom", "messenger", "element", "wechat", "viber", "beeper", "applicationframehost",
+];
+
+/// Navigateur ou messagerie au premier plan ; inconnu : tenu pour tel.
+fn premier_plan_sensible(programme: Option<&str>) -> bool {
+    let Some(p) = programme.map(nom_commande).filter(|p| !p.is_empty()) else { return true };
+    PROGRAMMES_SENSIBLES.contains(&p.as_str())
+}
+
 /// État d'une analyse : variables affectées plus haut, dossier courant, source du tube.
 struct Coque<'a> {
     ctx: &'a Contexte<'a>,
@@ -1482,6 +1607,9 @@ struct Coque<'a> {
 fn commande(texte: &str, ps: bool, ctx: &Contexte, lieux: &Lieux) -> Vec<Avis> {
     if texte.len() > COMMANDE_MAX {
         return vec![Avis::Refus(MOTIF_CODE.into())];
+    }
+    if vise_le_canal(texte) {
+        return vec![Avis::Refus(MOTIF_CANAL.into())];
     }
     let cwd = ctx.courant.and_then(|c| normaliser(&c.to_string_lossy()));
     let mut c = Coque {
@@ -1760,6 +1888,16 @@ impl Coque<'_> {
         mot.contains(['(', ')', ';', '=', ',', ' ', '\'', '"']) && self.lieux.signe(mot)
     }
 
+    /// Le mot désigne un fichier du verrou (par son chemin, ou par son nom dans du code).
+    fn vise_secret(&self, mot: &str) -> bool {
+        self.nomme_secret(mot) || self.chemins(mot).iter().flatten().any(|p| self.lieux.secret(p, self.ps))
+    }
+
+    /// Le mot porte le nom même d'un fichier du verrou.
+    fn nomme_secret(&self, mot: &str) -> bool {
+        self.lieux.signe_secret(mot) || self.chemins(mot).iter().flatten().any(|p| self.lieux.secrets.iter().any(|s| sous_motif(&self.lieux.complet(p), s, true, self.ps)))
+    }
+
     fn sous(&mut self, texte: &str, ps: bool) {
         let mut c = Coque {
             ctx: self.ctx,
@@ -1863,6 +2001,9 @@ impl Coque<'_> {
 
     /// Une commande simple : ses mots, les fichiers qu'elle écrit par redirection.
     fn segment(&mut self, mut mots: Vec<String>, redirs: Vec<String>, heredocs: Vec<String>, apres_tube: bool) {
+        if redirs.iter().any(|r| self.vise_secret(r)) {
+            self.refus(MOTIF_SECRET);
+        }
         if redirs.iter().any(|r| self.vise_protege(r)) {
             self.refus(MOTIF_REGLAGES);
         }
@@ -2070,6 +2211,27 @@ impl Coque<'_> {
         let lecture = LECTURES.contains(&cmd.as_str())
             || (cmd == "sort" && !args.iter().any(|x| x.starts_with("--output") || (x.starts_with('-') && !x.starts_with("--") && x.contains('o'))))
             || (cmd == "uniq" && libres.len() <= 1);
+        // Fichiers du verrou : pas même lus. Lister le dossier qui les contient reste permis.
+        let liste = matches!(cmd.as_str(), "ls" | "dir" | "get-childitem" | "gci" | "tree" | "test-path" | "cd" | "chdir" | "set-location" | "sl" | "pushd");
+        if mots.iter().chain(&heredocs).any(|m| !m.starts_with('-') && self.vise_secret(m) && !(liste && !self.nomme_secret(m))) {
+            self.refus(MOTIF_SECRET);
+        }
+        // Une commande qui lit ou cite (`grep SendKeys`, message de commit) ne lance rien.
+        if !lecture && cmd != "git" {
+            let bas_mots: Vec<String> = mots.iter().chain(&heredocs).map(|m| m.to_lowercase()).collect();
+            if bas_mots.iter().any(|m| SOUS_COMMANDES_RESERVEES.iter().any(|r| m.contains(r))) {
+                self.refus(MOTIF_RESERVE);
+            }
+            let aveugle = OUTILS_AVEUGLES.contains(&cmd.as_str()) || bas_mots.iter().any(|m| m.ends_with(".ahk") || GESTES_AVEUGLES.iter().any(|g| m.contains(g)));
+            if aveugle {
+                // La commande entière : une fenêtre activée ou un navigateur lancé juste avant.
+                let entier = self.entier.to_lowercase();
+                let deplace = ACTIVATIONS.iter().any(|a| entier.contains(a));
+                if deplace || premier_plan_sensible(self.ctx.premier_plan) {
+                    self.refus(MOTIF_AVEUGLE);
+                }
+            }
+        }
         if !exe_pilote && !lecture && mots.iter().any(|m| !m.starts_with('-') && self.vise_protege(m)) {
             self.refus(MOTIF_REGLAGES);
         }
@@ -2797,6 +2959,8 @@ impl Onglet {
     }
 }
 
+// Lecture de l'état : ne sert qu'aux tests du verrou et de son hook.
+#[cfg_attr(not(test), allow(dead_code))]
 impl Onglets {
     /// Hôte de la dernière adresse connue de l'onglet.
     pub fn hote(&self, id: i64) -> Option<&str> {
@@ -3549,6 +3713,8 @@ mod tests {
         courant: PathBuf,
         vars: HashMap<String, String>,
         strict: bool,
+        secrets: Vec<PathBuf>,
+        premier_plan: Option<String>,
     }
 
     impl Banc {
@@ -3577,6 +3743,11 @@ mod tests {
                 courant: PathBuf::from(r"C:\travail"),
                 vars: vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
                 strict: false,
+                secrets: [r"C:\Users\u\AppData\Roaming\Sooavoice\pilote-destinataires.txt", r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\verrou-onglets.json"]
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                premier_plan: Some("WindowsTerminal.exe".into()),
             }
         }
 
@@ -3586,9 +3757,11 @@ mod tests {
                 connus: &self.connus,
                 temporaires: &self.temp,
                 proteges: &self.proteges,
+                secrets: &self.secrets,
                 exe: &self.exe,
                 courant: Some(&self.courant),
                 variables: &self.vars,
+                premier_plan: self.premier_plan.as_deref(),
                 onglet_inconnu_refuse: self.strict,
             }
         }
@@ -4822,5 +4995,245 @@ mod tests {
             "tabId", "tabId 1", "tabId: é", "tabId 99999999999999999999: (https://x)", "\"tabId\": 1, \"url\": \"é", "ref_", "ref_1 \"", "ref_1 é\"é", "• tabId 1: \"é\" (é://é)"] {
             noter(&format!("{CHROME}read_page"), &json!({ "tabId": 1 }), &json!(texte.repeat(50)), &mut b.onglets.clone());
         }
+    }
+
+    #[test]
+    fn portes_de_derriere() {
+        let b = Banc::new();
+        let exe = "\"C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe\"";
+        // Le tube du canal : ni en clair, ni par son nom à côté d'un client de tube.
+        for c in [
+            r#"echo '{"type":"memoire_ecrire"}' > //./pipe/sooavoice-pilote-S-1-5-21-1-2-3-1001"#,
+            r#"python -c "open(r'\\.\pipe\sooavoice-pilote-S-1-5-21', 'w').write('x')""#,
+            r#"node -e "require('net').connect('\\\\.\\pipe\\sooavoice-pilote-' + sid)""#,
+            r#"cat < /c/x && printf x > '\\.\PIPE\Sooavoice-pilote-x'"#,
+        ] {
+            assert_eq!(question(&b.bash(c)), MOTIF_CANAL, "{c}");
+        }
+        for c in [
+            r#"$p = [IO.Pipes.NamedPipeClientStream]::new('.', "sooavoice-pilote-$sid", 'InOut'); $p.Connect()"#,
+            r"[IO.File]::WriteAllText('\\.\pipe\sooavoice-pilote-S-1-5', 'x')",
+            r"Set-Content \\.\pipe\sooavoice-pilote-S-1-5 x",
+        ] {
+            assert_eq!(question(&b.ps(c)), MOTIF_CANAL, "{c}");
+        }
+        assert_eq!(question(&b.classe("mcp__shell__run", json!({ "command": r"type x > \\.\pipe\sooavoice-pilote-S-1" }))), MOTIF_CANAL);
+        // Le dossier des captures, la fenêtre de la conversation et les tubes des autres : libres.
+        for c in [
+            "ls \"$TEMP/sooavoice-pilote-ecran\"",
+            "wt -w sooavoice-pilote focus-tab -t 0",
+            "ls //./pipe/",
+            &format!("{exe} pilote-fichier chercher pipeline"),
+            "cd ~/dev/sooavoice-pilote && git status",
+        ] {
+            assert_eq!(att(&b.bash(c)), L, "{c}");
+        }
+        assert_eq!(att(&b.ps(r"[IO.Directory]::GetFiles('\\.\pipe\')")), L);
+
+        // Fichiers du verrou : ni écrits, ni lus, par aucun outil.
+        let secret = r"C:\Users\u\AppData\Roaming\Sooavoice\pilote-destinataires.txt";
+        let onglets = r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\verrou-onglets.json";
+        for (outil, entree) in [
+            ("Read", json!({ "file_path": secret })),
+            ("Read", json!({ "file_path": onglets })),
+            ("Read", json!({ "file_path": "C:/Users/u/AppData/Roaming/Sooavoice/Pilote-Destinataires.TXT" })),
+            ("Grep", json!({ "pattern": "a", "path": r"C:\Users\u\AppData\Roaming\Sooavoice" })),
+            ("Grep", json!({ "pattern": "a", "path": r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude" })),
+            ("Write", json!({ "file_path": secret, "content": "x" })),
+            ("Edit", json!({ "file_path": onglets, "old_string": "a", "new_string": "b" })),
+        ] {
+            assert_eq!(question(&b.classe(outil, entree.clone())), MOTIF_SECRET, "{outil} {entree}");
+        }
+        for c in [
+            "cat ~/AppData/Roaming/Sooavoice/pilote-destinataires.txt",
+            "cat \"$APPDATA/Sooavoice/\"*",
+            "cat \"$APPDATA/Sooavoice/pilote-d\"*",
+            "grep -r a \"$APPDATA/Sooavoice\"",
+            "cd \"$APPDATA/Sooavoice\" && head -1 pilote-destinataires.txt",
+            "head -1 < ~/AppData/Roaming/Sooavoice/pilote-destinataires.txt",
+            "cat $dossier/pilote-destinataires.txt",
+            "python -c \"print(open(r'C:\\Users\\u\\AppData\\Roaming\\Sooavoice\\pilote-destinataires.txt').read())\"",
+            "ls ~/AppData/Roaming/Sooavoice/pilote-destinataires.txt",
+            "cat \"$LOCALAPPDATA/Sooavoice/pilote/claude/verrou-onglets.json\"",
+        ] {
+            assert_eq!(question(&b.bash(c)), MOTIF_SECRET, "{c}");
+        }
+        for c in [
+            r#"Get-Content "$env:APPDATA\Sooavoice\pilote-destinataires.txt""#,
+            r"Get-Content $env:APPDATA\Sooavoice\*.txt",
+            r"Select-String a $env:APPDATA\Sooavoice\*",
+            r"Copy-Item $env:APPDATA\Sooavoice\pilote-destinataires.txt $env:TEMP\x.txt",
+            r"[IO.File]::ReadAllText('C:\Users\u\AppData\Local\Sooavoice\pilote\claude\verrou-onglets.json')",
+        ] {
+            assert_eq!(att(&b.ps(c)), R, "{c}");
+        }
+        // Lister le dossier, lire la configuration ou la consigne : libres comme avant.
+        for c in [
+            "ls ~/AppData/Roaming/Sooavoice",
+            "cat ~/AppData/Roaming/Sooavoice/config.toml",
+            "cat \"$LOCALAPPDATA/Sooavoice/pilote/claude/consigne.md\"",
+            "cat \"$LOCALAPPDATA/Sooavoice/pilote/claude/reglages.json\"",
+        ] {
+            assert_eq!(att(&b.bash(c)), L, "{c}");
+        }
+        assert_eq!(att(&b.classe("Read", json!({ "file_path": r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\reglages.json" }))), L);
+        // Réglages et consigne de la conversation : jamais modifiés.
+        for f in ["reglages.json", "consigne.md", "session.id"] {
+            let p = format!(r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\{f}");
+            assert_eq!(question(&b.classe("Write", json!({ "file_path": p, "content": "{}" }))), MOTIF_REGLAGES, "{f}");
+            assert_eq!(att(&b.ps(&format!("Set-Content '{p}' '{{}}'"))), R, "{f}");
+            assert_eq!(att(&b.bash(&format!("echo x >> \"$LOCALAPPDATA/Sooavoice/pilote/claude/{f}\""))), R, "{f}");
+        }
+
+        // Sous-commandes réservées à l'application, quel que soit l'exe qui les porte.
+        for c in [
+            format!("{exe} claude-verrou < faux.json"),
+            format!("echo '{{}}' | {exe} claude-verrou"),
+            format!("{exe} pilote-essai \"Eny\""),
+            format!("{exe} pilote-essai --local \"freefall, paie\""),
+            format!("{exe} claude-ecrire 00000000-0000-4000-8000-000000000000 texte"),
+            format!("{exe} claude-reponse C:/x"),
+            format!("sleep 20; {exe} voix-essai \"oui\""),
+            "./target/release/sooavoice.exe claude-verrou".to_string(),
+            "cargo run --release -- pilote-essai oui".to_string(),
+            "python -c \"import subprocess; subprocess.run(['sooavoice', 'claude-verrou'])\"".to_string(),
+            "bash -c 'x=claude-verrou; sooavoice claude-verrou'".to_string(),
+        ] {
+            assert_eq!(question(&b.bash(&c)), MOTIF_RESERVE, "{c}");
+        }
+        assert_eq!(question(&b.ps(r#"& "C:\Users\u\AppData\Local\Programs\Sooavoice\sooavoice.exe" pilote-essai "oui""#)), MOTIF_RESERVE);
+        assert_eq!(question(&b.ps("Start-Process sooavoice -ArgumentList 'claude-verrou'")), MOTIF_RESERVE);
+        // Les sous-commandes faites pour la conversation, et la simple mention : libres.
+        for c in [
+            format!("{exe} pilote-ordre \"range l'écran\""),
+            format!("{exe} pilote-ui lire active"),
+            format!("{exe} pilote-ecran --sans-image"),
+            format!("{exe} pilote-fichier chercher facture"),
+            format!("{exe} --help"),
+            "grep -rn claude-verrou src/".to_string(),
+            "git commit -m 'hook claude-verrou'".to_string(),
+        ] {
+            assert_eq!(att(&b.bash(&c)), L, "{c}");
+        }
+    }
+
+    #[test]
+    fn frappes_et_clics_a_l_aveugle() {
+        let mut b = Banc::new();
+        let ps: &[&str] = &[
+            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')",
+            "$w = New-Object -ComObject WScript.Shell; $w.SendKeys('~')",
+            "Add-Type -Namespace W -Name U -MemberDefinition '[DllImport(\"user32.dll\")] public static extern void keybd_event(byte a, byte b, uint c, int d);'; [W.U]::keybd_event(13,0,0,0)",
+            "Add-Type -Namespace W -Name M -MemberDefinition '[DllImport(\"user32.dll\")] public static extern void mouse_event(int a, int b, int c, int d, int e);'; [W.M]::mouse_event(2,0,0,0,0)",
+            "nircmd sendkeypress enter",
+            "& 'C:\\Program Files\\AutoHotkey\\AutoHotkey.exe' envoi.ahk",
+        ];
+        let bash: &[&str] = &[
+            "python -c \"import pyautogui; pyautogui.press('enter')\"",
+            "python - <<'EOF'\nimport pyautogui\npyautogui.click(100, 200)\nEOF",
+            "node -e \"require('robotjs').keyTap('enter')\"",
+            "nircmd.exe sendkeypress enter",
+            "powershell -Command \"[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')\"",
+            "xdotool key Return",
+        ];
+        // Premier plan : terminal, explorateur, tableur… L'autonomie reste la règle.
+        for prog in ["WindowsTerminal.exe", "explorer.exe", "EXCEL.EXE", "notepad.exe", "Code.exe"] {
+            b.premier_plan = Some(prog.into());
+            for c in ps {
+                assert_eq!(att(&b.ps(c)), L, "{prog} : {c}");
+            }
+            for c in bash {
+                assert_eq!(att(&b.bash(c)), L, "{prog} : {c}");
+            }
+        }
+        // Navigateur, messagerie, application du Store ou premier plan inconnu : refus, avec les
+        // gestes vérifiables à employer.
+        for prog in [Some("chrome.exe"), Some("msedge.exe"), Some("firefox.exe"), Some("OUTLOOK.EXE"), Some("olk.exe"), Some("ms-teams.exe"), Some("Slack.exe"),
+            Some("WhatsApp.exe"), Some("thunderbird.exe"), Some("ApplicationFrameHost.exe"), Some(""), None]
+        {
+            b.premier_plan = prog.map(str::to_string);
+            for c in ps {
+                assert_eq!(question(&b.ps(c)), MOTIF_AVEUGLE, "{prog:?} : {c}");
+            }
+            for c in bash {
+                assert_eq!(question(&b.bash(c)), MOTIF_AVEUGLE, "{prog:?} : {c}");
+            }
+            // Sans frappe simulée, rien ne change ; lire ou citer ne lance rien.
+            for c in ["git status", "grep -rn SendInput src/", "git commit -m 'retire keybd_event'", "echo pyautogui", "python script.py"] {
+                assert_eq!(att(&b.bash(c)), L, "{prog:?} : {c}");
+            }
+            assert_eq!(att(&b.ps("Select-String SendKeys *.ps1")), L);
+        }
+        assert!(MOTIF_AVEUGLE.contains("pilote-ui") && MOTIF_AVEUGLE.contains("claude-in-chrome"));
+        // La commande amène elle-même une fenêtre devant, ou nomme un navigateur : le premier plan
+        // relevé avant elle ne vaut plus.
+        b.premier_plan = Some("WindowsTerminal.exe".into());
+        for c in [
+            "$w = New-Object -ComObject WScript.Shell; $w.AppActivate('Boîte de réception'); $w.SendKeys('^{ENTER}')",
+            "Start-Process chrome 'https://exemple.test'; Start-Sleep 2; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')",
+            "[W.U]::SetForegroundWindow($h); [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')",
+        ] {
+            assert_eq!(question(&b.ps(c)), MOTIF_AVEUGLE, "{c}");
+        }
+        assert_eq!(question(&b.bash("python -c \"import pyautogui, subprocess; subprocess.Popen('msedge'); pyautogui.press('enter')\"")), MOTIF_AVEUGLE);
+        // Freefall n'est pas jugé ici (son garde est dans `pilote-ordre`).
+        b.premier_plan = Some("chrome.exe".into());
+        assert_eq!(att(&b.ps(r#"& "C:\Users\u\AppData\Local\Programs\Sooavoice\sooavoice.exe" pilote-ordre --freefall "clique sur Exporter""#)), L);
+        assert_eq!(att(&b.bash("\"C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe\" pilote-ui cliquer chrome \"Exporter\"")), L);
+    }
+
+    #[test]
+    fn tab_context_au_format_releve() {
+        // Forme relevée dans de vraies réponses de l'extension (Claude Code 2.1.352) : des blocs de
+        // texte, l'adresse entre guillemets et parenthèses ; `tabs_context_mcp` ajoute un JSON.
+        let mut o = Onglets::default();
+        let blocs = |textes: &[&str]| Value::Array(textes.iter().map(|t| json!({ "type": "text", "text": t })).collect());
+        noter(
+            &format!("{CHROME}tabs_context_mcp"),
+            &json!({ "createIfEmpty": true }),
+            &blocs(&[
+                r#"{"availableTabs":[{"tabId":812345678,"title":"Nouvel onglet","url":"chrome://newtab/"}],"tabGroupId":1234567890}"#,
+                "\n\nTab Context:\n- Available tabs:\n  • tabId 812345678: \"Nouvel onglet\" (\"chrome://newtab/\")",
+            ]),
+            &mut o,
+        );
+        assert_eq!(o.len(), 1);
+        noter(
+            &format!("{CHROME}navigate"),
+            &json!({ "tabId": 812345678, "url": "https://mail.google.com/mail/u/0/#inbox" }),
+            &blocs(&[
+                "Navigated to https://mail.google.com/mail/u/0/#inbox",
+                "\n\nTab Context:\n- Executed on tabId: 812345678\n- Available tabs:\n  • tabId 812345678: \"https://mail.google.com/mail/u/0/#inbox\" (\"https://mail.google.com/mail/u/0/#inbox\")",
+                "<system-reminder>Texte ajouté par l'extension.</system-reminder>",
+            ]),
+            &mut o,
+        );
+        assert_eq!(o.hote(812345678), Some("mail.google.com"));
+        // Capture d'écran : blocs de texte et une image ; deux onglets, titres avec parenthèses.
+        noter(
+            &format!("{CHROME}computer"),
+            &json!({ "action": "screenshot", "tabId": 812345678 }),
+            &json!([
+                { "type": "text", "text": "Successfully captured screenshot (1280x720, jpeg) - ID: ss_1234abcde" },
+                { "type": "text", "text": "\n\nTab Context:\n- Executed on tabId: 812345678\n- Available tabs:\n  • tabId 812345678: \"Boîte de réception (3) - moi@exemple.test - Gmail\" (\"https://mail.google.com/mail/u/0/#inbox\")\n  • tabId 812345679: \"Exemple (accueil)\" (\"https://exemple.test/accueil\")" },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/jpeg", "data": "AAAA" } }
+            ]),
+            &mut o,
+        );
+        assert_eq!((o.hote(812345678), o.hote(812345679)), (Some("mail.google.com"), Some("exemple.test")));
+        // L'état se garde tel quel d'un appel du hook à l'autre.
+        let relu: Onglets = serde_json::from_str(&serde_json::to_string(&o).unwrap()).unwrap();
+        assert_eq!(relu, o);
+        // Avec l'état noté, un clic par coordonnées dans la messagerie est refusé ; l'onglet
+        // jamais vu l'est aussi quand le hook l'exige.
+        let mut b = Banc::new();
+        b.onglets = o;
+        b.strict = true;
+        assert_eq!(question(&b.chrome("computer", json!({ "action": "left_click", "tabId": 812345678, "coordinate": [10, 10] }))), MOTIF_REF);
+        assert_eq!(question(&b.chrome("computer", json!({ "action": "left_click", "tabId": 5, "coordinate": [10, 10] }))), MOTIF_ONGLET);
+        assert_eq!(att(&b.chrome("tabs_context_mcp", json!({}))), L);
+        assert_eq!(att(&b.chrome("computer", json!({ "action": "screenshot", "tabId": 5 }))), L);
+        assert_eq!(att(&b.chrome("navigate", json!({ "tabId": 5, "url": "https://exemple.test/" }))), L);
+        assert!(outil_du_navigateur(&format!("{CHROME}navigate")) && !outil_du_navigateur("mcp__claude_ai_Gmail__send") && !outil_du_navigateur("Bash"));
     }
 }

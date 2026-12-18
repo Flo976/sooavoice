@@ -12,6 +12,11 @@
 //!   le canal du pilote (`canal`), ou à défaut le dépose dans un fichier relevé ici ; il est affiché
 //!   en bulle et dit à voix haute (`parole`). Chaque réponse porte un identifiant : jamais livrée
 //!   deux fois.
+//! - Verrou : des hooks `PreToolUse` et `PostToolUse` (`sooavoice claude-verrou`, voir
+//!   `verrou_hook`) classent chaque appel d'outil ; paiement, suppression définitive et envoi à un
+//!   destinataire incertain demandent un oui à voix haute. Une conversation ouverte avec d'autres
+//!   réglages (avant une mise à jour) n'a pas ce verrou : plus aucune demande ne lui est écrite,
+//!   une conversation neuve la remplace.
 //!
 //! Journal : jamais le texte des demandes ni des réponses.
 
@@ -144,11 +149,34 @@ fn consigne(exe: &Path, pc_md: &Path) -> String {
         .replace("{pc_md}", &pc_md.display().to_string())
 }
 
-/// Réglages de la session : hook de fin de réponse.
+/// Réglages de la session : hook de fin de réponse, et verrou sur chaque appel d'outil.
+///
+/// - `PreToolUse`, tous les outils (ceux des sous-agents et des serveurs MCP compris : vérifié par
+///   essai, Claude Code 2.1.352). Délais en secondes ; celui du verrou couvre l'accord vocal.
+///   `onFailure: "block"` : un hook qui ne démarre pas, plante ou dépasse son délai bloque
+///   l'appel au lieu de le laisser passer (vérifié par essai : exe absent, délai dépassé).
+/// - `PostToolUse`, outils du navigateur : état des onglets.
+/// - `disableAllHooks: false` : ces réglages passent avant ceux du projet et du profil, qui ne
+///   peuvent donc pas couper les hooks.
 fn settings_json(exe: &Path, dir: &Path) -> String {
     let p = |p: &Path| p.display().to_string().replace('\\', "/");
     let command = format!("\"{}\" claude-reponse \"{}\"", p(exe), p(dir));
-    serde_json::json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }] } }).to_string()
+    let verrou = format!("\"{}\" claude-verrou", p(exe));
+    serde_json::json!({
+        "disableAllHooks": false,
+        "hooks": {
+            "Stop": [{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }],
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{ "type": "command", "command": verrou, "timeout": super::verrou_hook::DELAI_HOOK_S, "onFailure": "block" }]
+            }],
+            "PostToolUse": [{
+                "matcher": "mcp__.*claude.in.chrome.*",
+                "hooks": [{ "type": "command", "command": verrou, "timeout": super::verrou_hook::DELAI_NOTE_S }]
+            }]
+        }
+    })
+    .to_string()
 }
 
 /// Identifiant de session (UUID v4) tiré du générateur du système.
@@ -215,6 +243,10 @@ pub struct Session {
     prevenu: bool,
 }
 
+/// Bulle d'une conversation neuve ouverte à la place d'une conversation sans verrou.
+const RELANCEE: &str = "Claude : nouvelle conversation ouverte, avec le verrou de cette version. L'ancienne n'en avait pas : \
+                        elle ne reçoit plus rien, fermez son onglet. La nouvelle ne connaît pas ce qui s'y est dit.";
+
 impl Session {
     pub fn new(dir: PathBuf, pc_md: PathBuf) -> Self {
         Self { dir, pc_md, started: None, prevenu: false }
@@ -233,10 +265,18 @@ impl Session {
         self.uuid().is_some_and(|u| find_pid(&u).is_some())
     }
 
-    /// La conversation ouverte a été lancée avec une autre consigne (avant une mise à jour) : elle la
-    /// garde jusqu'à la fermeture de sa fenêtre.
+    /// La conversation ouverte a été lancée avec une autre consigne ou d'autres réglages (avant une
+    /// mise à jour) : elle les garde jusqu'à la fermeture de sa fenêtre.
     fn perimee(&self, exe: &Path) -> bool {
         std::fs::read_to_string(self.dir.join("consigne.md")).is_ok_and(|c| c != consigne(exe, &self.pc_md))
+            || std::fs::read_to_string(self.dir.join("reglages.json")).is_ok_and(|r| r != settings_json(exe, &self.dir))
+    }
+
+    /// La conversation ouverte a été lancée avec d'autres réglages que ceux de cette version (ou
+    /// des réglages devenus illisibles) : ses hooks ne sont pas les nôtres, donc pas de verrou
+    /// garanti. Aucune demande ne lui est plus écrite.
+    fn sans_verrou(&self, exe: &Path) -> bool {
+        std::fs::read_to_string(self.dir.join("reglages.json")).map_or(true, |r| r != settings_json(exe, &self.dir))
     }
 
     /// Exécute la demande (peut attendre le démarrage de Claude Code). Rend la bulle de succès.
@@ -252,6 +292,14 @@ impl Session {
                 let t = clean_request(t);
                 if t.is_empty() {
                     return Err("demande vide".into());
+                }
+                // Exe introuvable : dans le doute, la conversation ouverte n'est pas sûre.
+                let exe = std::env::current_exe().ok();
+                if alive && exe.as_deref().is_none_or(|e| self.sans_verrou(e)) {
+                    // Sans intervention de l'utilisateur : la demande part dans une conversation
+                    // neuve (nouvel onglet), qui devient la conversation du pilote.
+                    self.launch(&t)?;
+                    return Ok(RELANCEE.into());
                 }
                 if alive {
                     self.write("texte", &t)?;
@@ -777,6 +825,19 @@ mod tests {
         assert!(a != b && a.len() == 36 && a.as_bytes()[14] == b'4', "{a}");
         let j: serde_json::Value = serde_json::from_str(&settings_json(p(r"C:\A B\s.exe"), p(r"C:\d e"))).unwrap();
         assert_eq!(j["hooks"]["Stop"][0]["hooks"][0]["command"], r#""C:/A B/s.exe" claude-reponse "C:/d e""#);
+        // Verrou : avant chaque outil, quel qu'il soit ; un hook en panne bloque ; son délai couvre
+        // l'accord vocal (le canal peut tenir la demande jusqu'à délai + 55 s).
+        let avant = &j["hooks"]["PreToolUse"];
+        assert_eq!((avant.as_array().map(Vec::len), avant[0]["matcher"].as_str()), (Some(1), Some("*")));
+        let h = &avant[0]["hooks"][0];
+        assert_eq!((h["type"].as_str(), h["command"].as_str(), h["onFailure"].as_str()), (Some("command"), Some(r#""C:/A B/s.exe" claude-verrou"#), Some("block")));
+        assert!(h["timeout"].as_u64().unwrap() >= crate::pilot::canal::ACCORD_DELAI_MAX_S.min(30) + 55 + 20, "{h}");
+        // Après les outils du navigateur seulement : état des onglets.
+        let apres = &j["hooks"]["PostToolUse"][0];
+        assert_eq!(apres["hooks"][0]["command"], r#""C:/A B/s.exe" claude-verrou"#);
+        let motif = apres["matcher"].as_str().unwrap();
+        assert_eq!(motif, "mcp__.*claude.in.chrome.*", "expression rationnelle : tout outil du serveur du navigateur, rien d'autre");
+        assert_eq!(j["disableAllHooks"], false);
         let c = consigne(p(r"C:\A B\s.exe"), p(r"C:\PC.md"));
         assert!(c.contains(r#""C:/A B/s.exe" pilote-ordre"#) && c.contains(r"C:\PC.md") && !c.contains("{exe}"), "{c}");
     }
@@ -792,6 +853,18 @@ mod tests {
         assert!(!s.perimee(exe));
         std::fs::write(dir.join("consigne.md"), "ancienne").unwrap();
         assert!(s.perimee(exe));
+        // Réglages : sans le fichier, ou avec ceux d'une autre version (sans le verrou) ou d'un
+        // autre exe, la conversation ouverte n'est pas tenue pour verrouillée.
+        std::fs::write(dir.join("consigne.md"), consigne(exe, &pc)).unwrap();
+        assert!(!s.perimee(exe) && s.sans_verrou(exe), "réglages absents");
+        std::fs::write(dir.join("reglages.json"), settings_json(exe, &dir)).unwrap();
+        assert!(!s.perimee(exe) && !s.sans_verrou(exe));
+        let ancien = serde_json::json!({ "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "x claude-reponse y", "timeout": 10 }] }] } });
+        std::fs::write(dir.join("reglages.json"), ancien.to_string()).unwrap();
+        assert!(s.perimee(exe) && s.sans_verrou(exe), "conversation lancée avant le verrou");
+        std::fs::write(dir.join("reglages.json"), settings_json(Path::new(r"C:\autre\s.exe"), &dir)).unwrap();
+        assert!(s.perimee(exe) && s.sans_verrou(exe), "hooks d'un autre exe");
+        assert!(RELANCEE.contains("verrou") && RELANCEE.contains("fermez"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
