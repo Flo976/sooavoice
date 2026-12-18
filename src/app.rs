@@ -1462,6 +1462,27 @@ fn hotkey_label(spec: &str) -> String {
     if spec.trim().is_empty() { "aucun".into() } else { hotkeys::display_hotkey(spec) }
 }
 
+/// Ce qui dit un texte et rend son numéro : la voix du pilote (un compteur dans les tests).
+trait Diseur {
+    fn dire(&self, texte: &str) -> u64;
+}
+
+impl Diseur for Voix {
+    fn dire(&self, texte: &str) -> u64 {
+        Voix::dire(self, texte)
+    }
+}
+
+/// Confie `texte` à la voix, ou non : jamais pendant un accord vocal (`accord` : seule sa question
+/// est dite, elle-même confiée avec `accord` à faux), ni quand la voix n'est pas permise (réunion,
+/// session verrouillée) ou absente. Rend son numéro s'il lui a été confié.
+fn confier<D: Diseur>(accord: bool, permise: bool, voix: Option<&D>, texte: &str) -> Option<u64> {
+    if accord || !permise {
+        return None;
+    }
+    voix.map(|v| v.dire(texte))
+}
+
 /// Validation des raccourcis pour le dialogue (fonction simple, sans capture).
 fn validate_hotkey(spec: &str) -> Result<(), String> {
     hotkeys::Hotkeys::validate(spec).map_err(|e| e.to_string())
@@ -1630,7 +1651,8 @@ impl App {
     }
 
     fn handle(&mut self, ev: AppEvent) {
-        // Essais en cours par le canal du pilote : bulles, voix et questions leur sont rendues.
+        // Essais en cours par le canal du pilote : bulles et questions leur sont rendues (la voix
+        // l'est par `prononcer`, qui sait si le texte a vraiment été confié à la voix).
         if let Some(p) = self.pilot.as_ref() {
             crate::pilot::canal::observer(p, &ev);
         }
@@ -1812,23 +1834,25 @@ impl App {
         }
     }
 
-    /// Dit ce qui se dit de `texte`. Jamais pendant une réunion (elle enregistre les haut-parleurs)
-    /// ni session verrouillée : la bulle suffit.
+    /// Dit ce qui se dit de `texte` : la première ligne, puis le bloc `[lire]` en entier s'il y en
+    /// a un.
     fn dire(&self, texte: &str) {
-        // Accord vocal en attente : seule sa question est dite (la bulle suffit pour le reste).
-        if self.accord_voix {
-            return;
-        }
-        // Première ligne, puis le bloc `[lire]` en entier s'il y en a un.
         for t in crate::pilot::parole::dits(texte) {
-            self.prononcer(&t);
+            self.prononcer(&t, false);
         }
     }
 
-    /// Dit `texte` tel quel (déjà préparé pour la voix), aux mêmes conditions que `dire`.
-    fn prononcer(&self, texte: &str) {
-        if let Some(v) = self.voix.as_ref().filter(|_| self.voix_permise()) {
-            v.dire(texte);
+    /// Dit `texte` tel quel (déjà préparé pour la voix). Jamais pendant une réunion (elle
+    /// enregistre les haut-parleurs), ni session verrouillée, ni pendant un accord vocal (seule sa
+    /// question est dite, quel que soit le chemin du texte) : la bulle suffit. Les essais en cours
+    /// apprennent si le texte a été confié à la voix, et sous quel numéro. `lecture` : réponse de
+    /// ChatGPT à lire.
+    fn prononcer(&self, texte: &str, lecture: bool) {
+        let n = confier(self.accord_voix, self.voix_permise(), self.voix.as_ref(), texte);
+        // Mesure : relie la phrase (journal du pilote) au texte numéro `n` de la voix. Jamais le texte.
+        info!(texte = ?n, lecture, caracteres = texte.chars().count(), "voix : texte du pilote à dire");
+        if let Some(p) = self.pilot.as_ref() {
+            crate::pilot::canal::voix_observee(p, texte, n, lecture);
         }
     }
 
@@ -1886,30 +1910,33 @@ impl App {
                     self.dire(&q);
                 }
             }
-            // Accord vocal : la voix se tait et sa file est vidée ; jusqu'à la fin de l'accord, elle
-            // ne dira que la question (le pilote relève son début réel pour accepter un oui).
-            PilotEvent::SilenceAccord(id) => {
-                self.accord_voix = true;
-                crate::voix::poignee().couper();
-                if let Some(p) = self.pilot.as_ref() {
-                    p.voix_tue(id);
+            // Question d'un accord : affichée jusqu'à la réponse. La voix est coupée et sa file
+            // vidée, puis la question lui est confiée mot pour mot (sans `parole::dits`, qui
+            // abrège), suivie de la consigne ; jusqu'à la fin de l'accord, elle ne dira rien d'autre.
+            // Le pilote reçoit les numéros des deux textes : il suit ce qui en est réellement sorti
+            // avant d'accepter un oui. Impossible à dire : il refuse l'accord.
+            PilotEvent::QuestionAccord { id, texte, consigne } => {
+                // Ce qui se disait (réponse de Claude, lecture de ChatGPT) est coupé et ne sera
+                // pas repris : dit par une bulle, jamais perdu sans un mot.
+                if !self.accord_voix && crate::voix::poignee().parle() {
+                    toast::show("Ce qui se disait est coupé par la demande d'accord et ne sera pas repris : le texte reste à l'écran.", ToastKind::Info);
                 }
-            }
-            // Question d'un accord : affichée jusqu'à la réponse, dite mot pour mot (sans
-            // `parole::a_dire`, qui abrège) ; impossible à dire : le pilote refuse l'accord.
-            PilotEvent::QuestionAccord { id, texte } => {
-                toast::set_sticky(Some((&texte, ToastKind::Warning)));
-                match self.voix.as_ref().filter(|_| self.voix_permise()) {
-                    Some(v) => v.dire(&texte),
-                    None => {
-                        if let Some(p) = self.pilot.as_ref() {
-                            p.question_muette(id);
-                        }
+                self.accord_voix = true;
+                let entier = format!("{texte} {consigne}");
+                toast::set_sticky(Some((&entier, ToastKind::Warning)));
+                crate::voix::poignee().couper();
+                let permise = self.voix_permise();
+                let confiee = confier(false, permise, self.voix.as_ref(), &texte).zip(confier(false, permise, self.voix.as_ref(), &consigne));
+                if let Some(p) = self.pilot.as_ref() {
+                    match confiee {
+                        Some((question, consigne)) => p.question_confiee(id, question, consigne),
+                        None => p.question_muette(id),
                     }
+                    crate::pilot::canal::voix_observee(p, &entier, confiee.map(|c| c.0), false);
                 }
             }
             PilotEvent::Dire(t) => self.dire(&t),
-            PilotEvent::Lire(t) => self.prononcer(&t),
+            PilotEvent::Lire(t) => self.prononcer(&t, true),
             PilotEvent::Taire => crate::voix::poignee().couper(),
             PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
         }
@@ -3185,6 +3212,27 @@ fn create_float_shown(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pendant un accord vocal, aucun texte n'est confié à la voix, quel que soit son chemin
+    /// (`Dire`, `Lire`, question de Freefall) ; pas non plus en réunion ni session verrouillée.
+    #[test]
+    fn rien_n_est_confie_a_la_voix_pendant_un_accord() {
+        struct Compteur(std::cell::Cell<u64>);
+        impl Diseur for Compteur {
+            fn dire(&self, _texte: &str) -> u64 {
+                self.0.set(self.0.get() + 1);
+                self.0.get()
+            }
+        }
+        let v = Compteur(std::cell::Cell::new(0));
+        assert_eq!(confier(true, true, Some(&v), "réponse de ChatGPT"), None);
+        assert_eq!(confier(false, false, Some(&v), "en réunion"), None);
+        assert_eq!(v.0.get(), 0, "rien n'a atteint la voix");
+        assert_eq!(confier(false, true, None::<&Compteur>, "voix coupée"), None);
+        // Hors accord : confié, avec son numéro (la question de l'accord passe par ce chemin).
+        assert_eq!(confier(false, true, Some(&v), "question"), Some(1));
+        assert_eq!(confier(false, true, Some(&v), "consigne"), Some(2));
+    }
 
     /// Le bouton flottant doit être VISIBLE dès sa création par l'App (défaut float_visible = true).
     /// Crée une petite fenêtre ~0,1 s dans la session de l'utilisateur
