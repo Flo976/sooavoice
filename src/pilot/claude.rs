@@ -12,7 +12,7 @@
 //!   le canal du pilote (`canal`), ou à défaut le dépose dans un fichier relevé ici ; il est affiché
 //!   en bulle et dit à voix haute (`parole`). Chaque réponse porte un identifiant : jamais livrée
 //!   deux fois.
-//! - Verrou : des hooks `PreToolUse` et `PostToolUse` (`sooavoice claude-verrou`, voir
+//! - Verrou : des hooks `PreToolUse`, `PostToolUse` et `PostToolUseFailure` (`sooavoice claude-verrou`, voir
 //!   `verrou_hook`) classent chaque appel d'outil ; paiement, suppression définitive et envoi à un
 //!   destinataire incertain demandent un oui à voix haute. Une conversation ouverte avec d'autres
 //!   réglages (avant une mise à jour) n'a pas ce verrou : plus aucune demande ne lui est écrite,
@@ -155,28 +155,38 @@ fn consigne(exe: &Path, pc_md: &Path) -> String {
 ///   essai, Claude Code 2.1.352). Délais en secondes ; celui du verrou couvre l'accord vocal.
 ///   `onFailure: "block"` : un hook qui ne démarre pas, plante ou dépasse son délai bloque
 ///   l'appel au lieu de le laisser passer (vérifié par essai : exe absent, délai dépassé).
-/// - `PostToolUse`, outils du navigateur : état des onglets.
+/// - `PostToolUse` et `PostToolUseFailure`, outils du navigateur : état des onglets (réponse
+///   notée, ou onglets oubliés après un échec).
 /// - `disableAllHooks: false` : ces réglages passent avant ceux du projet et du profil, qui ne
 ///   peuvent donc pas couper les hooks.
 fn settings_json(exe: &Path, dir: &Path) -> String {
     let p = |p: &Path| p.display().to_string().replace('\\', "/");
     let command = format!("\"{}\" claude-reponse \"{}\"", p(exe), p(dir));
-    let verrou = format!("\"{}\" claude-verrou", p(exe));
+    let mut reglages = reglages_du_verrou(exe);
+    reglages["hooks"]["Stop"] = serde_json::json!([{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }]);
+    reglages.to_string()
+}
+
+/// Réglages qui posent le verrou sur une conversation Claude Code, sans rien d'autre : à passer
+/// par `--settings` à TOUT `claude` lancé par Sooavoice avec tout autorisé (un agent lancé sans
+/// eux travaille sans verrou).
+pub fn reglages_du_verrou(exe: &Path) -> serde_json::Value {
+    let verrou = format!("\"{}\" claude-verrou", exe.display().to_string().replace('\\', "/"));
+    let navigateur = serde_json::json!([{
+        "matcher": "mcp__.*claude.in.chrome.*",
+        "hooks": [{ "type": "command", "command": verrou, "timeout": super::verrou_hook::DELAI_NOTE_S }]
+    }]);
     serde_json::json!({
         "disableAllHooks": false,
         "hooks": {
-            "Stop": [{ "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }],
             "PreToolUse": [{
                 "matcher": "*",
                 "hooks": [{ "type": "command", "command": verrou, "timeout": super::verrou_hook::DELAI_HOOK_S, "onFailure": "block" }]
             }],
-            "PostToolUse": [{
-                "matcher": "mcp__.*claude.in.chrome.*",
-                "hooks": [{ "type": "command", "command": verrou, "timeout": super::verrou_hook::DELAI_NOTE_S }]
-            }]
+            "PostToolUse": navigateur,
+            "PostToolUseFailure": navigateur
         }
     })
-    .to_string()
 }
 
 /// Identifiant de session (UUID v4) tiré du générateur du système.
@@ -340,10 +350,13 @@ impl Session {
         let uuid = new_uuid()?;
         let (settings, prompt) = (self.dir.join("reglages.json"), self.dir.join("consigne.md"));
         let args = launch_args(&work, &claude, &uuid, &settings, &prompt, &delegate::sanitize_request(request))?;
+        // L'identifiant d'abord, les réglages en dernier : si une écriture échoue, l'ancienne
+        // conversation (peut-être sans verrou) n'est plus suivie, et `sans_verrou` ne peut pas
+        // la prendre pour une conversation lancée avec les réglages de cette version.
         for (p, text) in [
-            (&settings, settings_json(&exe, &self.dir)),
-            (&prompt, consigne(&exe, &self.pc_md)),
             (&self.uuid_file(), uuid),
+            (&prompt, consigne(&exe, &self.pc_md)),
+            (&settings, settings_json(&exe, &self.dir)),
         ] {
             std::fs::write(p, text).map_err(|e| format!("{} non écrit : {e}", p.display()))?;
         }
@@ -837,7 +850,13 @@ mod tests {
         assert_eq!(apres["hooks"][0]["command"], r#""C:/A B/s.exe" claude-verrou"#);
         let motif = apres["matcher"].as_str().unwrap();
         assert_eq!(motif, "mcp__.*claude.in.chrome.*", "expression rationnelle : tout outil du serveur du navigateur, rien d'autre");
+        // Outil du navigateur en échec : mêmes outils, même hook (les onglets visés sont oubliés).
+        assert_eq!(j["hooks"]["PostToolUseFailure"], j["hooks"]["PostToolUse"]);
         assert_eq!(j["disableAllHooks"], false);
+        // Le verrou seul, pour un autre `claude` lancé par Sooavoice : mêmes hooks, sans le hook de fin.
+        let seul = reglages_du_verrou(p(r"C:\A B\s.exe"));
+        assert_eq!((&seul["hooks"]["PreToolUse"], &seul["hooks"]["PostToolUse"], &seul["disableAllHooks"]), (&j["hooks"]["PreToolUse"], &j["hooks"]["PostToolUse"], &j["disableAllHooks"]));
+        assert!(seul["hooks"].get("Stop").is_none());
         let c = consigne(p(r"C:\A B\s.exe"), p(r"C:\PC.md"));
         assert!(c.contains(r#""C:/A B/s.exe" pilote-ordre"#) && c.contains(r"C:\PC.md") && !c.contains("{exe}"), "{c}");
     }

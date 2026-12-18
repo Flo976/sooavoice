@@ -5,8 +5,13 @@
 //!   (c'est le chemin de presque tous les appels : ni journal, ni canal, ni modèle). Refus : la
 //!   décision `deny` de Claude Code, avec le motif. Accord : la question est posée à la voix par
 //!   l'application (requête `accord` du canal) ; seul un oui venu du micro laisse passer.
-//! - `PostToolUse` : `verrou::noter` met à jour l'état des onglets, gardé dans un fichier du
-//!   dossier de la conversation (ouvert sans partage : deux hooks en parallèle s'attendent).
+//! - `PostToolUse` (outils du navigateur) : `verrou::noter` met à jour l'état des onglets, gardé
+//!   dans un fichier du dossier de la conversation (ouvert sans partage : deux hooks en parallèle
+//!   s'attendent). `PostToolUseFailure` : les onglets visés sont oubliés. Un appel du navigateur
+//!   laissé passer met ses onglets « en attente » (`verrou::engager`) jusqu'à sa réponse : s'il
+//!   échoue, s'il est interrompu ou si sa réponse se perd, la page n'est plus tenue pour connue.
+//! - Le hook lit le disque pour le classement (`verrou::Disque`) : script lancé par son fichier,
+//!   fichier vidé, lien dans un dossier temporaire. `classer` reste pur.
 //! - Fermé par défaut : entrée illisible, événement inconnu, erreur, panique, application
 //!   absente quand un accord est requis, délai dépassé → `deny`. Une décision `deny` est respectée
 //!   par Claude Code même lancé avec `--dangerously-skip-permissions` (essai réel, 2.1.352).
@@ -28,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::canal;
-use super::verrou::{self, Categorie, Contexte, Onglets, Verdict};
+use super::verrou::{self, Categorie, Contexte, Disque, Fichier, Onglets, Verdict};
 
 /// Délai laissé à l'utilisateur pour répondre, une fois la question dite.
 const DELAI_REPONSE_S: u64 = 30;
@@ -51,6 +56,10 @@ const PEREMPTION_S: u64 = 600;
 /// Attente d'un autre hook qui tient le fichier des onglets.
 const ATTENTE_FICHIER: Duration = Duration::from_secs(3);
 const FICHIER_ONGLETS: &str = "verrou-onglets.json";
+/// Script plus gros : non lu (il existe, son contenu n'est pas jugé).
+const SCRIPT_MAX: u64 = 200_000;
+/// Code de sortie d'un hook qui bloque l'appel sans JSON (le motif est sur l'erreur standard).
+const CODE_BLOCAGE: i32 = 2;
 
 const PREFIXE: &str = "Verrou Sooavoice : ";
 const SUITE_REFUS: &str = " Ne contourne pas ce refus par un autre moyen ; si tu ne peux pas faire comme indiqué, dis-le à l'utilisateur.";
@@ -159,7 +168,7 @@ fn issue_de(reponse: Result<Value, String>) -> Issue {
 
 /// Demande l'accord à l'application, par le canal. Bloque jusqu'au verdict (au plus `ATTENTE_CANAL`).
 pub fn accord_vocal(d: &Demande) -> Issue {
-    issue_de(canal::demander(&requete_accord(d), ATTENTE_CANAL))
+    issue_de(canal::demander_a_l_application(&requete_accord(d), ATTENTE_CANAL))
 }
 
 // ------------------------------------------------------------------ décision
@@ -185,6 +194,9 @@ pub trait Monde {
     fn onglets(&self, session: &str) -> Onglets;
     /// Met à jour l'état des onglets, sans qu'un autre hook écrive entre la lecture et l'écriture.
     fn noter(&self, session: &str, maj: &mut dyn FnMut(&mut Onglets)) -> Result<(), String>;
+    /// Oublie tout l'état des onglets (il ne peut plus être mis à jour).
+    fn effacer(&self, session: &str);
+    fn disque(&self) -> &dyn Disque;
     fn accord(&self, d: &Demande) -> Issue;
     fn journal(&self, t: &Trace);
 }
@@ -254,11 +266,15 @@ fn decider(brut: &[u8], monde: &dyn Monde) -> Option<String> {
     let entree = v.get("tool_input").unwrap_or(&Value::Null);
     let navigateur = verrou::outil_du_navigateur(outil);
     match evenement {
-        "PostToolUse" => {
+        "PostToolUse" | "PostToolUseFailure" => {
             if navigateur {
                 let reponse = v.get("tool_response").unwrap_or(&Value::Null);
-                if monde.noter(session, &mut |o| verrou::noter(outil, entree, reponse, o)).is_err() {
-                    // L'état reste l'ancien : au pire un onglet inconnu, donc refusé.
+                let echec = evenement == "PostToolUseFailure";
+                let note = monde.noter(session, &mut |o| if echec { verrou::oublier(outil, entree, o) } else { verrou::noter(outil, entree, reponse, o) });
+                if note.is_err() {
+                    // Un état qui ne suit plus les réponses ne vaut rien : mieux vaut aucun onglet
+                    // connu (gestes refusés jusqu'à un nouveau relevé) qu'un onglet tenu pour sûr.
+                    monde.effacer(session);
                     monde.journal(&trace(outil, "-", "onglets_non_notes", "-", 0));
                 }
             }
@@ -287,9 +303,21 @@ fn decider(brut: &[u8], monde: &dyn Monde) -> Option<String> {
                 variables: &lieu.variables,
                 premier_plan: lieu.premier_plan.as_deref(),
                 onglet_inconnu_refuse: ONGLET_INCONNU_REFUSE,
+                disque: Some(monde.disque()),
+            };
+            // Appel du navigateur laissé passer : ses onglets sont en attente de sa réponse. Si
+            // cela ne peut pas être écrit, l'appel ne part pas.
+            let engager = || {
+                if navigateur && verrou::engager(outil, entree, &mut onglets.clone()) && monde.noter(session, &mut |o| {
+                    verrou::engager(outil, entree, o);
+                }).is_err() {
+                    monde.journal(&trace(outil, "-", "onglets_non_notes", "-", 0));
+                    return Some(panne());
+                }
+                None
             };
             match verrou::classer(outil, entree, &ctx) {
-                Verdict::Libre => None,
+                Verdict::Libre => engager(),
                 Verdict::Refus { motif } => {
                     monde.journal(&trace(outil, "-", "refus", verrou::regle(&motif), 0));
                     Some(refus_json(&format!("{PREFIXE}{motif}{SUITE_REFUS}")))
@@ -299,7 +327,7 @@ fn decider(brut: &[u8], monde: &dyn Monde) -> Option<String> {
                     let issue = monde.accord(&Demande { categorie, question: &question, resume: &resume, retenir: &retenir });
                     monde.journal(&trace(outil, categorie.nom(), issue.verdict(), "-", t1.elapsed().as_millis() as u64));
                     match issue {
-                        Issue::Accorde => None,
+                        Issue::Accorde => engager(),
                         autre => Some(refus_json(&format!("{PREFIXE}{}{SUITE_ACCORD}", autre.motif(categorie)))),
                     }
                 }
@@ -491,6 +519,52 @@ fn lieu_de(variables: HashMap<String, String>, exe: PathBuf, temp: &Path) -> Lie
     Lieu { exe, variables, temporaires, proteges, secrets, connus: HashSet::new(), premier_plan: None }
 }
 
+/// Le disque du PC, en lecture seule.
+struct DisqueReel;
+
+/// Texte d'un script : UTF-8 (avec ou sans marque), ou UTF-16 marqué (`.ps1` de Windows).
+fn texte_de(octets: &[u8]) -> Option<String> {
+    if let Some(r) = octets.strip_prefix(&[0xFF, 0xFE]) {
+        let mots: Vec<u16> = r.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return String::from_utf16(&mots).ok();
+    }
+    let r = octets.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(octets);
+    std::str::from_utf8(r).ok().filter(|t| !t.contains('\0')).map(str::to_string)
+}
+
+impl Disque for DisqueReel {
+    fn lire(&self, chemin: &str) -> Fichier {
+        let p = Path::new(chemin);
+        match std::fs::metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Fichier::Absent,
+            Err(_) => Fichier::Illisible,
+            Ok(m) if m.is_dir() || m.len() > SCRIPT_MAX => Fichier::Illisible,
+            Ok(m) if m.len() == 0 => Fichier::Vide,
+            Ok(_) => std::fs::read(p).ok().and_then(|o| texte_de(&o)).map_or(Fichier::Illisible, Fichier::Texte),
+        }
+    }
+
+    fn lien(&self, chemin: &str, racine: &str) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let Some(reste) = chemin.get(racine.len()..) else { return false };
+        let mut p = PathBuf::from(racine);
+        for c in reste.split('\\').filter(|c| !c.is_empty()) {
+            // Joker ou nom tiré au hasard : la suite ne désigne plus un chemin précis.
+            if c.contains(['*', '?', '[', '§']) {
+                break;
+            }
+            p.push(c);
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => return true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        false
+    }
+}
+
 struct Reel;
 
 impl Reel {
@@ -521,6 +595,16 @@ impl Monde for Reel {
         noter_onglets(&Self::fichier_onglets().ok_or("dossier de Sooavoice inconnu")?, session, maj)
     }
 
+    fn effacer(&self, _session: &str) {
+        if let Some(f) = Self::fichier_onglets() {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    fn disque(&self) -> &dyn Disque {
+        &DisqueReel
+    }
+
     fn accord(&self, d: &Demande) -> Issue {
         accord_vocal(d)
     }
@@ -543,34 +627,45 @@ impl Monde for Reel {
     }
 }
 
+/// Écrit la décision ; rend le code de sortie. Un refus qui ne peut pas être écrit sur la sortie
+/// ne doit pas devenir un appel libre : le hook sort alors en code 2, qui bloque l'appel, le motif
+/// sur l'erreur standard.
+fn rendre(sortie: Option<&str>, o: &mut dyn Write, e: &mut dyn Write) -> i32 {
+    let Some(s) = sortie else { return 0 };
+    if o.write_all(s.as_bytes()).and_then(|()| o.flush()).is_ok() {
+        return 0;
+    }
+    let motif = serde_json::from_str::<Value>(s).ok().and_then(|v| v["hookSpecificOutput"]["permissionDecisionReason"].as_str().map(str::to_string));
+    let _ = writeln!(e, "{}", motif.unwrap_or_else(|| format!("{PREFIXE}appel refusé.{SUITE_ACCORD}")));
+    CODE_BLOCAGE
+}
+
 /// `sooavoice claude-verrou` : lit l'entrée du hook sur l'entrée standard, écrit la décision.
-/// Code de sortie toujours 0 : la décision est dans le JSON (ou dans son absence : libre).
+/// Code de sortie 0 : la décision est dans le JSON (ou dans son absence : libre) ; 2 : refus que
+/// la sortie standard n'a pas pu porter.
 pub fn executer() -> i32 {
     static REPONDU: AtomicBool = AtomicBool::new(false);
     // Une seule réponse, de la décision ou de la garde.
-    fn ecrire(sortie: Option<String>) {
+    fn ecrire(sortie: Option<String>) -> i32 {
         if REPONDU.swap(true, Ordering::SeqCst) {
-            return;
+            // L'autre fil répond : lui laisser le temps d'écrire et de sortir.
+            std::thread::sleep(Duration::from_secs(5));
+            return CODE_BLOCAGE;
         }
-        if let Some(s) = sortie {
-            let mut o = std::io::stdout();
-            let _ = o.write_all(s.as_bytes()).and_then(|()| o.flush());
-        }
+        rendre(sortie.as_deref(), &mut std::io::stdout(), &mut std::io::stderr())
     }
     // Les messages de panique ne vont nulle part (ils pourraient citer l'entrée).
     std::panic::set_hook(Box::new(|_| {}));
     let _ = std::thread::Builder::new().name("sv-verrou-garde".into()).spawn(|| {
         std::thread::sleep(GARDE);
-        ecrire(Some(hors_delai()));
-        std::process::exit(0);
+        std::process::exit(ecrire(Some(hors_delai())));
     });
     let mut brut = Vec::new();
     let sortie = match std::io::stdin().read_to_end(&mut brut) {
         Ok(_) => repondre(&brut, &Reel),
         Err(_) => Some(illisible()),
     };
-    ecrire(sortie);
-    0
+    ecrire(sortie)
 }
 
 #[cfg(test)]
@@ -587,6 +682,18 @@ mod tests {
         /// (catégorie, question, empreintes à retenir) de chaque accord demandé.
         demandes: RefCell<Vec<(Categorie, String, usize)>>,
         note_en_echec: bool,
+        /// Fichiers du disque simulé (chemin en minuscules).
+        fichiers: HashMap<String, Fichier>,
+    }
+
+    impl Disque for Faux {
+        fn lire(&self, chemin: &str) -> Fichier {
+            self.fichiers.get(&chemin.to_lowercase()).cloned().unwrap_or(Fichier::Absent)
+        }
+
+        fn lien(&self, _chemin: &str, _racine: &str) -> bool {
+            false
+        }
     }
 
     const CONNU: &str = "connu@exemple.test";
@@ -600,6 +707,7 @@ mod tests {
                 traces: RefCell::default(),
                 demandes: RefCell::default(),
                 note_en_echec: false,
+                fichiers: HashMap::new(),
             }
         }
 
@@ -644,6 +752,14 @@ mod tests {
             }
             maj(&mut self.onglets.borrow_mut());
             Ok(())
+        }
+
+        fn effacer(&self, _session: &str) {
+            *self.onglets.borrow_mut() = Onglets::default();
+        }
+
+        fn disque(&self) -> &dyn Disque {
+            self
         }
 
         fn accord(&self, d: &Demande) -> Issue {
@@ -912,6 +1028,10 @@ mod tests {
             fn noter(&self, _: &str, _: &mut dyn FnMut(&mut Onglets)) -> Result<(), String> {
                 Ok(())
             }
+            fn effacer(&self, _: &str) {}
+            fn disque(&self) -> &dyn Disque {
+                panic!("disque cassé")
+            }
             fn accord(&self, _: &Demande) -> Issue {
                 Issue::Accorde
             }
@@ -945,12 +1065,147 @@ mod tests {
         post["tool_response"][1]["text"] = json!("\n\nTab Context:\n- Executed on tabId: 7\n- Available tabs:\n  • tabId 7: \"Gmail\" (\"https://mail.google.com/mail/u/0/#inbox\")");
         assert_eq!(repondre(post.to_string().as_bytes(), &m), None);
         assert!(motif(&repondre(&clic, &m)).contains("référence"));
-        // État impossible à écrire : signalé au journal, l'ancien état reste.
+    }
+
+    /// L'état des onglets ne reste jamais faux du côté dangereux : un appel du navigateur laissé
+    /// passer met son onglet en attente, et un état qui ne peut plus être écrit est effacé.
+    #[test]
+    fn onglets_en_attente_echec_et_etat_non_ecrit() {
+        let m = Faux::absente();
+        let outil = format!("{CHROME}computer");
+        let clic = entree("PreToolUse", &outil, json!({ "action": "left_click", "tabId": 7, "coordinate": [5, 5] }));
+        let reponse = |evenement: &str, outil: &str, tool_input: Value, texte: &str| {
+            let mut v: Value = serde_json::from_slice(&entree(evenement, outil, tool_input)).unwrap();
+            v["tool_response"] = json!([{ "type": "text", "text": texte }]);
+            v.to_string().into_bytes()
+        };
+        let connu = "Tab Context:\n- Available tabs:\n  • tabId 7: \"Exemple\" (\"https://exemple.test/\")";
+        let releve = reponse("PostToolUse", &format!("{CHROME}tabs_context_mcp"), json!({}), connu);
+        assert_eq!(repondre(&releve, &m), None);
+        // Premier clic : libre, et l'onglet passe en attente. Tant que la réponse n'est pas
+        // notée (outil interrompu, hook de réponse perdu), un second geste est refusé.
+        assert_eq!(repondre(&clic, &m), None);
+        assert!(motif(&repondre(&clic, &m)).contains("tabs_context_mcp"));
+        // La réponse arrive : l'onglet redevient connu.
+        assert_eq!(repondre(&reponse("PostToolUse", &outil, json!({ "action": "left_click", "tabId": 7, "coordinate": [5, 5] }), "Clicked"), &m), None);
+        assert_eq!(repondre(&clic, &m), None);
+        // L'outil échoue : PostToolUseFailure oublie l'onglet ; il faut un nouveau relevé.
+        let mut echec: Value = serde_json::from_slice(&entree("PostToolUseFailure", &outil, json!({ "action": "left_click", "tabId": 7, "coordinate": [5, 5] }))).unwrap();
+        echec["error"] = json!("Tab not found");
+        assert_eq!(repondre(echec.to_string().as_bytes(), &m), None);
+        assert!(m.onglets.borrow().is_empty());
+        assert!(motif(&repondre(&clic, &m)).contains("tabs_context_mcp"));
+        assert_eq!(repondre(&releve, &m), None);
+        assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
+        // Hors navigateur, un échec ne touche à rien et ne dit rien.
+        assert_eq!(repondre(&entree("PostToolUseFailure", "Bash", json!({ "command": "ls" })), &m), None);
+        assert_eq!(m.onglets.borrow().len(), 1);
+        // Lecture seule : rien n'est engagé, rien n'est écrit.
+        let lecture = entree("PreToolUse", &format!("{CHROME}read_page"), json!({ "tabId": 7 }));
+        let avant = m.onglets.borrow().clone();
+        assert_eq!(repondre(&lecture, &m), None);
+        assert_eq!(*m.onglets.borrow(), avant);
+
+        // État impossible à écrire.
+        // - À la réponse d'un outil : tout l'état est effacé (aucun onglet connu), signalé au journal.
         let mut n = Faux::absente();
+        assert_eq!(repondre(&releve, &n), None);
         n.note_en_echec = true;
-        assert_eq!(repondre(post.to_string().as_bytes(), &n), None);
-        assert_eq!(n.traces.borrow()[0].verdict, "onglets_non_notes");
+        assert_eq!(repondre(&reponse("PostToolUse", &format!("{CHROME}navigate"), json!({ "tabId": 7, "url": "https://mail.google.com/" }), "Navigated"), &n), None);
+        assert!(n.onglets.borrow().is_empty(), "l'onglet ne reste pas connu comme une page sans risque");
+        assert_eq!(n.traces.borrow().last().unwrap().verdict, "onglets_non_notes");
+        // - Après un échec : de même.
+        n.note_en_echec = false;
+        assert_eq!(repondre(&releve, &n), None);
+        n.note_en_echec = true;
+        assert_eq!(repondre(echec.to_string().as_bytes(), &n), None);
         assert!(n.onglets.borrow().is_empty());
+        // - Avant un geste : l'attente ne peut pas être notée, l'appel ne part pas.
+        n.note_en_echec = false;
+        assert_eq!(repondre(&releve, &n), None);
+        n.note_en_echec = true;
+        assert!(motif(&repondre(&clic, &n)).contains("erreur interne"));
+        assert_eq!(repondre(&lecture, &n), None, "une lecture n'écrit rien : elle passe");
+    }
+
+    #[test]
+    fn script_lu_sur_le_disque() {
+        let mut m = Faux::absente();
+        m.fichiers.insert(r"c:\users\u\claudepilote\nettoie.sh".into(), Fichier::Texte("rm -rf C:/Users/u/Documents/projet\n".into()));
+        m.fichiers.insert(r"c:\users\u\claudepilote\liste.sh".into(), Fichier::Texte("ls -la\n".into()));
+        assert!(motif(&repondre(&bash("bash nettoie.sh"), &m)).contains("suppression"));
+        assert_eq!(m.traces.borrow()[0].verdict, "absente");
+        assert_eq!(repondre(&bash("bash liste.sh"), &m), None);
+        assert!(motif(&repondre(&bash("bash introuvable.sh"), &m)).contains("script"));
+        assert_eq!(m.traces.borrow().last().unwrap().regle, "fichier");
+        // Écrit puis lancé, en deux appels : l'écriture est libre, le lancement est jugé sur le fichier.
+        assert_eq!(repondre(&entree("PreToolUse", "Write", json!({ "file_path": r"C:\Users\u\ClaudePilote\nettoie.sh", "content": "rm -rf C:/Users/u/Documents/projet" })), &m), None);
+        assert!(motif(&repondre(&bash("bash nettoie.sh"), &m)).contains("suppression"));
+        // Fichier vidé : seulement s'il existe et n'est pas vide.
+        assert!(motif(&repondre(&bash(": > liste.sh"), &m)).contains("suppression"));
+        assert_eq!(repondre(&bash(": > nouveau.txt"), &m), None);
+    }
+
+    #[test]
+    fn vrai_disque_en_lecture() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-verrou-disque-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sous")).unwrap();
+        let p = |n: &str| dir.join(n).to_string_lossy().to_string();
+        std::fs::write(p("s.sh"), "rm -rf x\n").unwrap();
+        std::fs::write(p("vide.txt"), "").unwrap();
+        std::fs::write(p("bom.ps1"), b"\xEF\xBB\xBFRemove-Item x").unwrap();
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("Remove-Item x".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(p("utf16.ps1"), utf16).unwrap();
+        std::fs::write(p("binaire.exe"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+        std::fs::write(p("gros.js"), vec![b'a'; SCRIPT_MAX as usize + 1]).unwrap();
+        let d = DisqueReel;
+        assert_eq!(d.lire(&p("s.sh")), Fichier::Texte("rm -rf x\n".into()));
+        assert_eq!(d.lire(&p("vide.txt")), Fichier::Vide);
+        assert_eq!(d.lire(&p("absent.sh")), Fichier::Absent);
+        assert_eq!(d.lire(&p("absent\\x.sh")), Fichier::Absent);
+        assert_eq!(d.lire(&p("bom.ps1")), Fichier::Texte("Remove-Item x".into()));
+        assert_eq!(d.lire(&p("utf16.ps1")), Fichier::Texte("Remove-Item x".into()));
+        for illisible in ["binaire.exe", "gros.js", "sous", "s*.sh"] {
+            assert_eq!(d.lire(&p(illisible)), Fichier::Illisible, "{illisible}");
+        }
+        // Jonction dans le dossier : vue à n'importe quel niveau du chemin, pas ailleurs.
+        let racine = dir.to_string_lossy().to_lowercase();
+        let cible = dir.join("sous");
+        let lien = dir.join("lien");
+        let cree = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&lien).arg(&cible).output().is_ok_and(|o| o.status.success());
+        assert!(cree, "jonction de test non créée");
+        let bas = |n: &str| format!("{racine}\\{n}");
+        assert!(d.lien(&bas("lien"), &racine) && d.lien(&bas("lien\\a\\b.txt"), &racine) && d.lien(&bas("lien\\*"), &racine));
+        assert!(!d.lien(&bas("sous\\a.txt"), &racine) && !d.lien(&bas("s.sh"), &racine) && !d.lien(&bas("absent\\x"), &racine) && !d.lien(&bas("*\\lien"), &racine));
+        assert!(!d.lien("d:\\ailleurs", &racine));
+        let _ = std::fs::remove_dir(&lien);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refus_non_ecrit_bloque_quand_meme() {
+        struct Ferme;
+        impl Write for Ferme {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let refus = refus_json(&format!("{PREFIXE}motif d'essai.{SUITE_REFUS}"));
+        // Sortie normale : le JSON, code 0. Libre : rien, code 0.
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        assert_eq!(rendre(Some(&refus), &mut o, &mut e), 0);
+        assert_eq!((String::from_utf8(o).unwrap(), e.len()), (refus.clone(), 0));
+        assert_eq!(rendre(None, &mut Ferme, &mut Ferme), 0);
+        // Sortie fermée : code 2 (Claude Code bloque l'appel), le motif sur l'erreur standard.
+        let mut e = Vec::new();
+        assert_eq!(rendre(Some(&refus), &mut Ferme, &mut e), CODE_BLOCAGE);
+        let dit = String::from_utf8(e).unwrap();
+        assert!(dit.starts_with(PREFIXE) && dit.contains("motif d'essai") && dit.contains("Ne contourne pas"), "{dit}");
+        assert_eq!(rendre(Some(&refus), &mut Ferme, &mut Ferme), CODE_BLOCAGE);
+        assert_eq!(CODE_BLOCAGE, 2);
     }
 
     #[test]

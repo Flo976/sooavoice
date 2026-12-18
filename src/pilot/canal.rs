@@ -911,10 +911,44 @@ fn ouvrir(nom: &str) -> Result<File, String> {
     Err("canal du pilote occupé".into())
 }
 
+/// Programme du processus qui sert le tube ouvert (None : inconnu).
+fn programme_du_serveur(f: &File) -> Option<PathBuf> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    // SAFETY : poignée du fichier ouvert, vivante le temps de l'appel ; tampon local ; poignée du
+    // processus fermée avant de sortir.
+    unsafe {
+        let mut pid = 0u32;
+        GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut pid).ok()?;
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut n = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut n);
+        let _ = CloseHandle(p);
+        r.ok()?;
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
+    }
+}
+
+/// Les deux chemins désignent le même fichier programme.
+fn meme_programme(a: &Path, b: &Path) -> bool {
+    let net = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_lowercase();
+    !a.as_os_str().is_empty() && net(a) == net(b)
+}
+
 /// Envoie la requête, puis rend les lignes reçues (lues dans un fil : la lecture d'un tube n'a
-/// pas de délai).
-fn lignes(nom: &str, req: &Value) -> Result<Receiver<Value>, String> {
+/// pas de délai). `serveur` : programme qui doit servir le tube ; un autre (n'importe quel
+/// processus peut créer ce tube quand l'application ne tourne pas) vaut « application absente »,
+/// et rien ne lui est écrit.
+fn lignes(nom: &str, req: &Value, serveur: Option<&Path>) -> Result<Receiver<Value>, String> {
     let mut f = ouvrir(nom)?;
+    if let Some(attendu) = serveur
+        && !programme_du_serveur(&f).is_some_and(|p| meme_programme(&p, attendu))
+    {
+        return Err(ABSENT.into());
+    }
     if !ecrire_ligne(&mut f, req) {
         return Err("canal du pilote : requête non envoyée".into());
     }
@@ -951,7 +985,20 @@ pub fn demander(req: &Value, delai: Duration) -> Result<Value, String> {
 
 pub fn demander_sur(nom: &str, req: &Value, delai: Duration) -> Result<Value, String> {
     let limite = Instant::now() + delai;
-    reponse_ou_erreur(&lignes(nom, req)?, limite)
+    reponse_ou_erreur(&lignes(nom, req, None)?, limite)
+}
+
+/// `demander`, à l'application et à elle seule : le tube doit être servi par ce même programme
+/// (`sooavoice.exe` qui lance le hook est celui de l'application). Pour un accord : un autre
+/// processus qui aurait pris le nom du tube ne peut pas répondre « oui ».
+pub fn demander_a_l_application(req: &Value, delai: Duration) -> Result<Value, String> {
+    let moi = std::env::current_exe().map_err(|_| ABSENT.to_string())?;
+    demander_au_programme(&nom_du_tube(), req, delai, &moi)
+}
+
+pub fn demander_au_programme(nom: &str, req: &Value, delai: Duration, serveur: &Path) -> Result<Value, String> {
+    let limite = Instant::now() + delai;
+    reponse_ou_erreur(&lignes(nom, req, Some(serveur))?, limite)
 }
 
 /// Requête `essai` : `sur` reçoit chaque événement, dans l'ordre ; rend l'événement `fin`.
@@ -961,7 +1008,7 @@ pub fn suivre(req: &Value, delai: Duration, sur: impl FnMut(&Value)) -> Result<V
 
 pub fn suivre_sur(nom: &str, req: &Value, delai: Duration, mut sur: impl FnMut(&Value)) -> Result<Value, String> {
     let limite = Instant::now() + delai;
-    let rx = lignes(nom, req)?;
+    let rx = lignes(nom, req, None)?;
     loop {
         let v = reponse_ou_erreur(&rx, limite)?;
         if let Some(e) = v.get("erreur").and_then(Value::as_str) {
@@ -1488,6 +1535,16 @@ mod tests {
         for f in fils {
             assert_eq!(f.join().unwrap().unwrap(), json!({"valeur": "é ✓"}));
         }
+        // Serveur vérifié : le tube est servi par ce programme-ci, pas par un autre. Un tube tenu
+        // par un autre programme vaut « application absente », et la requête ne lui est pas écrite.
+        let moi = std::env::current_exe().unwrap();
+        assert_eq!(programme_du_serveur(&ouvrir(&nom).unwrap()).map(|p| meme_programme(&p, &moi)), Some(true));
+        assert_eq!(demander_au_programme(&nom, &json!({"type": "memoire_lire", "cle": "a"}), d, &moi).unwrap(), json!({"valeur": "é ✓"}));
+        let autre = moi.with_file_name("un-autre-programme.exe");
+        let e = demander_au_programme(&nom, &json!({"type": "memoire_ecrire", "cle": "intrus", "valeur": "x"}), d, &autre).unwrap_err();
+        assert!(absent(&e), "{e}");
+        assert_eq!(demander_sur(&nom, &json!({"type": "memoire_lire", "cle": "intrus"}), d).unwrap(), json!({"valeur": null}), "rien n'a été écrit au serveur non reconnu");
+        assert!(!meme_programme(Path::new(""), Path::new("")) && meme_programme(&moi, &PathBuf::from(moi.to_string_lossy().to_uppercase())));
         // Deux requêtes sur la même connexion, dont une illisible.
         let mut f = ouvrir(&nom).unwrap();
         f.write_all(b"pas du json\n{\"type\":\"memoire_lire\",\"cle\":\"a\"}\n").unwrap();
