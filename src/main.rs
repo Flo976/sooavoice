@@ -94,6 +94,9 @@ enum Cmd {
     /// Hook « Stop » de cette conversation : dépose la réponse pour la bulle
     #[command(hide = true)]
     ClaudeReponse { dossier: PathBuf },
+    /// Écrit la fenêtre qui affiche la console d'un processus (rangement : « le terminal »)
+    #[command(hide = true)]
+    ConsoleFenetre { pid: u32 },
     /// Base de connaissance du mode pilote : scan complet maintenant (applications, sites
     /// fréquents, profils Chrome, dossiers), puis %LOCALAPPDATA%\Sooavoice\connaissance\PC.md
     Connaissance,
@@ -456,6 +459,7 @@ fn real_main() -> Result<i32> {
         Some(Cmd::PiloteOrdre { ordre, freefall, sans_action }) => return pilot::ordre(&ordre, freefall, sans_action),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
+        Some(Cmd::ConsoleFenetre { pid }) => pilot::arrange::win::console_window_command(pid).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::Connaissance) => return pilot::connaissance(),
         Some(Cmd::VoixEssai { texte, voix, vitesse, wav }) => voix::essai(&texte, &voix, vitesse, wav.as_deref())?,
         Some(Cmd::ApprendreCommandes { depuis_menu }) => apprendre::run(depuis_menu)?,

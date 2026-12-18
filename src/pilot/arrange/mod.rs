@@ -14,7 +14,7 @@
 //!   de préférence une autre que celle de la conversation Claude du pilote ;
 //! - « va sur l'onglet X » : l'onglet est sélectionné (UI Automation) et sa fenêtre affichée ;
 //! - « annule le rangement », « remets comme avant » : position, taille et état de chaque fenêtre
-//!   touchée par le dernier rangement (un seul niveau).
+//!   touchée par le dernier rangement (un seul niveau), relus après coup.
 //!
 //! Après un rangement appliqué, les fenêtres sont RELUES : chaque fenêtre nommée doit être
 //! visible, à sa place, sur le bon écran et non recouverte ; sinon l'ordre rend une erreur qui dit
@@ -386,6 +386,23 @@ fn beside(body: &[&str]) -> Option<ArrangeOrder> {
     Some(ArrangeOrder::Named { targets: vec![target_of(left, false)?, target_of(right, false)?], layout: Layout::Columns })
 }
 
+/// Mots au plus de « X à côté de Y » dit sans verbe.
+const BESIDE_MAX_WORDS: usize = 8;
+
+/// « X à côté de Y » sans verbe (« Chrome à côté du terminal ») : seulement si la phrase est courte
+/// et que X, le PREMIER nom, est un programme ou un site de la table intégrée, ou un terminal.
+/// « Regarde à côté de la porte », « c'est à côté de la gare », « clique à côté de Chrome » ne sont
+/// pas des rangements : dans le doute, `None` (la phrase part à Claude).
+fn beside_without_verb(words: &[&str]) -> Option<ArrangeOrder> {
+    if words.len() > BESIDE_MAX_WORDS {
+        return None;
+    }
+    let order = beside(words)?;
+    let ArrangeOrder::Named { targets, .. } = &order else { return None };
+    let known = |t: &Target| !t.tab && (is_terminal_name(&t.name) || super::quick::nom_integre(&t.name));
+    targets.first().is_some_and(known).then_some(order)
+}
+
 /// « mets X et Y côte à côte », « mets côte à côte X et Y », « mets X à côté de Y », « X, Y et Z en
 /// colonnes », « mets X à gauche et Y à droite ». `words` : mots normalisés, virgules gardées.
 fn parse_named(words: &[&str]) -> Option<ArrangeOrder> {
@@ -409,6 +426,8 @@ fn parse_named(words: &[&str]) -> Option<ArrangeOrder> {
         if let Some(o) = beside(after_verb) {
             return Some(o);
         }
+    } else if let Some(o) = beside_without_verb(&words) {
+        return Some(o);
     }
     // Gauche / droite : verbe de placement obligatoire (« clique à gauche et tape X à droite » est
     // une tâche pour Freefall).
@@ -1245,6 +1264,18 @@ pub fn tile_message(effect: &Effect, skipped_admin: usize) -> Result<String, Str
     Err(format!("{n} fenêtre{} en place sur {total} : {}", plural(n), parts.join(", ")))
 }
 
+/// Bulle de l'annulation d'après ce qui est relu : `total` fenêtres encore ouvertes à remettre,
+/// `back` revenues à leur état d'avant. Toutes : Ok ; sinon l'erreur qui donne les comptes.
+pub fn undo_message(total: usize, back: usize) -> Result<String, String> {
+    if total == 0 {
+        return Err("les fenêtres du dernier rangement sont fermées : rien à remettre".into());
+    }
+    if back >= total {
+        return Ok(format!("Rangement annulé : {total} fenêtre{} remise{} comme avant", plural(total), plural(total)));
+    }
+    Err(format!("annulation incomplète : {back} fenêtre{} sur {total} remise{} comme avant", plural(back), plural(back)))
+}
+
 /// Fenêtres qui hébergent (peut-être) la conversation Claude du pilote, dont le processus
 /// `claude.exe` est `claude_pid` : terminaux dont le processus est un ancêtre de celui-ci. Windows
 /// Terminal tient toutes ses fenêtres dans UN processus : s'il en a plusieurs, celles dont le titre
@@ -1265,6 +1296,18 @@ pub fn pilot_session_windows(wins: &[WinInfo], procs: &[super::delegate::Proc], 
         wins.iter().filter(|w| chain.contains(&w.pid) && crate::win::foreground::is_terminal(&w.exe, &w.class)).collect();
     let titled: Vec<isize> = cands.iter().filter(|w| super::delegate::claude_title(&w.title)).map(|w| w.hwnd).collect();
     if cands.len() <= 1 || titled.is_empty() { cands.iter().map(|w| w.hwnd).collect() } else { titled }
+}
+
+/// Fenêtres marquées « conversation du pilote ». `console` : fenêtre de premier niveau qui affiche
+/// la console de son `claude.exe`, lue par le processus auxiliaire (`win::console_window`) : si
+/// elle est dans la liste, c'est elle et elle seule (critère sûr, même quand Windows Terminal tient
+/// plusieurs fenêtres dans un processus, avec ou sans titre de Claude Code). Sinon, le critère
+/// incertain de `pilot_session_windows`.
+pub fn session_marks(wins: &[WinInfo], console: Option<isize>, procs: &[super::delegate::Proc], claude_pid: u32) -> Vec<isize> {
+    if let Some(h) = console.filter(|h| wins.iter().any(|w| w.hwnd == *h)) {
+        return vec![h];
+    }
+    pilot_session_windows(wins, procs, claude_pid)
 }
 
 /// Fenêtre d'une application qu'on vient de lancer pour `q` : la fenêtre utile NOUVELLE (absente de
@@ -1382,13 +1425,14 @@ fn run_order(order: &ArrangeOrder, ctx: &Ctx, run: Run, tm: &mut Timing) -> Resu
                     verified: false,
                 })
             }
-            // `win::undo` compte les fenêtres dont l'état a été remis (appel accepté par Windows) ;
-            // leur place n'est pas relue.
-            Run::Apply => win::undo().map(|n| Outcome {
-                message: format!("Rangement annulé : {n} fenêtre{} remise{} comme avant", plural(n), plural(n)),
-                lines: Vec::new(),
-                verified: false,
-            }),
+            // `win::undo` relit chaque fenêtre remise (état et rectangle d'avant).
+            Run::Apply => {
+                let t = Instant::now();
+                let r = win::undo();
+                tm.verification_ms += ms(t);
+                let (total, back) = r?;
+                undo_message(total, back).map(|message| Outcome { message, lines: Vec::new(), verified: true })
+            }
         },
         ArrangeOrder::Tile => {
             let t = Instant::now();
@@ -1575,6 +1619,19 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
     let fg = win::foreground_hwnd();
     let monitor = win::monitor_of(fg);
     let work = win::work_area(monitor).ok_or("zone de travail de l'écran illisible")?;
+    let same_window = |k: usize| format!("{} : même fenêtre qu'un autre nom, rien n'est placé", targets[k].spoken);
+    // Deux noms pour une même fenêtre : refus AVANT tout lancement (la fenêtre d'un programme
+    // lancé est toujours nouvelle : elle ne change rien à ce contrôle).
+    let prelim: Vec<Pick> = found
+        .iter()
+        .enumerate()
+        .map(|(k, f)| match f {
+            Found::Window(h) => Pick::Window(*h),
+            Found::Tab(i) => Pick::Tab(*i),
+            Found::Launch(_) => Pick::Window(isize::MIN + k as isize),
+        })
+        .collect();
+    resolve_tabs(&prelim, &infos).map_err(same_window)?;
     // Programmes pas encore ouverts : lancés, fenêtre attendue.
     let mut picks: Vec<Pick> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
@@ -1597,7 +1654,7 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
             }
         }
     }
-    let resolved = resolve_tabs(&picks, &infos).map_err(|k| format!("{} : même fenêtre qu'un autre nom, rien n'est placé", targets[k].spoken))?;
+    let resolved = resolve_tabs(&picks, &infos).map_err(same_window)?;
     if run == Run::Dry {
         let mut fake: Vec<WinInfo> = Vec::new();
         for (k, s) in resolved.iter().enumerate() {

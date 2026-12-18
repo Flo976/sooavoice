@@ -500,13 +500,30 @@ fn phrases_politesses_et_variantes() {
         "Mets Word puis Excel côte à côte",
         "Mets Chrome à côté de",
         "Mets Chrome à côté du",
-        "Word à côté de Excel",
         "Mets Chrome à côté de Word et ferme Excel",
         "Mets la lampe à côté de la fenêtre à côté de la porte",
         "Mets côte à côte Word",
         "Mets côte à côte",
         "Merci",
         "S'il te plaît",
+    ] {
+        assert_eq!(parse(p), None, "{p}");
+    }
+    // « X à côté de Y » sans verbe : seulement si X est un programme ou un site connu, ou un terminal.
+    assert_eq!(parse("Word à côté de Excel"), cols(&["word", "excel"]));
+    assert_eq!(parse("Chrome à côté du terminal, s'il te plaît"), cols(&["chrome", "terminal"]));
+    assert_eq!(parse("Le terminal à côté de Chrome"), cols(&["terminal", "chrome"]));
+    assert_eq!(parse("Gmail à côté d'une fenêtre inconnue"), cols(&["gmail", "inconnue"]));
+    for p in [
+        "Regarde à côté de la porte",
+        "C'est à côté de la gare",
+        "Clique à côté de Chrome",
+        "Ouvre Chrome à côté du terminal",
+        "Le restaurant à côté de Word",
+        "L'onglet Gmail à côté de Chrome",
+        "Chrome à côté de",
+        "Chrome à côté de Word et ferme Excel",
+        "Chrome à côté de la grande fenêtre bleue qui est ouverte là",
     ] {
         assert_eq!(parse(p), None, "{p}");
     }
@@ -593,6 +610,48 @@ fn fenetres_de_la_conversation_du_pilote() {
     let wins = vec![WinInfo { pid: 50, ..win(3, "chrome.exe", "Page") }];
     assert!(pilot_session_windows(&wins, &[p(50, 1, "chrome.exe"), p(60, 50, "claude.exe")], 60).is_empty());
     assert!(pilot_session_windows(&[at(1, 10, "PowerShell")], &[p(70, 71, "claude.exe"), p(71, 70, "x.exe")], 70).is_empty());
+}
+
+#[test]
+fn bulle_de_l_annulation_relue() {
+    assert_eq!(undo_message(3, 3), Ok("Rangement annulé : 3 fenêtres remises comme avant".into()));
+    assert_eq!(undo_message(1, 1), Ok("Rangement annulé : 1 fenêtre remise comme avant".into()));
+    assert_eq!(undo_message(3, 2), Err("annulation incomplète : 2 fenêtres sur 3 remises comme avant".into()));
+    assert_eq!(undo_message(2, 0), Err("annulation incomplète : 0 fenêtre sur 2 remise comme avant".into()));
+    assert!(undo_message(0, 0).is_err());
+}
+
+/// Fenêtre de la console lue par le processus auxiliaire : elle seule est marquée, même quand le
+/// titre ne départage rien (plusieurs fenêtres Windows Terminal avec Claude Code, ou aucune).
+#[test]
+fn fenetre_de_la_console_critere_sur() {
+    use crate::pilot::delegate::Proc;
+    let p = |pid: u32, parent: u32, exe: &str| Proc { pid, parent, exe: exe.into() };
+    let procs = vec![p(10, 1, "WindowsTerminal.exe"), p(30, 10, "claude.exe")];
+    let at = |hwnd: isize, pid: u32, title: &str| WinInfo { pid, ..term(hwnd, title) };
+    // Un processus, trois fenêtres, toutes au titre de Claude Code : le titre marquerait les trois.
+    let wins = vec![at(1, 10, "✳ Autre travail"), at(2, 10, "✳ Conversation du pilote"), at(3, 10, "✳ Encore un autre")];
+    assert_eq!(pilot_session_windows(&wins, &procs, 30), vec![1, 2, 3]);
+    assert_eq!(session_marks(&wins, Some(2), &procs, 30), vec![2]);
+    // Aucune au titre de Claude Code : pareil.
+    let wins = vec![at(1, 10, "PowerShell"), at(2, 10, "Administrateur")];
+    assert_eq!(session_marks(&wins, Some(2), &procs, 30), vec![2]);
+    // Console illisible, ou fenêtre absente de la liste (console cachée sans propriétaire) : le
+    // critère incertain.
+    assert_eq!(session_marks(&wins, None, &procs, 30), vec![1, 2]);
+    assert_eq!(session_marks(&wins, Some(99), &procs, 30), vec![1, 2]);
+    // Et « le terminal » désigne alors l'autre fenêtre, même si celle de la conversation est la plus haute.
+    let mut wins = vec![at(2, 10, "✳ Conversation du pilote"), at(1, 10, "✳ Autre travail")];
+    let marks = session_marks(&wins, Some(2), &procs, 30);
+    for w in wins.iter_mut() {
+        w.pilot_session = marks.contains(&w.hwnd);
+    }
+    assert_eq!(find_window("terminal", &[], &wins, false, 0.8, &[]).map(|w| w.hwnd), Some(1));
+    // Sortie du processus auxiliaire.
+    assert_eq!(win::parse_hwnd("  1312066\r\n"), Some(1312066));
+    assert_eq!(win::parse_hwnd("0"), None);
+    assert_eq!(win::parse_hwnd(""), None);
+    assert_eq!(win::parse_hwnd("Erreur : console inaccessible"), None);
 }
 
 /// Fenêtre fictive dont la partie visible est `r`.
@@ -742,4 +801,20 @@ fn bulle_de_l_onglet_relu() {
     assert!(tab_message("Gmail", Some(false), true).unwrap_err().contains("n'a pas été sélectionné"));
     assert!(tab_message("Gmail", Some(true), false).unwrap_err().contains("premier plan"));
     assert!(tab_message("Gmail", None, false).is_err());
+}
+
+/// Sur le vrai bureau (jamais lancé par la suite ordinaire) : la fenêtre qui affiche la console
+/// de CE processus de test. À lancer depuis un terminal (`cargo test --release --bin sooavoice
+/// console_du_processus -- --ignored`) ; le processus quitte sa console pour la lire, donc le
+/// résultat (programme et classe, jamais de titre) est écrit dans le dossier temporaire :
+/// `sooavoice-console-fenetre.txt`. Attendu : la fenêtre du terminal d'où le test est lancé.
+#[test]
+#[ignore = "vrai bureau : lit la fenêtre de la console d'un processus"]
+fn console_du_processus_lue_en_vrai() {
+    let wins = win::list();
+    let h = win::console_window(std::process::id());
+    let found = h.as_ref().ok().and_then(|h| wins.iter().find(|w| w.hwnd == *h)).map(|w| (w.exe.clone(), w.class.clone()));
+    let text = format!("console : {h:?}\nfenêtre de premier niveau : {found:?}\n");
+    std::fs::write(std::env::temp_dir().join("sooavoice-console-fenetre.txt"), text).unwrap();
+    assert!(found.is_some(), "aucune fenêtre visible pour la console");
 }

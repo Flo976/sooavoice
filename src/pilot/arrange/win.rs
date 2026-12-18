@@ -324,15 +324,109 @@ pub fn activate(hwnd_i: isize) -> bool {
 
 // ------------------------------------------------------------------ conversation du pilote
 
-/// Marque (`WinInfo::pilot_session`) la ou les fenêtres qui hébergent la conversation Claude du
-/// pilote : « le terminal » en désigne une autre s'il y en a une. Rien n'est marqué sans
-/// conversation ouverte.
+/// Marque (`WinInfo::pilot_session`) la fenêtre qui héberge la conversation Claude du pilote :
+/// « le terminal » en désigne une autre s'il y en a une. Rien n'est marqué sans conversation
+/// ouverte, ni avec un seul terminal (rien à départager : aucun processus auxiliaire lancé).
+///
+/// Critère sûr : la fenêtre qui affiche la console de son `claude.exe`, lue par un processus
+/// auxiliaire (`sooavoice console-fenetre <pid>`, comme `claude-ecrire` : le rattachement à une
+/// console est global au processus). S'il échoue : le critère incertain (processus et titre).
 pub fn mark_pilot_session(wins: &mut [WinInfo]) {
+    if wins.iter().filter(|w| crate::win::foreground::is_terminal(&w.exe, &w.class)).count() < 2 {
+        return;
+    }
     let Some(pid) = pilot_claude_pid() else { return };
-    let marked = super::pilot_session_windows(wins, &crate::pilot::delegate::processes(), pid);
+    let console = console_window_by_helper(pid);
+    let marked = super::session_marks(wins, console, &crate::pilot::delegate::processes(), pid);
+    tracing::info!(
+        console_lue = console.is_some(),
+        critere_sur = console.is_some_and(|c| marked == [c]),
+        marquees = marked.len(),
+        "pilote : fenêtre de la conversation Claude"
+    );
     for w in wins.iter_mut() {
         w.pilot_session = marked.contains(&w.hwnd);
     }
+}
+
+/// Fenêtre de premier niveau qui affiche la console du processus `pid`. À appeler dans un
+/// processus AUXILIAIRE : il quitte sa propre console pour se rattacher à celle de `pid`.
+/// Console classique : la fenêtre de la console elle-même. Windows Terminal : la console est une
+/// fenêtre cachée dont le propriétaire est la fenêtre du terminal qui l'affiche (`GA_ROOTOWNER`).
+pub fn console_window(pid: u32) -> Result<isize, String> {
+    use windows::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+    // SAFETY : appels sans pointeur ; au pire ils échouent.
+    unsafe {
+        let _ = FreeConsole();
+        AttachConsole(pid).map_err(|e| format!("console inaccessible : {e}"))?;
+        let console = GetConsoleWindow();
+        let _ = FreeConsole();
+        if console.is_invalid() {
+            return Err("ce processus n'a pas de fenêtre de console".into());
+        }
+        let root = GetAncestor(console, GA_ROOTOWNER);
+        Ok(if root.is_invalid() { console } else { root }.0 as isize)
+    }
+}
+
+/// `sooavoice console-fenetre <pid>` : écrit sur la sortie standard la fenêtre (entier décimal) qui
+/// affiche la console de ce processus. La sortie est relevée AVANT le rattachement.
+pub fn console_window_command(pid: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    let out = std::io::stdout().as_raw_handle();
+    if out.is_null() {
+        return Err("sortie standard absente".into());
+    }
+    let hwnd = console_window(pid)?;
+    // SAFETY : poignée de la sortie standard du processus, valide jusqu'à sa fin ; jamais fermée
+    // ici (ManuallyDrop).
+    let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(out) });
+    f.write_all(format!("{hwnd}\n").as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Attente au plus du processus auxiliaire.
+const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Fenêtre de la console de `pid`, lue par le processus auxiliaire ; `None` : illisible.
+fn console_window_by_helper(pid: u32) -> Option<isize> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().ok()?;
+    let mut child = std::process::Command::new(exe)
+        .args(["console-fenetre", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let t = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if t.elapsed() < HELPER_WAIT => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    if !status.success() {
+        return None;
+    }
+    parse_hwnd(&text)
+}
+
+/// Fenêtre écrite par `console_window_command` (entier décimal non nul).
+pub(super) fn parse_hwnd(text: &str) -> Option<isize> {
+    text.trim().parse::<isize>().ok().filter(|h| *h != 0)
 }
 
 /// `claude.exe` de la conversation du pilote : celui dont la ligne de commande porte l'identifiant
@@ -421,10 +515,12 @@ pub fn saved_count() -> usize {
 }
 
 /// Remet chaque fenêtre du dernier rangement comme avant, puis la fenêtre active d'alors au
-/// premier plan. Rend le nombre de fenêtres remises.
-pub fn undo() -> Result<usize, String> {
+/// premier plan. Rend (fenêtres encore ouvertes à remettre, fenêtres RELUES à leur état d'avant :
+/// réduite, agrandie, ou à son rectangle à `PLACE_TOLERANCE` près).
+pub fn undo() -> Result<(usize, usize), String> {
     let snap = LAST.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("aucun rangement à annuler")?;
     let mut n = 0;
+    let mut total = 0;
     for s in &snap.windows {
         let hwnd = h(s.hwnd);
         // SAFETY : fenêtre peut-être disparue (IsWindow) ; structures locales.
@@ -432,6 +528,7 @@ pub fn undo() -> Result<usize, String> {
             if !IsWindow(Some(hwnd)).as_bool() {
                 continue;
             }
+            total += 1;
             let mut p = s.placement;
             let cmd = p.showCmd;
             let minimized = cmd == SW_SHOWMINIMIZED.0 as u32 || cmd == SW_SHOWMINNOACTIVE.0 as u32 || cmd == 6 /* SW_MINIMIZE */;
@@ -450,11 +547,21 @@ pub fn undo() -> Result<usize, String> {
                 let r = s.rect;
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
-            n += 1;
+            // Relu : l'état d'avant est-il revenu ?
+            let back = if minimized {
+                IsIconic(hwnd).as_bool()
+            } else if maximized {
+                IsZoomed(hwnd).as_bool()
+            } else {
+                !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() && rects(hwnd).0.near(&s.rect, super::PLACE_TOLERANCE)
+            };
+            if back {
+                n += 1;
+            }
         }
     }
     if let Some(f) = snap.foreground {
         activate(f);
     }
-    Ok(n)
+    Ok((total, n))
 }
