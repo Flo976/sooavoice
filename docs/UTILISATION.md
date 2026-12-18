@@ -1047,7 +1047,8 @@ défaut de Windows). La voix est fabriquée sur le PC.
   Le bloc est dit en entier après la première ligne, jusqu'à 4000 caractères (quatre à cinq
   minutes) ; au-delà, la voix s'arrête en fin de phrase et dit « La suite est à l'écran. ». Le
   code, les tableaux, les adresses web et les chemins ne sont pas dits ; quand des lignes de code
-  ou de tableau, ou une adresse web, ont été retirées d'un texte lu jusqu'au bout, la voix finit
+  ou de tableau, une adresse web (même sans « https:// ») ou un morceau de code qui ne se prononce
+  pas (un montant écrit avec son symbole, une formule) ont été retirés d'un texte lu jusqu'au bout, la voix finit
   par « Une partie du texte ne se lit pas à voix haute : elle est à l'écran. » (vous savez ainsi
   qu'un brouillon n'a pas été entendu en entier). Un bloc de code ouvert et jamais refermé ne
   fait pas taire la suite du texte. Les balises ne sont ni dites ni affichées.
@@ -1123,8 +1124,11 @@ commentaires » part à Freefall) :
 reconnaît : fenêtre du programme, ou fenêtre du navigateur qui porte le nom du site. Le résultat a
 trois degrés : fait et constaté ; lancé mais non constaté (bulle « Ouverture non vérifiée : … »,
 par exemple quand une fenêtre est passée devant sans être reconnue, ou quand rien de nouveau
-n'est apparu et que la fenêtre déjà devant porte seulement le nom dans son titre : un document ou
-un dossier de ce nom n'est pas le programme) ; échec (rien ne s'est ouvert).
+n'est apparu et qu'une fenêtre déjà ouverte, devant ou derrière, porte seulement le nom dans son
+titre : un document, un dossier ou un terminal de ce nom n'est pas le programme, et cette fenêtre
+n'est pas mise au premier plan. Une application que Sooavoice ne reconnaît que par son titre
+(certaines applications du Store) et qui était déjà ouverte sans passer devant donne le même
+résultat) ; échec (rien ne s'est ouvert).
 Le profil Chrome d'une fenêtre ne se lit pas : une ouverture dans un profil est notée « profil non
 vérifiable ». Une application qui met plus de 5 s à démarrer est comptée en échec, et reprise par
 Claude. « Tu peux annuler », « peux-tu fermer la fenêtre ? » ne sont jamais pris pour un raccourci :

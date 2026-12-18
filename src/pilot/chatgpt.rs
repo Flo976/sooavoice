@@ -527,6 +527,33 @@ struct Observation {
     connexion: bool,
     /// Le parcours de la fenêtre a été coupé (nombre d'éléments ou profondeur).
     tronque: bool,
+    /// Cause de la coupe ([`Coupe::cause`]), pour le journal ; vide sans coupe.
+    coupe: &'static str,
+}
+
+/// Ce qui a coupé le parcours de la fenêtre.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Coupe {
+    /// [`MAX_NOEUDS`] atteint.
+    nombre: bool,
+    /// [`MAX_PROFONDEUR`] atteinte sur un élément qui a des enfants.
+    profondeur: bool,
+}
+
+impl Coupe {
+    fn coupe(self) -> bool {
+        self.nombre || self.profondeur
+    }
+
+    /// Cause, pour le journal (aucun texte de l'écran) ; vide sans coupe.
+    fn cause(self) -> &'static str {
+        match (self.nombre, self.profondeur) {
+            (true, true) => "nombre et profondeur",
+            (true, false) => "nombre",
+            (false, true) => "profondeur",
+            (false, false) => "",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -552,6 +579,8 @@ struct Suivi {
     patience_dite: bool,
     /// La dernière lecture était coupée.
     tronque: bool,
+    /// Cause de la dernière coupe vue (journal).
+    coupe: &'static str,
 }
 
 impl Suivi {
@@ -560,6 +589,9 @@ impl Suivi {
             self.vue = true;
             self.connexion = o.connexion;
             self.tronque = o.tronque;
+            if o.tronque {
+                self.coupe = o.coupe;
+            }
             self.arret_vu |= o.arret;
             match o.texte {
                 Some((t, s)) if !o.arret && !provisoire(&t) => {
@@ -676,6 +708,8 @@ struct Vue {
     document: Option<IUIAutomationElement>,
     /// Parcours coupé : tout n'a pas été lu.
     tronque: bool,
+    /// Cause de la coupe, vide sans coupe.
+    coupe: &'static str,
 }
 
 impl Page {
@@ -720,9 +754,9 @@ impl Page {
             req.SetTreeScope(TreeScope_Subtree).ok()?;
             req.SetTreeFilter(&self.auto.RawViewCondition().ok()?).ok()?;
             let root = self.auto.ElementFromHandleBuildCache(super::arrange::win_handle(self.hwnd), &req).ok()?;
-            let (mut compte, mut document, mut tronque) = (0usize, None, false);
-            let arbre = noeud(&root, 0, &mut compte, &mut document, &mut tronque);
-            Some(Vue { arbre, document, tronque })
+            let (mut compte, mut document, mut coupe) = (0usize, None, Coupe::default());
+            let arbre = noeud(&root, 0, &mut compte, &mut document, &mut coupe);
+            Some(Vue { arbre, document, tronque: coupe.coupe(), coupe: coupe.cause() })
         }
     }
 
@@ -745,6 +779,7 @@ impl Page {
             texte: if let Verdict::Reponse(t, s) = verdict { Some((t, s)) } else { None },
             connexion: demande_connexion(&vue.arbre),
             tronque: vue.tronque,
+            coupe: vue.coupe,
         })
     }
 
@@ -784,8 +819,8 @@ impl Page {
 /// Élément mis en cache → [`Noeud`], avec ses descendants.
 ///
 /// SAFETY : `el` vient d'une requête en cache qui porte les cinq propriétés lues et le sous-arbre.
-/// `tronque` : mis à vrai si des descendants sont laissés de côté (nombre ou profondeur).
-unsafe fn noeud(el: &IUIAutomationElement, profondeur: usize, compte: &mut usize, document: &mut Option<IUIAutomationElement>, tronque: &mut bool) -> Noeud {
+/// `coupe` : dit si des descendants sont laissés de côté, et pourquoi (nombre ou profondeur).
+unsafe fn noeud(el: &IUIAutomationElement, profondeur: usize, compte: &mut usize, document: &mut Option<IUIAutomationElement>, coupe: &mut Coupe) -> Noeud {
     let texte = |r: windows::core::Result<BSTR>| r.map(|b| b.to_string()).unwrap_or_default();
     // SAFETY : lectures du cache ; une propriété absente donne une erreur, donc une valeur vide.
     let mut n = unsafe {
@@ -806,19 +841,19 @@ unsafe fn noeud(el: &IUIAutomationElement, profondeur: usize, compte: &mut usize
     // SAFETY : tableau COM valide.
     let nombre = unsafe { enfants.Length() }.unwrap_or(0);
     if profondeur >= MAX_PROFONDEUR {
-        *tronque |= nombre > 0;
+        coupe.profondeur |= nombre > 0;
         return n;
     }
     for i in 0..nombre {
         if *compte >= MAX_NOEUDS {
-            *tronque = true;
+            coupe.nombre = true;
             break;
         }
         *compte += 1;
         // SAFETY : indice dans les bornes.
         if let Ok(e) = unsafe { enfants.GetElement(i) } {
             // SAFETY : même requête en cache.
-            n.enfants.push(unsafe { noeud(&e, profondeur + 1, compte, document, tronque) });
+            n.enfants.push(unsafe { noeud(&e, profondeur + 1, compte, document, coupe) });
         }
     }
     n
@@ -1004,7 +1039,8 @@ pub fn read_reply_until(hwnd: isize, avant: &Repere, limite: Duration, abandon: 
                         arret_vu = suivi.arret_vu,
                         "pilote : réponse de ChatGPT lue"
                     ),
-                    Err(e) => warn!(duree_ms, motif = categorie(e), arret_vu = suivi.arret_vu, "pilote : réponse de ChatGPT non lue"),
+                    // `coupe` : ce qui a coupé la lecture (nombre d'éléments ou profondeur), vide sinon.
+                    Err(e) => warn!(duree_ms, motif = categorie(e), coupe = suivi.coupe, arret_vu = suivi.arret_vu, "pilote : réponse de ChatGPT non lue"),
                 }
                 return r;
             }
@@ -1261,7 +1297,7 @@ mod tests {
     }
 
     fn obs(texte: Option<&str>, arret: bool) -> Option<Observation> {
-        Some(Observation { arret, texte: texte.map(|x| (x.to_string(), "tours")), connexion: false, tronque: false })
+        Some(Observation { arret, texte: texte.map(|x| (x.to_string(), "tours")), connexion: false, tronque: false, coupe: "" })
     }
 
     #[test]
@@ -1309,12 +1345,17 @@ mod tests {
         assert_eq!(v.pas(None, limite, limite), Pas::Fini(Err("fenêtre de ChatGPT illisible pendant 120 s".into())));
         // Fenêtre lue en partie (conversation très longue) : un texte stable n'est jamais rendu
         // comme la réponse entière ; sans texte du tout, le motif le dit aussi.
-        let coupe = |texte: Option<&str>| obs(texte, false).map(|o| Observation { tronque: true, ..o });
+        let coupe = |texte: Option<&str>| obs(texte, false).map(|o| Observation { tronque: true, coupe: Coupe { nombre: false, profondeur: true }.cause(), ..o });
         let mut v = Suivi::default();
         for _ in 0..STABLE_SANS_ARRET - 1 {
             assert_eq!(v.pas(coupe(Some("Le début seulement")), s(3), limite), Pas::Encore);
         }
         assert_eq!(v.pas(coupe(Some("Le début seulement")), s(3), limite), Pas::Fini(Err(TROP_LONGUE.into())));
+        // La cause de la coupe est gardée pour le journal.
+        assert_eq!(v.coupe, "profondeur");
+        assert_eq!(Coupe { nombre: true, profondeur: false }.cause(), "nombre");
+        assert_eq!(Coupe { nombre: true, profondeur: true }.cause(), "nombre et profondeur");
+        assert!(Coupe::default().cause().is_empty() && !Coupe::default().coupe());
         let mut v = Suivi::default();
         assert_eq!(v.pas(coupe(None), limite, limite), Pas::Fini(Err(TROP_LONGUE.into())));
         // Lue en entier à la dernière lecture : rendue.

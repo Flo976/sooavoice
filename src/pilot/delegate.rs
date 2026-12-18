@@ -545,10 +545,15 @@ impl Plan {
     /// plus que ce qui est constaté (onglet lancé, ou demande tapée dans la fenêtre revérifiée) :
     /// le résultat de l'ordre, lui, est rendu « non vérifié ».
     pub fn sent_message(&self) -> String {
+        self.message_envoi(reserve_chatgpt())
+    }
+
+    /// [`Plan::sent_message`] pour une réserve donnée (sans lire l'état du dernier envoi).
+    fn message_envoi(&self, reserve: Option<&str>) -> String {
         match (self.agent, self.mode) {
             (Agent::Claude, Mode::New) => format!("Claude : demande envoyée (dossier {})", self.dir_label),
             (a, Mode::Continue) => format!("{} : demande envoyée (conversation en cours)", a.name()),
-            (Agent::ChatGpt, Mode::New) => match reserve_chatgpt() {
+            (Agent::ChatGpt, Mode::New) => match reserve {
                 Some(r) => format!("ChatGPT : demande envoyée ({r})"),
                 None => "ChatGPT : demande envoyée".into(),
             },
@@ -673,15 +678,18 @@ pub fn claude_md(pc_md: &Path) -> String {
 }
 
 /// Vrai si `contenu` (un `CLAUDE.md` présent) a été écrit par Sooavoice et n'a pas été modifié
-/// depuis : il porte un marqueur dont l'empreinte est celle de son texte, ou il est la copie
+/// depuis : il porte un marqueur dont l'empreinte est celle de son texte et dont la version
+/// n'est pas supérieure à [`MD_VERSION`] (deux Sooavoice de versions différentes sur le même PC
+/// ne se réécrivent pas le fichier à tour de rôle : le plus récent gagne), ou il est la copie
 /// exacte d'un ancien texte généré sans marqueur (au chemin de `PC.md` près). Tout autre contenu
 /// est à l'utilisateur. Fins de ligne indifférentes.
 fn md_a_remplacer(contenu: &str) -> bool {
     let c = contenu.replace("\r\n", "\n");
     if let Some(reste) = c.strip_prefix(MD_MARQUE) {
         let Some((marqueur, corps)) = reste.split_once('\n') else { return false };
+        let version = marqueur.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u32>().ok();
         let empreinte = marqueur.split_once("empreinte ").map(|(_, e)| e.chars().take_while(char::is_ascii_hexdigit).collect::<String>());
-        return empreinte.and_then(|e| u64::from_str_radix(&e, 16).ok()) == Some(empreinte_md(corps));
+        return version.is_some_and(|v| v <= MD_VERSION) && empreinte.and_then(|e| u64::from_str_radix(&e, 16).ok()) == Some(empreinte_md(corps));
     }
     MD_ANCIENNES_REGLES.iter().any(|regles| {
         c.strip_prefix(MD_TETE)
@@ -940,11 +948,13 @@ fn open_chatgpt(plan: &Plan) -> Result<(), String> {
         // Fenêtre tout juste affichée : la zone de saisie se dessine encore.
         std::thread::sleep(Duration::from_millis(800));
     }
+    // Avant le raccourci : des messages sont-ils reconnus ? Leur disparition sera la preuve.
+    // Lecture longue, faite AVANT le contrôle des modificateurs : rien ne sépare ce contrôle du
+    // raccourci.
+    let messages_avant = super::chatgpt::messages_visibles(chatgpt_hwnd()?);
     if !crate::win::foreground::wait_modifiers_released(Duration::from_millis(1500)) {
         return Err("Ctrl, Alt, Maj ou Windows encore enfoncé".into());
     }
-    // Avant le raccourci : des messages sont-ils reconnus ? Leur disparition sera la preuve.
-    let messages_avant = super::chatgpt::messages_visibles(chatgpt_hwnd()?);
     {
         let _guard = crate::win::inject::INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !in_front() {
@@ -1438,10 +1448,18 @@ mod tests {
             assert_eq!(ecrit(&a_moi), a_moi);
         }
         assert!(MD_ANCIENNES_REGLES[0].contains("reste prudent avec l'irréversible") && MD_ANCIENNES_REGLES[2].contains("aucun verrou"));
-        // Texte généré par une version suivante ou précédente, marqueur intact : remplacé.
+        // Texte généré par une version précédente ou par la même, marqueur intact : remplacé.
         let corps = "# ClaudePilote\n\nAutre version.\n";
-        let autre = format!("{MD_MARQUE}4, empreinte {:016x}. -->\n{corps}", empreinte_md(corps));
-        assert_eq!(ecrit(&autre), md);
+        for v in [MD_VERSION - 1, MD_VERSION] {
+            let autre = format!("{MD_MARQUE}{v}, empreinte {:016x}. -->\n{corps}", empreinte_md(corps));
+            assert_eq!(ecrit(&autre), md);
+        }
+        // Par une version suivante (autre Sooavoice plus récent sur ce PC), ou marqueur sans
+        // numéro lisible : laissé tel quel, jamais rétrogradé.
+        let suivante = format!("{MD_MARQUE}{}, empreinte {:016x}. -->\n{corps}", MD_VERSION + 1, empreinte_md(corps));
+        assert_eq!(ecrit(&suivante), suivante);
+        let sans_numero = format!("{MD_MARQUE}x, empreinte {:016x}. -->\n{corps}", empreinte_md(corps));
+        assert_eq!(ecrit(&sans_numero), sans_numero);
         assert_eq!(empreinte_md(""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(empreinte_md("a"), 0xaf63_dc4c_8601_ec8c);
         let mut plan = Plan {
@@ -1456,16 +1474,17 @@ mod tests {
             dir_missing: false,
         };
         assert_eq!(working_dir(&plan), dir);
-        assert_eq!(plan.sent_message(), "Claude : demande envoyée (dossier inexistant)");
+        // Fonction pure : l'état du dernier envoi, partagé entre les tests, n'est ni lu ni écrit ici.
+        let reserve = Some("nouvelle conversation non vérifiée");
+        assert_eq!(plan.message_envoi(reserve), "Claude : demande envoyée (dossier inexistant)");
         plan.mode = Mode::Continue;
-        assert_eq!(plan.sent_message(), "Claude : demande envoyée (conversation en cours)");
+        assert_eq!(plan.message_envoi(None), "Claude : demande envoyée (conversation en cours)");
         plan.agent = Agent::ChatGpt;
+        assert_eq!(plan.message_envoi(reserve), "ChatGPT : demande envoyée (conversation en cours)");
         plan.mode = Mode::New;
-        assert_eq!(plan.sent_message(), "ChatGPT : demande envoyée");
+        assert_eq!(plan.message_envoi(None), "ChatGPT : demande envoyée");
         // Nouvelle conversation dont le vide n'a pas pu être prouvé : la bulle le dit.
-        CONVERSATION_NON_VERIFIEE.store(true, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(plan.sent_message(), "ChatGPT : demande envoyée (nouvelle conversation non vérifiée)");
-        CONVERSATION_NON_VERIFIEE.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(plan.message_envoi(reserve), "ChatGPT : demande envoyée (nouvelle conversation non vérifiée)");
         assert!(!plan.describe().contains('x'));
         // Journal : jamais le nom d'un dossier dit à la voix.
         plan.agent = Agent::Claude;

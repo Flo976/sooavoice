@@ -494,16 +494,18 @@ sous-commandes et jusqu'à la consigne de Claude.
   dossier (`delegate::claude_md`) reprend l'essentiel de la consigne, qui l'emporte sur lui ; sa
   première ligne est un marqueur (version, empreinte FNV-1a du reste). `ensure_default_dir` le
   remplace tant qu'il est resté tel que Sooavoice l'a écrit (`md_a_remplacer` : marqueur dont
-  l'empreinte est celle du texte, ou copie exacte d'un ancien texte généré, `MD_ANCIENNES_REGLES`) ;
+  l'empreinte est celle du texte et dont la version ne dépasse pas `MD_VERSION`, ou copie exacte d'un ancien texte généré, `MD_ANCIENNES_REGLES`) ;
   un fichier modifié par l'utilisateur n'est jamais réécrit. Les onglets « Claude, … » partent
   avec `reglages-verrou.json` (`delegate::wt_args`, `--settings`) : même hook `claude-verrou`,
   sans la consigne ni le hook `Stop` ; le `CLAUDE.md` n'y est qu'un rappel, et seulement dans le
   dossier par défaut.
 - **Ouvertures constatées** (`pilot/quick.rs`) : après le lancement, `constate` compare les
   fenêtres d'avant et d'après (`Attendu::Programme` ou `Navigateur`), 5 s au plus. Fenêtre venue
-  devant sans être reconnue : `Ok` non vérifié avec une note (`WINDOW_UNRECOGNISED`). Fenêtre déjà
-  devant avant l'ordre, inchangée, reconnue par son titre seul et non par son exécutable : pas
-  une preuve, `Ok` non vérifié après `UNRECOGNISED_WAIT` (`WINDOW_ALREADY_NAMED`). Le profil Chrome d'une fenêtre ne se
+  devant sans être reconnue : `Ok` non vérifié avec une note (`WINDOW_UNRECOGNISED`). Fenêtre
+  reconnue par son titre seul et non par son exécutable : une preuve seulement si elle est
+  nouvelle ou venue devant après l'ordre ; déjà ouverte et restée à sa place (titre changé ou
+  non), `Ok` non vérifié après `UNRECOGNISED_WAIT`, sans activation (`note_non_reconnue` :
+  `WINDOW_ALREADY_NAMED` devant, `WINDOW_BEHIND_NAMED` derrière). Le profil Chrome d'une fenêtre ne se
   lit pas (`PROFILE_UNVERIFIABLE`). « Ouvre X et … » : X est ouvert d'abord, puis Claude reçoit la
   phrase précédée d'une note entre crochets (`note_prefixe`, `note_prefixe_echec`).
 - **Rangement constaté** (`pilot/arrange/`) : `plan_effect` relit chaque fenêtre après le placement
@@ -514,7 +516,8 @@ sous-commandes et jusqu'à la consigne de Claude.
 - **ChatGPT** (`pilot/chatgpt.rs`, `pilot/delegate.rs`) : écriture dans l'application par UI
   Automation, envoi prouvé deux fois (zone vidée, puis demande visible ou réponse commencée),
   lecture de la réponse (`read_reply_until`, 120 s au plus, fil `sv-lecture`) ; une fenêtre lue en
-  partie (`MAX_NOEUDS`, `MAX_PROFONDEUR`) donne l'erreur `TROP_LONGUE`, jamais un texte. Nouvelle
+  partie (`MAX_NOEUDS`, `MAX_PROFONDEUR`) donne l'erreur `TROP_LONGUE`, jamais un texte ; le
+  journal en garde la cause (champ `coupe` : nombre ou profondeur). Nouvelle
   conversation : le vide après Ctrl+Maj+O n'est une preuve que si des messages étaient reconnus
   avant (`messages_visibles`, `new_conversation`) ; sinon la demande part et la bulle porte la
   réserve (`delegate::reserve_chatgpt`). « … et lis-moi la
@@ -523,7 +526,8 @@ sous-commandes et jusqu'à la consigne de Claude.
 - **Voix** (`voix.rs`, `pilot/parole.rs`) : première ligne de la réponse (300 caractères) et
   question finale ; bloc `[lire]` … `[/lire]` dit en entier (`parole::dits`, `LECTURE_MAX` = 4000),
   comme la réponse de ChatGPT (`PilotEvent::Lire`). `parole::lecture` dit en dernière phrase que
-  du code, un tableau ou une adresse web a été retiré (`PARTIE_A_L_ECRAN`).
+  du code (lignes, ou morceau entre accents graves qui ne se prononce pas), un tableau ou une
+  adresse web, avec ou sans protocole, a été retiré (`PARTIE_A_L_ECRAN`).
 - **Outils pour Claude** (`pilot/outils/`) : `pilote-ecran` (état en texte, capture PNG),
   `pilote-ui` (UI Automation : lire, cliquer, écrire, attendre ; ni souris ni clavier simulés),
   `pilote-fichier` (recherche par le nom, ouverture constatée, terminaux écartés de la preuve).

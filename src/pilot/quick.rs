@@ -1220,9 +1220,10 @@ pub struct Vue {
 /// - Programme : fenêtre du programme (`arrange::window_score`) nouvelle, changée ou au premier
 ///   plan. `tard` (après un temps sans rien de neuf) : la fenêtre du programme déjà ouverte, même
 ///   derrière (l'appelant l'active).
-/// - Programme, fenêtre déjà devant avant l'ordre, inchangée, reconnue par son titre seul (pas
-///   par son exécutable : un document, un dossier ou un terminal qui porte le nom) : elle ne
-///   prouve pas l'ouverture. Rien d'abord, puis (`tard`) `Vue::reconnue` faux.
+/// - Programme, fenêtre reconnue par son titre seul (pas par son exécutable : un document, un
+///   dossier ou un terminal qui porte le nom) : elle ne prouve l'ouverture que nouvelle, ou venue
+///   au premier plan après l'ordre. Déjà ouverte et restée où elle était (devant ou derrière,
+///   titre changé ou non) : rien d'abord, puis (`tard`) `Vue::reconnue` faux, sans activation.
 /// - Programme, à défaut : une fenêtre NON reconnue venue au premier plan (nouvelle, ou, `tard`,
 ///   autre que celle d'avant) : `Vue::reconnue` faux, l'appelant ne l'annonce pas vérifiée.
 #[allow(clippy::too_many_arguments)]
@@ -1280,8 +1281,12 @@ pub fn constate(
                 let ours = super::arrange::window_score(nom, noms, w, false) >= seuil;
                 // Reconnue sans son titre : par son exécutable.
                 let par_programme = || super::arrange::window_score(nom, noms, &WinInfo { title: String::new(), ..w.clone() }, false) >= seuil;
+                // Reconnue par son titre seul : elle ne prouve l'ouverture que si elle est nouvelle
+                // ou vient de passer devant. Un titre qui change tout seul (terminal animé,
+                // compteur) ou une fenêtre restée derrière ne prouvent rien.
+                let prouvee = !ours || par_programme() || nouvelle || (front && devant_avant != Some(w.hwnd));
                 match (ours, changed, front) {
-                    (true, false, true) if devant_avant == Some(w.hwnd) && !par_programme() => {
+                    (true, _, _) if !prouvee => {
                         if tard {
                             keep(1, w, false, false);
                         }
@@ -1303,6 +1308,22 @@ pub const WINDOW_UNRECOGNISED: &str = "une fenêtre est passée au premier plan,
 /// Note d'une ouverture après laquelle rien n'est apparu, la fenêtre déjà devant portant le nom
 /// dans son titre sans être celle du programme.
 pub const WINDOW_ALREADY_NAMED: &str = "rien de nouveau n'est apparu ; la fenêtre déjà au premier plan porte ce nom dans son titre, programme non reconnu";
+
+/// Note d'une ouverture après laquelle rien n'est apparu, une fenêtre restée derrière portant le
+/// nom dans son titre sans être celle du programme : elle n'est pas mise au premier plan.
+pub const WINDOW_BEHIND_NAMED: &str = "rien de nouveau n'est apparu ; une fenêtre déjà ouverte, restée derrière, porte ce nom dans son titre, programme non reconnu";
+
+/// Note d'une ouverture dont la fenêtre vue n'est pas reconnue : seule une fenêtre venue devant
+/// après l'ordre est dite « passée au premier plan ».
+pub fn note_non_reconnue(vue: &Vue, devant_avant: Option<isize>) -> &'static str {
+    if devant_avant == Some(vue.hwnd) {
+        WINDOW_ALREADY_NAMED
+    } else if vue.devant {
+        WINDOW_UNRECOGNISED
+    } else {
+        WINDOW_BEHIND_NAMED
+    }
+}
 
 /// Règle de connexion ajoutée à la note quand la suite de la demande est une connexion.
 const LOGIN_RULE: &str =
@@ -1382,7 +1403,7 @@ const ACTIVATE_SETTLE: std::time::Duration = std::time::Duration::from_millis(15
 /// site, profil Chrome, recherche) : une fenêtre du programme attendu, nouvelle ou dont le titre a
 /// changé, mise au premier plan si elle ne l'est pas. Aucune fenêtre : Err (rien n'est annoncé
 /// fait). Une fenêtre venue devant mais NON reconnue (ni le programme ni le titre attendus) : Ok
-/// « non vérifié », avec la note `WINDOW_UNRECOGNISED`. Garde-fous : bureau sécurisé (écran verrouillé, UAC) et modificateurs encore tenus.
+/// « non vérifié », avec la note de `note_non_reconnue`. Garde-fous : bureau sécurisé (écran verrouillé, UAC) et modificateurs encore tenus.
 pub fn execute(cmd: &QuickCommand) -> Result<Effet, String> {
     use super::arrange::win as awin;
     let ms = |t: std::time::Instant| t.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -1413,8 +1434,8 @@ pub fn execute(cmd: &QuickCommand) -> Result<Effet, String> {
         }
     };
     if !vue.reconnue {
-        // Une fenêtre est venue devant, sans qu'on sache si c'est la bonne : dit, jamais « vérifié ».
-        let note = if devant_avant == Some(vue.hwnd) { WINDOW_ALREADY_NAMED } else { WINDOW_UNRECOGNISED };
+        // Rien ne dit que c'est la bonne fenêtre : dit, jamais « vérifié », et jamais activée.
+        let note = note_non_reconnue(&vue, devant_avant);
         return Ok(Effet { verifie: false, note: Some(note.to_string()), execution_ms, fenetre_ms: ms(t1) });
     }
     if !vue.devant {
@@ -2677,6 +2698,27 @@ mod tests {
         let titre = vec![doc.clone(), chrome.clone()];
         assert_eq!(constate(&att, &titre, &titre, Some(8), Some(8), 42, 0.8, false), None);
         assert_eq!(constate(&att, &titre, &titre, Some(8), Some(8), 42, 0.8, true), Some(Vue { hwnd: 8, nouvelle: false, devant: true, reconnue: false }));
+        assert_eq!(note_non_reconnue(&Vue { hwnd: 8, nouvelle: false, devant: true, reconnue: false }, Some(8)), WINDOW_ALREADY_NAMED);
+        // La même dont le titre change tout seul pendant l'attente (terminal animé) : pareil,
+        // devant comme derrière ; jamais reconnue, jamais dite « passée au premier plan ».
+        let doc2 = fen(8, "editeur.exe", "* Bloc notes de réunion - Éditeur");
+        let anime = [doc2.clone(), chrome.clone()];
+        assert_eq!(constate(&att, &titre, &anime, Some(8), Some(8), 42, 0.8, false), None);
+        assert_eq!(constate(&att, &titre, &anime, Some(8), Some(8), 42, 0.8, true), Some(Vue { hwnd: 8, nouvelle: false, devant: true, reconnue: false }));
+        let dessous = vec![chrome.clone(), doc.clone()];
+        let dessous_anime = [chrome.clone(), doc2.clone()];
+        assert_eq!(see(&dessous, &dessous_anime, Some(1), false), None);
+        let vue = see(&dessous, &dessous_anime, Some(1), true);
+        assert_eq!(vue, Some(Vue { hwnd: 8, nouvelle: false, devant: false, reconnue: false }));
+        assert_eq!(note_non_reconnue(&vue.unwrap(), Some(1)), WINDOW_BEHIND_NAMED);
+        // Restée derrière et immobile, le programme ne démarrant pas : non reconnue (pas activée).
+        assert_eq!(see(&dessous, &dessous, Some(1), false), None);
+        assert_eq!(see(&dessous, &dessous, Some(1), true), Some(Vue { hwnd: 8, nouvelle: false, devant: false, reconnue: false }));
+        // Fenêtre au titre seul, nouvelle, ou déjà ouverte et venue devant après l'ordre : reconnue.
+        assert_eq!(see(&avant, &[chrome.clone(), doc.clone()], Some(1), false), Some(Vue { hwnd: 8, nouvelle: true, devant: false, reconnue: true }));
+        assert_eq!(see(&dessous, &[doc.clone(), chrome.clone()], Some(8), false), Some(Vue { hwnd: 8, nouvelle: false, devant: true, reconnue: true }));
+        // Une fenêtre non reconnue venue devant garde sa note.
+        assert_eq!(note_non_reconnue(&Vue { hwnd: 7, nouvelle: true, devant: true, reconnue: false }, Some(1)), WINDOW_UNRECOGNISED);
         // Le programme, apparu derrière elle, l'emporte.
         let avec = [doc.clone(), pad.clone(), chrome.clone()];
         assert_eq!(constate(&att, &titre, &avec, Some(8), Some(8), 42, 0.8, true), Some(Vue { hwnd: 5, nouvelle: true, devant: false, reconnue: true }));

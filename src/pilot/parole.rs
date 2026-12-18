@@ -220,7 +220,8 @@ fn lignes_utiles(reponse: &str) -> Vec<Ligne> {
 }
 
 /// Les lignes prononçables, et vrai si quelque chose a été retiré sans pouvoir être dit : ligne
-/// de code ou de tableau non vide, adresse web. `barriere_orpheline` : une barrière de code
+/// de code ou de tableau non vide, adresse web (avec ou sans protocole), code entre accents
+/// graves qui ne se prononce pas. `barriere_orpheline` : une barrière de code
 /// jamais refermée est ignorée seule, le texte qui la suit est gardé (sinon il est écarté
 /// jusqu'à la fin, comme du code).
 fn lignes_et_retraits(reponse: &str, barriere_orpheline: bool) -> (Vec<Ligne>, bool) {
@@ -244,11 +245,13 @@ fn lignes_et_retraits(reponse: &str, barriere_orpheline: bool) -> (Vec<Ligne>, b
             retire |= l.chars().any(char::is_alphanumeric);
             continue;
         }
+        // Adresse d'un lien Markdown ou image : retirée par `sans_liens`.
         retire |= l.contains("://") || l.contains("www.");
         let titre = l.starts_with('#');
         let l = l.trim_start_matches(['#', ' ']);
         let item = sans_puce(l);
-        let texte = nettoyer(item.unwrap_or(l));
+        let (texte, muet) = nettoyer_et_retrait(item.unwrap_or(l));
+        retire |= muet;
         if texte.chars().any(char::is_alphanumeric) {
             out.push(Ligne { texte, titre, liste: item.is_some() });
         }
@@ -265,11 +268,24 @@ fn sans_puce(l: &str) -> Option<&str> {
     reste.starts_with(char::is_whitespace).then(|| reste.trim_start())
 }
 
-/// Une ligne sans Markdown, adresse web, chemin ni code.
-fn nettoyer(ligne: &str) -> String {
+/// Une ligne sans Markdown, adresse web, chemin ni code, et vrai si une adresse web ou un
+/// morceau de code entre accents graves a été retiré sans être dit (« ce lien » ne dit pas
+/// l'adresse).
+fn nettoyer_et_retrait(ligne: &str) -> (String, bool) {
+    let mut muet = false;
     // Morceaux de rang impair : entre accents graves.
-    let sans_code: String =
-        sans_liens(ligne).split('`').enumerate().map(|(i, m)| if i % 2 == 1 { code_prononcable(m) } else { m.to_string() }).collect();
+    let sans_code: String = sans_liens(ligne)
+        .split('`')
+        .enumerate()
+        .map(|(i, m)| {
+            if i % 2 == 0 {
+                return m.to_string();
+            }
+            let dit = code_prononcable(m);
+            muet |= dit.is_empty() && !m.trim().is_empty();
+            dit
+        })
+        .collect();
     let texte = ["**", "__", "~~"].iter().fold(sans_code, |t, m| t.replace(m, ""));
     let mots: Vec<&str> = texte.split_whitespace().collect();
     let mut out: Vec<String> = Vec::new();
@@ -282,6 +298,7 @@ fn nettoyer(ligne: &str) -> String {
         let coeur = nu.trim_end_matches(FERMANTS);
         let apres = &nu[coeur.len()..];
         if est_adresse(coeur) {
+            muet = true;
             adresse(&mut out, avant, apres);
         } else if est_chemin(coeur) {
             let (mut fin, mut apres) = (coeur, apres);
@@ -301,7 +318,7 @@ fn nettoyer(ligne: &str) -> String {
             out.push(mot.to_string());
         }
     }
-    out.join(" ").replace("« »", "").split_whitespace().collect::<Vec<_>>().join(" ")
+    (out.join(" ").replace("« »", "").split_whitespace().collect::<Vec<_>>().join(" "), muet)
 }
 
 /// Adresse web entourée de `avant` et `apres` : retirée où la phrase s'en passe (entre parenthèses,
@@ -582,6 +599,16 @@ mod tests {
         assert_eq!(lecture("Un.\n```\ncode\n```\nDeux.\n~~~\nTrois.").unwrap(), format!("Un.\nDeux.\nTrois.\n{PARTIE}"));
         // Adresse web retirée après deux-points, ou dite « ce lien » : signalée.
         assert_eq!(lecture("Le document est ici : https://exemple.fr/d").unwrap(), format!("Le document est ici.\n{PARTIE}"));
+        // Adresse sans protocole (domaine suivi d'une page), dite « ce lien » ou retirée : signalée.
+        assert_eq!(lecture("Le document est sur exemple.fr/devis/12, relis-le.").unwrap(), format!("Le document est sur ce lien, relis-le.\n{PARTIE}"));
+        assert_eq!(lecture("Le document est ici : exemple.fr/d").unwrap(), format!("Le document est ici.\n{PARTIE}"));
+        // Un nom de site seul se prononce : rien de retiré.
+        assert_eq!(lecture("Le document est sur exemple.fr.").unwrap(), "Le document est sur exemple.fr.");
+        // Code entre accents graves qui ne se prononce pas (montant avec symbole, formule) : signalé ;
+        // un nom entre accents graves est dit : rien de retiré.
+        assert_eq!(lecture("Le total est de `1 200 €` hors taxes.").unwrap(), format!("Le total est de hors taxes.\n{PARTIE}"));
+        assert_eq!(lecture("La formule `=A1*B2` est fausse.").unwrap(), format!("La formule est fausse.\n{PARTIE}"));
+        assert_eq!(lecture("Le fichier `devis final` est prêt.").unwrap(), "Le fichier devis final est prêt.");
         // Texte coupé par le plafond : « La suite est à l'écran. » suffit, sous le plafond.
         let long = lecture(&format!("| a | b |\n{}", "Voici une phrase de taille moyenne qui raconte ce qui a été fait. ".repeat(100))).unwrap();
         assert!(long.chars().count() <= LECTURE_MAX && long.ends_with("La suite est à l'écran.") && !long.contains(PARTIE));
