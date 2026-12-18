@@ -36,6 +36,8 @@ thiserror = "2"
 # Module ui/config/history (agent 4)
 toml = "1.1.8"
 serde_json = "1"
+# Mode pilote : empreintes des destinataires confirmés (verrou). Déjà dans le workspace (proto).
+sha2 = "0.10"
 # Mode pilote : base de connaissance du PC (applications, sites, profils, dossiers).
 rusqlite = { version = "0.44", features = ["bundled"] }
 tray-icon = "0.24.2"
