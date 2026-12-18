@@ -611,6 +611,26 @@ mod tests {
         assert_eq!(w.len(), 6, "{w:?}");
     }
 
+    /// Réglages de la base de connaissance : défauts, bornes, liste noire nettoyée.
+    #[test]
+    fn section_pilote_base_de_connaissance() {
+        let (c, w) = Config::from_toml_str("[pilot]\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(c.pilot.connaissance && !c.pilot.repli_menu_demarrer);
+        assert_eq!((c.pilot.seuil_correspondance, c.pilot.sites_visites_min, c.pilot.sites_jours, c.pilot.rescan_minutes), (0.8, 5, 90, 30));
+        assert!(c.pilot.sites_liste_noire.iter().any(|m| m == "banque"));
+        assert!(c.pilot.consigne_connexion.contains("mot de passe"));
+        let bad = "[pilot]\nseuil_correspondance = 2.5\nsites_visites_min = 0\nsites_jours = 900\nrescan_minutes = 1\nsites_liste_noire = [\" banque \", \"BANQUE\", \"\", \"exemple\"]\nrepli_menu_demarrer = true\n";
+        let (c, w) = Config::from_toml_str(bad).unwrap();
+        assert_eq!(c.pilot.seuil_correspondance, 1.0);
+        assert_eq!((c.pilot.sites_visites_min, c.pilot.sites_jours, c.pilot.rescan_minutes), (1, 365, 5));
+        assert_eq!(c.pilot.sites_liste_noire, vec!["banque".to_string(), "exemple".into()]);
+        assert!(c.pilot.repli_menu_demarrer);
+        assert_eq!(w.len(), 4, "{w:?}");
+        let (c, _) = Config::from_toml_str("[pilot]\nseuil_correspondance = 0.1\n").unwrap();
+        assert_eq!(c.pilot.seuil_correspondance, 0.6);
+    }
+
     /// `[pilot]` d'une version précédente (sans les réglages de confirmation, ancien booléen) :
     /// complétée au démarrage, valeurs de l'utilisateur gardées, copie de sauvegarde.
     #[test]

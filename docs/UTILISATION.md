@@ -1007,21 +1007,106 @@ commentaires » part à Freefall) :
 | « Entrée », « Valide » / « Échap » | Entrée / Échap |
 | « Ouvre … » / « Lance … » | voir ci-dessous |
 
-**« Ouvre X »** : Bloc-notes, Calculatrice, Explorateur, Téléchargements, Documents, Images,
-Paramètres, Chrome, Edge, Firefox, Word, Excel, PowerPoint, Outlook, Teams, VS Code, Terminal,
-Gestionnaire des tâches, Paint, Corbeille ; sites : Gmail, YouTube, Google, Agenda, Drive, Maps,
-Wikipédia, LinkedIn, Facebook, WhatsApp. Un autre nom court (3 mots au plus, sans « et »,
-« pour », « dans »…) est cherché dans le menu Démarrer (Win, le nom, Entrée) : « Ouvre Spotify ».
-Le nom n'est tapé, et Entrée appuyée, que si le menu Démarrer est réellement ouvert au premier
-plan (attente de 2 s au plus) ; sinon rien n'est tapé (bulle « menu Démarrer non ouvert »).
+**« Ouvre X »** (ou « Lance X ») : X est cherché, dans l'ordre :
+
+1. dans les **alias** que vous avez appris (« Retiens : mon CRM, c'est app.exemple.fr », voir
+   plus bas) ;
+2. dans la **table intégrée** : Bloc-notes, Calculatrice, Explorateur, Téléchargements, Documents,
+   Images, Paramètres, Chrome, Edge, Firefox, Word, Excel, PowerPoint, Outlook, Teams, VS Code,
+   Terminal, Gestionnaire des tâches, Paint, Corbeille ; sites : Gmail, YouTube, Google, Agenda,
+   Drive, Maps, Wikipédia, LinkedIn, Facebook, WhatsApp, Malt, Amazon, Leboncoin… ;
+3. comme **adresse** dite ou écrite : « Ouvre malt.fr », « Ouvre le site exemple point com » ;
+4. dans la **base de connaissance du PC** (ci-dessous) : applications installées, sites que vous
+   visitez souvent, dossiers et projets, avec une correspondance tolérante aux transcriptions
+   (sans accents, « Malte » ~ « Malt », « Affinity » ~ « Affinity Photo 2 », « Acrobat » ~
+   « Adobe Acrobat ») ;
+5. sinon, un nom court (3 mots au plus, sans « et », « pour », « dans »…) est **cherché sur
+   Google** dans le navigateur par défaut : « Ouvre Steam » (non installé) ouvre la recherche.
+
+La correspondance est volontairement **stricte** : « Ouvre X » ne lance jamais autre chose que X.
+« Ouvre Star » n'ouvre pas « Star Wars Outlaws », « Ouvre Windows » n'ouvre pas « Outils
+Windows » (le nom commence d'autres applications), deux applications aussi proches l'une que
+l'autre (« Affinity Photo » / « Affinity Designer » pour « Ouvre Affinity ») : dans le doute,
+recherche Google. Ce que vous ouvrez souvent l'emporte ensuite (voir « Apprentissage »).
+
+La **recherche du menu Démarrer** (Win, le nom, Entrée) n'est plus le repli : elle avait lancé
+un jeu à la place d'une application. `repli_menu_demarrer = true` la rétablit à la place de
+Google ; le nom n'est alors tapé, et Entrée appuyée, que si le menu Démarrer est réellement ouvert
+au premier plan (attente de 2 s au plus ; sinon bulle « menu Démarrer non ouvert »).
 Une phrase plus riche (« Ouvre Gmail et écris un brouillon à Paul ») part à Freefall.
 
-**« Ouvre X et / puis … »** avec X de la liste ci-dessus (« Ouvre la calculatrice et calcule 12
-fois 7 ») : Sooavoice ouvre X lui-même d'abord (sans passer par le menu Démarrer, donc sans
-« Eny » à dire pour Entrée dans la recherche Windows), attend sa fenêtre (5 s au plus), puis
-passe la phrase entière à Freefall avec la note « X vient d'être ouvert, ne l'ouvre pas une
-deuxième fois ». X absent de la liste (« Ouvre Spotify et… ») : Freefall l'ouvre lui-même par le
-menu Démarrer, et Entrée y est demandée à la voix. `quick_commands = false` désactive aussi ceci.
+**« Ouvre X et / puis … »** avec X connu (alias, table, adresse, base : « Ouvre la calculatrice
+et calcule 12 fois 7 ») : Sooavoice ouvre X lui-même d'abord (sans passer par le menu Démarrer,
+donc sans « Eny » à dire pour Entrée dans la recherche Windows), attend sa fenêtre (5 s au plus),
+puis passe la phrase entière à Freefall avec la note « X vient d'être ouvert, ne l'ouvre pas une
+deuxième fois ». X inconnu (« Ouvre Steam et… ») : Freefall l'ouvre lui-même par le menu
+Démarrer, et Entrée y est demandée à la voix. `quick_commands = false` désactive aussi ceci.
+
+### Base de connaissance du PC
+
+Sooavoice apprend ce que contient **ce** PC pour ouvrir juste du premier coup, sans recherche
+Windows à l'aveugle. Tout reste sur le PC.
+
+- **Applications** : raccourcis du menu Démarrer (le vôtre et celui de tous les utilisateurs ;
+  désinstalleurs, aides, « Lisez-moi » écartés), applis du Store (comme `Get-StartApps`, lancées
+  par `shell:AppsFolder\…` ou leur adresse de protocole, par exemple les jeux Steam), « App
+  Paths » du registre.
+- **Sites** : historique de Chrome (tous les profils) et d'Edge, lu dans une **copie** (le fichier
+  est verrouillé par le navigateur). Seulement les **domaines** visités **au moins 5 fois sur 90
+  jours** (`sites_visites_min`, `sites_jours`), avec le titre de leur page d'accueil : jamais
+  d'adresse complète, de chemin ni de paramètres. Une **liste noire** (`sites_liste_noire` :
+  banques, paiement, impôts, santé, sites pour adultes par défaut) écarte tout domaine qui en
+  contient un motif, aussi des fichiers récents. La navigation privée n'est jamais lue.
+- **Profils Chrome** : noms lus dans `Local State` (nom du profil, du raccourci, du compte, et le
+  domaine du compte : « jean@dexyu.com » → « dexyu » ; pas gmail, outlook…).
+- **Dossiers** : accès rapide de l'Explorateur, récents de Windows, projets
+  `%USERPROFILE%\dev\*`.
+
+Mise à jour : scan complet au démarrage de Sooavoice puis toutes les 30 min (`rescan_minutes`),
+dans un fil à part (`sv-connaissance`) qui ne ralentit jamais la dictée ; une application
+installée devient lançable quelques secondes après (surveillance du menu Démarrer). La résolution
+d'un « ouvre X » lit une copie en mémoire (moins d'une milliseconde). Le scan peut être lancé à la
+main : `sooavoice.exe connaissance` (affiche les nombres trouvés).
+
+Fichiers : `%LOCALAPPDATA%\Sooavoice\connaissance\pc.sqlite` (la base) et **`PC.md`** à côté,
+réécrit à chaque mise à jour, lisible par vous ou par Claude : applications, sites fréquents avec
+leur profil Chrome, profils, dossiers, alias. `connaissance = false` désactive tout (ni scan ni
+fichier ; « ouvre X » se limite à la table, aux adresses et à Google).
+
+**Profils Chrome.** Un site de la base s'ouvre dans le profil Chrome où vous le visitez **le plus**
+(`chrome.exe --profile-directory="Profile 5" https://…`) ; plus visité dans Edge : navigateur par
+défaut. À la voix :
+
+| Dites | Effet |
+|---|---|
+| « Ouvre Chrome avec le profil Dexyu » | Chrome dans ce profil (page de démarrage) |
+| « Ouvre Supabase avec le profil Travail » | le site dans ce profil (inconnu : recherche Google dans ce profil) |
+| « Ouvre Chrome avec le profil Dexyu et connecte-toi sur Supabase » | Sooavoice ouvre le site dans le profil, puis Freefall se connecte |
+
+Un nom porté par deux profils : le plus utilisé l'emporte. Profil inconnu : bulle « Profil Chrome
+« X » inconnu », rien n'est ouvert. Ajoutez vos propres noms de profil par l'apprentissage
+(« Retiens : développeur, c'est le profil Dexyu »).
+
+**« … et connecte-toi ».** Freefall reçoit en plus la consigne `consigne_connexion` : cliquer
+« Se connecter » ou « Continuer avec Google », laisser la saisie automatique de Chrome remplir,
+**ne jamais taper de mot de passe**, et s'arrêter (question ou fin) dès qu'un mot de passe ou un
+code de validation (2FA) est demandé : à vous de le saisir.
+
+### Apprentissage
+
+| Dites | Effet |
+|---|---|
+| « Retiens : mon CRM, c'est app.exemple.fr » / « Retiens que mon CRM c'est app.exemple.fr » | alias : « Ouvre mon CRM » ouvre ce site (bulle « Retenu : mon CRM → app.exemple.fr ») |
+| « Retiens : la compta, c'est le dossier Factures » | alias vers un dossier de la base |
+| « Retiens : musique, c'est Spotify » | alias vers une application de la base |
+| « Retiens : développeur, c'est le profil Dexyu » | nom de profil Chrome |
+| « Oublie mon CRM » | supprime l'alias (bulle « Oublié : mon CRM ») |
+
+Articles et possessifs en tête sont ignorés (« mon CRM » = « le CRM » = « CRM »). Y doit être
+une adresse, une application, un dossier, un site ou un profil connus : sinon bulle « … introuvable :
+rien retenu ». Pour un site, seul le domaine est retenu. Chaque ouverture **réussie** par un ordre
+simple augmente le score de sa cible (départage des noms proches) ; un ordre raté ou une
+recherche Google n'apprennent rien.
 
 ### Ordres complexes : Freefall
 
@@ -1162,6 +1247,7 @@ reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus lo
 
 ```
 sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action   # dit ce qui serait fait
+sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action        # résolu par la base enregistrée
 sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall
 sooavoice.exe pilote-essai "Ouvre Gmail et écris un brouillon à Paul"         # pour de vrai
 ```
@@ -1196,6 +1282,14 @@ pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sa
 | `confirm_timeout_s` | 55 | délai de réponse à une confirmation (Freefall : 60 s) |
 | `task_timeout_s` | 300 | durée maximale d'une tâche |
 | `ajanony_variants`, `eny_variants`, `tsia_variants` | `[]` | transcriptions supplémentaires des mots de contrôle |
+| `connaissance` | true | base de connaissance du PC (scans, `PC.md`, alias, profils Chrome) |
+| `seuil_correspondance` | 0.8 | sévérité de la correspondance floue de « ouvre X » (0,6 à 1 ; 1 = noms exacts seulement) |
+| `repli_menu_demarrer` | false | « ouvre X » inconnu : recherche du menu Démarrer au lieu de Google |
+| `sites_liste_noire` | banques, paiement, impôts, santé, sites pour adultes | motifs d'hôtes (sans casse) jamais gardés dans la base |
+| `sites_visites_min` | 5 | visites au moins d'un domaine sur la période (1 à 1000) |
+| `sites_jours` | 90 | période d'historique lue (1 à 365 jours) |
+| `rescan_minutes` | 30 | scan complet toutes les N minutes (5 à 1440) |
+| `consigne_connexion` | voir « … et connecte-toi » | consigne ajoutée à Freefall pour une connexion à un site |
 
 **Consignes.** `freefall run` ignore les notes par application (`freefall notes`) : Sooavoice
 ajoute donc lui-même des astuces après l'ordre dit (« ouvre Téléchargements. Consignes : … »),
