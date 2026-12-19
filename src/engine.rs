@@ -62,6 +62,9 @@ pub fn models_dir() -> PathBuf {
     base.join("Sooavoice").join("models")
 }
 
+/// Binaire compilé avec un backend GPU (CUDA ou Vulkan).
+const GPU_BUILD: bool = cfg!(any(feature = "cuda", feature = "vulkan"));
+
 /// Backend effectivement utilisé (API du socle, CLI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -75,6 +78,7 @@ pub enum Backend {
 impl Backend {
     pub fn label(self) -> &'static str {
         match self {
+            Backend::Gpu if cfg!(feature = "vulkan") => "GPU (Vulkan)",
             Backend::Gpu => "GPU (CUDA)",
             Backend::Cpu => "CPU",
             Backend::CpuFallback => "CPU de secours",
@@ -87,7 +91,10 @@ impl Backend {
 pub struct Device {
     pub name: String,
     pub description: String,
+    /// Carte graphique, dédiée ou intégrée au processeur.
     pub is_gpu: bool,
+    /// Circuit graphique intégré (type IGPU de ggml) : il travaille dans la RAM du PC.
+    pub integrated: bool,
     pub free_bytes: u64,
     pub total_bytes: u64,
 }
@@ -116,8 +123,12 @@ pub fn list_devices() -> Vec<Device> {
             out.push(Device {
                 name: cstr(sys::ggml_backend_dev_name(dev)),
                 description: cstr(sys::ggml_backend_dev_description(dev)),
-                is_gpu: sys::ggml_backend_dev_type(dev)
-                    == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU,
+                // whisper.cpp compte les deux types pour `gpu_device` : même filtre ici.
+                is_gpu: matches!(
+                    sys::ggml_backend_dev_type(dev),
+                    sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU | sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU
+                ),
+                integrated: sys::ggml_backend_dev_type(dev) == sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU,
                 free_bytes: free as u64,
                 total_bytes: total as u64,
             });
@@ -129,19 +140,47 @@ pub fn list_devices() -> Vec<Device> {
 /// Résultat de la sonde GPU.
 #[derive(Debug, Clone)]
 pub struct GpuProbe {
+    /// Rang parmi les GPU de ggml (`gpu_device` de whisper.cpp).
+    pub index: i32,
+    /// Circuit intégré : pas de mémoire à lui, il travaille dans la RAM.
+    pub integrated: bool,
     pub name: String,
     pub free_mb: u64,
     pub total_mb: u64,
+}
+
+/// Circuit graphique intégré au processeur, d'après son nom (ggml ne donne pas son type) :
+/// « Intel(R) Graphics », « Intel(R) UHD Graphics 770 », « AMD Radeon(TM) Graphics »…
+fn integrated_gpu(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let dedicated = n.contains("arc") || n.contains(" rx ") || n.contains("rtx") || n.contains("gtx");
+    // « AMD Radeon(TM) 880M Graphics », « AMD Radeon(TM) Graphics », « Radeon Vega 8 »…
+    !dedicated && (n.contains("intel") || (n.contains("radeon") && n.ends_with("graphics")) || n.contains("vega"))
 }
 
 /// None si pas de GPU NVIDIA / pilote, ou binaire compilé sans CUDA.
 /// Écart à l'architecture : la sonde passe par ggml (cudaMemGetInfo) et non par NVML, ce qui
 /// évite une dépendance (nvml-wrapper) ; la VRAM libre lue est la même.
 pub fn probe_gpu() -> Option<GpuProbe> {
-    if !cfg!(feature = "cuda") {
+    if !GPU_BUILD {
         return None;
     }
-    list_devices().into_iter().find(|d| d.is_gpu).map(|d| GpuProbe {
+    let mut gpus = list_devices().into_iter().filter(|d| d.is_gpu).enumerate().collect::<Vec<_>>();
+    // Vulkan liste aussi le circuit graphique du processeur : une carte dédiée passe devant
+    // (tri stable, l'ordre de ggml est gardé sinon). CUDA : la première carte.
+    if cfg!(feature = "vulkan") {
+        gpus.sort_by_key(|(_, d)| d.integrated || integrated_gpu(&d.description));
+    }
+    // Plusieurs cartes : `SOOAVOICE_CARTE=<bout du nom>` choisit (« Intel », « RX 7600 »…).
+    if let Ok(want) = std::env::var("SOOAVOICE_CARTE")
+        && !want.trim().is_empty()
+    {
+        let want = want.trim().to_lowercase();
+        gpus.sort_by_key(|(_, d)| !d.description.to_lowercase().contains(&want));
+    }
+    gpus.into_iter().next().map(|(i, d)| GpuProbe {
+        index: i as i32,
+        integrated: d.integrated || integrated_gpu(&d.description),
         name: d.description,
         free_mb: d.free_bytes / MIB,
         total_mb: d.total_bytes / MIB,
@@ -382,7 +421,8 @@ fn load_context(model: &Path, use_gpu: bool, flash_attn: bool) -> Result<Whisper
         bail!("modèle introuvable : {} (lancer scripts\\fetch-models.ps1)", model.display());
     }
     let mut params = WhisperContextParameters::default();
-    params.use_gpu(use_gpu).flash_attn(flash_attn).gpu_device(0);
+    let device = if use_gpu { probe_gpu().map_or(0, |g| g.index) } else { 0 };
+    params.use_gpu(use_gpu).flash_attn(flash_attn).gpu_device(device);
     // whisper.cpp ouvre le fichier avec la page de code ANSI : nom court 8.3 si accents.
     let path = crate::win::ansi_safe_path(model)?;
     WhisperContext::new_with_params(&path, params).map_err(|e| anyhow!("échec du chargement du modèle ({e:?})"))
@@ -409,20 +449,23 @@ pub fn vram_needed_mb(model_bytes: u64, min_free_vram_mb: u32) -> u64 {
 
 /// Vérifie qu'un GPU existe avec assez de VRAM libre pour le modèle.
 fn gpu_check(model: &Path, min_free_vram_mb: u32) -> std::result::Result<GpuProbe, String> {
-    if !cfg!(feature = "cuda") {
-        return Err("binaire compilé sans CUDA".into());
+    if !GPU_BUILD {
+        return Err("binaire compilé sans GPU".into());
     }
-    if !cublas_available() {
+    if cfg!(feature = "cuda") && !cublas_available() {
         return Err(format!("{CUBLAS_DLL} introuvable à côté de l'exécutable (copier les DLL CUDA, voir scripts\\install.ps1)"));
     }
     let size = std::fs::metadata(model)
         .map(|m| m.len())
         .map_err(|e| format!("modèle GPU illisible ({}) : {e}", model.display()))?;
     let Some(gpu) = probe_gpu() else {
-        return Err("aucun GPU CUDA détecté".into());
+        return Err("aucun GPU utilisable détecté".into());
     };
     let need = vram_needed_mb(size, min_free_vram_mb);
-    if gpu.free_mb < need {
+    // Circuit graphique intégré (Vulkan) : il travaille dans la RAM du PC et n'annonce presque pas
+    // de mémoire à lui. On tente le chargement ; trop lent, le moteur repasse seul sur le CPU.
+    let shared = cfg!(feature = "vulkan") && gpu.integrated;
+    if !shared && gpu.free_mb < need {
         return Err(format!(
             "VRAM insuffisante sur {} : {} Mo libres, {} Mo nécessaires",
             gpu.name, gpu.free_mb, need
@@ -676,7 +719,7 @@ impl Core {
             (e, kind)
         })?;
         let mut model = Model::load(&path, BackendKind::Gpu, &self.settings, probe.name.clone())
-            .map_err(|e| (format!("échec de l'initialisation CUDA : {e:#}"), FallbackKind::Other))?;
+            .map_err(|e| (format!("échec de l'initialisation du GPU : {e:#}"), FallbackKind::Other))?;
         // Segment de chauffe (1 s de silence) : premier appel CUDA plus lent, et vérifie que tout marche.
         let silence = vec![0.0f32; SAMPLE_RATE as usize];
         let lang = self.settings.language.clone();
@@ -689,6 +732,21 @@ impl Core {
             let _ = std::fs::remove_file(m);
         }
         r.map_err(|e| (format!("échec de l'inférence de chauffe GPU : {e:#}"), FallbackKind::Other))?;
+        // Circuit intégré : certains sont bien plus lents que le processeur. Un second passage,
+        // chronométré (le premier compile les shaders), décide tout de suite au lieu d'attendre
+        // cinq phrases lentes.
+        let limit = self.settings.gpu_slow_ms as u128;
+        if probe.integrated && limit > 0 {
+            let t = std::time::Instant::now();
+            let r = model.run(&silence, "", &lang);
+            let ms = t.elapsed().as_millis();
+            if r.is_err() || ms > limit {
+                return Err((
+                    format!("circuit graphique intégré trop lent ({ms} ms pour une phrase) : le processeur fera mieux"),
+                    FallbackKind::Other,
+                ));
+            }
+        }
         self.gpu = Some(model);
         Ok(probe.name)
     }
@@ -729,11 +787,24 @@ impl Core {
         self.init();
     }
 
+    /// Change le seuil de lenteur. À 0 (priorité à la qualité), un repli pour lenteur est annulé :
+    /// la carte est retentée tout de suite.
+    fn set_slow_ms(&mut self, ms: u32) {
+        self.settings.gpu_slow_ms = ms;
+        self.slow = SlowMonitor::new(ms);
+        if ms == 0 && self.active() == Some(BackendKind::Cpu) && self.why_not_gpu().is_none() {
+            self.init();
+        }
+    }
+
     fn set_force_cpu(&mut self, on: bool) {
-        if on == self.force_cpu {
+        // Vaut aussi pour le réglage `prefer_gpu` (menu « Utiliser le processeur »).
+        let was = self.force_cpu || !self.settings.prefer_gpu;
+        self.force_cpu = on;
+        self.settings.prefer_gpu = !on;
+        if on == was {
             return;
         }
-        self.force_cpu = on;
         if on {
             self.to_cpu("CPU demandé".into(), FallbackKind::Other);
         } else {
@@ -985,6 +1056,7 @@ enum Cmd {
     UpdateVocab(Arc<VocabSnapshot>),
     RetryGpu,
     ForceCpu(bool),
+    SetSlowMs(u32),
     SetListening(bool),
     Shutdown,
 }
@@ -1029,6 +1101,11 @@ impl EngineHandle {
     }
 
     /// Forcer le CPU (banc `--cpu`).
+    /// Seuil « carte trop lente » (0 = priorité à la qualité : la carte est gardée, même lente).
+    pub fn set_slow_ms(&self, ms: u32) {
+        let _ = self.cmd.send(Cmd::SetSlowMs(ms));
+    }
+
     pub fn force_cpu(&self, on: bool) {
         let _ = self.cmd.send(Cmd::ForceCpu(on));
     }
@@ -1105,6 +1182,7 @@ fn engine_thread(
                 core.changed = true;
             }
             Cmd::ForceCpu(on) => core.set_force_cpu(on),
+            Cmd::SetSlowMs(ms) => core.set_slow_ms(ms),
             Cmd::SetListening(on) => core.listening = on,
             // Traitée dans la boucle (elle a besoin de la file des segments).
             Cmd::Job(_) => {}
@@ -1253,6 +1331,12 @@ fn engine_thread(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn carte_dediee_avant_circuit_integre() {
+        assert!(integrated_gpu("Intel(R) Graphics") && integrated_gpu("Intel(R) UHD Graphics 770") && integrated_gpu("AMD Radeon(TM) Graphics") && integrated_gpu("AMD Radeon(TM) 880M Graphics"));
+        assert!(!integrated_gpu("NVIDIA GeForce RTX 5070 Ti") && !integrated_gpu("AMD Radeon RX 7800 XT") && !integrated_gpu("Intel(R) Arc(TM) A770 Graphics"));
+    }
+
     use super::*;
     use crate::types::Replacement;
 
@@ -1428,11 +1512,18 @@ mod tests {
     #[test]
     #[ignore]
     fn engine_real_models() {
-        let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tts/onecore-julie_01.wav");
+        let wav = std::env::var_os("SOOAVOICE_TEST_WAV")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tts/onecore-julie_01.wav"));
         let samples = crate::audio::load_wav_16k_mono(&wav).unwrap();
         let vocab = VocabSnapshot::default();
         for force_cpu in [false, true] {
-            let mut e = OfflineEngine::load(&EngineSettings::default(), &models_dir(), force_cpu).unwrap();
+            // `SOOAVOICE_TEST_SLOW_MS=0` : priorité à la qualité (carte gardée même lente).
+            let mut settings = EngineSettings::default();
+            if let Some(ms) = std::env::var("SOOAVOICE_TEST_SLOW_MS").ok().and_then(|v| v.parse().ok()) {
+                settings.gpu_slow_ms = ms;
+            }
+            let mut e = OfflineEngine::load(&settings, &models_dir(), force_cpu).unwrap();
             let t = e.transcribe(&samples, &vocab).unwrap();
             eprintln!("{:?} {:?} {} ms : {}", e.backend_state(), t.backend, t.inference_ms, t.text);
             assert!(!t.text.is_empty());

@@ -1,0 +1,17 @@
+﻿Sooavoice : dictée vocale locale pour Windows.
+
+Ce que fait cet installateur
+- Il copie Sooavoice dans votre dossier personnel. Aucun droit administrateur n'est demandé.
+- Il télécharge ensuite les modèles de reconnaissance vocale (1,9 Go) et vérifie leur intégrité.
+  Prévoyez quelques minutes et environ 3 Go d'espace disque au total.
+
+Ce qu'il vous faut
+- Windows 10 ou 11, 64 bits, et un microphone.
+- Pour la vitesse maximale : une carte graphique avec un pilote récent. NVIDIA (RTX 20, 30, 40
+  ou 50) avec la version standard, Radeon ou Arc avec la version « vulkan ».
+  Sans elle, Sooavoice fonctionne sur le processeur, plus lentement.
+
+Votre voix reste sur ce PC : la dictée n'envoie rien sur Internet et ne garde aucun son.
+
+Après l'installation, l'icône « s » apparaît près de l'horloge.
+Ctrl+Alt+Espace active ou coupe l'écoute.

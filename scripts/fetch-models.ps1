@@ -21,7 +21,7 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $whisper = 'https://huggingface.co/ggerganov/whisper.cpp/resolve/main'
 $vad     = 'https://huggingface.co/ggml-org/whisper-vad/resolve/main'
 $seg     = 'https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main'
-$spk     = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/main'
+$spk     = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf'   # révision figée : le fichier CAM++ a changé sur main (décembre 2026)
 $ttsrel  = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models'
 
 # Nom, URL de base, taille (octets), SHA-256 (valeurs de l'API Hugging Face, LFS)

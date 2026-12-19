@@ -1,0 +1,24 @@
+﻿Sooavoice est distribué avec les composants tiers suivants.
+
+Bibliothèques livrées à côté de sooavoice.exe
+- cublas64_13.dll, cublasLt64_13.dll : NVIDIA cuBLAS (CUDA Toolkit 13.1). Fichiers redistribuables
+  selon le contrat de licence du CUDA Toolkit : https://docs.nvidia.com/cuda/eula/
+- onnxruntime.dll, onnxruntime_providers_shared.dll : ONNX Runtime, licence MIT.
+  https://github.com/microsoft/onnxruntime
+- sherpa-onnx-c-api.dll : sherpa-onnx (k2-fsa), licence Apache 2.0.
+  https://github.com/k2-fsa/sherpa-onnx
+- msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll : bibliothèques d'exécution Microsoft
+  Visual C++, redistribuables avec Visual Studio 2022.
+
+Compilé dans sooavoice.exe
+- whisper.cpp et ggml (Georgi Gerganov et contributeurs), licence MIT.
+  https://github.com/ggml-org/whisper.cpp
+- Les crates Rust listés dans Cargo.lock, sous leurs licences respectives (MIT, Apache 2.0, BSD…).
+
+Modèles téléchargés par scripts\fetch-models.ps1 (ils ne sont pas dans l'installateur)
+- Whisper large-v3-turbo et small (OpenAI), licence MIT.
+- Silero VAD, licence MIT.
+- pyannote segmentation 3.0, licence MIT.
+- 3D-Speaker CAM++, licence Apache 2.0.
+- Supertonic-3 (voix du mode pilote), licence BigScience OpenRAIL-M : usage commercial permis,
+  avec des restrictions d'usage.
