@@ -1,0 +1,48 @@
+Sooavoice : kit d'essai (version sans carte graphique)
+=====================================================
+
+Ce qu'il faut
+- Windows 11 ou Windows 10 récent (22H2), 64 bits, processeur Intel ou AMD. Essayé sous
+  Windows 11 seulement.
+- Un processeur avec AVX2 (Intel depuis 2013, AMD depuis 2015). Aucune carte graphique requise.
+- 1 Go libre sur le disque, et une connexion Internet pendant l'installation (320 Mo de modèles).
+- Rien d'autre à installer : ni Visual C++, ni droits administrateur.
+- Un micro n'est pas nécessaire pour l'installation ni pour son essai.
+
+Installer
+1. Déplier l'archive où l'on veut (le dossier peut être supprimé ensuite).
+2. Ouvrir PowerShell dans ce dossier et lancer :
+
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer.ps1
+
+   Le script vérifie le PC et les fichiers, copie Sooavoice dans
+   %LOCALAPPDATA%\Programs\Sooavoice, télécharge les modèles dans
+   %LOCALAPPDATA%\Sooavoice\models, puis fait un essai complet sans micro.
+   Il finit par « Sooavoice est installé et vérifié » (code de sortie 0), ou par
+   « ÉCHEC : » suivi du motif (code 1). On peut le relancer sans risque.
+
+Vérifier plus tard
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer.ps1 -Verifier
+
+Ce que l'installation ne fait pas
+- Elle ne lance pas Sooavoice, ne crée pas de raccourci et n'active pas son démarrage avec
+  Windows. Pour l'essai de Sooavoice mobile, rien à lancer : le pont appelle lui-même
+  %LOCALAPPDATA%\Programs\Sooavoice\sooavoice.exe.
+- Elle n'écrit aucun réglage. Sooavoice crée les siens au premier usage, dans
+  %APPDATA%\Sooavoice et %LOCALAPPDATA%\Sooavoice.
+- Elle ne télécharge pas les modèles du mode réunion ni le grand modèle pour carte NVIDIA :
+  ce kit sert à la dictée, à la voix et aux ordres simples.
+
+Bon à savoir
+- L'exe n'est pas signé : un antivirus peut demander confirmation ou le mettre en quarantaine.
+- La reconnaissance tourne sur le processeur, avec le petit modèle : comptez quelques
+  secondes par phrase, et une précision un peu moindre que sur un PC avec carte NVIDIA.
+- La reconnaissance de la parole et la voix tournent sur le PC : aucun son ne part sur
+  Internet. Le mode pilote avec Claude, s'il est activé, envoie le texte des ordres à Claude.
+
+Désinstaller
+Quitter Sooavoice s'il tourne (et décocher « Démarrer avec Windows » dans son menu si vous
+l'aviez coché), puis supprimer ces trois dossiers :
+   %LOCALAPPDATA%\Programs\Sooavoice
+   %LOCALAPPDATA%\Sooavoice
+   %APPDATA%\Sooavoice
