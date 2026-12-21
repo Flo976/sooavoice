@@ -808,6 +808,10 @@ fn typer_segment(ctx: &Ctx, s: Range<usize>, c: Range<usize>) -> Result<(TypeEdi
         if !sj.iter().all(|j| j.est_mot() || j.genre == Genre::Apos || (j.genre == Genre::Ponct && ponct_permise(&j.texte))) {
             return Err(hors_liste(sj, cj));
         }
+        // « ben » est aussi un prénom : voir [`hesitation_retirable`].
+        if let Some(k) = s.clone().find(|&k| ctx.js[k].est_mot() && dans(HESITATIONS, &ctx.js[k].bas()) && !hesitation_retirable(ctx.js, k)) {
+            return Err(format!("« {} » peut être un prénom", ctx.js[k].texte));
+        }
         let mots: Vec<String> = sj.iter().filter(|j| j.est_mot()).map(Jeton::bas).collect();
         if !apos && mots.iter().all(|m| dans(HESITATIONS, m)) {
             return Ok((TypeEdition::Hesitation, 0));
@@ -818,6 +822,9 @@ fn typer_segment(ctx: &Ctx, s: Range<usize>, c: Range<usize>) -> Result<(TypeEdi
         let unites: Vec<String> =
             sj.iter().filter(|j| j.est_mot() || j.genre == Genre::Apos).map(|j| if j.est_mot() { j.bas() } else { "'".into() }).collect();
         if est_doublon(ctx.js, &s, &unites) {
+            if !begaiement_sur(ctx.js, &s, &unites) {
+                return Err(format!("mot répété retiré : « {} » (pas un bégaiement sûr)", joindre(sj)));
+            }
             return Ok((TypeEdition::Doublon, 0));
         }
         return Err(format!("mot retiré : « {} »", joindre(sj)));
@@ -888,9 +895,10 @@ fn espace_nombre_ok(source: &str, cj: &[Jeton]) -> bool {
 }
 
 /// La proposition remplace l'origine par une forme du vocabulaire, depuis une transcription proche.
-/// Hors paires de remplacements.tsv, seulement vers une forme d'au moins 7 lettres (un nom court
-/// est trop proche de mots ou de prénoms réels : « Claire » → « Claude », « rush » → « Rust »),
-/// jamais depuis un mot à majuscule hors tête de phrase (déjà un nom propre).
+/// Hors paires de remplacements.tsv : mêmes lettres avec une casse sûre (voir [`recasse_sure`]),
+/// ou rapprochement depuis plusieurs mots seulement, vers une forme d'au moins 7 lettres (un nom
+/// court est trop proche de mots ou de prénoms réels : « Claire » → « Claude », « rush » →
+/// « Rust »), jamais depuis un mot à majuscule hors tête de phrase (déjà un nom propre).
 fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result<(), String> {
     let vocab = ctx.vocab;
     let s_cle = cle(sj);
@@ -946,9 +954,20 @@ fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result
     if chiffres(&ns) != chiffres(nf) || en_lettres(sj) != en_lettres(cj) {
         return Err("nombre changé".into());
     }
-    // Mêmes lettres aux accents et à la casse près : rien d'autre ne change.
+    // Mêmes lettres aux accents et à la casse près : rien d'autre ne change, mais une majuscule
+    // gagnée doit être sûre (« vite » → « Vite », « Claude code » → « Claude Code » : non).
     if ns == *nf {
-        return Ok(());
+        return if recasse_sure(sj, &c_aff, forme, false) {
+            Ok(())
+        } else {
+            Err("majuscule du vocabulaire sur un mot peut-être courant".into())
+        };
+    }
+    // Rapprochement approximatif : jamais depuis un mot seul. Sans dictionnaire, rien ne distingue
+    // une transcription ratée d'un vrai mot français (« conférence » → « Confluence », « matrice »
+    // → « Maurice ») ; un mot seul mal transcrit passe par une paire de remplacements.tsv.
+    if sj.iter().filter(|j| j.est_mot()).count() < 2 {
+        return Err("rapprochement d'un mot seul hors paire".into());
     }
     let (ls, lf) = (ns.chars().count(), nf.chars().count());
     if lf < 7 || ls.abs_diff(lf) > 2 || ns.chars().next() != nf.chars().next() {
@@ -969,8 +988,142 @@ fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result
     Ok(())
 }
 
+/// Le mot proposé ci (même mot que si, casse à part) prend-il la casse d'une forme du vocabulaire
+/// écrite là en entier, depuis les mêmes mots de l'origine, avec une casse sûre (voir
+/// [`recasse_sure`]) ? « windows 11 » → « Windows 11 », « claude code » → « Claude Code » ; pas
+/// « vite » → « Vite » ni « Claude code » → « Claude Code ».
+fn casse_du_vocab(ctx: &Ctx, si: usize, ci: usize) -> bool {
+    if !ctx.vocab.est_mot_affiche(&ctx.jc[ci].texte) {
+        return false;
+    }
+    ctx.vocab.formes().iter().any(|f| {
+        let fj = jetons::decouper(&f.texte);
+        let n = fj.len();
+        (0..n).filter(|&o| fj[o].texte == ctx.jc[ci].texte && o <= si && o <= ci).any(|o| {
+            let (s0, c0) = (si - o, ci - o);
+            if s0 + n > ctx.js.len() || c0 + n > ctx.jc.len() {
+                return false;
+            }
+            let (sw, cw) = (&ctx.js[s0..s0 + n], &ctx.jc[c0..c0 + n]);
+            let cible = joindre(cw);
+            (cible == f.affichage || cible == capitaliser(&f.affichage))
+                && cle(sw) == f.cle
+                && recasse_sure(sw, &cible, f, apres_determinant(ctx.js, s0))
+        })
+    })
+}
+
+/// La forme porte une casse ou une graphie qu'aucun mot français courant n'a : capitale après la
+/// première lettre d'un mot (« GitHub », « PHP »), chiffre (« PHP 8.3 ») ou signe (« Next.js »).
+pub(crate) fn forme_marquee(f: &Forme) -> bool {
+    f.texte.split_whitespace().any(|w| w.chars().skip(1).any(char::is_uppercase))
+        || f.texte.chars().any(|c| !c.is_alphabetic() && !c.is_whitespace() && !matches!(c, '-' | '\'' | '’'))
+}
+
+/// Le passage des mots sj à la cible met-il une majuscule sur une lettre qui n'en avait pas, hors
+/// première lettre d'une phrase ? Lettre à lettre, signes et blancs écartés.
+fn gagne_majuscule(sj: &[Jeton], cible: &str) -> bool {
+    let a: Vec<char> = sj.iter().filter(|j| j.est_mot()).flat_map(|j| j.texte.chars()).filter(|c| c.is_alphanumeric()).collect();
+    let b: Vec<char> = cible.chars().filter(|c| c.is_alphanumeric()).collect();
+    if a.len() != b.len() {
+        return true;
+    }
+    let tete = sj.iter().find(|j| j.est_mot()).is_some_and(|j| j.debut_phrase);
+    a.iter().zip(&b).enumerate().any(|(i, (x, y))| x.is_lowercase() && y.is_uppercase() && !(i == 0 && tete))
+}
+
+/// Remettre la casse d'une forme du vocabulaire (mêmes lettres) est-il sûr ? Oui sans majuscule
+/// gagnée, ou vers une forme marquée (voir [`forme_marquee`]) ; sinon seulement depuis plusieurs
+/// mots tout en minuscules dont l'un n'est pas courant (« claude code » → « Claude Code »), pas
+/// juste après un déterminant (`apres_det` : « une passion web » est l'expression, pas le nom du
+/// produit « Passion Web »). Un mot
+/// seul qui ne gagne qu'une majuscule initiale (« vite » → « Vite », « signal » → « Signal »,
+/// « composer » → « Composer ») reste tel quel : c'est peut-être le mot français. « Claude code »
+/// aussi (la personne qui code).
+pub(crate) fn recasse_sure(sj: &[Jeton], cible: &str, f: &Forme, apres_det: bool) -> bool {
+    if !gagne_majuscule(sj, cible) || forme_marquee(f) {
+        return true;
+    }
+    let mots: Vec<&Jeton> = sj.iter().filter(|j| j.est_mot()).collect();
+    !apres_det
+        && mots.len() >= 2
+        && mots.iter().all(|j| j.texte == j.bas())
+        && !mots.iter().all(|j| dans(COMMUNS, &j.bas()))
+}
+
+/// L'hésitation k peut-elle partir ? Toujours, sauf celles qui sont aussi des prénoms (« ben ») :
+/// seulement devant un mot de [`APRES_BEN_HESITATION`] (« ben oui », « et ben je viens », pas
+/// « Oui, ben est là », « Ben arrive demain » ni « Ben, tu viens »), et en tête de proposition en
+/// minuscules (pas « j'ai appelé ben ce matin »), en tête de phrase avec une majuscule.
+pub(crate) fn hesitation_retirable(js: &[Jeton], k: usize) -> bool {
+    let j = &js[k];
+    if !dans(HESITATIONS_PRENOMS, &j.bas()) {
+        return true;
+    }
+    if !js.get(k + 1).is_some_and(|n| n.est_mot() && dans(APRES_BEN_HESITATION, &n.bas())) {
+        return false;
+    }
+    if majuscule_initiale(&j.texte) {
+        return j.debut_phrase;
+    }
+    hesitation_en_tete(js, k)
+}
+
+/// L'hésitation k ouvre-t-elle une proposition (début, ponctuation, autre hésitation, « et ben ») ?
+fn hesitation_en_tete(js: &[Jeton], k: usize) -> bool {
+    match k.checked_sub(1).map(|p| &js[p]) {
+        None => true,
+        Some(j) if j.genre == Genre::Ponct => true,
+        Some(j) if j.est_mot() => {
+            let b = j.bas();
+            dans(HESITATIONS, &b) || matches!(b.as_str(), "et" | "mais" | "alors" | "donc" | "puis" | "eh" | "oh" | "ah")
+        }
+        _ => false,
+    }
+}
+
+/// Le doublon retiré (unités : mots en minuscules et « ' ») est-il un bégaiement sûr ? Une suite
+/// de plusieurs mots répétée doit contenir un mot-outil de [`BEGAIEMENTS`] (« je vais je vais »,
+/// « c'est c'est », pas « très bien très bien ») ; un mot répété seul doit en être un, et suivi
+/// d'un mot : « le le serveur », mais pas « Ce sera le le. », « très très fort », « C plus
+/// plus », « Oh là là », « kif kif ».
+fn begaiement_sur(js: &[Jeton], s: &Range<usize>, unites: &[String]) -> bool {
+    let utiles: Vec<String> = unites.iter().filter(|u| !dans(HESITATIONS, u)).cloned().collect();
+    let mots: Vec<&String> = utiles.iter().filter(|u| *u != "'").collect();
+    if !mots.iter().any(|m| dans(BEGAIEMENTS, m)) {
+        return false;
+    }
+    // Une suite de plusieurs mots répétée est une reprise (« l'ami l'ami », « je vais je vais »).
+    if mots.len() > 1 {
+        return true;
+    }
+    let hesitation = |j: &Jeton| j.est_mot() && dans(HESITATIONS, &j.bas());
+    let mut p = s.end;
+    while js.get(p).is_some_and(|j| j.texte == "," || hesitation(j)) {
+        p += 1;
+    }
+    // L'autre copie suit le retrait : on la passe.
+    let (mut q, mut lues) = (p, Vec::new());
+    while lues.len() < utiles.len() {
+        match js.get(q) {
+            Some(j) if hesitation(j) || j.texte == "," => {}
+            Some(j) if j.est_mot() => lues.push(j.bas()),
+            Some(j) if j.genre == Genre::Apos => lues.push("'".to_string()),
+            _ => break,
+        }
+        q += 1;
+    }
+    if lues == utiles {
+        p = q;
+        while js.get(p).is_some_and(hesitation) {
+            p += 1;
+        }
+    }
+    js.get(p).is_some_and(Jeton::est_mot)
+}
+
 /// Le mot k suit-il directement un déterminant (« le », « la », « l' », « mon »…) ?
-fn apres_determinant(js: &[Jeton], k: usize) -> bool {
+pub(crate) fn apres_determinant(js: &[Jeton], k: usize) -> bool {
     idx_mot_avant(js, k).is_some_and(|p| dans(DETERMINANTS, &js[p].bas()))
 }
 
@@ -1548,19 +1701,13 @@ fn typer_paire(ctx: &Ctx, si: usize, ci: usize) -> Result<TypeEdition, String> {
         if c.texte != lc && c.texte != capitaliser(&lc) && !ctx.vocab.est_mot_affiche(&c.texte) && !sigle {
             return Err(format!("« {} » → « {} » : casse mal formée", s.texte, c.texte));
         }
-        // Une majuscule mise hors tête de phrase, après un déterminant : un nom commun devient un
-        // nom propre (« le mistral » → « le Mistral »). Sauf un sigle, ou un mot du vocabulaire
-        // qui porte une capitale après la première lettre (« NVIDIA », « GitHub ») : ce n'est
-        // pas un nom commun. « Radeon » reste refusé (on ne peut pas l'écarter de « Mistral »).
-        let marque = ctx.vocab.est_mot_affiche(&c.texte) && c.texte.chars().skip(1).any(char::is_uppercase);
-        if majuscule_initiale(&c.texte)
-            && !majuscule_initiale(&s.texte)
-            && !c.debut_phrase
-            && apres_determinant(ctx.jc, ci)
-            && !sigle
-            && !marque
-        {
-            return Err(format!("« {} » → « {} » : majuscule sur un nom commun", s.texte, c.texte));
+        // Une majuscule mise hors tête de phrase, avec ou sans déterminant : un mot courant devient
+        // un nom propre (« le mistral » → « le Mistral », « je reviens vite » → « Vite », « pas de
+        // signal » → « Signal »). Sauf un sigle, ou la casse sûre d'une forme du vocabulaire
+        // (« NVIDIA », « GitHub », « windows 11 », « claude code » : voir [`casse_du_vocab`]).
+        // « Radeon » reste refusé (on ne peut pas l'écarter de « Mistral »).
+        if majuscule_initiale(&c.texte) && !majuscule_initiale(&s.texte) && !c.debut_phrase && !sigle && !casse_du_vocab(ctx, si, ci) {
+            return Err(format!("« {} » → « {} » : majuscule sur un mot peut-être courant", s.texte, c.texte));
         }
         return Ok(TypeEdition::Casse);
     }
@@ -2644,8 +2791,8 @@ mod tests {
         assert_eq!(accepte("euh je viens demain", "je viens demain"), [Hesitation]);
         assert_eq!(accepte("Je viens, euh, demain.", "Je viens demain."), [Hesitation]);
         assert_eq!(accepte("Euh, je viens demain.", "Je viens demain."), [Hesitation, Casse]);
-        // « bah », « ben » portent une nuance de ton : jamais retirés.
-        refuse("je viens bah demain", "je viens demain");
+        // « bah », « ben » sont des hésitations (décision du 21/12/2026).
+        assert_eq!(accepte("je viens bah demain", "je viens demain"), [Hesitation]);
     }
 
     #[test]
@@ -2658,7 +2805,8 @@ mod tests {
     #[test]
     fn vocabulaire() {
         assert_eq!(accepte("j'utilise cloud code tous les jours", "j'utilise Claude Code tous les jours"), [Vocabulaire]);
-        assert_eq!(accepte("Soavoice marche bien.", "Sooavoice marche bien."), [Vocabulaire]);
+        // Un mot seul n'est jamais rapproché sans paire (relecture B2) : « Soavoice » reste.
+        refuse("Soavoice marche bien.", "Sooavoice marche bien.");
         assert_eq!(accepte("il a dit amboarny hier", "il a dit Amboary hier"), [Vocabulaire]);
         assert_eq!(accepte("j'utilise claude code", "j'utilise Claude Code"), [Casse, Casse]);
     }
@@ -2778,7 +2926,9 @@ mod tests {
         assert_eq!(accepte("Il a manger.", "Il a mangé."), [Finale]);
         assert_eq!(accepte("deja fini", "Déjà fini"), [Accent]);
         assert_eq!(accepte("il y a rien", "Il n’y a rien"), [Casse, Negation]);
-        assert_eq!(accepte("j'ai parlé à claude hier", "J'ai parlé à Claude hier"), [Casse, Casse]);
+        // « claude » seul ne gagne pas sa majuscule (relecture I1 : un mot seul qui ne prend qu'une
+        // majuscule initiale peut être un mot courant).
+        refuse("j'ai parlé à claude hier", "J'ai parlé à Claude hier");
     }
 
     #[test]
@@ -2835,10 +2985,10 @@ mod tests {
         refuse("On a pas mal avancé sur le projet.", "On n'a pas mal avancé sur le projet.");
         refuse("Il avance pas à pas sur le dossier.", "Il n'avance pas à pas sur le dossier.");
         refuse("j'ai appelé ben ce matin", "j'ai appelé ce matin");
-        // « ben », même en tête de proposition, n'est plus une hésitation (nuance de ton).
-        refuse("ben je viens demain", "je viens demain");
-        refuse("et ben je viens demain", "et je viens demain");
-        refuse("Bah oui, c'est prévu.", "Oui, c'est prévu.");
+        // « ben » en tête de proposition est une hésitation (décision du 21/12/2026).
+        assert_eq!(accepte("ben je viens demain", "je viens demain"), [Hesitation]);
+        assert_eq!(accepte("et ben je viens demain", "et je viens demain"), [Hesitation]);
+        assert_eq!(accepte("Bah oui, c'est prévu.", "Oui, c'est prévu."), [Hesitation, Casse]);
     }
 
     #[test]
@@ -3032,7 +3182,7 @@ mod tests {
     #[test]
     fn corrections3_hesitations_et_typographie() {
         assert_eq!(accepte("euh je sais pas", "Je ne sais pas"), [Hesitation, Casse, Negation]);
-        refuse("bah je sais pas", "Je ne sais pas");
+        assert_eq!(accepte("bah je sais pas", "Je ne sais pas"), [Hesitation, Casse, Negation]);
         assert_eq!(accepte("euh oui je viens", "Oui, je viens"), [Hesitation, Casse, Ponctuation]);
         assert_eq!(accepte("euh c'est pas grave", "Ce n'est pas grave"), [Hesitation, Negation]);
         assert_eq!(accepte("il a dit “oui” hier", "Il a dit « oui » hier"), [Casse]);
@@ -3162,7 +3312,8 @@ mod tests {
 
     #[test]
     fn corrections4_doublon_de_date() {
-        assert_eq!(accepte("je viens demain demain", "Je viens demain"), [Casse, Doublon]);
+        // Un mot plein répété n'est pas un bégaiement sûr (relecture I2) : il reste.
+        refuse("je viens demain demain", "Je viens demain");
         refuse("Je viens demain. Demain je pars.", "Je viens demain. Je pars.");
     }
 
@@ -3462,5 +3613,98 @@ mod tests {
         refuse_avec(&v, "Je vois Claudia.", "Je vois Claude.");
         refuse_avec(&v, "Le Radéon arrive.", "Le Radeon arrive.");
         refuse_avec(&v, "Il faut recompiler lama cpp 2 avec Vulkan.", "Il faut recompiler llama.cpp avec Vulkan.");
+    }
+
+    // --- Relecture du 21/12/2026 : vocabulaire de base, casse, doublons, « ben ». ---
+
+    fn vocab_base() -> Vocab {
+        let base = include_str!("../../../assets/vocabulaire-base.txt");
+        Vocab::mots(base.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')))
+    }
+
+    #[test]
+    fn relecture_b2_mot_seul_jamais_rapproche() {
+        let v = vocab_base();
+        refuse_avec(&v, "Je suis en conférence jusqu'à midi.", "Je suis en Confluence jusqu'à midi.");
+        refuse_avec(&v, "Il me l'a dit en confidence.", "Il me l'a dit en Confluence.");
+        refuse_avec(&v, "Ce film me fascine.", "Ce film me Fascene.");
+        refuse_avec(&v, "Sous forme de matrice.", "Sous forme de Maurice.");
+        refuse_avec(&v, "Sa nouvelle marotte.", "Sa nouvelle Mayotte.");
+        // Une paire explicite reste permise pour un mot seul ; plusieurs mots se rapprochent encore.
+        let p = Vocab::new(["Sooavoice", "Claude Code"], [("soavoice", "Sooavoice")]);
+        assert!(verifier("Soavoice marche bien.", "Sooavoice marche bien.", &p).est_accepte());
+        assert!(verifier("j'utilise cloude code", "j'utilise Claude Code", &p).est_accepte());
+    }
+
+    #[test]
+    fn relecture_i1_casse_du_vocabulaire_sur_mot_courant() {
+        let v = vocab_base();
+        for (s, c) in [
+            ("Je reviens vite.", "Je reviens Vite."),
+            ("C'est vite fait.", "C'est Vite fait."),
+            ("Je dois composer un message.", "Je dois Composer un message."),
+            ("Pas de signal ici.", "Pas de Signal ici."),
+            ("Il boit un whisky pur malt.", "Il boit un whisky pur Malt."),
+            ("Le vent, mistral glacial, souffle.", "Le vent, Mistral glacial, souffle."),
+            ("Le magnum opus de sa vie.", "Le magnum Opus de sa vie."),
+            ("Par doctrine, il refuse.", "Par Doctrine, il refuse."),
+            ("Je trouve que Claude code bien.", "Je trouve que Claude Code bien."),
+            ("Un sonnet sur sonnet.", "Un sonnet sur Sonnet."),
+        ] {
+            refuse_avec(&v, s, c);
+        }
+        // Une casse marquée, ou plusieurs mots tout en minuscules, se remet encore.
+        assert!(verifier("Le code est sur github.", "Le code est sur GitHub.", &v).est_accepte());
+        assert!(verifier("On passe à php 8.3 demain.", "On passe à PHP 8.3 demain.", &v).est_accepte());
+        assert!(verifier("j'utilise claude code", "j'utilise Claude Code", &v).est_accepte());
+        // Contre-relecture : après un déterminant, l'expression, pas le nom du produit.
+        refuse_avec(&v, "J'ai une passion web depuis toujours.", "J'ai une Passion Web depuis toujours.");
+        refuse_avec(&v, "Sa passion web l'occupe.", "Sa Passion Web l'occupe.");
+    }
+
+    #[test]
+    fn relecture_i2_seuls_les_begaiements_sont_retires() {
+        for (s, c) in [
+            ("J'aime bien son son.", "J'aime bien son."),
+            ("Baisse ton ton.", "Baisse ton."),
+            ("J'ai codé ça en C plus plus.", "J'ai codé ça en C plus."),
+            ("Oh là là, c'est cher.", "Oh là, c'est cher."),
+            ("C'est kif kif.", "C'est kif."),
+            ("Il parle très très fort.", "Il parle très fort."),
+            ("Mandehana mora mora.", "Mandehana mora."),
+            ("Tsara tsara ny andro.", "Tsara ny andro."),
+            ("C'est très bien très bien.", "C'est très bien."),
+            // Contre-relecture : « son », « ton » noms au milieu de la phrase.
+            ("J'aime bien son son de guitare.", "J'aime bien son de guitare."),
+            ("Baisse ton ton de voix.", "Baisse ton de voix."),
+            ("Le son son est parfait.", "Le son est parfait."),
+            ("Son son est trop fort.", "Son est trop fort."),
+            ("Ton ton me vexe.", "Ton me vexe."),
+        ] {
+            refuse(s, c);
+        }
+        assert_eq!(accepte("Il faut relancer le le serveur.", "Il faut relancer le serveur."), [Doublon]);
+        assert_eq!(accepte("je je viens", "je viens"), [Doublon]);
+        assert_eq!(accepte("Il faut que que tu valides.", "Il faut que tu valides."), [Doublon]);
+    }
+
+    #[test]
+    fn relecture_ben_prenom_protege() {
+        refuse("Ben arrive demain.", "Arrive demain.");
+        refuse("Ben a terminé la migration.", "A terminé la migration.");
+        refuse("Ben, tu viens ?", "Tu viens ?");
+        refuse("j'ai appelé ben ce matin", "j'ai appelé ce matin");
+        refuse("J'ai vu Ben hier.", "J'ai vu hier.");
+        assert_eq!(accepte("Ben je crois que c'est corrigé.", "Je crois que c'est corrigé."), [Hesitation, Casse]);
+        assert_eq!(accepte("Ben oui, c'est prévu.", "Oui, c'est prévu."), [Hesitation, Casse]);
+        assert_eq!(accepte("beh je sais pas", "je sais pas"), [Hesitation]);
+        // Contre-relecture : « ben » sujet en minuscules, prénom devant un pronom complément.
+        refuse("Oui, ben est là.", "Oui, est là.");
+        refuse("Alors ben arrive quand ?", "Alors arrive quand ?");
+        refuse("ben arrive demain.", "arrive demain.");
+        refuse("Ben vous appelle demain.", "Vous appelle demain.");
+        refuse("Ben nous rejoint ce soir.", "Nous rejoint ce soir.");
+        refuse("Ben nous a envoyé le devis.", "Nous a envoyé le devis.");
+        assert_eq!(accepte("Alors ben je crois que oui.", "Alors je crois que oui."), [Hesitation]);
     }
 }

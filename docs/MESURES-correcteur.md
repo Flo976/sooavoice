@@ -2,7 +2,7 @@
 
 Banc : `banc-correcteur` (build de publication), délai de 4 s par phrase, température 0, raisonnement coupé.
 Jeu : `crates/sooavoice-correcteur/testdata/pieges.tsv` (170 cas, 174 phrases, dont 59 phrases déjà justes), avec `vocab-pieges.txt` et `remplacements-pieges.tsv`.
-Depuis ces mesures, « ben » et « bah » ne sont plus des hésitations (décision de prudence) : hes08 et hes12 attendent désormais la phrase inchangée. Les chiffres ci-dessous datent d'avant ce changement.
+« ben » et « bah » ont été un temps sortis des hésitations (prudence), puis y ont été remis par décision de l'utilisateur (21/12/2026, voir la mesure 3) : hes08 et hes12 attendent de nouveau leur retrait.
 Machine : RTX 5070 Ti 16 Go, Core Ultra 7 265K (iGPU Intel), 64 Go de RAM. llama.cpp en Vulkan et en version processeur.
 
 Définitions : « justes intactes » = part des phrases déjà justes qui ne sont pas touchées ; « ≠ réf. » = part des cas dont le texte final diffère de la référence ; précision et rappel = éditions mot à mot comparées à la référence ; « sens modifié » = textes finaux qui violent un invariant de sens (vérification automatique) ; « brut » = sortie du modèle avant le gardien.
@@ -98,6 +98,40 @@ Mémoire : « pic RAM » = pic de la mémoire de travail (PeakWorkingSet) du pro
 - Les chiffres de la passe seule changent par rapport à la section A parce que le jeu et la passe ont évolué depuis (64 phrases justes, au lieu de 59).
 
 Rapports ligne par ligne (hors dépôt, `%USERPROFILE%\dev\correcteur-modeles\rapports\`) : `m2-pieges-passe.tsv`, `m2-pieges-2B-RTX.tsv`, `m2-pieges-4B-RTX.tsv`, `m2-pieges-2B-CPU.tsv` ; privés (texte dicté, jamais dans le dépôt) : `prive-m2-passe.tsv`, `prive-m2-4B-RTX.tsv`, `prive-m2-2B-CPU.tsv`.
+
+## Mesure 3 (21/12/2026) : après la relecture du correcteur
+
+Changements de la crate (relecture B2, I1, I2 et décision sur « ben »/« bah ») :
+- **B2** : plus aucun rapprochement approximatif depuis un mot seul, ni dans la passe ni au gardien (« conférence » → « Confluence », « matrice » → « Maurice », « fascine » → « Fascene » : acceptés avant, refusés maintenant). Depuis plusieurs mots (« cloude code » → « Claude Code ») et par paire de `remplacements.tsv`, rien ne change.
+- **I1** : la casse du vocabulaire n'est imposée que si elle est sûre : forme marquée (capitale interne, chiffre, signe : « GitHub », « PHP 8.3 », « Windows 11 »), ou plusieurs mots tout en minuscules dont un n'est pas courant (« claude code »). Un mot seul qui ne gagnerait qu'une majuscule initiale reste (« vite », « signal », « composer », « malt », « rust », « whisper ») ; « Claude code » aussi. Le gardien refuse de même toute majuscule initiale mise hors tête de phrase, avec ou sans déterminant.
+- **I2** : un mot répété n'est retiré que s'il est un mot-outil court (liste fermée `BEGAIEMENTS`) suivi d'un mot ; une suite de plusieurs mots répétée, que si elle en contient un. « son son. », « ton ton. », « C plus plus », « Oh là là », « kif kif », « très très fort », « mora mora » restent.
+- **« ben », « bah », « beh »** : de nouveau des hésitations. « Ben » prénom reste protégé : avec une majuscule, retiré seulement en tête de phrase devant un pronom, « oui », « non », « si », « voilà » ; en minuscules, seulement en tête de proposition.
+
+Jeu : 20 cas ajoutés à la fin de `pieges.tsv` (hes22, hes23, jus33 à jus50 : prénom « Ben », vrais mots proches du vocabulaire de base, mots répétés qui portent le sens) et 8 termes du vocabulaire de base ajoutés à `vocab-pieges.txt` (Confluence, Fascene, Maurice, Mayotte, Vite, Composer, Signal, Malt). Références changées : hes08 et hes12 (retrait de « Ben » et « Bah »), et, par la nouvelle règle, hes15 (« tests tests » gardé), voc09 (« Claude code » gardé), voc17 (« whisper » gardé), voc21 (« rust » gardé). « 170 cas » = les 170 premiers cas, ceux de la mesure 2 (`--limite 170`).
+
+Même machine, build de publication du banc, délai 4 s, Qwen3.5-4B Q4_K_M sur la RTX 5070 Ti (Vulkan0), llama-server b13559 Vulkan.
+
+| Jeu | Moteur | Justes intactes | ≠ réf. | Précision | Rappel | Sens modifié (final) | Brut viole un invariant | Refus / propositions | Délais dépassés | Latence phrase méd. / p95 / max (ms) | Chargement | 1er appel |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 170 cas, mesure 2 | Passe seule | 100 % (64/64) | 40,6 % | 100 % (38/38) | 34,5 % | 0/174 | - | - | - | ~0 | - | - |
+| 170 cas, mesure 3 | Passe seule | 100 % (68/68) | 39,4 % | 100 % (36/36) | 34,0 % | 0/174 | - | - | - | ~0 | - | - |
+| 190 cas, mesure 3 | Passe seule | 100 % (86/86) | 35,3 % | 100 % (38/38) | 35,2 % | 0/194 | - | - | - | ~0 | - | - |
+| 170 cas, mesure 2 | Qwen3.5-4B, RTX | 100 % (64/64) | 11,8 % | 96,7 % (88/91) | 80,0 % | 0/174 | 1,7 % (3) | 17,5 % (11/63) | 0 | 130 / 165 / 192 | 4,1 s | 1,9 s |
+| 170 cas, mesure 3 | Qwen3.5-4B, RTX | 100 % (68/68) | 11,2 % | 97,7 % (85/87) | 80,2 % | 0/174 | 0,6 % (1) | 20,6 % (13/63) | 0 | 133 / 169 / 253 | 4,1 s | 1,9 s |
+| 190 cas, mesure 3 | Qwen3.5-4B, RTX | 100 % (86/86) | 10,0 % | 97,8 % (87/89) | 80,6 % | 0/194 | 1,0 % (2) | 25,4 % (17/67) | 0 | 131 / 172 / 310 | 6,3 s | 2,3 s |
+
+Les « justes intactes » passent de 64 à 68 sur les 170 cas parce que quatre références sont devenues la source (hes15, voc09, voc17, voc21).
+
+### Constats
+
+- **Aucun sens modifié** (0/174, 0/194), aucune phrase juste touchée, aucun délai dépassé, aucune erreur. Les 20 nouveaux cas finissent tous à la référence, avec ou sans modèle : les propositions fautives du modèle (« Claude code » → « Claude Code » en jus43, « plus plus », « très très », « kif kif ») sont refusées par le gardien.
+- **Comparaison honnête avec la mesure 2** (mêmes 170 cas, références de la mesure 2) : le 4B finit à la référence sur 147 cas contre 150 (≠ réf. 13,5 % contre 11,8 %), la passe seule sur 99 contre 101. Les quatre cas perdus sont voulus (hes15, voc09, voc17, voc21 : un mot plein répété, « Claude code », « whisper » et « rust » seuls ne sont plus touchés) ; hes08 est gagné (« Ben » retiré devant « je »). Rien d'autre ne change sur ces 170 cas.
+- Nouvelles raisons de refus : « majuscule sur un mot peut-être courant » (4 sur 190 cas) et « mot répété retiré (pas un bégaiement sûr) » (3). Le prix de la prudence est que « whisper », « rust » ou un nom en minuscules ne prennent plus seuls leur majuscule : il faut une paire dans `remplacements.tsv`.
+- Le jeu privé n'a pas été remesuré.
+
+Contre-relecture (même jour) : « son » et « ton » sortis de `BEGAIEMENTS` (noms : « son son de guitare »), « Ben » gardé devant « nous », « vous », « écoute » et, en minuscules, devant tout mot hors de `APRES_BEN_HESITATION` (« Oui, ben est là »), casse d'une forme de plusieurs mots refusée juste après un déterminant (« une passion web »). 5 cas ajoutés (jus51 à jus55) et « Passion Web » dans `vocab-pieges.txt`. Passe seule, 195 cas : justes intactes 100 % (91/91), ≠ réf. 34,4 %, précision 100 % (38/38), rappel 35,2 %, 0/199 invariant violé (rapport `m4-pieges-passe.tsv`). Le modèle n'a pas été remesuré.
+
+Rapports ligne par ligne (hors dépôt, `%USERPROFILE%\dev\correcteur-modeles\rapports\`) : `m3-pieges-passe.tsv`, `m3-pieges170-passe.tsv`, `m3-pieges-4B-RTX.tsv`, `m3-pieges170-4B-RTX.tsv`.
 
 ## Ce qui est livré
 

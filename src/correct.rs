@@ -241,28 +241,155 @@ fn telechargement(nom: &str, dossier_app: &Path) -> Option<(&'static str, String
     ))
 }
 
+/// Comment obtenir un modèle livré : le raccourci du menu Démarrer (`raccourci` : il existe) et
+/// fetch-models.ps1, chacun seulement s'il est présent sur ce poste (une copie par
+/// scripts\install.ps1 n'a pas le raccourci). None : ni l'un ni l'autre, ou modèle non livré.
+fn comment_telecharger(nom: &str, dossier_app: &Path, raccourci: bool) -> Option<String> {
+    let (go, commande) = telechargement(nom, dossier_app)?;
+    let script = dossier_app.join("scripts").join("fetch-models.ps1").is_file();
+    let menu = "menu Démarrer « Sooavoice - télécharger le correcteur »";
+    match (raccourci, script) {
+        (true, true) => Some(format!("({go}) : {menu}, ou {commande}")),
+        (true, false) => Some(format!("({go}) : {menu}.")),
+        (false, true) => Some(format!("({go}) : {commande}")),
+        (false, false) => None,
+    }
+}
+
+fn dossier_du_modele(plan: &Plan) -> String {
+    plan.modele.parent().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
 /// Bulle unique quand le modèle manque.
-pub fn message_modele_absent(plan: &Plan, dossier_app: &Path) -> String {
+pub fn message_modele_absent(plan: &Plan, dossier_app: &Path, raccourci: bool) -> String {
     let nom = nom_du_modele(plan);
-    match telechargement(&nom, dossier_app) {
-        Some((go, commande)) => format!(
-            "Correcteur : modèle {nom} absent, seule la correction simple s'applique. Pour le télécharger ({go}) : \
-             menu Démarrer « Sooavoice - télécharger le correcteur », ou {commande}"
-        ),
+    match comment_telecharger(&nom, dossier_app, raccourci) {
+        Some(comment) => format!("Correcteur : modèle {nom} absent, seule la correction simple s'applique. Pour le télécharger {comment}"),
         None => format!(
-            "Correcteur : modèle {nom} absent, seule la correction simple s'applique. Placez le fichier dans {}.",
-            plan.modele.parent().map(|p| p.display().to_string()).unwrap_or_default()
+            "Correcteur : modèle {nom} absent, seule la correction simple s'applique. Placez le fichier {nom} dans {}.",
+            dossier_du_modele(plan)
         ),
     }
 }
 
+/// Bulle unique quand il manque llama-server, le modèle, ou les deux (llama-server est regardé
+/// d'abord : une seule bulle dit tout ce qui manque).
+pub fn message_installation(plan: &Plan, dossier_app: &Path, raccourci: bool, exe_absent: bool, modele_absent: bool) -> String {
+    if !exe_absent {
+        return message_modele_absent(plan, dossier_app, raccourci);
+    }
+    let mut m = format!(
+        "Correcteur : llama-server absent ({}), seule la correction simple s'applique. Réinstallez Sooavoice \
+         (installateur, ou scripts\\install.ps1 du dépôt) : il pose llama\\vulkan et llama\\cpu à côté de sooavoice.exe.",
+        plan.exe.display()
+    );
+    if modele_absent {
+        let nom = nom_du_modele(plan);
+        match comment_telecharger(&nom, dossier_app, raccourci) {
+            Some(comment) => m.push_str(&format!(" Le modèle {nom} manque aussi ; pour le télécharger {comment}")),
+            None => m.push_str(&format!(" Le modèle {nom} manque aussi : placez-le dans {}.", dossier_du_modele(plan))),
+        }
+    }
+    m
+}
+
 /// Bulle quand le modèle est abîmé (taille ou SHA-256 faux) : fetch-models.ps1 le remplace.
-pub fn message_modele_abime(plan: &Plan, dossier_app: &Path, raison: &str) -> String {
+pub fn message_modele_abime(plan: &Plan, dossier_app: &Path, raison: &str, raccourci: bool) -> String {
     let nom = nom_du_modele(plan);
-    let refaire = telechargement(&nom, dossier_app)
-        .map(|(go, commande)| format!(" Pour le télécharger de nouveau ({go}) : {commande}"))
-        .unwrap_or_default();
+    let refaire = match comment_telecharger(&nom, dossier_app, raccourci) {
+        Some(comment) => format!(" Pour le télécharger de nouveau {comment}"),
+        None => format!(" Remplacez-le dans {}.", dossier_du_modele(plan)),
+    };
     format!("Correcteur : modèle {nom} abîmé ou incomplet ({raison}), seule la correction simple s'applique.{refaire}")
+}
+
+/// Le plan avec l'autre modèle livré quand celui du palier manque et que l'autre est présent
+/// (téléchargé par un autre choix, ex. le raccourci « auto », qui ne voit que le nom de la carte) :
+/// le 2B sur la carte NVIDIA, ou le 4B sur le processeur (non mesuré : plus lent que le 2B, la
+/// coupure après trois délais dépassés s'applique). None : réglage `modele` posé, ou autre absent.
+pub fn plan_autre_modele(plan: &Plan, s: &CorrectorSettings) -> Option<Plan> {
+    if !s.modele.trim().is_empty() {
+        return None;
+    }
+    let autre = match nom_du_modele(plan).as_str() {
+        MODELE_GRAND => MODELE_PETIT,
+        MODELE_PETIT => MODELE_GRAND,
+        _ => return None,
+    };
+    let modele = plan.modele.with_file_name(autre);
+    modele.is_file().then(|| Plan { modele, ..plan.clone() })
+}
+
+// ------------------------------------------------------------------ mémoire de la carte
+
+/// Marge laissée libre sur la carte en plus du modèle (tampons de calcul, Whisper, autres modèles).
+pub const MARGE_VRAM_MIO: u64 = 1024;
+
+/// VRAM qu'il faut libre pour mettre ce modèle sur la carte : mesure du dépôt (contexte 4096,
+/// docs/MESURES-correcteur.md : ~3,5 Gio pour le 4B, ~1,4 Gio pour le 2B) plus la marge. Modèle
+/// inconnu : comme le 4B.
+pub fn besoin_vram_mio(nom: &str) -> u64 {
+    (if nom == MODELE_PETIT { 1434 } else { 3584 }) + MARGE_VRAM_MIO
+}
+
+/// Mémoire libre (Mio) de la carte `nom` dans la sortie de
+/// `nvidia-smi --query-gpu=name,memory.free --format=csv,noheader,nounits` : la carte de ce nom
+/// (ou dont le nom contient l'autre), sinon la seule carte listée. None : rien de sûr.
+pub fn vram_dans(sortie: &str, nom: &str) -> Option<u64> {
+    let cartes: Vec<(String, u64)> = sortie
+        .lines()
+        .filter_map(|l| {
+            let (n, libre) = l.rsplit_once(',')?;
+            Some((n.trim().to_lowercase(), libre.trim().parse().ok()?))
+        })
+        .collect();
+    let voulu = nom.trim().to_lowercase();
+    if !voulu.is_empty() {
+        let trouve = cartes
+            .iter()
+            .find(|(n, _)| *n == voulu)
+            .or_else(|| cartes.iter().find(|(n, _)| n.contains(&voulu) || voulu.contains(n.as_str())));
+        if let Some((_, l)) = trouve {
+            return Some(*l);
+        }
+    }
+    (cartes.len() == 1).then(|| cartes[0].1)
+}
+
+/// Mémoire libre de la carte NVIDIA `nom`, lue juste avant le lancement par nvidia-smi (livré
+/// avec le pilote), sans fenêtre, 5 s au plus. None : outil absent, muet, ou carte introuvable.
+pub fn vram_libre_nvidia(nom: &str) -> Option<u64> {
+    use std::os::windows::process::CommandExt;
+    let systeme = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("nvidia-smi.exe"));
+    let exe = systeme.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("nvidia-smi"));
+    let mut child = std::process::Command::new(exe)
+        .args(["--query-gpu=name,memory.free", "--format=csv,noheader,nounits"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .ok()?;
+    let fin = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => break,
+            Ok(None) if Instant::now() < fin => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    vram_dans(&String::from_utf8_lossy(&out.stdout), nom)
+}
+
+/// Raccourci « Sooavoice - télécharger le correcteur » du menu Démarrer (créé par l'installateur).
+fn raccourci_correcteur() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Sooavoice - télécharger le correcteur.lnk"))
 }
 
 // ------------------------------------------------------------------ intégrité du modèle
@@ -480,13 +607,19 @@ pub fn continue_une_phrase(avant: &str) -> bool {
 
 /// `finale` dont la première lettre reprend la minuscule de `source` quand le modèle l'a
 /// seulement mise en majuscule (fragment au milieu d'une phrase, jugé seul : la minuscule de la
-/// jonction est voulue, `vocab::smart_case`).
+/// jonction est voulue, `vocab::smart_case`). Seulement si le premier mot est le même des deux
+/// côtés, casse ignorée : une hésitation retirée en tête (« euh, Eric vient » → « Eric vient »)
+/// laisserait sinon un autre mot prendre la minuscule (« eric »).
 pub fn garder_minuscule_initiale(source: &str, finale: &str) -> String {
-    let premiere = |t: &str| t.char_indices().find(|(_, c)| c.is_alphabetic());
-    let (Some((_, a)), Some((j, b))) = (premiere(source), premiere(finale)) else {
+    let premier_mot = |t: &str| {
+        let (i, c) = t.char_indices().find(|(_, c)| c.is_alphabetic())?;
+        let fin = t[i..].char_indices().find(|(_, c)| !c.is_alphanumeric()).map_or(t.len(), |(k, _)| i + k);
+        Some((i, c, t[i..fin].to_lowercase()))
+    };
+    let (Some((_, a, mot_a)), Some((j, b, mot_b))) = (premier_mot(source), premier_mot(finale)) else {
         return finale.to_string();
     };
-    if a.is_lowercase() && b != a && b.to_lowercase().eq(std::iter::once(a)) {
+    if a.is_lowercase() && b != a && b.to_lowercase().eq(std::iter::once(a)) && mot_a == mot_b {
         format!("{}{a}{}", &finale[..j], &finale[j + b.len_utf8()..])
     } else {
         finale.to_string()
@@ -563,6 +696,8 @@ struct Passage {
     hors_delai: u32,
     /// Phrases menées à terme par le modèle (réponse reçue).
     repondues: u32,
+    /// Phrases en erreur (connexion refusée, réponse illisible…), hors délai.
+    en_echec: u32,
     annulee: bool,
 }
 
@@ -582,7 +717,7 @@ fn passer(
     let region = &texte[debut..];
     let fin = Instant::now() + delai;
     let delai_depasse = Erreur::Delai.to_string();
-    let mut p = Passage { debut, source: region.to_string(), phrases: Vec::new(), hors_delai: 0, repondues: 0, annulee: false };
+    let mut p = Passage { debut, source: region.to_string(), phrases: Vec::new(), hors_delai: 0, repondues: 0, en_echec: 0, annulee: false };
     let mut octet = debut;
     for ph in corr::decouper(region) {
         // Phrase qui continue celle d'avant (fragment, saut de ligne sans ponctuation) : jugée
@@ -603,7 +738,7 @@ fn passer(
                     let d = corr::corriger_une(&ph.texte, vocab, Some(c));
                     match &d.issue {
                         Issue::Erreur(e) if *e == delai_depasse => p.hors_delai += 1,
-                        Issue::Erreur(_) => {}
+                        Issue::Erreur(_) => p.en_echec += 1,
                         _ => p.repondues += 1,
                     }
                     Some(d)
@@ -626,22 +761,43 @@ fn passer(
             None => (ph.texte.clone(), Issue::SansModele),
         };
         if milieu && finale != ph.texte {
-            finale = garder_minuscule_initiale(&ph.texte, &finale);
-            if finale == ph.texte && matches!(issue, Issue::Accepte) {
-                issue = Issue::Inchange;
+            // La minuscule de jonction passe AVANT l'écriture, et seulement si le gardien accepte
+            // le texte ajusté tel quel ; sinon la sortie qu'il a déjà acceptée reste.
+            let ajustee = garder_minuscule_initiale(&ph.texte, &finale);
+            if ajustee != finale && (ajustee == ph.texte || accepte_tel_quel(&ph.texte, &ajustee, vocab)) {
+                finale = ajustee;
+                if finale == ph.texte && matches!(issue, Issue::Accepte) {
+                    issue = Issue::Inchange;
+                }
             }
         }
+        // Dernier mot au gardien : rien n'est tapé qu'il n'ait accepté tel quel.
         let editions = if finale == ph.texte {
             Vec::new()
         } else {
             match corr::verifier(&ph.texte, &finale, vocab) {
-                Verdict::Accepte { editions, .. } => editions,
-                Verdict::Refuse { .. } => Vec::new(),
+                Verdict::Accepte { texte, editions } if texte == finale => editions,
+                verdict => {
+                    // Phrase non jugée par le modèle (délai, erreur) : elle le reste.
+                    if matches!(issue, Issue::Accepte | Issue::Inchange) {
+                        issue = Issue::Refuse(match verdict {
+                            Verdict::Refuse { raison } => raison,
+                            Verdict::Accepte { .. } => "texte final retouché par le gardien".into(),
+                        });
+                    }
+                    finale = ph.texte.clone();
+                    Vec::new()
+                }
             }
         };
         p.phrases.push(PhraseCorrigee { source: ph.texte, finale, separateur: ph.separateur, editions, issue });
     }
     p
+}
+
+/// Le gardien accepte `finale` sans la retoucher.
+fn accepte_tel_quel(source: &str, finale: &str, vocab: &Vocab) -> bool {
+    matches!(corr::verifier(source, finale, vocab), Verdict::Accepte { texte, .. } if texte == finale)
 }
 
 /// Attend que `occupe` soit faux (ou la fin du délai, ou l'annulation). Renvoie le temps restant.
@@ -660,13 +816,25 @@ fn attendre_libre(occupe: Option<&(dyn Fn() -> bool + Send + Sync)>, fin: Instan
 pub struct Serveur {
     pub client: Client,
     _job: Option<crate::pilot::freefall::KillJob>,
+    /// Tests : processus simulé, « mort » quand le drapeau est levé.
+    #[cfg(test)]
+    mort: Option<Arc<AtomicBool>>,
 }
 
 impl Serveur {
     /// Point d'accès existant (tests) : rien à arrêter.
     #[cfg(test)]
     pub fn distant(client: Client) -> Self {
-        Self { client, _job: None }
+        Self { client, _job: None, mort: None }
+    }
+
+    /// Le processus du serveur tourne-t-il encore ?
+    fn vivant(&mut self) -> bool {
+        #[cfg(test)]
+        if self.mort.as_ref().is_some_and(|m| m.load(Ordering::SeqCst)) {
+            return false;
+        }
+        self.client.vivant()
     }
 }
 
@@ -713,7 +881,12 @@ impl Lanceur for LanceurLlama {
             }
         })
         .map_err(|e| e.to_string())?;
-        Ok(Serveur { client, _job: job })
+        Ok(Serveur {
+            client,
+            _job: job,
+            #[cfg(test)]
+            mort: None,
+        })
     }
 }
 
@@ -830,6 +1003,10 @@ pub struct Environnement {
     pub modeles: PathBuf,
     /// Empreinte attendue d'un modèle, d'après son nom ([`empreinte_connue`] dans l'appli).
     pub empreintes: Box<dyn Fn(&str) -> Option<Empreinte> + Send>,
+    /// Mémoire libre (Mio) de la carte nommée, mesurée au moment de lancer ([`vram_libre_nvidia`]).
+    pub vram_libre: Box<dyn Fn(&str) -> Option<u64> + Send>,
+    /// Le raccourci du menu Démarrer qui télécharge le modèle existe.
+    pub raccourci: bool,
 }
 
 impl Environnement {
@@ -848,6 +1025,8 @@ impl Environnement {
             dossier_app,
             modeles: crate::config::models_dir()?,
             empreintes: Box::new(empreinte_connue),
+            vram_libre: Box::new(vram_libre_nvidia),
+            raccourci: raccourci_correcteur().is_some_and(|p| p.is_file()),
         })
     }
 }
@@ -904,17 +1083,26 @@ struct Boucle {
     dossier_app: PathBuf,
     modeles: PathBuf,
     empreintes: Box<dyn Fn(&str) -> Option<Empreinte> + Send>,
-    /// Modèle vérifié (taille et SHA-256) dans cette session.
-    modele_sain: bool,
+    vram_libre: Box<dyn Fn(&str) -> Option<u64> + Send>,
+    raccourci: bool,
+    /// Modèles vérifiés (taille et SHA-256) dans cette session.
+    sains: Vec<PathBuf>,
     /// Taille et date du modèle refusé : pas de nouveau calcul tant que le fichier n'a pas changé.
     modele_refuse: Option<(u64, u128)>,
     plan: Option<Plan>,
+    /// Nom de la carte vue par la sonde (mesure de sa mémoire libre).
+    carte: Option<String>,
     serveur: Option<Serveur>,
+    /// Plan du serveur lancé (celui du palier, ou son repli : autre modèle, processeur).
+    actif: Option<Plan>,
+    /// Le serveur, mort en cours de session, a déjà été relancé une fois.
+    relance_faite: bool,
     sante: Sante,
     dernier_usage: Instant,
     /// Bulles déjà montrées (une par session).
     bulle_modele: bool,
     bulle_panne: bool,
+    bulle_vram: bool,
     vocab_src: SharedVocab,
     vocab: Option<(Arc<VocabSnapshot>, Arc<Vocab>)>,
     events: EventSink,
@@ -931,14 +1119,20 @@ impl Boucle {
             dossier_app: env.dossier_app,
             modeles: env.modeles,
             empreintes: env.empreintes,
-            modele_sain: false,
+            vram_libre: env.vram_libre,
+            raccourci: env.raccourci,
+            sains: Vec::new(),
             modele_refuse: None,
             plan: None,
+            carte: None,
             serveur: None,
+            actif: None,
+            relance_faite: false,
             sante: Sante::default(),
             dernier_usage: Instant::now(),
             bulle_modele: false,
             bulle_panne: false,
+            bulle_vram: false,
             vocab_src,
             vocab: None,
             events,
@@ -972,6 +1166,7 @@ impl Boucle {
     }
 
     fn arreter_serveur(&mut self, pourquoi: &str) {
+        self.actif = None;
         if let Some(mut s) = self.serveur.take() {
             let pid = s.client.pid();
             s.client.arreter();
@@ -983,6 +1178,7 @@ impl Boucle {
         if self.plan.is_none() {
             let m = self.env_materiel.take().map(|f| f()).unwrap_or_default();
             let p = planifier(&self.reglages, &m, &self.dossier_llama, &self.modeles);
+            self.carte = m.carte.as_ref().map(|c| c.nom.clone());
             info!(
                 palier = p.palier.label(),
                 carte = m.carte.as_ref().map_or("aucune", |c| c.nom.as_str()),
@@ -1018,21 +1214,27 @@ impl Boucle {
         if plan.palier == Palier::SansModele {
             return Err("sans modèle (réglage)".into());
         }
-        if self.serveur.is_some() {
-            return Ok(());
+        if let Some(s) = self.serveur.as_mut() {
+            if s.vivant() {
+                return Ok(());
+            }
+            // Mort en cours de session (pilote graphique réinitialisé, mémoire perdue, processus
+            // tué) : vu à la requête suivante, relancé une fois ; s'il meurt de nouveau, passe
+            // seule annoncée, nouvel essai après REESSAI.
+            let pid = s.client.pid();
+            warn!(pid = ?pid, "correcteur : llama-server s'est arrêté en cours de session");
+            self.arreter_serveur("arrêté de lui-même");
+            if self.relance_faite {
+                self.bulle_panne = false;
+                return Err(self.en_panne("llama-server arrêté de lui-même en cours de session, deux fois".into()));
+            }
+            self.relance_faite = true;
         }
         if let Some(r) = self.sante.en_panne(Instant::now()) {
             return Err(r.to_string());
         }
-        if !plan.modele.is_file() {
-            if !self.bulle_modele {
-                self.bulle_modele = true;
-                warn!(modele = %plan.modele.display(), "correcteur : modèle absent, passe sans modèle seule");
-                self.bulle(message_modele_absent(&plan, &self.dossier_app));
-            }
-            return Err("modèle absent".into());
-        }
-        if !self.modele_sain {
+        let plan = self.plan_de_lancement(&plan)?;
+        if !self.sains.contains(&plan.modele) {
             self.verifier_modele(&plan)?;
         }
         let vocab = self.vocab();
@@ -1058,7 +1260,76 @@ impl Boucle {
         );
         self.sante.retablie();
         self.serveur = Some(serveur);
+        self.actif = Some(plan);
         Ok(())
+    }
+
+    /// Le plan à lancer : llama-server d'abord, puis le modèle du palier (ou l'autre modèle livré
+    /// s'il est seul présent), une seule bulle pour ce qui manque ; sur la carte NVIDIA, la mémoire
+    /// libre est mesurée ([`Boucle::selon_vram`]). Err : raison de la passe seule.
+    fn plan_de_lancement(&mut self, plan: &Plan) -> std::result::Result<Plan, String> {
+        let mut p = plan.clone();
+        if !p.modele.is_file()
+            && let Some(autre) = plan_autre_modele(&p, &self.reglages)
+        {
+            info!(attendu = %nom_du_modele(plan), pris = %nom_du_modele(&autre), "correcteur : modèle du palier absent, l'autre modèle livré est pris");
+            p = autre;
+        }
+        let exe_absent = !p.exe.is_file();
+        let modele_absent = !p.modele.is_file();
+        if exe_absent || modele_absent {
+            if !self.bulle_modele {
+                self.bulle_modele = true;
+                warn!(exe = %p.exe.display(), exe_absent, modele = %p.modele.display(), modele_absent, "correcteur : installation incomplète, passe sans modèle seule");
+                self.bulle(message_installation(&p, &self.dossier_app, self.raccourci, exe_absent, modele_absent));
+            }
+            return Err(if exe_absent { format!("llama-server absent ({})", p.exe.display()) } else { "modèle absent".into() });
+        }
+        if p.palier == Palier::Nvidia {
+            p = self.selon_vram(p)?;
+        }
+        Ok(p)
+    }
+
+    /// Carte NVIDIA : le modèle n'y va que si sa mémoire libre, mesurée maintenant, suffit
+    /// ([`besoin_vram_mio`]). Sinon, ou si elle est illisible, le petit modèle sur le processeur ;
+    /// rien n'est jamais déchargé de la carte (Whisper, modèle de Freefall). Sans modèle pour le
+    /// processeur : passe seule, nouvel essai (et nouvelle mesure) après REESSAI.
+    fn selon_vram(&mut self, p: Plan) -> std::result::Result<Plan, String> {
+        let besoin = besoin_vram_mio(&nom_du_modele(&p));
+        let libre = (self.vram_libre)(self.carte.as_deref().unwrap_or(""));
+        if libre.is_some_and(|l| l >= besoin) {
+            return Ok(p);
+        }
+        let constat = match libre {
+            Some(l) => format!("mémoire de la carte occupée : {l} Mo libres, {besoin} Mo nécessaires"),
+            None => "mémoire libre de la carte illisible".to_string(),
+        };
+        let s = CorrectorSettings { materiel: CorrectorHardware::Cpu, ..self.reglages.clone() };
+        let cpu = planifier(&s, &Materiel::default(), &self.dossier_llama, &self.modeles);
+        let cpu = if cpu.modele.is_file() { Some(cpu) } else { plan_autre_modele(&cpu, &self.reglages) };
+        match cpu.filter(|c| c.exe.is_file() && c.modele.is_file()) {
+            Some(c) => {
+                warn!(libre_mio = ?libre, besoin_mio = besoin, modele = %nom_du_modele(&c), "correcteur : carte trop occupée, modèle sur le processeur");
+                if !self.bulle_vram {
+                    self.bulle_vram = true;
+                    self.bulle(format!(
+                        "Correcteur : {constat} ; {} tourne sur le processeur (plus lent), rien n'est retiré de la carte.",
+                        nom_du_modele(&c)
+                    ));
+                }
+                Ok(c)
+            }
+            None => Err(self.en_panne(format!("{constat}, et rien pour le processeur (llama-server CPU ou {MODELE_PETIT} absent)"))),
+        }
+    }
+
+    /// Plan du serveur en marche, sinon celui du palier.
+    fn plan_courant(&mut self) -> Plan {
+        match &self.actif {
+            Some(p) if self.serveur.is_some() => p.clone(),
+            _ => self.plan().clone(),
+        }
     }
 
     /// Taille et SHA-256 du modèle avant son premier chargement. Un modèle abîmé n'est pas chargé :
@@ -1075,12 +1346,12 @@ impl Boucle {
             Integrite::Abime(raison) => {
                 warn!(modele = %plan.modele.display(), motif = %raison, "correcteur : modèle abîmé, passe sans modèle seule");
                 self.modele_refuse = etat;
-                self.bulle(message_modele_abime(plan, &self.dossier_app, &raison));
+                self.bulle(message_modele_abime(plan, &self.dossier_app, &raison, self.raccourci));
                 Err(format!("modèle abîmé ({raison})"))
             }
             issue => {
                 info!(issue = ?issue, ms = debut.elapsed().as_millis() as u64, "correcteur : modèle vérifié");
-                self.modele_sain = true;
+                self.sains.push(plan.modele.clone());
                 Ok(())
             }
         }
@@ -1094,6 +1365,7 @@ impl Boucle {
             self.bulle(format!("Correcteur : modèle indisponible ({raison}), seule la correction simple s'applique."));
         }
         self.sante.panne(raison.clone(), Instant::now());
+        self.relance_faite = false;
         raison
     }
 
@@ -1104,10 +1376,10 @@ impl Boucle {
             (Moteur::PasseSeule("annulée".into()), None)
         } else {
             let moteur = match self.assurer_serveur() {
-                Ok(()) => Moteur::Modele(self.plan().palier),
+                Ok(()) => Moteur::Modele(self.plan_courant().palier),
                 Err(raison) => Moteur::PasseSeule(raison),
             };
-            let plan = self.plan().clone();
+            let plan = self.plan_courant();
             let occupe = plan.palier.partage_le_calcul().then_some(&*self.occupe);
             let client = self.serveur.as_mut().map(|s| &mut s.client);
             let p = passer(&r.texte, r.suite, &vocab, client, plan.delai, &r.annulation, occupe);
@@ -1119,19 +1391,22 @@ impl Boucle {
             phrases: Vec::new(),
             hors_delai: 0,
             repondues: 0,
+            en_echec: 0,
             annulee: true,
         });
         if self.serveur.is_some() {
             let mut trop_lent = false;
-            for _ in 0..passage.hors_delai {
+            // Une erreur (serveur qui ne répond plus, réponse illisible) compte comme un délai
+            // dépassé : trois de suite coupent le modèle.
+            for _ in 0..passage.hors_delai + passage.en_echec {
                 trop_lent |= self.sante.phrase(true);
             }
-            if passage.repondues > 0 && passage.hors_delai == 0 {
+            if passage.repondues > 0 && passage.hors_delai + passage.en_echec == 0 {
                 self.sante.phrase(false);
             }
             if trop_lent {
                 self.arreter_serveur("trop lent");
-                self.en_panne(format!("{LENTS_AVANT_REPLI} phrases de suite hors délai"));
+                self.en_panne(format!("{LENTS_AVANT_REPLI} phrases de suite hors délai ou en erreur"));
             }
         }
         self.dernier_usage = Instant::now();
@@ -1247,16 +1522,81 @@ mod tests {
         assert_eq!(peripherique_nomme("Available devices:\n  (none)\n", "Intel"), None);
     }
 
+    /// Dossier d'appli de test, avec ou sans scripts\fetch-models.ps1.
+    fn dossier_app(nom: &str, avec_script: bool) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sooavoice-test-app-{nom}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("scripts")).unwrap();
+        if avec_script {
+            std::fs::write(d.join("scripts").join("fetch-models.ps1"), b"").unwrap();
+        }
+        d
+    }
+
     #[test]
     fn bulle_du_modele_absent() {
         let plan = planifier(&CorrectorSettings::default(), &Materiel::default(), Path::new("l"), Path::new(r"C:\M"));
-        let m = message_modele_absent(&plan, Path::new(r"C:\Program Files\Sooavoice"));
+        let app = dossier_app("absent-script", true);
+        let m = message_modele_absent(&plan, &app, true);
         assert!(m.contains(MODELE_PETIT) && m.contains("1,3 Go") && m.contains("-Correcteur 2B"), "{m}");
-        assert!(m.contains(r"C:\Program Files\Sooavoice\scripts\fetch-models.ps1"), "{m}");
+        assert!(m.contains(&app.join("scripts").join("fetch-models.ps1").display().to_string()), "{m}");
         assert!(m.contains("-CorrecteurSeul") && m.contains("Sooavoice - télécharger le correcteur"), "{m}");
+        // Sans raccourci du menu Démarrer (copie par install.ps1) : il n'est pas cité.
+        let m = message_modele_absent(&plan, &app, false);
+        assert!(m.contains("-Correcteur 2B") && !m.contains("menu Démarrer"), "{m}");
+        // Ni raccourci ni script : seulement où placer le fichier, aucune commande qui n'existe pas.
+        let nu = dossier_app("absent-nu", false);
+        let m = message_modele_absent(&plan, &nu, false);
+        assert!(!m.contains("fetch-models") && !m.contains("menu Démarrer") && m.contains(r"C:\M") && m.contains(MODELE_PETIT), "{m}");
         let s = CorrectorSettings { modele: "perso.gguf".into(), ..Default::default() };
-        let m = message_modele_absent(&planifier(&s, &Materiel::default(), Path::new("l"), Path::new(r"C:\M")), Path::new("a"));
+        let m = message_modele_absent(&planifier(&s, &Materiel::default(), Path::new("l"), Path::new(r"C:\M")), Path::new("a"), true);
         assert!(m.contains("perso.gguf") && m.contains(r"C:\M"), "{m}");
+        // llama-server absent : dit d'abord, dans la même bulle que le modèle s'il manque aussi.
+        let m = message_installation(&plan, &app, false, true, true);
+        assert!(m.contains("llama-server absent") && m.contains("llama\\vulkan") && m.contains(MODELE_PETIT) && m.contains("-Correcteur 2B"), "{m}");
+        let m = message_installation(&plan, &app, false, true, false);
+        assert!(m.contains("llama-server absent") && !m.contains(MODELE_PETIT), "{m}");
+        let _ = std::fs::remove_dir_all(&app);
+        let _ = std::fs::remove_dir_all(&nu);
+    }
+
+    #[test]
+    fn autre_modele_livre_accepte() {
+        let d = dossier_app("autre-modele", false);
+        let s = CorrectorSettings::default();
+        // Carte NVIDIA, seul le 2B est là (raccourci « auto » ou choix manuel) : il est pris.
+        let p = planifier(&s, &carte("NVIDIA GeForce RTX 4060", false), Path::new("l"), &d);
+        assert_eq!(plan_autre_modele(&p, &s), None, "rien de présent");
+        std::fs::write(d.join(MODELE_PETIT), b"x").unwrap();
+        let a = plan_autre_modele(&p, &s).expect("2B pris");
+        assert_eq!((a.modele, a.palier, a.ngl), (d.join(MODELE_PETIT), Palier::Nvidia, 99));
+        // Processeur (réglage « cpu » sur une NVIDIA), seul le 4B est là : il est pris.
+        let s_cpu = CorrectorSettings { materiel: CorrectorHardware::Cpu, ..Default::default() };
+        std::fs::remove_file(d.join(MODELE_PETIT)).unwrap();
+        std::fs::write(d.join(MODELE_GRAND), b"x").unwrap();
+        let p = planifier(&s_cpu, &carte("NVIDIA GeForce RTX 4060", false), Path::new("l"), &d);
+        let a = plan_autre_modele(&p, &s_cpu).expect("4B pris");
+        assert_eq!((a.modele, a.ngl, a.delai), (d.join(MODELE_GRAND), 0, DELAI_AUTRE));
+        // Modèle choisi par le réglage : jamais remplacé.
+        let s_perso = CorrectorSettings { modele: MODELE_PETIT.into(), ..Default::default() };
+        let p = planifier(&s_perso, &Materiel::default(), Path::new("l"), &d);
+        assert_eq!(plan_autre_modele(&p, &s_perso), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn memoire_libre_de_la_carte() {
+        let sortie = "NVIDIA GeForce RTX 5070 Ti, 4351\nNVIDIA RTX A2000, 6000\n";
+        assert_eq!(vram_dans(sortie, "NVIDIA GeForce RTX 5070 Ti"), Some(4351));
+        assert_eq!(vram_dans(sortie, "RTX A2000"), Some(6000));
+        assert_eq!(vram_dans(sortie, "AMD"), None, "deux cartes, aucune de ce nom");
+        assert_eq!(vram_dans("NVIDIA GeForce RTX 4060, 7000\r\n", ""), Some(7000), "une seule carte");
+        assert_eq!(vram_dans("", "x"), None);
+        assert_eq!(vram_dans("NVIDIA-SMI has failed", "x"), None);
+        // Besoin : la mesure du dépôt plus la marge ; un 35B qui laisse 4,3 Go ne laisse pas la place au 4B.
+        assert_eq!(besoin_vram_mio(MODELE_GRAND), 3584 + MARGE_VRAM_MIO);
+        assert!(besoin_vram_mio(MODELE_PETIT) < besoin_vram_mio(MODELE_GRAND));
+        assert!(4351 < besoin_vram_mio(MODELE_GRAND));
     }
 
     #[test]
@@ -1460,6 +1800,10 @@ mod tests {
         assert_eq!(garder_minuscule_initiale("il viens", "Il vient"), "il vient", "le reste de la correction est gardé");
         assert_eq!(garder_minuscule_initiale("Il viens", "Il vient"), "Il vient");
         assert_eq!(garder_minuscule_initiale("euh il viens", "Il vient"), "Il vient", "autre mot en tête : rien à reprendre");
+        // Hésitation retirée en tête : le mot suivant ne prend pas la minuscule de « euh ».
+        assert_eq!(garder_minuscule_initiale("euh, Eric vient demain.", "Eric vient demain."), "Eric vient demain.");
+        assert_eq!(garder_minuscule_initiale("hum, HTML", "HTML"), "HTML");
+        assert_eq!(garder_minuscule_initiale("heu, Hugo", "Hugo"), "Hugo");
         // Le modèle met la majuscule à toute phrase jugée seule.
         let majuscule = |p: &str| {
             let mut c = p.chars();
@@ -1486,6 +1830,12 @@ mod tests {
         let p = passer("Bonjour Paul,\nje viens demain. il pleut", false, &v, Some(&mut c), Duration::from_secs(4), &a, None);
         let f: Vec<&str> = p.phrases.iter().map(|x| x.finale.as_str()).collect();
         assert_eq!(f, ["Bonjour Paul,", "je viens demain.", "Il pleut"]);
+        // Au milieu d'une phrase, hésitation retirée en tête : le nom garde sa majuscule, et ce qui
+        // est rendu a été accepté tel quel par le gardien.
+        let p = passer("euh, Eric vient demain.", true, &v, Some(&mut c), Duration::from_secs(4), &a, None);
+        let f = &p.phrases[0].finale;
+        assert!(f.starts_with("Eric"), "{f}");
+        assert!(accepte_tel_quel("euh, Eric vient demain.", f, &v) || f == "euh, Eric vient demain.", "{f}");
     }
 
     // ------------------------------------------------------------ service complet
@@ -1494,13 +1844,21 @@ mod tests {
     struct FauxLanceur {
         addr: Option<String>,
         lancements: Arc<AtomicU64>,
+        /// Plans reçus, dans l'ordre.
+        plans: Arc<Mutex<Vec<Plan>>>,
+        /// Levé par le test : le serveur lancé « meurt » (baissé à chaque lancement).
+        mort: Arc<AtomicBool>,
     }
 
     impl Lanceur for FauxLanceur {
-        fn lancer(&mut self, _plan: &Plan) -> std::result::Result<Serveur, String> {
+        fn lancer(&mut self, plan: &Plan) -> std::result::Result<Serveur, String> {
             self.lancements.fetch_add(1, Ordering::SeqCst);
+            self.plans.lock().unwrap().push(plan.clone());
             match &self.addr {
-                Some(a) => Ok(Serveur::distant(client(a))),
+                Some(a) => {
+                    self.mort.store(false, Ordering::SeqCst);
+                    Ok(Serveur { mort: Some(self.mort.clone()), ..Serveur::distant(client(a)) })
+                }
                 None => Err("llama-server absent".into()),
             }
         }
@@ -1510,7 +1868,23 @@ mod tests {
         service: CorrectService,
         events: Receiver<AppEvent>,
         lancements: Arc<AtomicU64>,
+        plans: Arc<Mutex<Vec<Plan>>>,
+        mort: Arc<AtomicBool>,
         dossier: PathBuf,
+    }
+
+    /// Ce qui change d'un banc à l'autre en plus des réglages.
+    struct Options {
+        materiel: Materiel,
+        vram: Option<u64>,
+        /// llama-server (factice) posé dans llama\cpu et llama\vulkan.
+        llama: bool,
+    }
+
+    impl Default for Options {
+        fn default() -> Self {
+            Self { materiel: Materiel::default(), vram: None, llama: true }
+        }
     }
 
     fn banc(nom: &str, addr: Option<String>, avec_modele: bool) -> Banc {
@@ -1528,26 +1902,49 @@ mod tests {
         reglages: CorrectorSettings,
         empreintes: Box<dyn Fn(&str) -> Option<Empreinte> + Send>,
     ) -> Banc {
+        banc_options(nom, addr, avec_modele.then_some(MODELE_PETIT), reglages, empreintes, Options::default())
+    }
+
+    fn banc_options(
+        nom: &str,
+        addr: Option<String>,
+        modele: Option<&str>,
+        reglages: CorrectorSettings,
+        empreintes: Box<dyn Fn(&str) -> Option<Empreinte> + Send>,
+        o: Options,
+    ) -> Banc {
         let dossier = std::env::temp_dir().join(format!("sooavoice-test-correct-{nom}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dossier);
-        std::fs::create_dir_all(&dossier).unwrap();
-        if avec_modele {
-            std::fs::write(dossier.join(MODELE_PETIT), b"faux").unwrap();
+        std::fs::create_dir_all(dossier.join("scripts")).unwrap();
+        std::fs::write(dossier.join("scripts").join("fetch-models.ps1"), b"").unwrap();
+        if let Some(m) = modele {
+            std::fs::write(dossier.join(m), b"faux").unwrap();
+        }
+        if o.llama {
+            for v in ["cpu", "vulkan"] {
+                std::fs::create_dir_all(dossier.join("llama").join(v)).unwrap();
+                std::fs::write(dossier.join("llama").join(v).join("llama-server.exe"), b"").unwrap();
+            }
         }
         let lancements = Arc::new(AtomicU64::new(0));
+        let plans = Arc::new(Mutex::new(Vec::new()));
+        let mort = Arc::new(AtomicBool::new(false));
+        let (materiel, vram) = (o.materiel, o.vram);
         let env = Environnement {
-            materiel: Box::new(Materiel::default),
-            lanceur: Box::new(FauxLanceur { addr, lancements: lancements.clone() }),
+            materiel: Box::new(move || materiel),
+            lanceur: Box::new(FauxLanceur { addr, lancements: lancements.clone(), plans: plans.clone(), mort: mort.clone() }),
             occupe: Arc::new(|| false),
             dossier_llama: dossier.join("llama"),
             dossier_app: dossier.clone(),
             modeles: dossier.clone(),
             empreintes,
+            vram_libre: Box::new(move |_| vram),
+            raccourci: false,
         };
         let (tx, events) = crossbeam_channel::unbounded();
         let vocab: SharedVocab = Arc::new(Mutex::new(Arc::new(VocabSnapshot::default())));
         let service = CorrectService::spawn_avec(reglages, vocab, EventSink::detached(tx), env).unwrap();
-        Banc { service, events, lancements, dossier }
+        Banc { service, events, lancements, plans, mort, dossier }
     }
 
     fn demander(h: &CorrectHandle, texte: &str) -> Reponse {
@@ -1707,12 +2104,126 @@ mod tests {
     #[test]
     fn bulle_du_modele_abime() {
         let plan = planifier(&CorrectorSettings::default(), &Materiel::default(), Path::new("l"), Path::new(r"C:\M"));
-        let m = message_modele_abime(&plan, Path::new(r"C:\App"), "SHA-256 incorrect");
+        let app = dossier_app("abime", true);
+        let m = message_modele_abime(&plan, &app, "SHA-256 incorrect", false);
         assert!(m.contains("abîmé") && m.contains("SHA-256 incorrect") && m.contains("1,3 Go"), "{m}");
-        assert!(m.contains(r"C:\App\scripts\fetch-models.ps1") && m.contains("-Correcteur 2B -CorrecteurSeul"), "{m}");
+        assert!(m.contains(&app.join("scripts").join("fetch-models.ps1").display().to_string()) && m.contains("-Correcteur 2B -CorrecteurSeul"), "{m}");
         let s = CorrectorSettings { modele: "perso.gguf".into(), ..Default::default() };
-        let m = message_modele_abime(&planifier(&s, &Materiel::default(), Path::new("l"), Path::new(r"C:\M")), Path::new("a"), "x");
+        let m = message_modele_abime(&planifier(&s, &Materiel::default(), Path::new("l"), Path::new(r"C:\M")), Path::new("a"), "x", true);
         assert!(m.contains("perso.gguf") && !m.contains("fetch-models"), "{m}");
+        let _ = std::fs::remove_dir_all(&app);
+    }
+
+    /// llama-server mort en cours de session : vu à la requête suivante, relancé une fois ; mort
+    /// de nouveau, passe seule annoncée par une bulle.
+    #[test]
+    fn service_serveur_mort_relance_une_fois() {
+        let (addr, _) = faux_serveur(modele_factice);
+        let b = banc("mort", Some(addr), true);
+        let h = b.service.handle();
+        let r = demander(&h, "les fichiers sont prets");
+        assert_eq!((r.moteur.clone(), b.lancements.load(Ordering::SeqCst)), (Moteur::Modele(Palier::Processeur), 1));
+        b.mort.store(true, Ordering::SeqCst);
+        let r = demander(&h, "les fichiers sont prets");
+        assert_eq!(r.moteur, Moteur::Modele(Palier::Processeur), "relancé");
+        assert_eq!((r.acceptees(), b.lancements.load(Ordering::SeqCst)), (1, 2));
+        assert!(b.events.try_iter().next().is_none(), "relance silencieuse");
+        b.mort.store(true, Ordering::SeqCst);
+        let r = demander(&h, "les fichiers sont prets");
+        assert!(matches!(&r.moteur, Moteur::PasseSeule(m) if m.contains("arrêté")), "{:?}", r.moteur);
+        assert_eq!(b.lancements.load(Ordering::SeqCst), 2, "pas de troisième lancement avant {REESSAI:?}");
+        let bulles: Vec<_> = b.events.try_iter().collect();
+        assert!(matches!(&bulles[..], [AppEvent::Notify { text, .. }] if text.contains("indisponible")), "{} bulles", bulles.len());
+        b.service.shutdown();
+        let _ = std::fs::remove_dir_all(&b.dossier);
+    }
+
+    /// Serveur qui ferme la connexion sans répondre : chaque phrase est comptée en erreur (le
+    /// service la compte comme un délai dépassé), la phrase reste telle quelle.
+    #[test]
+    fn passage_compte_les_erreurs() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}/v1", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                drop(c);
+            }
+        });
+        let mut c = client(&addr);
+        let g = Arc::new(AtomicU64::new(0));
+        let p = passer("les fichiers sont prets. il vient", false, &Vocab::vide(), Some(&mut c), Duration::from_secs(3), &Annulation::new(&g), None);
+        assert_eq!((p.en_echec, p.repondues, p.hors_delai), (2, 0, 0));
+        assert!(p.phrases.iter().all(|x| matches!(x.issue, Issue::Erreur(_)) && x.finale == x.source));
+    }
+
+    /// Carte NVIDIA trop occupée (modèle de Freefall chargé) : le 2B sur le processeur, une bulle,
+    /// rien de lancé sur la carte ; mémoire suffisante : le 4B sur la carte.
+    #[test]
+    fn service_carte_occupee_processeur() {
+        let (addr, _) = faux_serveur(modele_factice);
+        let rtx = || carte("NVIDIA GeForce RTX 5070 Ti", false);
+        let o = Options { materiel: rtx(), vram: Some(4351), llama: true };
+        let b = banc_options("vram", Some(addr.clone()), Some(MODELE_GRAND), CorrectorSettings::default(), Box::new(|_| None), o);
+        std::fs::write(b.dossier.join(MODELE_PETIT), b"faux").unwrap();
+        let r = demander(&b.service.handle(), "les fichiers sont prets");
+        assert_eq!(r.moteur, Moteur::Modele(Palier::Processeur));
+        let plans = b.plans.lock().unwrap().clone();
+        assert_eq!(plans.len(), 1);
+        assert_eq!((plans[0].ngl, plans[0].modele.clone(), plans[0].delai), (0, b.dossier.join(MODELE_PETIT), DELAI_AUTRE));
+        assert!(plans[0].exe.ends_with(r"cpu\llama-server.exe"), "{:?}", plans[0].exe);
+        let bulles: Vec<_> = b.events.try_iter().collect();
+        assert!(matches!(&bulles[..], [AppEvent::Notify { text, .. }] if text.contains("4351 Mo libres")), "{} bulles", bulles.len());
+        b.service.shutdown();
+        let _ = std::fs::remove_dir_all(&b.dossier);
+        // Mémoire illisible, seul le 4B est là : rien sur la carte, le 4B sur le processeur.
+        let o = Options { materiel: rtx(), vram: None, llama: true };
+        let b = banc_options("vram-nu", Some(addr.clone()), Some(MODELE_GRAND), CorrectorSettings::default(), Box::new(|_| None), o);
+        let r = demander(&b.service.handle(), "les fichiers sont prets");
+        assert_eq!(r.moteur, Moteur::Modele(Palier::Processeur));
+        let p = b.plans.lock().unwrap()[0].clone();
+        assert_eq!((p.ngl, p.modele), (0, b.dossier.join(MODELE_GRAND)));
+        assert!(matches!(&b.events.try_iter().collect::<Vec<_>>()[..], [AppEvent::Notify { text, .. }] if text.contains("illisible")));
+        b.service.shutdown();
+        let _ = std::fs::remove_dir_all(&b.dossier);
+        // Mémoire insuffisante et rien pour le processeur (llama-server CPU absent) : passe seule.
+        let o = Options { materiel: rtx(), vram: Some(100), llama: true };
+        let b = banc_options("vram-rien", Some(addr.clone()), Some(MODELE_GRAND), CorrectorSettings::default(), Box::new(|_| None), o);
+        std::fs::remove_file(b.dossier.join("llama").join("cpu").join("llama-server.exe")).unwrap();
+        let r = demander(&b.service.handle(), "je je pense");
+        assert!(matches!(&r.moteur, Moteur::PasseSeule(m) if m.contains("100 Mo libres")), "{:?}", r.moteur);
+        assert_eq!(b.lancements.load(Ordering::SeqCst), 0);
+        b.service.shutdown();
+        let _ = std::fs::remove_dir_all(&b.dossier);
+        // Assez de place : le 4B sur la carte.
+        let o = Options { materiel: rtx(), vram: Some(12_000), llama: true };
+        let b = banc_options("vram-ok", Some(addr), Some(MODELE_GRAND), CorrectorSettings::default(), Box::new(|_| None), o);
+        let r = demander(&b.service.handle(), "les fichiers sont prets");
+        assert_eq!(r.moteur, Moteur::Modele(Palier::Nvidia));
+        let p = b.plans.lock().unwrap()[0].clone();
+        assert_eq!((p.ngl, p.modele), (99, b.dossier.join(MODELE_GRAND)));
+        assert!(b.events.try_iter().next().is_none());
+        b.service.shutdown();
+        let _ = std::fs::remove_dir_all(&b.dossier);
+    }
+
+    /// llama-server absent : dit avant le modèle, dans une seule bulle, sans rien lancer.
+    #[test]
+    fn service_llama_absent_une_bulle() {
+        let o = Options { llama: false, ..Options::default() };
+        let b = banc_options("sans-llama", Some("http://127.0.0.1:9/v1".into()), None, CorrectorSettings::default(), Box::new(|_| None), o);
+        let h = b.service.handle();
+        let r = demander(&h, "je je pense");
+        assert!(matches!(&r.moteur, Moteur::PasseSeule(m) if m.contains("llama-server absent")), "{:?}", r.moteur);
+        let _ = demander(&h, "oui");
+        let bulles: Vec<_> = b.events.try_iter().collect();
+        assert!(
+            matches!(&bulles[..], [AppEvent::Notify { text, .. }] if text.contains("llama-server absent") && text.contains(MODELE_PETIT)),
+            "{} bulles",
+            bulles.len()
+        );
+        assert_eq!(b.lancements.load(Ordering::SeqCst), 0);
+        b.service.shutdown();
+        let _ = std::fs::remove_dir_all(&b.dossier);
     }
 
     #[test]

@@ -39,6 +39,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 Copie l'exe et les DLL dans `%LOCALAPPDATA%\Programs\Sooavoice\`. **Lancez Sooavoice depuis ce
 dossier** : un `cargo clean` ou une recompilation ne touche alors ni l'appli en cours d'usage ni le
 démarrage avec Windows. Pour mettre à jour : menu **Quitter**, relancer `install.ps1`, relancer.
+Pour le correcteur, il pose aussi `scripts\fetch-models.ps1` et, s'ils manquent, `llama\vulkan`
+et `llama\cpu` (par `scripts\paquet-llama.ps1` : environ 59 Mo téléchargés depuis la release
+officielle de llama.cpp s'ils ne sont pas déjà dans `target\llama-b13559`, vérifiés par SHA-256) ;
+`-SansLlama` s'en passe (correction simple seule).
 
 cuBLAS est chargé « en différé » : si les DLL manquent, l'appli démarre quand même, en CPU de
 secours (cadre ambre, raison affichée dans le menu).
@@ -56,12 +60,15 @@ comparaison (q8_0, q5_0, base). Si le modèle de détection de voix manquait au 
 rechargé à la prochaine activation de l'écoute : pas besoin de relancer l'appli.
 
 Correcteur (« Amboary », correction auto ; facultatif) : `-Correcteur auto` ajoute son modèle,
-choisi selon la carte (`Qwen3.5-4B-Q4_K_M.gguf`, 2,7 Go, avec une carte NVIDIA ;
-`Qwen3.5-2B-Q4_K_M.gguf`, 1,3 Go, sinon ; `2B` ou `4B` pour forcer), `-CorrecteurSeul`
-ne télécharge que lui. Modèles Qwen3.5 sous licence Apache 2.0. Son serveur, `llama-server`
-(llama.cpp b13559, licence MIT), est livré par l'installateur dans `llama\vulkan` et
-`llama\cpu` ; pour une copie compilée ici : `scripts\paquet-llama.ps1 -Stage
-"$env:LOCALAPPDATA\Programs\Sooavoice"` (archives officielles, vérifiées par SHA-256).
+choisi d'abord selon `[correcteur]` de `config.toml` (`materiel = "cpu"` : le 2B ;
+`"sans-modele"` : rien ; `modele` : ce fichier s'il est l'un des deux), puis selon la carte
+(`Qwen3.5-4B-Q4_K_M.gguf`, 2,7 Go, avec une carte NVIDIA ; `Qwen3.5-2B-Q4_K_M.gguf`, 1,3 Go,
+sinon ; `2B` ou `4B` pour forcer), `-CorrecteurSeul` ne télécharge que lui. Si le modèle
+attendu par l'appli manque mais que l'autre est là, l'appli prend l'autre. Modèles Qwen3.5 sous
+licence Apache 2.0. Son serveur, `llama-server` (llama.cpp b13559, licence MIT), est livré par
+l'installateur et par `install.ps1` dans `llama\vulkan` et `llama\cpu` ; à la main :
+`scripts\paquet-llama.ps1 -Stage "$env:LOCALAPPDATA\Programs\Sooavoice"` (archives officielles,
+vérifiées par SHA-256).
 L'installateur propose aussi la case **Correcteur automatique** (décochée), et le menu Démarrer
 **Sooavoice - télécharger le correcteur**.
 
@@ -476,8 +483,15 @@ premier mot effacé aussi : la phrase dictée ensuite se raccroche normalement.
 
 Dites **« Amboary »** (« répare-le », « am-bou-ari »), seul, entre deux pauses : Sooavoice
 corrige ce qu'il vient de taper dans le champ (noms du vocabulaire mal transcrits, accords,
-ponctuation, hésitations « euh », « heu », « hum », mots doublés), **sans jamais changer le sens**
-et sans rien envoyer sur Internet. « Ben » et « bah » restent (ils portent une nuance de ton).
+ponctuation, hésitations « euh », « heu », « hum », « ben », « bah », mots-outils doublés comme « le le »),
+**sans jamais changer le sens** et sans rien envoyer sur Internet. « Ben » prénom reste (« Ben arrive
+demain », « Ben vous appelle », « oui, ben est là ») : « ben » n'est retiré que devant « je »,
+« tu », « on », « c' », « ça », « oui », « non », « si », « voilà », « alors », « bon ». « son
+son », « ton ton » (noms) restent aussi. Par prudence, un mot seul n'est jamais remplacé par un
+nom du vocabulaire qui lui ressemble, ni mis en majuscule s'il peut être un mot courant (« vite »,
+« signal »), et un nom de plusieurs mots ne prend pas sa majuscule juste après un déterminant
+(« une passion web » reste) : pour un nom que Whisper écrit mal ou en minuscules, ajoutez une
+paire dans `remplacements.tsv`.
 
 - **Portée** : ce que Sooavoice a tapé dans le champ depuis votre dernière frappe ou votre dernier
   clic, et depuis la dernière correction (une phrase déjà corrigée ne l'est jamais deux fois), au
@@ -488,6 +502,17 @@ et sans rien envoyer sur Internet. « Ben » et « bah » restent (ils portent u
   entre la demande et l'écriture, aucune phrase dictée entre-temps. Sinon rien n'est écrit et une
   bulle le dit. Texte avec des emojis ou des accents décomposés : laissé tel quel (le nombre de
   Retour arrière serait incertain).
+- **Jamais corrigé** : un champ de mot de passe (style Windows `ES_PASSWORD`, ou UI Automation)
+  — rien n'est réécrit, rien n'en est montré dans une bulle ni dans l'historique ; un champ dont UI
+  Automation ne dit pas s'il est un mot de passe (application qui ne répond pas, fenêtre lancée en
+  administrateur) n'est pas corrigé non plus, avec sa propre bulle (« le champ ne se laisse pas
+  lire »), et reste à corriger plus tard ; une phrase dictée en malgache, ni ce qui la précède (le correcteur est
+  français : seule la phrase française qui suit est reprise) ; ce qui a été tapé avant un ordre du
+  pilote (touche du pilote, Ctrl+V, Entrée, clic, tâche de Freefall : le champ a pu changer). Curseur
+  Synergy sur une autre machine : refusé (« curseur sur l'écran … »), le texte local n'est pas touché.
+- **Modèle sans réponse** (délai dépassé, erreur, modèle absent) : la bulle ne dit ni « Corrigé » ni
+  « rien à corriger » mais « Correction simple seulement (…) » ou « rien de vérifié, … », et ces
+  phrases ne sont pas marquées corrigées : un « Amboary » suivant les reprend.
 - **Bulle avec « Annuler »** : elle montre l'écart en court (« « cloud code » → « Claude Code » »,
   « « euh » retiré »), ou « rien à corriger », 10 s. « Annuler » retape le texte d'origine par le
   même mécanisme, tant que le curseur n'a pas bougé et que rien n'a été dicté depuis ; la bulle ne
@@ -499,17 +524,24 @@ et sans rien envoyer sur Internet. « Ben » et « bah » restent (ils portent u
 - **Modèle local** : sur une carte NVIDIA, Qwen3.5-4B sur la carte (abandon au-delà de 2 s) ;
   sinon Qwen3.5-2B sur le processeur (abandon au-delà de 4 s ; sur un circuit intégré, le
   processeur est deux fois plus rapide). Sans le modèle, seule la correction simple s'applique
-  (remplacements, vocabulaire, hésitations, mots doublés) et une bulle dit comment le télécharger :
-  menu Démarrer **Sooavoice - télécharger le correcteur** (choix selon la carte), ou
-  `scripts\fetch-models.ps1 -Correcteur 2B -CorrecteurSeul` (1,3 Go) ou `-Correcteur 4B`
-  (2,7 Go). Avant son premier chargement, le modèle est vérifié (taille et SHA-256, quelques
+  (remplacements, vocabulaire, hésitations, mots doublés) et une seule bulle dit ce qui manque
+  (`llama-server` d'abord, puis le modèle) et comment le télécharger : menu Démarrer **Sooavoice -
+  télécharger le correcteur** et `scripts\fetch-models.ps1 -Correcteur 2B -CorrecteurSeul`
+  (1,3 Go) ou `-Correcteur 4B` (2,7 Go), chacun cité seulement s'il existe sur ce poste. Si seul
+  l'autre modèle est présent, il est pris (le 2B sur la carte NVIDIA, ou le 4B sur le processeur).
+  **Mémoire de la carte** : juste avant de lancer le modèle sur une carte NVIDIA, sa mémoire libre
+  est lue (`nvidia-smi`) ; il en faut la taille mesurée du modèle plus 1 Go (environ 4,5 Go pour le
+  4B). Sinon, ou si elle ne se lit pas, le modèle tourne sur le processeur (le 2B, ou à défaut le
+  4B ; une bulle le dit) : rien n'est jamais retiré de la carte (Whisper, modèle de Freefall). Avant son premier chargement, le modèle est vérifié (taille et SHA-256, quelques
   secondes, une seule fois : le résultat est noté dans `<modèle>.verifie`, refait si le fichier
   change). Un modèle abîmé n'est pas chargé : une bulle le dit, et la même commande le remplace. Le
   serveur du modèle (`llama-server`, dans `llama\vulkan` et `llama\cpu` à côté de
   `sooavoice.exe`) démarre à la première correction, sans fenêtre, et s'arrête après 10 minutes
-  sans usage et à la fermeture de Sooavoice. S'il ne démarre pas, ou s'il dépasse le délai trois
-  phrases de suite, la correction simple prend le relais et le modèle est réessayé 10 minutes plus
-  tard. Quand le modèle partage le calcul avec Whisper (tout sauf une carte NVIDIA), il n'est pas
+  sans usage et à la fermeture de Sooavoice. S'il ne démarre pas, ou s'il dépasse le délai ou
+  échoue trois phrases de suite, la correction simple prend le relais et le modèle est réessayé
+  10 minutes plus tard. S'il s'arrête de lui-même en cours de session, il est relancé une fois à
+  la correction suivante ; s'il s'arrête encore, une bulle le dit et la correction simple prend le
+  relais. Quand le modèle partage le calcul avec Whisper (tout sauf une carte NVIDIA), il n'est pas
   sollicité pendant qu'une phrase se transcrit : la dictée passe toujours d'abord. Une nouvelle
   phrase dictée abandonne la correction en cours.
 - **Réglages** (`[correcteur]` de `config.toml`) : `materiel` = `"auto"` (défaut), `"gpu"`
@@ -570,9 +602,9 @@ Pas garanti :
   parfois une bonne correction par prudence (mesures : `docs/MESURES-correcteur.md`).
 - **Que la correction soit la bonne** quand deux graphies sont possibles (« a » ou « à »,
   homophones) : le sens global est gardé, pas forcément l'intention ; relisez ce qui compte.
-- **Le compte exact des caractères** quand l'application modifie elle-même le texte (voir la
-  limite ci-dessous) : la correction s'abstient sur les emojis et accents décomposés, pas sur ces
-  cas-là.
+- **Le compte exact des caractères** quand l'application modifie elle-même le texte et ne se
+  laisse pas relire (voir les limites ci-dessous) : la correction s'abstient sur les emojis et
+  accents décomposés, et sur un champ relu qui ne finit pas par le texte tapé.
 
 **Confidentialité** : tout reste sur ce PC. Le modèle tourne localement (`llama-server` écoute
 sur 127.0.0.1 seulement, sur un port libre, et s'arrête avec Sooavoice) ; aucun texte n'est envoyé
@@ -580,11 +612,63 @@ sur Internet. Le seul téléchargement est celui du modèle, à votre demande. L
 des comptes et des durées, celui de `llama-server` (`correcteur-serveur.log`) ne contient pas
 le texte ; original et correction ne vont que dans l'historique, comme vos dictées.
 
-Limite : Sooavoice ne voit pas le texte de la fenêtre. Si l'application **modifie elle-même** ce
+Relecture du champ : avant d'effacer, la correction relit le champ par UI Automation (texte à
+gauche du curseur, sinon valeur du champ). S'il ne finit pas par ce que Sooavoice a tapé, ou si
+une sélection y est posée (complétion en ligne de la barre d'adresse, d'Excel), rien n'est écrit
+(« le champ ne finit pas par ce que Sooavoice a tapé »). Après la frappe, il est relu de nouveau :
+s'il ne montre pas le texte attendu, la bulle demande de vérifier (jamais « Corrigé »). Champ qui
+ne se relit pas : le mode auto n'y écrit rien ; « Amboary » y écrit, mais la bulle dit « champ non
+relu (vérifiez) ».
+
+Limite de « Fafao » : il ne relit pas le champ. Si l'application **modifie elle-même** ce
 qui vient d'être tapé (correction automatique de Word ou Outlook : « ... » → « … »,
 « oeuvre » → « œuvre », complétion automatique), le compte peut être faux d'autant de caractères :
 effacer une phrase où Word a remplacé « ... » par « … » efface 2 caractères de trop. Les
 applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne font pas cela.
+
+#### Limites connues du correcteur
+
+Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
+
+- **Mode malgache** : « Amboary » n'y est pas reconnu (le mot est tapé) et le mode auto ne
+  corrige jamais après une phrase malgache ; le texte malgache n'est jamais corrigé. Il n'existe
+  pas de commande pour corriger dans ce mode. **Question ouverte** : faut-il un mot de commande et
+  une correction en mode malgache, ou les laisser coupés ?
+- **Relecture du champ** : seulement là où l'application expose son texte à UI Automation
+  (TextPattern ou ValuePattern). Ailleurs, le mode auto ne corrige plus rien et « Amboary » écrit
+  sans relecture (bulle « non relu »). Avec la seule valeur du champ (sans position du curseur),
+  une dictée au milieu d'un texte n'est pas vérifiable. Les changements d'un caractère pour un
+  que font les applications (apostrophe ou guillemets droits devenus typographiques, majuscule de
+  début de phrase) sont acceptés ; ceux qui changent le nombre de caractères (« ... » → « … »,
+  guillemets français avec espaces de Word) font refuser la correction et vider le tampon (« Fafao »
+  n'efface plus rien de cette phrase). Après la frappe, le champ est relu pendant 1 s au plus : une
+  application plus lente peut encore donner l'avertissement « le champ ne montre pas le texte
+  attendu » (et la fin d'origine au presse-papiers) alors que la correction est juste. Aucun essai
+  réel dans Word, Outlook, Excel ou la barre d'adresse : le comportement de ces applications n'a
+  pas été observé. « Fafao » ne relit pas le champ.
+- **Hésitations et doublons** : par prudence, « ben » devant « il », « nous », « vous » ou une
+  virgule reste (« ben il faut » n'est pas nettoyé) ; « la la » reste un bégaiement retiré si un
+  mot suit (« chanter la la la » perd un « la »).
+- **Mémoire de la carte** : mesurée au lancement seulement, par `nvidia-smi`, et seulement pour une
+  carte NVIDIA. Un modèle chargé sur la carte après le correcteur (Freefall, Whisper rechargé) peut
+  encore manquer de place : rien n'est déchargé ni d'un côté ni de l'autre. Une autre carte forcée
+  par `materiel = "gpu"` n'est pas vérifiée. La marge de 1 Go est une estimation.
+- **4B sur le processeur** (seul modèle présent, carte trop occupée) : vitesse non mesurée ; trois
+  délais dépassés de suite le coupent.
+- **Serveur arrêté en cours de session** : vu seulement à la correction suivante ; celle pendant
+  laquelle il s'arrête rend la correction simple (« le modèle n'a pas répondu à temps »).
+- **`-Correcteur auto`** lit le nom des cartes par Windows, sans distinguer une NVIDIA intégrée ;
+  l'appli prend alors l'autre modèle s'il est seul présent.
+- **Port de `llama-server`** : choisi libre puis rendu avant le lancement ; un autre programme peut
+  le prendre entre-temps (rare ; tout reste sur 127.0.0.1).
+- **Frappe interrompue** : si Windows n'accepte qu'une partie du premier Retour arrière, la bulle
+  peut dire « rien corrigé » alors que quelques caractères ont disparu ; quand la fin d'origine va
+  au presse-papiers, la copie précédente y est remplacée.
+- **Mode auto** : une correction sans réponse au bout de 30 s n'est pas annulée ; un second
+  « Amboary » n'annule pas le premier (sa bulle remplace la première).
+- **Mots de passe** : seuls les champs que Windows ou UI Automation disent masqués sont reconnus ;
+  la dictée elle-même y tape et l'historique garde la phrase, comme avant le correcteur.
+- **Saisie tactile ou au stylet** : non vérifié qu'elle annule la correction comme une frappe.
 
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 

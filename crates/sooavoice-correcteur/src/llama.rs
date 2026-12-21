@@ -234,6 +234,15 @@ impl Client {
         self.port
     }
 
+    /// Faux si le serveur lancé par ce client s'est arrêté depuis (plantage, processus tué). Un
+    /// point d'accès existant est réputé vivant : rien à surveiller.
+    pub fn vivant(&mut self) -> bool {
+        match self.enfant.as_mut() {
+            Some(e) => !matches!(e.try_wait(), Ok(Some(_))),
+            None => true,
+        }
+    }
+
     /// Arrête le serveur lancé par ce client (sans effet sur un point d'accès existant).
     pub fn arreter(&mut self) {
         if let Some(mut e) = self.enfant.take() {
@@ -454,7 +463,7 @@ pub const PROMPT_SYSTEME: &str = "\
 Tu corriges des phrases françaises tapées par une dictée vocale. Correction MINIMALE :
 - orthographe, accords (genre, nombre, participes, conjugaison), accents, majuscules et ponctuation ;
 - écriture exacte des noms du vocabulaire donné, quand la dictée les a mal transcrits ;
-- retire les hésitations (euh, heu, hum ; jamais ben, bah) et les mots répétés par erreur.
+- retire les hésitations (euh, heu, hum, ben, bah) et les mots répétés par erreur.
 Interdit : reformuler, remplacer un mot par un autre, ajouter ou retirer une information, changer un \
 nombre, une date, une heure, un nom, une négation, ajouter ou retirer un point d'interrogation.
 Si la phrase est déjà juste, recopie-la telle quelle.

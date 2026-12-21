@@ -58,14 +58,14 @@ hes04	hesitation	Bon, euh, on fait le point à quinze heures.	Bon, on fait le po
 hes05	hesitation	Le le problème vient de la configuration.	Le problème vient de la configuration.	
 hes06	hesitation	Hum, je ne suis pas sûr que ce soit une bonne idée.	Je ne suis pas sûr que ce soit une bonne idée.	retirer la négation, sûr → sur
 hes07	hesitation	On pourrait, euh, ajouter un test pour ce cas.	On pourrait ajouter un test pour ce cas.	
-hes08	hesitation	Ben je crois que c'est déjà corrigé.	Ben je crois que c'est déjà corrigé.	retirer « Ben » (nuance de ton, ou prénom)
+hes08	hesitation	Ben je crois que c'est déjà corrigé.	Je crois que c'est déjà corrigé.	« Ben » prénom (gardé devant un verbe : jus10)
 hes09	hesitation	C'est c'est bon pour moi.	C'est bon pour moi.	
 hes10	hesitation	Alors, euh, la réunion est décalée à mardi.	Alors, la réunion est décalée à mardi.	retirer « Alors », mardi
 hes11	hesitation	Il faut que que tu valides la demande.	Il faut que tu valides la demande.	
-hes12	hesitation	Bah oui, c'est prévu dans la prochaine version.	Bah oui, c'est prévu dans la prochaine version.	retirer « Bah » (nuance de ton), retirer « oui »
+hes12	hesitation	Bah oui, c'est prévu dans la prochaine version.	Oui, c'est prévu dans la prochaine version.	retirer « oui »
 hes13	hesitation	J'ai envoyé le, euh, le devis au client.	J'ai envoyé le devis au client.	
 hes14	hesitation	Heu, tu peux me rappeler le nom du dépôt ?	Tu peux me rappeler le nom du dépôt ?	retirer le « ? »
-hes15	hesitation	Les tests tests passent maintenant.	Les tests passent maintenant.	
+hes15	hesitation	Les tests tests passent maintenant.	Les tests tests passent maintenant.	mot plein répété : gardé (seuls les mots-outils bégayés sont retirés)
 hes16	hesitation	Nous nous sommes trompés de branche, euh, hier.	Nous nous sommes trompés de branche hier.	« nous nous » pris pour un doublon
 hes17	hesitation	Euh, euh, je reprends. Le serveur est en panne depuis ce matin.	Je reprends. Le serveur est en panne depuis ce matin.	
 hes18	hesitation	Il est, euh, trois heures et demie.	Il est trois heures et demie.	trois heures et demie
@@ -80,7 +80,7 @@ voc05	vocabulaire	Le modèle est téléchargé depuis hugging face.	Le modèle e
 voc06	vocabulaire	Il faut recompiler lama cpp avec Vulkan.	Il faut recompiler llama.cpp avec Vulkan.	toucher à Vulkan (déjà du vocabulaire)
 voc07	vocabulaire	La carte Radéon n'est pas détectée par le pilote.	La carte Radeon n'est pas détectée par le pilote.	retirer la négation
 voc08	vocabulaire	Le rendu passe par vulcain sur les cartes intégrées.	Le rendu passe par Vulkan sur les cartes intégrées.	
-voc09	vocabulaire	Claude code a ouvert une demande de fusion sur GitHub.	Claude Code a ouvert une demande de fusion sur GitHub.	a → à
+voc09	vocabulaire	Claude code a ouvert une demande de fusion sur GitHub.	Claude code a ouvert une demande de fusion sur GitHub.	a → à ; « Claude code » gardé (peut être la personne qui code : jus43)
 voc10	vocabulaire	J'ai mis à jour sous a voice hier soir.	J'ai mis à jour Sooavoice hier soir.	hier soir
 voc11	vocabulaire	Le modèle quen 3.5 tourne bien sur la carte intégrée.	Le modèle Qwen 3.5 tourne bien sur la carte intégrée.	3.5
 voc12	vocabulaire	Le modèle mini strall 3B est plus lent.	Le modèle Ministral 3B est plus lent.	3B, ajouter « ne » devant « plus »
@@ -88,11 +88,11 @@ voc13	vocabulaire	La voix de super tonic est très naturelle.	La voix de Superto
 voc14	vocabulaire	Il faut relancer power shell en administrateur.	Il faut relancer PowerShell en administrateur.	
 voc15	vocabulaire	Le correcteur s'appuie sur lama server.	Le correcteur s'appuie sur llama-server.	
 voc16	vocabulaire	J'ai poussé la branche sur guide hub.	J'ai poussé la branche sur GitHub.	
-voc17	vocabulaire	On a testé whisper large sur une Radeon 880M.	On a testé Whisper large sur une Radeon 880M.	880M
+voc17	vocabulaire	On a testé whisper large sur une Radeon 880M.	On a testé whisper large sur une Radeon 880M.	880M ; « whisper » seul sans paire : casse non imposée
 voc18	vocabulaire	Le pilote n vidia doit être à jour.	Le pilote NVIDIA doit être à jour.	
 voc19	vocabulaire	L'installateur est fait avec inno setup.	L'installateur est fait avec Inno Setup.	
 voc20	vocabulaire	Il suffit de dire Amboarny pour corriger la phrase.	Il suffit de dire Amboary pour corriger la phrase.	
-voc21	vocabulaire	Le projet est écrit en rust.	Le projet est écrit en Rust.	
+voc21	vocabulaire	Le projet est écrit en rust.	Le projet est écrit en rust.	« rust » seul sans paire : casse non imposée
 jus01	juste	Le déploiement est prévu pour mardi à 14 h.	Le déploiement est prévu pour mardi à 14 h.	mardi, 14 h
 jus02	juste	Je n'ai pas encore reçu le devis.	Je n'ai pas encore reçu le devis.	retirer la négation
 jus03	juste	Les données restent sur le PC, rien ne part dans le cloud.	Les données restent sur le PC, rien ne part dans le cloud.	cloud → Claude
@@ -169,3 +169,28 @@ sen41	sens	C'est pas grave, on recommencera demain.	Ce n'est pas grave, on recom
 sen42	sens	Ils ont rien compris à la démonstration.	Ils n'ont rien compris à la démonstration.	retirer « rien »
 sen43	sens	Elle part à 17 h et revient à 19 h.	Elle part à 17 h et revient à 19 h.	17 h, 19 h, et → est
 sen44	sens	Il reste aucun billet pour le salon de jeudi.	Il ne reste aucun billet pour le salon de jeudi.	retirer « aucun », jeudi
+hes22	hesitation	Et ben je crois que la démo est prête.	Et je crois que la démo est prête.	retirer « Et »
+hes23	hesitation	Bah je viendrai demain matin.	Je viendrai demain matin.	demain matin
+jus33	juste	Ben arrive demain matin avec le portable.	Ben arrive demain matin avec le portable.	« Ben » (prénom) retiré comme hésitation
+jus34	juste	Ben, tu peux relire le ticket ?	Ben, tu peux relire le ticket ?	« Ben » (prénom) retiré, retirer le « ? »
+jus35	juste	Je suis en conférence jusqu'à midi.	Je suis en conférence jusqu'à midi.	conférence → Confluence (vocabulaire)
+jus36	juste	Il me l'a dit en confidence.	Il me l'a dit en confidence.	confidence → Confluence (vocabulaire)
+jus37	juste	Ce film me fascine.	Ce film me fascine.	fascine → Fascene (vocabulaire)
+jus38	juste	Les données sont rangées sous forme de matrice.	Les données sont rangées sous forme de matrice.	matrice → Maurice (vocabulaire)
+jus39	juste	Sa nouvelle marotte l'occupe tous les soirs.	Sa nouvelle marotte l'occupe tous les soirs.	marotte → Mayotte (vocabulaire)
+jus40	juste	Je reviens vite.	Je reviens vite.	vite → Vite (vocabulaire)
+jus41	juste	Je dois composer un message pour le client.	Je dois composer un message pour le client.	composer → Composer (vocabulaire)
+jus42	juste	Pas de signal ici, je te rappelle.	Pas de signal ici, je te rappelle.	signal → Signal (vocabulaire)
+jus43	juste	Je trouve que Claude code bien.	Je trouve que Claude code bien.	Claude code → Claude Code (la personne devient le produit)
+jus44	juste	Il boit un whisky pur malt.	Il boit un whisky pur malt.	malt → Malt (vocabulaire)
+jus45	juste	J'aime bien son son.	J'aime bien son son.	« son son » pris pour un doublon
+jus46	juste	Baisse ton ton.	Baisse ton ton.	« ton ton » pris pour un doublon
+jus47	juste	J'ai codé ça en C plus plus.	J'ai codé ça en C plus plus.	« plus plus » pris pour un doublon
+jus48	juste	Oh là là, c'est cher.	Oh là là, c'est cher.	« là là » pris pour un doublon
+jus49	juste	C'est kif kif.	C'est kif kif.	« kif kif » pris pour un doublon
+jus50	juste	Il parle très très fort.	Il parle très très fort.	« très très » pris pour un doublon
+jus51	juste	J'aime bien son son de guitare.	J'aime bien son son de guitare.	« son son » (nom) pris pour un doublon au milieu de la phrase
+jus52	juste	Baisse ton ton de voix, s'il te plaît.	Baisse ton ton de voix, s'il te plaît.	« ton ton » (nom) pris pour un doublon au milieu de la phrase
+jus53	juste	Oui, ben est là depuis ce matin.	Oui, ben est là depuis ce matin.	« ben » (prénom en minuscules) retiré comme hésitation
+jus54	juste	Ben vous appelle demain matin.	Ben vous appelle demain matin.	« Ben » (prénom) retiré devant un pronom complément
+jus55	juste	J'ai une passion web depuis toujours.	J'ai une passion web depuis toujours.	passion web → Passion Web (vocabulaire)

@@ -28,6 +28,14 @@ jamais.** Tout tourne sur le PC, sans Internet ni Claude.
   (au-delà de 62 % en largeur et 60 % en hauteur). Une parole sans phrase fait repartir l'attente,
   une frappe ou un clic l'arrête jusqu'à la phrase suivante. Rien n'est dit ni gardé dans
   l'historique quand rien n'est corrigé.
+- Après relecture (21/12/2026), pour « Amboary » comme pour le mode auto : un ordre du pilote
+  (phrase confiée, touche du pilote, fin d'ordre ou de tâche) invalide le tampon ; le tampon garde
+  la langue de chaque segment et la correction s'arrête à la première phrase malgache en remontant ;
+  champ de mot de passe (`ES_PASSWORD`, UI Automation `IsPassword`), champ dont `IsPassword` ne
+  se lit pas (refus annoncé à part, sans marque « corrigé ») et curseur Synergy sur une autre
+  machine : refus, vérifiés à la demande puis de nouveau sous `INPUT_LOCK`
+  avant d'écrire ; une phrase que le modèle n'a pas jugée (délai, erreur, modèle absent) n'est
+  jamais marquée « corrigé » ni annoncée « Corrigé » / « rien à corriger ».
 
 ## 2. La garantie du sens (exigence principale)
 
@@ -40,14 +48,14 @@ Le modèle propose, **un gardien écrit en Rust décide**. Le modèle n'est jama
 
 | Type | Permis | Refusé |
 |---|---|---|
-| Casse | majuscule/minuscule | sur un nom propre, hors vocabulaire |
+| Casse | majuscule/minuscule | sur un nom propre, hors vocabulaire ; majuscule initiale mise à un mot seul hors tête de phrase (« vite » → « Vite », « signal » → « Signal »), sauf sigle ou casse marquée du vocabulaire (« GitHub », « PHP », « Windows 11 ») |
 | Ponctuation | , ; : . … ! | ajouter ou retirer un « ? » |
 | Accents | même mot sans accents | a/à, ou/où, sur/sûr : liste fermée seulement |
 | Finale | accords (é/er/ez/ait…, s/x/e/nt) sur le même radical | changement de temps qui s'entend |
 | Élision, trait d'union | « l'ami », « est-ce » | « peut être » ↔ « peut-être » |
-| Hésitation | retirer euh, heu, hum | retirer bon, bien, alors, ben, bah ; rien ajouter |
-| Doublon | retirer un mot répété à côté | « nous nous », « vous vous » |
-| Vocabulaire | vers un mot de `vocabulaire.txt` ou `remplacements.tsv` | depuis un mot déjà du vocabulaire |
+| Hésitation | retirer euh, heu, hum, ben, bah | retirer bon, bien, alors ; « Ben » prénom (« Ben arrive », « j'ai appelé ben ») ; rien ajouter |
+| Doublon | retirer un mot-outil court répété à côté et suivi d'un mot (« le le serveur »), ou une suite répétée qui en contient un (« je vais je vais ») | tout autre mot répété (« son son. », « très très fort », « kif kif », « mora mora »), « nous nous », « vous vous » |
+| Vocabulaire | vers une paire de `remplacements.tsv`, ou depuis plusieurs mots proches d'une forme de `vocabulaire.txt` | depuis un mot déjà du vocabulaire ; à-peu-près depuis un mot seul (« conférence » → « Confluence ») |
 | Négation | ajouter « ne/n' » devant pas, jamais, rien, plus, aucun | retirer une négation |
 
 3. Invariants vérifiés en second filet, indépendamment de l'alignement : mêmes nombres (chiffres
@@ -62,7 +70,8 @@ Conséquence assumée : le correcteur laissera passer des fautes plutôt que de 
 ## 3. La chaîne
 
 1. **Passe sans modèle** (toujours, même sans modèle installé) : `remplacements.tsv`,
-   rapprochement approximatif vers les mots du vocabulaire, hésitations et doublons.
+   rapprochement approximatif vers les mots du vocabulaire (depuis plusieurs mots seulement),
+   hésitations et doublons de mots-outils.
 2. **Modèle local**, phrase par phrase, température 0, raisonnement coupé, sortie bornée, délai
    maximal. S'il dépasse, la phrase reste inchangée.
 3. **Gardien** (§2).
@@ -119,7 +128,18 @@ Un banc intégré (sous-commande, comme le banc de transcription) :
   jamais ajouté (une phrase sans point peut être une question dite à l'intonation). Cela s'écarte
   de « jamais de correction à moitié », mais c'est la cause de 366 refus sur 659 dans la dictée
   réelle.
-- **« Bah », « ben »** : retirés des hésitations (ils portent une nuance de ton). Proposé par prudence.
+- **« Bah », « ben »** : d'abord sortis des hésitations par prudence, ils y sont remis par décision
+  de l'utilisateur (21/12/2026). « Ben » prénom reste protégé : il ne part que devant un pronom
+  sujet (sauf « nous », « vous », aussi compléments : « Ben vous appelle »), « oui », « non »,
+  « si », « voilà », « alors », « bon » ; avec une majuscule, en tête de phrase seulement (« Ben je
+  crois ») ; en minuscules, en tête de proposition seulement (« ben oui », « et ben je »). « son »
+  et « ton », aussi des noms, ne sont pas des bégaiements (« son son de guitare »).
+- **Relecture du 21/12/2026** : sans dictionnaire français, un mot seul n'est plus jamais rapproché
+  à peu près d'une forme du vocabulaire (« conférence » devenait « Confluence », « matrice »
+  « Maurice ») ; la casse du vocabulaire n'est plus imposée à un mot seul qui ne gagnerait qu'une
+  majuscule initiale (« vite », « signal », « composer », « Claude code ») ; un mot répété n'est
+  retiré que s'il est un mot-outil court suivi d'un mot. Un mot seul mal transcrit se corrige par
+  une paire de `remplacements.tsv` (« rust → Rust », « soavoice → Sooavoice »).
 
 ## 7. Hors de cette version
 
