@@ -4,7 +4,7 @@ Produit par une recherche multi-agents puis contre-vérifié. [V] vérifié sur 
 
 # Synthèse : correcteur automatique local pour Sooavoice
 
-Chemins relatifs à `C:/Users/Florent Didelot/dev/sooavoice-correcteur/`. Cette synthèse reprend les lectures et recherches fournies. Les contre-vérifications priment sur elles. Je n'ai rien relu, rien lancé et rien modifié. Notation : [V] vérifié sur la source citée, [E] estimé, [S] source secondaire.
+Chemins relatifs à la racine du dépôt (arbre `sooavoice-correcteur`). Cette synthèse reprend les lectures et recherches fournies. Les contre-vérifications priment sur elles. Je n'ai rien relu, rien lancé et rien modifié. Notation : [V] vérifié sur la source citée, [E] estimé, [S] source secondaire.
 
 ## 1. Ce que le code existant offre et où s'y accrocher
 

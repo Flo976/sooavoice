@@ -129,7 +129,9 @@ pub fn juger(s: &Situation) -> Verdict {
         }
         return Verdict::Accord { categorie, question, resume: RESUME_VERROUILLE, sans_nom: false };
     }
-    let sans_nom = s.nom.trim().is_empty() && s.porteurs.iter().all(|p| p.trim().is_empty());
+    // Jugé comme le verrou juge les noms (lettres et chiffres seulement) : un nom fait d'un seul
+    // symbole ou d'un glyphe d'icône (« ➤ », « ✓ », « × ») ne dit rien, il vaut « sans nom ».
+    let sans_nom = normalize(s.nom).is_empty() && s.porteurs.iter().all(|p| normalize(p).is_empty());
     let cadre_grave = categorie_du_cadre(s.cadre);
     if sans_nom && (s.sensible || cadre_grave.is_some()) {
         if s.geste == GesteSouris::Double {
@@ -397,6 +399,15 @@ mod tests {
         let v = juge(Clic, "mspaint.exe", "", &[], &["Supprimer définitivement ce fichier ?"]);
         assert!(matches!(&v, Verdict::Accord { categorie: Categorie::Suppression, sans_nom: true, .. }), "{v:?}");
         assert_eq!(code_apres(&v, Ok(false)), 3);
+        // Un nom fait d'un seul symbole (glyphe d'icône) vaut « sans nom » : accord dans un
+        // navigateur et dans un dialogue de suppression, sans question dans Paint.
+        for nom in ["➤", "✓", "×", " … "] {
+            assert!(accord_sans_nom(&juge(Clic, "chrome.exe", nom, &[], &[])), "{nom}");
+            assert!(accord_sans_nom(&juge(Clic, "chrome.exe", "", &["✓"], &[])), "porteur");
+            let v = juge(Clic, "mspaint.exe", nom, &[], &["Supprimer définitivement ce fichier ?"]);
+            assert!(matches!(&v, Verdict::Accord { categorie: Categorie::Suppression, sans_nom: true, .. }), "{nom} : {v:?}");
+            assert_eq!(juge(Clic, "mspaint.exe", nom, &[], &["Sans titre - Paint"]), Verdict::Libre, "{nom}");
+        }
         // Double clic sur une icône sans nom dans Chrome : clic simple exigé.
         assert_eq!(juge(Double, "chrome.exe", "", &[], &[]), Verdict::Refus(REFUS_CLIC_SIMPLE.into()));
         assert_eq!(juge(Double, "mspaint.exe", "", &[], &[]), Verdict::Libre);

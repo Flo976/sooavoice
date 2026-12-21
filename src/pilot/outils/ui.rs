@@ -1333,18 +1333,20 @@ fn pointer(sel: &str, champ: &str, n: Option<usize>) -> i32 {
         dire!("échec : le champ n'est pas visible à son emplacement (hors de la vue, fenêtre recouverte, page déplacée) ; rien n'a été cliqué");
         return CODE_ECHEC;
     };
-    std::thread::sleep(Duration::from_millis(150));
-    if vise(&s) != Some((x, y)) {
-        dire!("échec : la page bouge encore à l'emplacement du champ ; rien n'a été cliqué. Relire la fenêtre puis recommencer.");
-        return CODE_ECHEC;
-    }
-    let focus_avant = uia::a_le_focus(el);
-    let valeur_avant = cible.valeur.clone().unwrap_or_default();
+    // Ce qui écrit sur le disque (oubli des onglets, note du geste) passe AVANT la seconde lecture :
+    // entre elle et le clic, rien qui puisse durer.
     if let Err(code) = super::oublier_les_onglets() {
         return code;
     }
     if let Err(code) = noter_le_geste(w.hwnd) {
         return code;
+    }
+    let focus_avant = uia::a_le_focus(el);
+    let valeur_avant = cible.valeur.clone().unwrap_or_default();
+    std::thread::sleep(Duration::from_millis(150));
+    if vise(&s) != Some((x, y)) {
+        dire!("échec : la page bouge encore à l'emplacement du champ ; rien n'a été cliqué. Relire la fenêtre puis recommencer.");
+        return CODE_ECHEC;
     }
     // Curseur remis 60 ms après le clic, comme avant ; sans le mutex de pilote-souris (comportement
     // de pointer inchangé en v1).

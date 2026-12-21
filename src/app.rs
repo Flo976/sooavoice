@@ -328,8 +328,11 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // tapé dans la fenêtre active (le pilote n'accepte le oui que touche maintenue). Seulement si
     // sa parole a commencé après l'ouverture de l'accord : un mot dicté juste avant reste de la
     // dictée (il n'est ni avalé, ni pris pour un refus).
+    // Dictée en malgache : jamais (« Eny », « Tsia » y sont des mots ordinaires) ; l'accord se
+    // donne touche maintenue, et ce segment-là passe par Whisper (`malagasy` faux).
     if let Some(p) = ctx.pilot.as_ref().filter(|p| p.accord_ouvert_avant(debut_parole(t)))
         && !t.forced_cut
+        && !t.malagasy
         && p.mot_d_accord(&t.text)
     {
         info!(segment = t.segment_id, "réponse transmise au pilote (accord en attente)");

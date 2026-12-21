@@ -873,7 +873,7 @@ fn derouler(a: &SourisArgs, out: &mut Sortie) -> i32 {
         if !second && vu.preuves.is_empty() && pixels_comptent {
             if let (Some(t1), Some(t2), Some(av), Some(ap)) = (&pixels_temoin1, &pixels_temoin2, &pixels_avant, &pixels(true)) {
                 if capture::preuve_par_les_pixels(t1, t2, av, ap) {
-                    vu.preuves.push("la zone autour du point a changé à l'écran".to_string());
+                    vu.preuves.push("la zone autour du point a changé à l'écran (preuve faible : un simple effet de survol donne le même constat)".to_string());
                 }
             }
         }
