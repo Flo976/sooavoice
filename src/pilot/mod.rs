@@ -734,6 +734,9 @@ struct Task {
     steps: VecDeque<String>,
     /// Geste non accordé par l'utilisateur (« Tsia » ou pas de réponse).
     refused: bool,
+    /// Témoin `freefall.temoin` du dossier de travail, enlevé quand la tâche est détruite :
+    /// `pilote-souris` ne fait aucun geste tant qu'il est là (deux souris à la fois).
+    _temoin: Option<freefall::Temoin>,
 }
 
 struct Worker {
@@ -2206,6 +2209,16 @@ impl Worker {
         let (program, args) = freefall::command_line(&self.s, text, &runs);
         self.next_id += 1;
         let id = self.next_id;
+        // Témoin pour `pilote-souris`, posé AVANT le lancement (pas d'instant où Freefall tourne
+        // sans lui) ; détruit, donc enlevé, si le lancement échoue. Un échec n'empêche pas la tâche
+        // (il est dit au journal).
+        let temoin = match freefall::Temoin::poser(&self.env.work_dir, std::process::id(), 0, id) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!(tache = id, "pilote : témoin de Freefall non posé ({e}) : la souris de Claude ne le verra pas");
+                None
+            }
+        };
         let run = match Running::spawn(&program, &args, &self.env.work_dir, id, self.run_tx.clone()) {
             Ok(r) => r,
             Err(e) => {
@@ -2222,6 +2235,10 @@ impl Worker {
         };
         self.set_phase(PilotPhase::Ready);
         info!(tache = id, pid = run.child.id(), caracteres = text.chars().count(), "pilote : tâche Freefall lancée");
+        if let Some(Err(e)) = temoin.as_ref().map(|t| t.completer(std::process::id(), run.child.id(), id)) {
+            // Le témoin posé reste vivant par l'application : la souris attend quand même.
+            warn!(tache = id, "pilote : numéro de Freefall non écrit dans le témoin ({e})");
+        }
         self.task = Some(Task {
             id,
             run,
@@ -2238,6 +2255,7 @@ impl Worker {
             last_line: String::new(),
             steps: VecDeque::new(),
             refused: false,
+            _temoin: temoin,
         });
         self.task_active.store(true, Ordering::SeqCst);
         self.set_phase(PilotPhase::Task);

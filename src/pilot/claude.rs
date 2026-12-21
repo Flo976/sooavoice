@@ -986,6 +986,20 @@ mod tests {
         }
         // Plus de capture par script : `pilote-ecran` la remplace.
         assert!(!c.contains("CopyFromScreen"));
+        // Souris de Claude (lots 3 à 7 : gestes, survol, défilement, numéros et points de capture, reprises) : l'outil, l'interdit de tout autre moyen après un refus, la
+        // question faite par Sooavoice, la relecture des onglets. Un élément sans nom n'« est
+        // refusé » nulle part : Sooavoice en demande l'accord.
+        for t in ["pilote-souris", "ni par Freefall", "texte voisin", "tabs_context_mcp", "--sans-action", "geste : ", "survol", "defiler", "--crans", "fin atteinte", "--reperes", "--capture <image> --numero <k>", "--capture <image> --point <x>,<y>", "pour un seul geste", "zones animées", "fais un clic simple", "une autre commande souris", "Jamais après un code 3 de `pilote-souris`", "capture sans fiche"] {
+            rang(t);
+        }
+        // « sans nom » suivi de « est refusé » dans la même phrase (80 caractères au plus), quelle
+        // que soit la suite (« sans nom dans un navigateur est refusé »).
+        let plat = c.split_whitespace().collect::<Vec<_>>().join(" ");
+        let sans_nom_refuse = plat.match_indices("sans nom").any(|(i, m)| {
+            let suite: String = plat[i + m.len()..].chars().take(80).take_while(|&ch| ch != '.').collect();
+            suite.contains("est refusé") || suite.contains("sont refusé")
+        });
+        assert!(!sans_nom_refuse, "{c}");
     }
 
     #[test]

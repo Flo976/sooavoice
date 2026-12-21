@@ -581,6 +581,53 @@ et de la fin de la question d'un accord sur la vraie voix. Les rapports des lots
 - L'état « session verrouillée » : ce qui reste possible, ce qui est refusé, et le dire.
 - Un journal consultable de ce qui a été fait et de ce qui a été vérifié.
 
+### 2.19 Mode pilote : la souris de Claude (état du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-pilote-souris-voix-design.md`)
+
+`pilote-souris` donne à Claude un vrai geste de souris (clic, double clic, clic droit, survol,
+défilement) sous le même verrou que `pilote-ui cliquer`. Le contrat, ses lots et leurs écarts font
+foi ; ce paragraphe en donne la carte. Phase 2 (ordres vocaux directs, moteur sans impression,
+trait `Bureau`) : pas commencée.
+
+- **Gestes** (`src/win/souris.rs`) : `geste(x, y, Geste, remettre_curseur) -> Result<Envoye, String>`,
+  un seul `SendInput` par geste (déplacement absolu sur le bureau virtuel, appui, relâchement ;
+  double clic en un lot ; bouton secondaire selon `SM_SWAPBUTTON`), `Molette(n)` bornée à −15..=15.
+  `Envoye` remet le curseur à sa destruction (même sur une erreur ou un panic) ou par
+  `remettre()` après le constat ; relâchement renvoyé si le lot part en partie. Mutex
+  `Local\sooavoice-souris` (`MUTEX_SOURIS`, `Verrou`) pris par `geste` et par la commande.
+  `pilote-ui pointer` passe par `geste_sans_verrou` (comportement inchangé).
+- **Commande** (`src/pilot/outils/souris/`) : `mod.rs` (arguments `SourisArgs`, contrôles dans
+  l'ordre du contrat, sortie `Sortie` imprimée à la fin : fenêtre, cible, ligne `geste :`, détails,
+  `ligne_durees`), `cherche.rs` (correspondance par nom, visibilité, ordre de lecture,
+  `contexte_plat`, `texte_voisin`, pur), `surete.rs` (refus propres à la souris, verrou des
+  gestes, `question_sans_nom`, calme, constat limité, pur), `lecture.rs` (lecture à plat en vue
+  brute avec surgissantes, chaîne sous le point par `RawViewWalker`, voisinage), `defile.rs`
+  (choix de la zone, constat du défilement, pur), `capture.rs` (fiche, conversion image → écran,
+  validité dans le temps, grille d'empreintes, réduction à deux bornes, pur).
+- **Captures numérotées** (`src/pilot/outils/reperes.rs`, `pilote-ecran --reperes --fenetre`) :
+  lecture à plat, points qui touchent vraiment chaque élément (`Session::touche`), dessin pur des
+  cadres, numéros et règle, fiche `ecran-<horodatage>.json` à côté du PNG dans
+  `%TEMP%\sooavoice-pilote-ecran`, empreinte SHA-256 de la fiche et instant du dernier geste par
+  fenêtre dans `%LOCALAPPDATA%\Sooavoice\pilote\captures` (protégé par le verrou).
+- **Verrou** (`verrou.rs`, `verrou_hook.rs`) : `pilote-souris` écrit en clair passe libre (le
+  jugement est dans l'outil) ; `verrou_hook::oublier_les_onglets` vide l'état des onglets de Chrome
+  de toutes les conversations avant et après tout geste de `pilote-souris`, `pilote-ui cliquer`,
+  `pointer` et `ecrire` (et, en secours, le hook l'oublie pour toute commande qui les contient) ;
+  `ACTIVATIONS_DU_PILOTE` refuse un geste aveugle enchaîné dans le même appel ; fiches `.json`
+  réservées ; `MOTIF_AVEUGLE` renvoie vers `pilote-souris`.
+- **Accord** : `outils::question` reçoit le verbe, `demander_accord` son `resume` ; élément sans
+  nom en contexte sensible : `surete::question_sans_nom(programme, texte_voisin)`, construite par
+  Sooavoice seul. Même chemin que `pilote-ui` (canal, un accord à la fois).
+- **Freefall** : l'application pose `freefall.temoin` (`freefall::Temoin`) dans
+  `%LOCALAPPDATA%\Sooavoice\pilote` pendant une tâche ; `pilote-souris` refuse tant qu'il est vivant.
+- **Mesure** : dernière ligne de chaque sortie (`ligne_durees` : lecture, premier plan, geste,
+  constat, total, en ms) ; `scripts\mesure-souris.ps1` en tire médiane et 95e centile
+  (`docs/MESURES.md`). Rien au journal.
+
+Non vérifié sur un vrai bureau à la date de ce texte : tout geste réel (clic, double clic, clic
+droit, survol, molette), une question d'accord réelle, `pilote-ecran --reperes`, la précision du
+pointage de Claude sur une capture (essai 4 du contrat). Seules des lectures à blanc
+(`--sans-action`) ont tourné.
+
 ## 3. Arborescence et répartition
 
 ```
@@ -624,7 +671,11 @@ src/pilot/kb/              mode pilote — base de connaissance du PC, PC.md
 src/pilot/confirm.rs       mode pilote — politique des confirmations de Freefall
 src/pilot/canal.rs         mode pilote — tube nommé local : essai par la voie réelle, accord vocal
 src/pilot/verrou.rs        mode pilote — classement pur des appels d'outil de Claude (verrous)
-src/pilot/outils/          mode pilote — pilote-ecran, pilote-ui, pilote-fichier (outils de Claude)
+src/pilot/outils/          mode pilote — pilote-ecran, pilote-ui, pilote-fichier, pilote-souris (outils de Claude)
+src/pilot/outils/reperes.rs  mode pilote — pilote-ecran --reperes : capture numérotée et sa fiche
+src/pilot/outils/souris/   mode pilote — pilote-souris : visée, sûreté, lecture sous le point, défilement, captures
+src/win/souris.rs          mode pilote — gestes de souris par SendInput, retour du curseur, mutex
+scripts/mesure-souris.ps1  mode pilote — médiane et 95e centile des durées de pilote-souris
 src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/ui/mod.rs              agent 4

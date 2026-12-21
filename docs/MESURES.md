@@ -28,6 +28,75 @@ unitaires ont tourné. Ce qui est en place pour mesurer :
 simple ; le délai jusqu'à la première parole de Claude ; le coût de la vérification d'une ouverture
 et d'un rangement ; la durée d'un accord vocal (question dite, réponse, verdict).
 
+## Mode pilote : souris de Claude, `pilote-souris` (21 décembre 2026)
+
+**Aucun vrai geste n'a encore été mesuré** : ni clic, ni double clic, ni clic droit, ni survol, ni
+molette, ni question d'accord. Les chiffres du contrat (`docs/superpowers/specs/2026-12-21-pilote-souris-voix-design.md`,
+« Rapidité » : ≈ 1,3 s par clic par nom, 95e centile ≤ 2,5 s ; `survol` ≈ 1,0 s ; `defiler`
+≈ 0,6 s, revu à ≈ 1 s au lot 4 ; `pilote-ecran --reperes` ≤ 600 ms) sont des **objectifs**, pas
+des mesures.
+
+### Ce qui a été mesuré : essais à blanc (`--sans-action`)
+
+Le 21/12/2026, PC de Florent (Windows 11, un écran 2560×1440), **build de mise au point non
+optimisé** (`cargo build --no-default-features`, profil `dev`) : les durées d'un build `release`
+devraient être plus courtes, elles restent à mesurer. Fenêtre active : Chrome sur une page de
+résultats de recherche (nombre d'éléments lus en vue brute non relevé). `--sans-action` lit la fenêtre, la cible,
+l'élément sous le point (une lecture, sans l'attente de 400 ms) et le voisinage, juge, et
+s'arrête : ni premier plan, ni geste, ni constat (leurs durées valent 0). 20 appels par ligne,
+par `scripts\mesure-souris.ps1` :
+
+| Commande | lecture (médiane / 95e c.) | total de la commande | processus entier |
+|---|---|---|---|
+| `pilote-souris clic active "Retour" --sans-action` (bouton de la barre d'outils) | 36 / 40 ms | 168 / 184 ms | 182 / 205 ms |
+| `pilote-souris defiler active --crans 3 --sans-action` (document de la page, `ScrollPattern`) | 37 / 40 ms | 58 / 62 ms | 71 / 78 ms |
+
+- « lecture » : lecture à plat et recherche de la cible par son nom (contrôle 4) ; objectif
+  ≤ 100 ms : tenu ici, sur une page déjà éveillée.
+- « total » : du début de la commande à sa dernière ligne ; « processus entier » : temps vu de
+  l'extérieur (lancement compris, ≈ 14 ms de plus). Pour `clic`, l'écart entre lecture et total
+  (≈ 130 ms) comprend la lecture sous le point et celle du voisinage (jusqu'à 20 000 noms lus) pour
+  le verrou ; elles n'ont pas été chronométrées à part.
+- Un nom **absent** dans un navigateur coûte 2,6 à 2,8 s de lecture (12 appels, même page) : la page est
+  relue pendant 2 s (`REVEIL_NAVIGATEUR`), au cas où le navigateur se réveille, avant le code 2.
+- Pas mesuré : le premier appel dans un navigateur endormi (le contrat l'estime à 2 s au plus).
+
+### Méthode (à suivre pour les vrais gestes)
+
+```powershell
+# à blanc (défaut : --sans-action ajouté, rien ne bouge)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mesure-souris.ps1 -Exe target\release\sooavoice.exe -N 20 clic active "Retour"
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mesure-souris.ps1 -Exe target\release\sooavoice.exe -N 20 defiler active --crans 3
+# vrais gestes : seulement sur la page ou la fenêtre d'essai, Florent prévenu
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mesure-souris.ps1 -Exe target\release\sooavoice.exe -N 20 -Reel clic <fenêtre d'essai> "<bouton>"
+```
+
+Les options du script (`-Exe`, `-N`, `-Reel`, `-Montrer`) s'écrivent en entier **avant** le geste ;
+tout le reste est transmis à `pilote-souris`, et une option du script écrite après le geste (ou
+abrégée, « -R ») est refusée, jamais prise pour `-Reel`. `--sans-action` n'est ajouté que s'il
+manque ; `-Montrer` imprime la commande qui serait lancée, sans rien lancer.
+
+Le script lance N fois la commande, lit la dernière ligne de chaque sortie
+(`durées : lecture … ms, premier plan … ms, geste … ms, constat … ms, total … ms`, que des
+nombres, jamais de nom) et le temps du processus entier, puis imprime médiane, 95e centile, minimum
+et maximum de chaque durée, et les codes de sortie. Le format de la ligne est lié au script par le
+test `ligne_des_durees_lue_par_la_mesure`.
+
+À mesurer ensuite, dans l'ordre du contrat (« Essais réels ») :
+
+1. lecture seule sur Chrome, Edge, l'Explorateur, les Paramètres : `pilote-ecran --reperes`
+   (durée de la recherche des points, nombre d'éléments en vue brute et en vue contrôle,
+   lisibilité des chiffres) et `pilote-souris … --sans-action`, en build `release` ;
+2. fenêtre Win32 d'essai : gestes reçus au bon point, curseur remis, molette avec et sans
+   « défiler les fenêtres inactives », réglage des seuils de pixels (écart moyen ≤ 6, bloc ≤ 24) ;
+3. page d'essai locale dans Edge à profil temporaire : icônes sans nom, menus, listes, canevas,
+   bouton « Envoyer » (code 3 attendu sans le oui de Florent) ;
+4. précision du pointage de Claude (`claude -p`, 20 cibles, `--numero` et `--point`) et
+   confirmation du niveau d'image standard (1 568 px de côté) ;
+5. durées des vrais gestes (20 par geste, médiane et 95e centile) : premier plan, deux lectures à
+   400 ms, geste, constat (400 ms, puis 1 s si rien n'est vu) ;
+6. une vraie tâche du mode pilote avec Florent.
+
 ## Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 
 **Le cas réel** : 02/11/2026 08:09-09:03, Google Meet, 54 min, **un seul** interlocuteur

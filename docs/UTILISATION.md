@@ -1413,7 +1413,9 @@ formes connues : une forme inhabituelle, un programme compilé ou Freefall (`pil
 --freefall`, qui a ses propres confirmations) lui échappent. La consigne de Claude lui interdit
 ces moyens pour les trois gestes ; ce n'est alors qu'une consigne, pas un mécanisme. `pilote-ui`
 a son propre verrou sur le nom du bouton et ce qui l'entoure : il demande l'accord à voix haute
-avant de cliquer, et rend le code 3 sans rien faire si l'accord n'est pas donné.
+avant de cliquer, et rend le code 3 sans rien faire si l'accord n'est pas donné. `pilote-souris`
+applique le même verrou à l'élément **réellement sous le curseur**, relu juste avant le geste
+(voir « La souris de Claude »).
 
 ### Les outils que Sooavoice donne à Claude
 
@@ -1431,6 +1433,10 @@ sortie ce qui a été **constaté**. Vous pouvez les lancer à la main pour voir
 | `pilote-ui ecrire <fenêtre> "<champ>" "<texte>"` | remplace le contenu d'un champ et le relit ; jamais un champ mot de passe |
 | `pilote-ui pointer <fenêtre> "<champ>"` | vrai clic au centre d'un champ de saisie, pour y placer le curseur (remplissage automatique du navigateur) ; prend le premier plan ; rien n'est cliqué si autre chose que ce champ se trouve à son emplacement ; jamais un champ mot de passe |
 | `pilote-ui attendre <fenêtre> "<texte>" [--delai <s>]` | attend qu'un élément de ce nom apparaisse (15 s par défaut, 600 s au plus) |
+| `pilote-ecran --reperes --fenetre <fenêtre>` | capture d'une fenêtre où chaque élément lisible porte un numéro de capture `[k]` (liste aussi en texte), avec une règle graduée tous les 100 px ; pour `pilote-souris` |
+| `pilote-souris <geste> <fenêtre> "<nom>" [--role <rôle>]` | **vrai geste de souris** (`clic`, `double`, `droit`, `survol`) sur un élément nommé ; la fenêtre passe au premier plan, le curseur revient ; voir « La souris de Claude » |
+| `pilote-souris <geste> <fenêtre> --capture <image> --numero <k>` ou `--point <x>,<y>` | même geste sur un numéro ou un point d'une capture `--reperes` (60 s, un seul geste) |
+| `pilote-souris defiler <fenêtre> ["<zone>"] --crans <n>` | fait défiler une zone (de -15 à 15 crans, négatif vers le haut), par l'accessibilité d'abord, sinon à la molette |
 | `pilote-fichier chercher <mots> [--type pdf,docx] [--dans <dossier>]` | cherche par le nom dans vos dossiers (Documents, Bureau, Téléchargements…, `dev`, dossiers synchronisés), en lecture seule ; dit si un candidat est net |
 | `pilote-fichier ouvrir "<chemin>"` | ouvre avec l'application par défaut et constate la fenêtre ; refuse programmes, scripts et raccourcis |
 
@@ -1446,12 +1452,13 @@ sortie ce qui a été **constaté**. Vous pouvez les lancer à la main pour voir
   non constaté », code 1.
 - `pilote-fichier ouvrir` ne tient pas un terminal pour la preuve de l'ouverture (le titre de
   celui où tourne Claude reprend souvent le nom du fichier demandé).
-- Codes de `pilote-ecran`, `pilote-ui` et `pilote-fichier` : **0** le geste a agi, constat à
+- Codes de `pilote-ecran`, `pilote-ui`, `pilote-souris` et `pilote-fichier` : **0** le geste a agi, constat à
   l'appui (pour un clic : ce qui a changé, pas la preuve que le but est atteint) ; **1** échec
   ou effet non constaté ; **2** ambigu ou introuvable (candidats listés, rien n'est fait) ; **3**
   refusé, rien n'est fait : accord vocal non donné ou impossible à demander pour un geste
-  verrouillé, ou mot de passe (`pilote-ui`), fenêtre de Sooavoice, programme, script, raccourci
-  ou fichier sans extension (`pilote-fichier ouvrir`).
+  verrouillé, ou mot de passe (`pilote-ui`, `pilote-souris`), élément sans nom dans un contexte
+  sensible sans votre oui, double clic verrouillé, clic droit qui collerait (`pilote-souris`),
+  fenêtre de Sooavoice, programme, script, raccourci ou fichier sans extension (`pilote-fichier ouvrir`).
 - Codes de `pilote-ordre` : **0** l'ordre est parti, et la ligne « vérifié » dit si l'effet est
   constaté ; **1** échec (ou tâche Freefall non finie, ou réponse de ChatGPT non lue, par exemple
   « conversation trop longue pour être lue en entier » quand la fenêtre dépasse ce que Sooavoice
@@ -1462,7 +1469,118 @@ sortie ce qui a été **constaté**. Vous pouvez les lancer à la main pour voir
   sortie. `pilote-ordre` y note son début et sa fin (nombres et durées).
 - Jamais essayés sur un vrai bureau à ce jour : `pilote-ecran`, `pilote-ui` et `pilote-fichier
   ouvrir` ne sont couverts que par des tests de leur logique. En particulier, rien ne prouve encore
-  que Chrome expose le contenu de ses pages à `pilote-ui`.
+  que Chrome expose le contenu de ses pages à `pilote-ui`. (Depuis, `pilote-souris --sans-action` a lu
+  une page de Chrome en vue brute ; voir « La souris de Claude ».)
+
+### La souris de Claude (`pilote-souris`)
+
+Quand un élément n'a pas de nom, ne réagit qu'à la souris (double clic, clic droit, menu au
+survol, zone à faire défiler) ou ne se laisse pas actionner par `pilote-ui cliquer`, Claude se
+sert d'une vraie souris : `pilote-souris`. Elle remplace Freefall pour ces cas : plus rapide, et
+Sooavoice lit ce qu'elle va toucher. Le défilement à la voix (« défile », « descends ») ne change pas.
+
+**Ce que vous voyez.** Pour un clic, un double clic, un clic droit ou un survol, la fenêtre visée
+**passe au premier plan** (même si vous travailliez dans une autre) et le curseur va sur
+l'élément, puis **revient où il était** une fois le résultat constaté. Après un survol, il reste
+sur l'élément pour que le menu reste ouvert. Le défilement se fait le plus souvent sans souris
+ni premier plan (par l'accessibilité) ; sinon à la molette au point, la fenêtre pouvant passer
+devant. Claude préfère donc `pilote-ui cliquer`, qui ne déplace rien, quand il suffit.
+
+**Vous gardez la main.** Avant de bouger la souris, Sooavoice attend **1 s sans saisie de votre
+part** (clavier ou souris) et renonce au bout de **3 s** : rien n'est fait (« l'utilisateur se
+sert de la souris »), Claude relancera plus tard. Rien non plus si un bouton de la souris ou Ctrl,
+Alt, Maj, Windows est enfoncé, si la session est verrouillée, si la souris est sur un autre PC
+(Synergy), si une tâche Freefall tourne, ou si une autre commande `pilote-souris` est en cours
+(une à la fois : mutex `Local\sooavoice-souris`).
+
+**Comment Claude vise.** Trois façons, une par appel :
+
+| Visée | Commande | Pour |
+|---|---|---|
+| par le nom | `pilote-souris clic chrome "Exporter" [--role Bouton]` | un élément nommé ; plusieurs candidats : code 2 et leur liste |
+| par un numéro de capture | `pilote-ecran --reperes --fenetre chrome`, puis `pilote-souris clic chrome --capture <image> --numero 12` | une icône sans nom ; chaque élément lisible porte un numéro `[k]` sur l'image |
+| par un point | même capture, puis `--capture <image> --point 812,344` | un dessin, une image, un canevas immobile ; pixels de l'image, règle tous les 100 px |
+
+Une capture `--reperes` ne vaut que **60 s**, tant que la fenêtre n'a pas bougé, et pour **un
+seul geste** dans cette fenêtre (un geste ou un défilement la rend caduque) ; pour un point, la zone
+autour doit être restée identique à l'image. Sinon : rien n'est fait, Claude refait la capture. Les
+numéros sont dessinés dans l'image, pas à l'écran : vous ne voyez rien. À côté de chaque image,
+une fiche `ecran-<horodatage>.json` sert à Sooavoice seul ; le verrou interdit à Claude de la lire
+ou de l'écrire, et Sooavoice refuse une fiche dont l'empreinte n'est pas celle qu'il a gardée.
+
+**Ce qui est jugé.** Juste avant le geste, Sooavoice lit l'élément **réellement sous le point**
+(deux lectures concordantes à 400 ms, puis une dernière juste avant d'appuyer), jamais le nom donné
+par Claude, et le juge par le même verrou que `pilote-ui cliquer` :
+
+- **envoi, paiement, suppression définitive** (aussi le texte « 12,90 € » d'un lien « Payer ») :
+  question à voix haute, comme pour les autres verrous (« Je dois cliquer sur « Envoyer » … Je le
+  fais ? ») ;
+- **élément sans nom** dans un navigateur, une messagerie, une application du Store, un programme
+  inconnu, une application de `toujours_demander_apps` ou une fenêtre de `titres_messagerie`, ou
+  dans un dialogue de paiement ou de suppression définitive (quel que soit le programme) : Sooavoice
+  vous **demande un oui**, par une question qu'il construit lui-même à partir de ce qu'il lit, jamais
+  d'une description venue de Claude : « Je dois cliquer sur un élément sans nom dans chrome, près
+  de « Rechercher ». D'accord ? » (le programme, puis le texte lisible le plus proche du point, à
+  200 px au plus, 60 caractères), ou « … dans chrome, aucun texte lisible autour. D'accord ? ».
+  Dans une page web, ce texte voisin est celui de la page : la question dit où est l'élément, pas
+  ce qu'il fait. À vous de juger ;
+- un élément sans nom dans un programme connu et non sensible (Paint, un logiciel métier) : le clic
+  part sans question ;
+- `droit`, `survol` et `defiler` ne valident rien : jamais de question ; c'est le clic suivant,
+  dans le menu ouvert, qui est jugé.
+
+Après un oui, la fenêtre, le point et l'élément sont relus : s'ils ont bougé pendant la question,
+rien n'est fait. **Non, pas de réponse, ou question impossible** : code 3, rien n'est fait, et la
+consigne interdit à Claude d'essayer autrement (ni Freefall, ni clic par référence dans Chrome, ni
+script) ; il doit vous dire que le geste n'a pas été fait.
+
+**Toujours refusés** (code 3, sans question) : un champ mot de passe ; une fenêtre de Sooavoice ;
+un double clic sur un élément verrouillé ou sans nom en contexte sensible (« fais un clic simple » :
+un seul oui ne couvre pas deux clics) ; un double clic, ou « Ouvrir » / « Exécuter en tant
+qu'administrateur », dans l'Explorateur ou sur le bureau (Claude passe par `pilote-fichier
+ouvrir`) ; un clic droit dans un terminal, ou dans un éditeur (VS Code, Cursor, JetBrains) ou sur
+un élément nommé « Terminal… » quand le presse-papiers contient plusieurs lignes (le collage y
+exécuterait des commandes).
+
+**Défilement.** `pilote-souris defiler chrome --crans 3` fait défiler la page (sans zone : le
+document du navigateur, ou la zone au centre de la fenêtre). La molette n'est jamais envoyée sur
+une liste déroulante, un champ numérique ou un curseur de réglage, dont elle changerait la valeur
+(code 1). La sortie dit `défilement : 40 % → 65 %`, `fin atteinte : oui/non` et les éléments
+entrés dans la vue.
+
+**La sortie.** Chaque appel imprime la fenêtre, la cible, puis une ligne fixe `geste : fait` ou
+`geste : non fait (<raison>)` (ou `fait (en partie)`), ce qui a été lu sous le point, ce qui a été
+**constaté** (élément changé ou disparu, fenêtre du programme apparue, focus, entrées du menu
+ouvert par un clic droit, pixels changés pour un point sans élément nommé) ou « effet non
+constaté », et une dernière ligne `durées : lecture …, premier plan …, geste …, constat …,
+total … ms` (que des nombres). « non fait » se corrige et se relance sans risque ; « fait » sans
+constat se relit avant de recommencer. Codes : 0 fait et constaté, 1 non fait ou effet non
+constaté, 2 ambigu, introuvable, hors de la vue ou capture sans fiche, 3 refusé.
+
+**Essayer à la main, sans rien bouger** : `--sans-action` décrit la fenêtre, la cible, l'élément
+sous le point et le verdict (« le geste serait fait sans question », « demanderait l'accord : … »,
+ou le refus), sans premier plan, sans geste, sans question :
+
+```powershell
+sooavoice.exe pilote-souris clic active "Retour" --sans-action | Write-Output; $LASTEXITCODE
+sooavoice.exe pilote-souris defiler active --crans 3 --sans-action | Write-Output; $LASTEXITCODE
+```
+
+Le `| Write-Output` est nécessaire : `sooavoice.exe` est une application fenêtrée, et sans tube
+PowerShell n'attend pas sa fin (la sortie arrive après l'invite et `$LASTEXITCODE` est faux).
+Code 0 quand le geste serait permis (y compris après un oui), 3 quand il serait refusé ; 1 ou 2
+quand il ne pourrait pas être fait, pour les mêmes motifs que sans l'option (fenêtre introuvable
+ou ambiguë, capture périmée, Freefall en cours…), et 1 pour `defiler` quand la molette, seul
+moyen, tomberait sur une valeur (liste déroulante, champ numérique, curseur de réglage).
+
+**Hors de cette version** : glisser-déposer ; jeux, vidéos, cartes et toute zone animée (la zone
+change entre la capture et le geste : refus à chaque fois) ; clic du milieu, défilement horizontal,
+Ctrl+clic, Maj+clic, appui long ; viser sur une capture de tout l'écran ; les ordres vocaux directs
+(« clique sur … »), prévus ensuite.
+
+**Pas encore essayé avec un vrai geste.** À ce jour, seules la logique (tests) et des lectures à
+blanc (`--sans-action`, dans Chrome) ont tourné ; aucun clic réel, aucune question d'accord réelle,
+aucune capture `--reperes` sur le bureau. Les durées lues à blanc sont dans `docs/MESURES.md`.
 
 ### Ranger les fenêtres et aller sur un onglet
 
@@ -1840,6 +1958,9 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Empreintes vocales (chiffrées) | `%LOCALAPPDATA%\Sooavoice\voix\` |
 | Audio temporaire d'une réunion (supprimé après le nommage) | `%LOCALAPPDATA%\Sooavoice\reunion-temp\` |
 | Mode pilote : traces des tâches Freefall, état du modèle (`status.json`) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
+| Mode pilote : témoin « Freefall en cours » (`freefall.temoin`, enlevé à la fin de la tâche) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
+| Mode pilote : captures PNG et fiches `ecran-*.json` de `pilote-ecran` (supprimées après 10 minutes) | `%TEMP%\sooavoice-pilote-ecran\` |
+| Mode pilote : empreintes des fiches et instant du dernier geste par fenêtre (`pilote-souris`) | `%LOCALAPPDATA%\Sooavoice\pilote\captures\` |
 
 L'historique et les textes personnels sont dans `%LOCALAPPDATA%` (« Local ») : ils ne suivent pas
 un profil itinérant ni une synchronisation du profil. Ils ne sont pas chiffrés. L'ancien

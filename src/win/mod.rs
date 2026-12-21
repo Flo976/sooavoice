@@ -15,6 +15,7 @@ pub mod instance;
 pub mod selection;
 pub mod ptt;
 pub mod session;
+pub mod souris;
 pub mod synergy;
 pub mod userinput;
 

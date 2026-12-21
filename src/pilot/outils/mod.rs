@@ -1,11 +1,17 @@
-//! Outils du pilote pour Claude (le cerveau) : trois sous-commandes courtes, sans l'application,
+//! Outils du pilote pour Claude (le cerveau) : quatre sous-commandes courtes, sans l'application,
 //! qui VÉRIFIENT leur effet et le disent sur la sortie standard.
 //!
-//! - `pilote-ecran` (`ecran`) : état des fenêtres en texte, puis capture PNG ;
+//! - `pilote-ecran` (`ecran`) : état des fenêtres en texte, puis capture PNG (numérotée pour
+//!   `pilote-souris` avec `--reperes`, `reperes`) ;
 //! - `pilote-ui` (`ui`) : UI Automation sur une fenêtre (lire, cliquer, écrire, attendre), sans
 //!   souris ni clavier simulés et sans prendre le premier plan (sauf `pointer` : vrai clic dans
 //!   un champ de saisie) ;
-//! - `pilote-fichier` (`fichier`) : recherche d'un fichier par son nom, ouverture constatée.
+//! - `pilote-fichier` (`fichier`) : recherche d'un fichier par son nom, ouverture constatée ;
+//! - `pilote-souris` (`souris`) : vrai geste de souris (clic, double clic, clic droit, survol) sur
+//!   un élément nommé, jugé sur l'élément réellement sous le point ; la fenêtre passe au premier
+//!   plan et le curseur revient où il était (sauf survol). Visée aussi par un numéro ou un point
+//!   d'une capture `--reperes`. Défilement d'une zone par l'accessibilité d'abord, sinon par la
+//!   molette.
 //!
 //! Codes de sortie communs : 0 fait et constaté ; 1 échec (motif sur la sortie) ; 2 ambigu ou
 //! introuvable (candidats listés) ; 3 refusé (verrou, mot de passe, fichier exécutable).
@@ -23,6 +29,8 @@ macro_rules! dire {
 
 pub mod ecran;
 pub mod fichier;
+pub mod reperes;
+pub mod souris;
 pub mod ui;
 
 use std::path::PathBuf;
@@ -54,6 +62,9 @@ pub struct EcranArgs {
     /// État en texte seulement, sans capture
     #[arg(long)]
     pub sans_image: bool,
+    /// Capture numérotée pour pilote-souris (avec --fenetre) : chaque élément visible lisible porte un numéro de capture [k], listé aussi en texte
+    #[arg(long, requires = "fenetre", conflicts_with_all = ["sans_image", "ecran"])]
+    pub reperes: bool,
 }
 
 /// Actions de `pilote-ui`.
@@ -89,7 +100,7 @@ pub enum UiAction {
         #[arg(long)]
         n: Option<usize>,
     },
-    /// Place le curseur dans un champ de saisie par un vrai clic au centre de son rectangle (seul geste à la souris de Sooavoice) ; jamais dans un champ mot de passe
+    /// Place le curseur dans un champ de saisie par un vrai clic au centre de son rectangle ; jamais dans un champ mot de passe
     Pointer {
         /// Fenêtre : « active », un programme (chrome, terminal…) ou des mots du titre
         fenetre: String,
@@ -124,6 +135,52 @@ pub enum UiAction {
         #[arg(long, default_value_t = 15)]
         delai: u64,
     },
+}
+
+/// Geste de `pilote-souris` (lots 3 et 4 : clic, double clic, clic droit, survol, défilement).
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GesteSouris {
+    /// Clic du bouton principal
+    Clic,
+    /// Double clic du bouton principal
+    Double,
+    /// Clic droit (menu contextuel)
+    Droit,
+    /// Survol : le curseur va sur l'élément et y reste (menu au survol, infobulle)
+    Survol,
+    /// Défilement vertical d'une zone, de --crans crans (sans souris si possible)
+    Defiler,
+}
+
+/// Arguments de `pilote-souris`.
+#[derive(clap::Args, Debug, Clone)]
+#[command(group(clap::ArgGroup::new("visee").args(["numero", "point"])))]
+pub struct SourisArgs {
+    /// Geste : clic, double, droit, survol, defiler
+    #[arg(value_enum)]
+    pub geste: GesteSouris,
+    /// Fenêtre : « active », un programme (chrome, terminal…) ou des mots du titre
+    pub fenetre: String,
+    /// Nom de l'élément (sans accents ni casse ; exact d'abord, puis mots entiers). Exigé, sauf avec --capture --numero et pour defiler (nom de la zone, facultatif : sans lui, la page ou le centre de la fenêtre)
+    pub nom: Option<String>,
+    /// Crans de défilement, pour defiler seulement : de -15 à 15, sans zéro ; négatif : vers le haut
+    #[arg(long, allow_negative_numbers = true)]
+    pub crans: Option<i32>,
+    /// Seulement ce rôle (Bouton, Lien, Onglet…)
+    #[arg(long)]
+    pub role: Option<String>,
+    /// Capture numérotée (ligne « image : » de pilote-ecran --reperes --fenetre <fenêtre>) où prendre le numéro --numero ou le point --point
+    #[arg(long, value_name = "IMAGE", conflicts_with_all = ["nom", "role"], requires = "visee")]
+    pub capture: Option<PathBuf>,
+    /// Numéro de capture [k] de l'élément visé, sur l'image --capture (valable 60 s et pour un seul geste)
+    #[arg(long, value_name = "K", requires = "capture")]
+    pub numero: Option<usize>,
+    /// Point visé x,y en pixels de l'image --capture (règle sur ses bords), pour un endroit sans numéro : dessin, image, canevas immobile (valable 60 s et pour un seul geste)
+    #[arg(long, value_name = "X,Y", requires = "capture", allow_hyphen_values = true)]
+    pub point: Option<String>,
+    /// Essai à blanc : décrit la cible, l'élément sous le point et le verdict, sans geste, sans premier plan, sans accord demandé
+    #[arg(long)]
+    pub sans_action: bool,
 }
 
 /// Actions de `pilote-fichier`.
@@ -448,14 +505,25 @@ fn categorie_du_nom(n: &str, prog: &str) -> Option<Categorie> {
     Some(Categorie::Envoi)
 }
 
-fn question(nom: &str, prog: &str, categorie: Categorie, precision: &str) -> String {
+/// Le nom seul évoque un paiement, une suppression définitive ou un envoi, quel que soit le
+/// programme : un conteneur ainsi nommé (un `div` sans rôle « Envoyer ») garde son nom pour le
+/// verrou des gestes, même quand il n'est pas un porteur.
+pub(crate) fn nom_verrouille(nom: &str) -> bool {
+    categorie_du_nom(&normalize(nom), "").is_some()
+}
+
+/// Verbe de la question d'un clic (le seul geste de souris qu'un accord peut couvrir en v1 : le
+/// double clic verrouillé est refusé ; le paramètre sert à la phase 2, à la voix).
+const VERBE_CLIC: &str = "cliquer sur";
+
+fn question(verbe: &str, nom: &str, prog: &str, categorie: Categorie, precision: &str) -> String {
     let ou = if prog.is_empty() { "cette fenêtre" } else { prog };
     let quoi = match categorie {
         Categorie::Paiement => "c'est un paiement",
         Categorie::Suppression => "c'est une suppression définitive",
         Categorie::Envoi => "cela envoie ou publie quelque chose",
     };
-    format!("Je dois cliquer sur « {} » dans {ou} : {quoi}{precision}. Je le fais ?", tronque(nom, 60))
+    format!("Je dois {verbe} « {} » dans {ou} : {quoi}{precision}. Je le fais ?", tronque(nom, 60))
 }
 
 /// Geste verrouillé : le NOM de l'élément à actionner évoque un paiement, une suppression
@@ -468,12 +536,12 @@ pub fn geste_verrouille(nom: &str, programme: &str) -> Option<(Categorie, String
     let n = normalize(nom);
     let prog = programme_nu(programme);
     let categorie = categorie_du_nom(&n, &prog)?;
-    Some((categorie, question(nom, &prog, categorie, "")))
+    Some((categorie, question(VERBE_CLIC, nom, &prog, categorie, "")))
 }
 
 /// Catégorie dite par le cadre d'un bouton de confirmation : étape de paiement ou suppression
 /// définitive. (Pas d'envoi : un titre qui parle d'envoyer ne dit pas que « OK » envoie.)
-fn categorie_du_cadre(cadre: &[String]) -> Option<Categorie> {
+pub(crate) fn categorie_du_cadre(cadre: &[String]) -> Option<Categorie> {
     let mut vue = None;
     for texte in cadre {
         let n = normalize(texte);
@@ -503,7 +571,10 @@ pub fn geste_verrouille_dans(nom: &str, programme: &str, porteurs: &[String], ca
     let prog = programme_nu(programme);
     for p in porteurs {
         if let Some(c) = categorie_du_nom(&normalize(p), &prog) {
-            return Some((c, question(nom, &prog, c, &format!(" (il est dans « {} »)", tronque(p, 60)))));
+            // La question nomme ce qui est vu : le nom de l'élément s'il en a un, sinon le porteur
+            // (jamais « « » »).
+            let (dit, precision) = if nom.trim().is_empty() { (p.as_str(), String::new()) } else { (nom, format!(" (il est dans « {} »)", tronque(p, 60))) };
+            return Some((c, question(VERBE_CLIC, dit, &prog, c, &precision)));
         }
     }
     let n = normalize(nom);
@@ -520,14 +591,48 @@ pub fn geste_verrouille_dans(nom: &str, programme: &str, porteurs: &[String], ca
         Categorie::Paiement if !confirme => return None,
         c => c,
     };
-    Some((c, question(nom, &prog, c, ", d'après ce qui l'entoure")))
+    Some((c, question(VERBE_CLIC, nom, &prog, c, ", d'après ce qui l'entoure")))
+}
+
+/// Juste avant un geste fait hors du navigateur (`pilote-ui cliquer`, `pointer`, `ecrire`, et
+/// `pilote-souris`) : le verrou oublie les onglets de Chrome de toutes les conversations
+/// (`verrou_hook::oublier_les_onglets`). `Err(code)` : l'état n'a pas pu être écrit, la sortie le
+/// dit et le geste ne doit pas partir (code 1).
+pub fn oublier_les_onglets() -> Result<(), i32> {
+    issue_de_l_oubli(crate::pilot::verrou_hook::oublier_les_onglets()).map_err(|(code, ligne)| {
+        dire!("{ligne}");
+        code
+    })
+}
+
+/// Code et ligne de sortie d'un oubli des onglets avant le geste (pur, testé).
+fn issue_de_l_oubli(r: Result<(), String>) -> Result<(), (i32, String)> {
+    r.map_err(|e| (CODE_ECHEC, format!("échec : état du navigateur non mis à jour ({}) ; rien n'a été fait", tronque(&e, 120))))
+}
+
+/// Juste après le constat du geste : oubli de nouveau. Un relevé des onglets (`tabs_context_mcp`)
+/// lancé en parallèle et arrivé entre le premier oubli et la fin de la navigation aurait noté
+/// l'ancienne page ; la fenêtre de course se referme ici (sauf navigation plus lente que le
+/// constat). Le geste a eu lieu : un échec est dit, sans changer le code de sortie.
+pub fn oublier_les_onglets_apres() {
+    if let Some(ligne) = ligne_de_l_oubli_apres(crate::pilot::verrou_hook::oublier_les_onglets()) {
+        dire!("{ligne}");
+    }
+}
+
+/// Ligne de sortie d'un oubli après le geste qui a échoué (pur, testé).
+fn ligne_de_l_oubli_apres(r: Result<(), String>) -> Option<String> {
+    r.err().map(|e| {
+        format!("attention : état du navigateur non mis à jour après le geste ({}) ; relève les onglets (tabs_context_mcp) avant tout geste dans le navigateur", tronque(&e, 120))
+    })
 }
 
 /// Point d'appel unique de l'accord vocal avant un geste verrouillé : la question est posée à la
 /// voix par l'application, par le même canal que le hook du verrou. `Ok(true)` : accordé (un oui
-/// venu du micro) ; `Ok(false)` : pas de oui ; `Err` : accord impossible à demander.
-fn demander_accord(categorie: Categorie, question: &str) -> Result<bool, String> {
-    let d = Demande { categorie, question, resume: "geste verrouillé dans une fenêtre (pilote-ui)", retenir: &[] };
+/// venu du micro) ; `Ok(false)` : pas de oui ; `Err` : accord impossible à demander. `resume` :
+/// pour le journal de l'application, sans donnée personnelle (« … (pilote-ui) », « … (pilote-souris) »).
+fn demander_accord(categorie: Categorie, question: &str, resume: &str) -> Result<bool, String> {
+    let d = Demande { categorie, question, resume, retenir: &[] };
     accord_en_resultat(crate::pilot::verrou_hook::accord_vocal(&d), categorie)
 }
 
@@ -544,6 +649,23 @@ fn accord_en_resultat(issue: Issue, categorie: Categorie) -> Result<bool, String
 mod tests {
     use super::*;
     use crate::pilot::arrange::Rect;
+
+    /// Oubli des onglets autour d'un geste (`cliquer`, `pointer`, `ecrire`) : avant, un échec
+    /// arrête tout (code 1, « rien n'a été fait ») ; après, il est dit sans changer le code.
+    #[test]
+    fn oubli_des_onglets_code_et_message() {
+        assert_eq!(issue_de_l_oubli(Ok(())), Ok(()));
+        let (code, ligne) = issue_de_l_oubli(Err("fichier tenu par un autre".into())).unwrap_err();
+        assert_eq!(code, CODE_ECHEC);
+        assert_eq!(ligne, "échec : état du navigateur non mis à jour (fichier tenu par un autre) ; rien n'a été fait");
+        // Motif borné : la ligne reste courte.
+        let (_, ligne) = issue_de_l_oubli(Err("x".repeat(500))).unwrap_err();
+        assert!(ligne.chars().count() < 200, "{ligne}");
+        assert_eq!(ligne_de_l_oubli_apres(Ok(())), None);
+        let apres = ligne_de_l_oubli_apres(Err("disque plein".into())).unwrap();
+        assert!(apres.starts_with("attention : ") && apres.contains("(disque plein)") && apres.contains("tabs_context_mcp"), "{apres}");
+        assert!(!apres.contains("rien n'a été fait"), "le geste a eu lieu");
+    }
 
     fn fen(hwnd: isize, exe: &str, title: &str) -> WinInfo {
         WinInfo {
