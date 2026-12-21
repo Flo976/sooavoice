@@ -362,27 +362,16 @@ pub fn vram_libre_nvidia(nom: &str) -> Option<u64> {
     use std::os::windows::process::CommandExt;
     let systeme = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("nvidia-smi.exe"));
     let exe = systeme.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("nvidia-smi"));
-    let mut child = std::process::Command::new(exe)
-        .args(["--query-gpu=name,memory.free", "--format=csv,noheader,nounits"])
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--query-gpu=name,memory.free", "--format=csv,noheader,nounits"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .spawn()
-        .ok()?;
-    let fin = Instant::now() + Duration::from_secs(5);
-    loop {
-        match child.try_wait() {
-            Ok(Some(s)) if s.success() => break,
-            Ok(None) if Instant::now() < fin => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = sonder(cmd, Duration::from_secs(5), |_, _| {})?;
+    if !out.status.success() {
+        return None;
     }
-    let out = child.wait_with_output().ok()?;
     vram_dans(&String::from_utf8_lossy(&out.stdout), nom)
 }
 
@@ -915,17 +904,16 @@ impl Lanceur for LanceurLlama {
     }
 }
 
-/// Sortie de `llama-server --list-devices` (sans fenêtre, 20 s au plus).
-fn lister_peripheriques(exe: &Path) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("--list-devices")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+/// Sonde sans fenêtre (`llama-server --list-devices`, nvidia-smi) : dans un job Windows
+/// KILL_ON_JOB_CLOSE (elle meurt avec Sooavoice, même tué en plein milieu), arrêtée au-delà de
+/// `delai`. `lancee` voit le job et le processus juste après le lancement (tests). None : non
+/// lancée, ou arrêtée faute de fin à temps.
+fn sonder(mut cmd: std::process::Command, delai: Duration, lancee: impl FnOnce(Option<&crate::pilot::freefall::KillJob>, &std::process::Child)) -> Option<std::process::Output> {
+    let job = crate::pilot::freefall::KillJob::new().map_err(|e| debug!("correcteur : job Windows impossible pour une sonde ({e})")).ok();
     let mut child = cmd.spawn().ok()?;
-    let fin = Instant::now() + Duration::from_secs(20);
+    let job = job.filter(|j| j.assign(&child).map_err(|e| debug!("correcteur : sonde hors du job Windows ({e})")).is_ok());
+    lancee(job.as_ref(), &child);
+    let fin = Instant::now() + delai;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -937,7 +925,19 @@ fn lister_peripheriques(exe: &Path) -> Option<String> {
             }
         }
     }
-    let out = child.wait_with_output().ok()?;
+    child.wait_with_output().ok()
+}
+
+/// Sortie de `llama-server --list-devices` (sans fenêtre, 20 s au plus).
+fn lister_peripheriques(exe: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--list-devices")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = sonder(cmd, Duration::from_secs(20), |_, _| {})?;
     Some(format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
@@ -1467,6 +1467,32 @@ impl Boucle {
     }
 }
 
+
+#[cfg(test)]
+mod tests_sonde {
+    use super::*;
+
+    /// Relecture M6 : une sonde (`llama-server --list-devices`, nvidia-smi) tourne dans un job
+    /// Windows KILL_ON_JOB_CLOSE (elle ne survit pas à Sooavoice), et une sonde muette est arrêtée
+    /// au bout du délai.
+    #[test]
+    fn sonde_dans_le_job_et_bornee() {
+        use std::os::windows::process::CommandExt;
+        let systeme = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot")).join("System32");
+        let commande = |exe: &str, args: &[&str]| {
+            let mut c = std::process::Command::new(systeme.join(exe));
+            c.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).creation_flags(0x0800_0000);
+            c
+        };
+        let mut dans_le_job = false;
+        let out = sonder(commande("cmd.exe", &["/c", "echo sonde"]), Duration::from_secs(10), |j, c| dans_le_job = j.is_some_and(|j| j.contient(c))).expect("sonde lancée");
+        assert!(dans_le_job, "sonde hors du job Windows");
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("sonde"));
+        let t = Instant::now();
+        assert!(sonder(commande("PING.EXE", &["-n", "30", "127.0.0.1"]), Duration::from_millis(300), |_, _| {}).is_none());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+}
 
 #[cfg(test)]
 mod tests {

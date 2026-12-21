@@ -13,8 +13,10 @@ jamais.** Tout tourne sur le PC, sans Internet ni Claude.
 ## 1 bis. Déclenchement : le mode « correction auto » (demandé le 21/12/2026)
 
 - Un **petit carré dans un coin du bouton flottant** montre que le mode est actif. Un clic sur ce
-  carré l'active ou le coupe (le reste du bouton garde son clic actuel) ; une case du menu (clic
-  droit, icône de notification) fait la même chose. L'état est gardé dans `config.toml`.
+  carré le coupe (le reste du bouton garde son clic actuel) ; une case du menu (clic droit, icône
+  de notification) l'allume ou le coupe. Mode éteint, rien n'est dessiné dans le coin et tout le
+  bouton garde son clic (après relecture I3 : un clic pour couper le micro ne doit jamais allumer
+  un mode non demandé). L'état est gardé dans `config.toml`.
 - Mode actif : **après X secondes de silence** qui suivent une phrase tapée, Sooavoice corrige ce
   qu'il a tapé depuis la dernière correction (les phrases pas encore corrigées), pas plus.
 - La minuterie repart à chaque nouvelle parole. Si l'utilisateur reparle, tape ou clique pendant
@@ -25,7 +27,8 @@ jamais.** Tout tourne sur le PC, sans Internet ni Claude.
 - Réalisé (`src/correction_auto.rs`, branché dans `app::output_loop`) : silence 2 s par défaut,
   `[correcteur] delai_silence_s` (1 à 10) et `correction_auto` ; carré bleu (`accent_text`) cerné
   de blanc dans le coin bas-droit, absent quand le mode est éteint ; zone de clic = coin bas-droit
-  (au-delà de 62 % en largeur et 60 % en hauteur). Une parole sans phrase fait repartir l'attente,
+  (au-delà de 62 % en largeur et 60 % en hauteur), active seulement quand le carré est dessiné
+  (`icons::clic_sur_le_carre`). Une parole sans phrase fait repartir l'attente,
   une frappe ou un clic l'arrête jusqu'à la phrase suivante. Rien n'est dit ni gardé dans
   l'historique quand rien n'est corrigé.
 - Après relecture (21/12/2026), pour « Amboary » comme pour le mode auto : un ordre du pilote

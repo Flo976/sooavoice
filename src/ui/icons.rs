@@ -66,6 +66,14 @@ pub fn dans_coin_correction(x: i32, y: i32, size: i32) -> bool {
     (x as f32 + 0.5) / s >= COIN_CLIC_X && (y as f32 + 0.5) / s >= COIN_CLIC_Y
 }
 
+/// Le clic en (`x`, `y`) vise-t-il le carré « correction auto » ? Seulement s'il est dessiné
+/// (mode allumé, un clic l'éteint) : mode éteint, rien n'est dessiné dans le coin et tout le bouton
+/// bascule l'écoute (un clic pour couper le micro n'allume jamais un mode non demandé) ; l'allumage
+/// se fait par le menu.
+pub fn clic_sur_le_carre(x: i32, y: i32, size: i32, status: &UiStatus) -> bool {
+    status.correction_auto && dans_coin_correction(x, y, size)
+}
+
 /// Ce qui est réellement affiché, déduit de `UiStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visual {

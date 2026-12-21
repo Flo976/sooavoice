@@ -61,6 +61,7 @@ const MAX_CONFIRM_WAIT_S: u32 = 55;
 /// Délai avant la seconde lecture de la fenêtre au premier plan (confirmation d'office).
 const FOREGROUND_SETTLE: Duration = Duration::from_millis(150);
 use freefall::{FfLine, FfResult, RunMsg, Running};
+use outils::souris::capture;
 use quick::QuickCommand;
 
 /// Pas de la boucle du thread pendant une tâche (délais de confirmation, d'arrêt, fin du
@@ -2937,6 +2938,24 @@ fn resolveur_d_ordre<'a>(index: Option<&'a kb::Index>, s: &PilotSettings) -> qui
     quick::Resolver { start_menu_fallback: false, ..quick::Resolver::new(index, s).without_search() }
 }
 
+/// Ordre de `pilote-ordre` admis : Err(2) s'il n'est pas reconnu ou pas permis (rien n'est fait,
+/// Sooavoice n'est pas prévenu, le tampon reste valable) ; sinon `prevenir` (préavis de l'ordre,
+/// voir `capture::preavis_d_ordre`), appelé alors seulement : refusé, Err(1), rien n'est fait.
+fn admettre_ordre<G>(d: &Decision, freefall: bool, prevenir: impl FnOnce() -> std::result::Result<G, String>) -> std::result::Result<G, i32> {
+    if matches!(d, Decision::Quick(QuickCommand::Unknown { .. })) {
+        println!("nom inconnu : donne une adresse ou un nom de PC.md");
+        return Err(2);
+    }
+    if !allowed_order(d, freefall) {
+        println!("Ordre non reconnu : rien n'a été fait.");
+        return Err(2);
+    }
+    prevenir().map_err(|e| {
+        println!("échec : {e} ; rien n'a été fait");
+        1
+    })
+}
+
 /// Ordre permis à `pilote-ordre`. Le repli du menu Démarrer n'en est jamais un.
 fn allowed_order(d: &Decision, freefall: bool) -> bool {
     use QuickCommand as Q;
@@ -3016,6 +3035,8 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>, ptt: b
         None
     };
     let mut decision = "essai";
+    // Préavis de l'ordre (`pilote-ordre` hors `--sans-action`), tenu jusqu'à la fin de `dire`.
+    let mut _preavis = None;
     if let Some(freefall) = ordre {
         s.cerveau = PilotBrain::Freefall;
         // Tâche : ni ordre simple ni apprentissage.
@@ -3026,13 +3047,9 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>, ptt: b
         let r = resolveur_d_ordre(index.as_deref(), &s);
         let d = classify_with(phrase, &PilotWords::from_settings(&s), s.quick_commands, &r);
         decision = decision_name(&d);
-        if matches!(d, Decision::Quick(QuickCommand::Unknown { .. })) {
-            println!("nom inconnu : donne une adresse ou un nom de PC.md");
-            return Ok((2, decision));
-        }
-        if !allowed_order(&d, freefall) {
-            println!("Ordre non reconnu : rien n'a été fait.");
-            return Ok((2, decision));
+        match admettre_ordre(&d, freefall, || if sans_action { Ok(None) } else { capture::preavis_d_ordre().map(Some) }) {
+            Ok(p) => _preavis = p,
+            Err(code) => return Ok((code, decision)),
         }
     }
     if lire {
@@ -3427,6 +3444,26 @@ mod tests {
         assert!(!ok("Claude, une idée", false) && !ok("fais une chose précise", false) && !ok("ferme la fenêtre", false));
         assert!(ok("clique sur le bouton bleu", true) && !ok("Claude, une idée", true));
         assert!(risky("Envoie le mail") && risky("puis supprime-le") && !risky("clique sur le bouton bleu"));
+    }
+
+    /// Relecture M4 : le préavis de `pilote-ordre` n'est demandé qu'une fois l'ordre reconnu ; un
+    /// ordre non reconnu rend 2 sans prévenir Sooavoice ; un préavis refusé rend 1, rien n'est fait.
+    #[test]
+    fn ordre_admis_avant_le_preavis() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        let appels = std::cell::Cell::new(0);
+        let prevenir = |r: std::result::Result<u8, String>| {
+            appels.set(appels.get() + 1);
+            r
+        };
+        let non_reconnu = classify("fais une chose précise", &w, true);
+        assert_eq!(admettre_ordre(&non_reconnu, false, || prevenir(Ok(1))), Err(2));
+        assert_eq!(admettre_ordre(&Decision::Quick(QuickCommand::Unknown { name: "Spotify".into() }), false, || prevenir(Ok(1))), Err(2));
+        assert_eq!(appels.get(), 0, "préavis demandé pour un ordre non reconnu");
+        let reconnu = classify("ouvre Gmail", &w, true);
+        assert_eq!(admettre_ordre(&reconnu, false, || prevenir(Err("occupé".into()))), Err(1));
+        assert_eq!(admettre_ordre(&reconnu, false, || prevenir(Ok(7))), Ok(7));
+        assert_eq!(appels.get(), 2);
     }
 
     /// Délégation pendant une tâche Freefall : la tâche est arrêtée d'abord, la demande part à sa fin.

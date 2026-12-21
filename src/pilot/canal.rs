@@ -13,7 +13,8 @@
 //!   invalide le tampon de « Fafao » et d'« Amboary » sous le verrou des saisies avant de répondre, et
 //!   rien de ce qui est tapé ensuite n'est effaçable ni corrigeable jusqu'à la fin du geste ;
 //!   `erreur` si elle écrit encore au bout de 2,5 s, et le geste ne part pas ; champ `fin` à vrai :
-//!   la sous-commande a fini ses gestes).
+//!   la sous-commande a fini ses gestes ; champ `ordre` : identifiant de l'ordre de `pilote-ordre`
+//!   qui renouvelle son préavis, compté sans attendre la fin de l'écriture pour cet ordre seul).
 //! - Fin d'un essai (`evt: fin`), pour une machine, sans lire aucun texte :
 //!   - `ok` : le chemin de la phrase est allé à son terme (ordre fait, réponse de Claude reçue,
 //!     tâche Freefall finie, réponse de ChatGPT dite en entier). Ce n'est PAS « la demande est
@@ -313,7 +314,7 @@ pub struct Etat {
     session: Box<dyn Fn() -> Option<String> + Send + Sync>,
     /// Requête `geste` : un geste injecté par `pilote-souris` ou `pilote-ui` va partir (l'App
     /// invalide le tampon de « Fafao » et d'« Amboary » avant de répondre).
-    geste: Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
+    geste: Box<dyn Fn(bool, Option<&str>) -> Result<(), String> + Send + Sync>,
 }
 
 /// Identifiant de session écrit par `claude::Session` au lancement de la conversation du pilote.
@@ -475,13 +476,14 @@ impl Etat {
             essais: AtomicU64::new(0),
             suivi: Box::new(|n| crate::voix::poignee().suivi(n)),
             session: Box::new(|| None),
-            geste: Box::new(|_| Ok(())),
+            geste: Box::new(|_, _| Ok(())),
         }
     }
 
     /// Ce que fait la requête `geste` (appelé avant la réponse : le geste part après ; argument
-    /// vrai : la fin des gestes). `Err` : rendu en `erreur`, le geste ne part pas.
-    pub fn avec_geste(mut self, f: impl Fn(bool) -> Result<(), String> + Send + Sync + 'static) -> Self {
+    /// vrai : la fin des gestes ; puis l'identifiant de l'ordre de `pilote-ordre` qui renouvelle son
+    /// préavis, champ `ordre`). `Err` : rendu en `erreur`, le geste ne part pas.
+    pub fn avec_geste(mut self, f: impl Fn(bool, Option<&str>) -> Result<(), String> + Send + Sync + 'static) -> Self {
         self.geste = Box::new(f);
         self
     }
@@ -512,7 +514,7 @@ impl Etat {
                 json!({})
             }
             "reponse" => self.reponse(req),
-            "geste" => match (self.geste)(req.get("fin").and_then(Value::as_bool) == Some(true)) {
+            "geste" => match (self.geste)(req.get("fin").and_then(Value::as_bool) == Some(true), req.get("ordre").and_then(Value::as_str)) {
                 Ok(()) => json!({}),
                 Err(e) => erreur(&e),
             },
@@ -1314,7 +1316,7 @@ fn tenir_ouvert(nom: &str, etat: &Arc<Etat>, r: Reprise, avertir: &dyn Fn(&'stat
 /// de l'identifiant de la conversation Claude du pilote ; `sink` : bulles si le canal manque ;
 /// `geste` : appelé à chaque requête `geste` (geste injecté d'une sous-commande du pilote ; vrai :
 /// fin des gestes).
-pub fn demarrer(pilot: PilotHandle, session: Option<PathBuf>, sink: crate::types::EventSink, geste: impl Fn(bool) -> Result<(), String> + Send + Sync + 'static) {
+pub fn demarrer(pilot: PilotHandle, session: Option<PathBuf>, sink: crate::types::EventSink, geste: impl Fn(bool, Option<&str>) -> Result<(), String> + Send + Sync + 'static) {
     let diffusion = pilot.diffusion().clone();
     let (tx, rx) = unbounded();
     claude::abonner(tx);
@@ -1397,8 +1399,11 @@ fn meme_programme(a: &Path, b: &Path) -> bool {
 /// Envoie la requête, puis rend les lignes reçues (lues dans un fil : la lecture d'un tube n'a
 /// pas de délai). `serveur` : programme qui doit servir le tube ; un autre (n'importe quel
 /// processus peut créer ce tube quand l'application ne tourne pas) vaut « application absente »,
-/// et rien ne lui est écrit.
-fn lignes(nom: &str, req: &Value, serveur: Option<&Path>) -> Result<Receiver<Value>, String> {
+/// et rien ne lui est écrit. `derniere` : vrai pour la dernière ligne attendue ; la connexion est
+/// fermée aussitôt après (sinon elle resterait ouverte jusqu'à la garde d'inactivité du serveur,
+/// 120 s, et quelques requêtes rapprochées, comme les renouvellements du préavis d'un ordre,
+/// suffiraient à atteindre `CONNEXIONS_MAX`).
+fn lignes(nom: &str, req: &Value, serveur: Option<&Path>, derniere: fn(&Value) -> bool) -> Result<Receiver<Value>, String> {
     let mut f = ouvrir(nom)?;
     if let Some(attendu) = serveur
         && !programme_du_serveur(&f).is_some_and(|p| meme_programme(&p, attendu))
@@ -1414,7 +1419,8 @@ fn lignes(nom: &str, req: &Value, serveur: Option<&Path>) -> Result<Receiver<Val
         .spawn(move || {
             let mut r = BufReader::new(f);
             while let Some(v) = lire_ligne(&mut r) {
-                if tx.send(v).is_err() {
+                let fin = derniere(&v);
+                if tx.send(v).is_err() || fin {
                     break;
                 }
             }
@@ -1441,7 +1447,7 @@ pub fn demander(req: &Value, delai: Duration) -> Result<Value, String> {
 
 pub fn demander_sur(nom: &str, req: &Value, delai: Duration) -> Result<Value, String> {
     let limite = Instant::now() + delai;
-    reponse_ou_erreur(&lignes(nom, req, None)?, limite)
+    reponse_ou_erreur(&lignes(nom, req, None, |_| true)?, limite)
 }
 
 /// `demander`, à l'application et à elle seule : le tube doit être servi par ce même programme
@@ -1454,7 +1460,7 @@ pub fn demander_a_l_application(req: &Value, delai: Duration) -> Result<Value, S
 
 pub fn demander_au_programme(nom: &str, req: &Value, delai: Duration, serveur: &Path) -> Result<Value, String> {
     let limite = Instant::now() + delai;
-    reponse_ou_erreur(&lignes(nom, req, Some(serveur))?, limite)
+    reponse_ou_erreur(&lignes(nom, req, Some(serveur), |_| true)?, limite)
 }
 
 /// Requête `essai` : `sur` reçoit chaque événement, dans l'ordre ; rend l'événement `fin`.
@@ -1464,7 +1470,7 @@ pub fn suivre(req: &Value, delai: Duration, sur: impl FnMut(&Value)) -> Result<V
 
 pub fn suivre_sur(nom: &str, req: &Value, delai: Duration, mut sur: impl FnMut(&Value)) -> Result<Value, String> {
     let limite = Instant::now() + delai;
-    let rx = lignes(nom, req, None)?;
+    let rx = lignes(nom, req, None, |v| v.get("erreur").is_some() || v.get("evt").and_then(Value::as_str) == Some("fin"))?;
     loop {
         let v = reponse_ou_erreur(&rx, limite)?;
         if let Some(e) = v.get("erreur").and_then(Value::as_str) {
@@ -1890,7 +1896,7 @@ mod tests {
         let m = n.clone();
         let fins = Arc::new(AtomicU64::new(0));
         let f = fins.clone();
-        let etat = Etat::new(b.pilot.clone(), None).avec_geste(move |fin| {
+        let etat = Etat::new(b.pilot.clone(), None).avec_geste(move |fin, _| {
             if fin { &f } else { &m }.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
@@ -1900,7 +1906,7 @@ mod tests {
         assert_eq!(une(&etat, json!({"type": "geste", "fin": true})), json!({}));
         assert_eq!((n.load(Ordering::SeqCst), fins.load(Ordering::SeqCst)), (1, 1));
         // L'application ne peut pas le prendre en compte à temps : erreur, le geste ne part pas.
-        let refuse = Etat::new(b.pilot.clone(), None).avec_geste(|_| Err("occupé".into()));
+        let refuse = Etat::new(b.pilot.clone(), None).avec_geste(|_, _| Err("occupé".into()));
         assert_eq!(une(&refuse, json!({"type": "geste"})), json!({"erreur": "occupé"}));
         // Sans réglage, la requête est acquittée sans rien faire.
         assert_eq!(une(&b.etat, json!({"type": "geste"})), json!({}));
@@ -2541,6 +2547,42 @@ mod tests {
         std::fs::write(&fichier, "pas un identifiant").unwrap();
         assert!(req(Some(autre)).get("ignoree").is_none());
         assert_eq!(session_ecrite(&fichier), None);
+    }
+
+    /// Relecture I1 : chaque requête `demander` ferme sa connexion une fois la réponse lue. Sans
+    /// cela, un ordre qui renouvelle son préavis toutes les 5 s laissait une connexion ouverte
+    /// jusqu'à `INACTIF_MAX` (120 s) à chaque fois : au-delà de `CONNEXIONS_MAX` (16), le canal
+    /// refusait tout (renouvellements, accord vocal du verrou). Ordre factice : bien plus de 16
+    /// renouvellements avant la garde d'inactivité (2 s en test).
+    #[test]
+    fn renouvellements_d_un_ordre_ne_saturent_pas_le_canal() {
+        use crate::pilot::outils::souris::capture;
+        let b = Banc::new("sature", PilotBrain::Freefall);
+        let nom = format!(r"\\.\pipe\sooavoice-pilote-test-sature-{}", std::process::id());
+        servir(nom.clone(), b.etat.clone()).unwrap();
+        let d = Duration::from_secs(2);
+        for i in 0..(CONNEXIONS_MAX * 2) {
+            assert_eq!(demander_sur(&nom, &json!({"type": "memoire_lire", "cle": "a"}), d), Ok(json!({"valeur": null})), "requête {i}");
+        }
+        let (ok, refus) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (o, r, n) = (ok.clone(), refus.clone(), nom.clone());
+        let prevenir = move || {
+            let rep = demander_sur(&n, &json!({"type": "memoire_lire", "cle": "a"}), Duration::from_secs(2));
+            if rep.is_ok() { &o } else { &r }.fetch_add(1, Ordering::SeqCst);
+            rep.map(|_| ())
+        };
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let fait = capture::pendant_un_ordre_par(prevenir, || {}, ms(10), ms(10), || {
+            while ok.load(Ordering::SeqCst) + refus.load(Ordering::SeqCst) < (CONNEXIONS_MAX * 2) as u64 && t.elapsed() < ms(1500) {
+                std::thread::sleep(ms(5));
+            }
+        });
+        assert!(fait.is_ok());
+        assert!(ok.load(Ordering::SeqCst) > CONNEXIONS_MAX as u64, "renouvellements acceptés : {}", ok.load(Ordering::SeqCst));
+        assert_eq!(refus.load(Ordering::SeqCst), 0, "renouvellements refusés");
+        // Le canal sert encore un autre client.
+        assert_eq!(demander_sur(&nom, &json!({"type": "memoire_lire", "cle": "a"}), d), Ok(json!({"valeur": null})));
     }
 
     /// Le vrai tube, sous un nom de test : requêtes simultanées, plusieurs requêtes par connexion,

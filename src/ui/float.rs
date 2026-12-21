@@ -7,8 +7,9 @@
 //! - Déplacement manuel (capture souris), pas de `HTCAPTION` : en dessous de 4 px c'est un clic
 //!   (`FloatEvent::Clicked`), au-delà un glisser (`FloatEvent::Moved` au relâchement).
 //! - Clic droit → `FloatEvent::ContextMenu` (l'App affiche le menu du tray à cet endroit).
-//! - Clic (pas un glisser) commencé dans le coin bas-droit (`icons::dans_coin_correction`, zone du
-//!   carré « correction auto ») → `FloatEvent::ToggleCorrectionAuto` ; ailleurs `Clicked`.
+//! - Clic (pas un glisser) commencé sur le carré « correction auto » quand il est dessiné (mode
+//!   allumé, `icons::clic_sur_le_carre`) → `FloatEvent::ToggleCorrectionAuto` (il l'éteint) ;
+//!   ailleurs, et partout quand le mode est éteint, `Clicked`.
 //! - DPI : taille = `size` × facteur DPI du moniteur, recalculée sur `WM_DPICHANGED`.
 
 use crate::types::{AppEvent, EventSink, FloatEvent, UiStatus};
@@ -322,7 +323,7 @@ unsafe extern "system" fn float_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_LBUTTONDOWN => {
             // Position de l'appui dans la fenêtre (coordonnées client signées, mot bas / mot haut).
             let (x, y) = (get_low_word_signed(lparam.0), get_low_word_signed(lparam.0 >> 16));
-            let coin = icons::dans_coin_correction(x, y, st.px_size.get());
+            let coin = icons::clic_sur_le_carre(x, y, st.px_size.get(), &st.status.borrow());
             st.drag.set(Some(Drag { cursor_start: cursor_pos(), window_start: window_pos(hwnd), moved: false, coin }));
             st.pressed.set(true);
             unsafe { SetCapture(hwnd) };
@@ -414,6 +415,18 @@ mod tests {
         assert_eq!((get_low_word_signed(lp), get_low_word_signed(lp >> 16)), (44, 40));
         assert!(icons::dans_coin_correction(44, 40, 48));
         assert!(!icons::dans_coin_correction(24, 24, 48));
+    }
+
+    /// Relecture I3 : mode éteint, rien n'est dessiné dans le coin : un clic y bascule l'écoute,
+    /// jamais la correction auto ; mode allumé, le carré dessiné l'éteint.
+    #[test]
+    fn coin_inactif_quand_le_mode_est_eteint() {
+        use crate::types::{BackendState, ListenState};
+        let eteint = UiStatus { listen: ListenState::Listening, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false };
+        let allume = UiStatus { correction_auto: true, ..eteint.clone() };
+        assert_eq!(click_event(icons::clic_sur_le_carre(44, 40, 48, &eteint)), FloatEvent::Clicked);
+        assert_eq!(click_event(icons::clic_sur_le_carre(44, 40, 48, &allume)), FloatEvent::ToggleCorrectionAuto);
+        assert_eq!(click_event(icons::clic_sur_le_carre(24, 24, 48, &allume)), FloatEvent::Clicked);
     }
 
     #[test]

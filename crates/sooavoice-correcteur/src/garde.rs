@@ -1140,13 +1140,15 @@ fn casse_du_vocab(ctx: &Ctx, si: usize, ci: usize) -> bool {
 ///   « GitHub »), et que le dictionnaire, s'il y en a un, ne le connaît pas (« rgpd » → « RGPD »,
 ///   « GITHUB » → « GitHub » ; pas « cuda » → « CUDA » ni « tana » → « Tana » : peut-être un nom).
 /// - Vers une forme de l'utilisateur : un mot seul, aux mêmes lettres accents à part, s'il n'est pas
-///   un mot que le dictionnaire connaît (casse contrôlée par [`recasse_sure`]) ; en mode coupé (sans
+///   un mot que le dictionnaire connaît (casse contrôlée par [`recasse_sure`]), ni une unité ou une
+///   date (« 5 ml » → « 5 ML », non), ni un nom à majuscule vers un sigle (« Soa » → « SOA », non) ; en mode coupé (sans
 ///   dictionnaire, ou vérificateur en pause), aux règles d'un mot seul vers la base, accents
 ///   compris (on ne peut pas savoir s'il est inconnu : « Marché » → « Marche », non) ;
 ///   plusieurs mots seulement avec un dictionnaire, si l'un d'eux au moins est inconnu et qu'aucun
 ///   n'est un prénom connu écrit en minuscules (« claude », que la dictée met en minuscule en
 ///   suite de morceau) : « mal caché » → « Malgache », « son net » → « Sonnet » ne se font jamais,
-///   même si l'utilisateur a ajouté ces noms. Sans dictionnaire, jamais depuis plusieurs mots.
+///   même si l'utilisateur a ajouté ces noms ; jamais le collage de deux mots à majuscule (« Lova
+///   Soa » → « Lovasoa »). Sans dictionnaire, jamais depuis plusieurs mots.
 pub(crate) fn vers_forme_permis(vocab: &Vocab, sj: &[Jeton], f: &Forme) -> bool {
     let mots: Vec<&Jeton> = sj.iter().filter(|j| j.est_mot()).collect();
     if mots.is_empty() {
@@ -1157,10 +1159,19 @@ pub(crate) fn vers_forme_permis(vocab: &Vocab, sj: &[Jeton], f: &Forme) -> bool 
     // En mode coupé (pas de dictionnaire, ou vérificateur en pause), on ne peut pas savoir si le mot
     // est inconnu : il est tenu aux règles d'un mot seul vers la base, mêmes lettres accents
     // compris (« Marché » ne devient pas « Marche », ni « Opéra » « Opera »).
+    // Une unité ou une date (« 5 ml », « mai ») n'est jamais un nom de l'utilisateur : « ml » ne
+    // devient pas « ML », avec ou sans dictionnaire. Depuis une majuscule de nom propre (« Soa »),
+    // pas la casse d'un sigle (« SOA ») : un prénom que le dictionnaire ignore n'en est pas un ;
+    // les accents (« Radéon » → « Radeon ») et la casse mêlée d'un produit restent.
     let dico = vocab.dictionnaire();
     if f.origine == Origine::Utilisateur && mots.len() == 1 {
+        let w = &mots[0].texte;
+        if dans(DATES_UNITES, &mots[0].bas()) {
+            return false;
+        }
         if let Some(d) = dico {
-            return !mot_francais(d, &mots[0].texte);
+            let sigle_depuis_nom = majuscule_initiale(w) && nom_possible(w) && !casse_melee(f) && f.texte.chars().skip(1).any(char::is_uppercase);
+            return !mot_francais(d, w) && !sigle_depuis_nom;
         }
     }
     if !memes_lettres_casse_pres(&mots, f) {
@@ -1172,8 +1183,12 @@ pub(crate) fn vers_forme_permis(vocab: &Vocab, sj: &[Jeton], f: &Forme) -> bool 
             let w = &mots[0].texte;
             mots.len() == 1 && recasse_de_mot_seul_permise(w, f) && dico.is_none_or(|d| !mot_francais(d, w) && !prenom_en_minuscules(d, w))
         }
+        // Deux mots à majuscule ne se collent pas en un (« Lova Soa » → « Lovasoa ») : ce sont deux
+        // noms ; en minuscules (« lova soa »), le collage reste.
         Origine::Utilisateur => dico.is_some_and(|d| {
-            mots.iter().any(|j| !mot_francais(d, &j.texte)) && !mots.iter().any(|j| prenom_en_minuscules(d, &j.texte))
+            let collage = jetons::decouper(&f.texte).iter().filter(|j| j.est_mot()).count() < mots.len();
+            let noms = mots.iter().filter(|j| majuscule_initiale(&j.texte)).count();
+            mots.iter().any(|j| !mot_francais(d, &j.texte)) && !mots.iter().any(|j| prenom_en_minuscules(d, &j.texte)) && !(collage && noms >= 2)
         }),
     }
 }
@@ -1333,6 +1348,11 @@ pub(crate) fn hesitation_retirable(js: &[Jeton], k: usize) -> bool {
     // Seule dans sa phrase (« Bah. », « Hum. », « Tu crois ? Bah ! ») : le doute ou l'indifférence
     // dits ne s'effacent pas en laissant un signe orphelin.
     if seule_dans_sa_phrase(js, k) {
+        return false;
+    }
+    // Après une initiale et son point (« l'option A. euh on part ») : la phrase finit peut-être là,
+    // et partie, l'hésitation laisserait « A. on part » sans majuscule. Elle reste.
+    if k >= 2 && jetons::est_initiale(js, k - 2) {
         return false;
     }
     // Après une conjonction, en fin de proposition (« Il hésite entre oui et euh. », « Rouge ou
@@ -4342,5 +4362,58 @@ mod tests {
         }
         assert_eq!(accepte("et euh je viens", "et je viens"), [Hesitation]);
         assert_eq!(crate::passe::passe("Il vient et euh je pars.", &v), "Il vient et je pars.");
+    }
+
+    // --- Relecture tracée du 21/12/2026 (passe M) : formes de l'utilisateur, initiales. ---
+
+    /// M1 : un mot seul ne prend pas la casse d'un sigle de l'utilisateur depuis une majuscule de
+    /// nom propre (« Soa » → « SOA »), ni une unité après un nombre (« 5 ml » → « 5 ML »), avec ou
+    /// sans dictionnaire.
+    #[test]
+    fn relecture_m1_mot_seul_vers_sigle_de_l_utilisateur() {
+        let u = Vocab::mots(["SOA", "ML", "NVIDIA", "Radeon", "SooaVoice"]);
+        let d = u.clone().avec_dictionnaire(Arc::new(DictionnaireListe::new(["je", "vois", "il", "prend", "demain", "ai", "une", "la", "carte", "ouvre"])));
+        for v in [&u, &d] {
+            for (s, c) in [
+                ("Je vois Soa demain.", "Je vois SOA demain."),
+                ("Soa arrive demain.", "SOA arrive demain."),
+                ("Il prend 5 ml demain.", "Il prend 5 ML demain."),
+            ] {
+                refuse_avec(v, s, c);
+                assert_eq!(crate::passe::passe(s, v), s);
+            }
+        }
+        // Ce qui reste, avec le dictionnaire : un mot inconnu en minuscules, un nom aux accents près,
+        // la casse mêlée d'un produit.
+        assert!(verifier("j'ai une nvidia", "J'ai une NVIDIA", &d).est_accepte());
+        assert!(verifier("La carte Radéon arrive.", "La carte Radeon arrive.", &d).est_accepte());
+        assert!(verifier("J'ouvre Sooavoice.", "J'ouvre SooaVoice.", &d).est_accepte());
+    }
+
+    /// M2 : deux mots à majuscule ne se collent pas en une forme de l'utilisateur (« Lova Soa » →
+    /// « Lovasoa ») ; en minuscules, le collage reste.
+    #[test]
+    fn relecture_m2_collage_de_deux_noms() {
+        let d = Vocab::mots(["Lovasoa"]).avec_dictionnaire(Arc::new(DictionnaireListe::new(["je", "vois", "demain", "arrivent"])));
+        for (s, c) in [
+            ("Je vois Lova Soa demain.", "Je vois Lovasoa demain."),
+            ("Lova Soa arrivent demain.", "Lovasoa arrivent demain."),
+        ] {
+            refuse_avec(&d, s, c);
+            assert_eq!(crate::passe::passe(s, &d), s);
+        }
+        assert!(verifier("je vois lova soa demain.", "je vois Lovasoa demain.", &d).est_accepte());
+    }
+
+    /// M3 : après une initiale et son point (« option A. »), on ne sait pas si la phrase finit :
+    /// l'hésitation reste (partie, elle laisserait « A. on part » sans majuscule).
+    #[test]
+    fn relecture_m3_hesitation_apres_une_initiale() {
+        let v = vocab_base();
+        for s in ["Je prends l'option A. euh on part demain.", "Je prends l'option A. bah on part demain."] {
+            assert_eq!(crate::passe::passe(s, &v), s);
+        }
+        refuse("Je prends l'option A. euh on part demain.", "Je prends l'option A. on part demain.");
+        assert_eq!(crate::passe::passe("Il a dit non. Euh on part demain.", &v), "Il a dit non. On part demain.");
     }
 }

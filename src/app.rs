@@ -327,16 +327,24 @@ const DUREE_MAX_GESTE: Duration = Duration::from_secs(15);
 /// aucun tampon valable. La fin change encore l'epoch : rien de ce qui précède ne reste valable.
 pub struct Gestes {
     epoch: Arc<AtomicU64>,
-    /// Gestes annoncés et pas encore finis, et l'instant où on cesse de les attendre.
-    en_cours: Mutex<(usize, Option<Instant>)>,
+    /// Gestes annoncés et pas encore finis, l'instant où on cesse de les attendre, et les
+    /// identifiants des ordres de `pilote-ordre` en cours (leurs renouvellements).
+    en_cours: Mutex<EnCours>,
 }
+
+/// Voir [`Gestes::en_cours`].
+type EnCours = (usize, Option<Instant>, Vec<String>);
+
+/// Ordres de `pilote-ordre` suivis à la fois, et longueur d'un identifiant d'ordre, au plus.
+const ORDRES_MAX: usize = 16;
+const ORDRE_ID_MAX: usize = 64;
 
 impl Gestes {
     pub fn new(epoch: Arc<AtomicU64>) -> Self {
-        Self { epoch, en_cours: Mutex::new((0, None)) }
+        Self { epoch, en_cours: Mutex::new((0, None, Vec::new())) }
     }
 
-    fn etat(&self) -> std::sync::MutexGuard<'_, (usize, Option<Instant>)> {
+    fn etat(&self) -> std::sync::MutexGuard<'_, EnCours> {
         self.en_cours.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -346,25 +354,25 @@ impl Gestes {
     /// Verrou tenu au-delà de `attente` : le geste est refusé (l'agent le refait un instant plus
     /// tard) et RIEN ne change : la réécriture en cours, qui relit l'epoch à chaque étape, n'est
     /// pas interrompue pour un geste qui n'a pas lieu.
-    /// Un geste déjà en cours (renouvellement de `pilote-ordre`, seconde sous-commande) : compté
-    /// tout de suite, sans le verrou. Aucun effacement ni correction ne peut alors écrire (chaque
-    /// lecture du contexte change l'epoch), il n'y a rien à attendre ; et le renouvellement d'un
-    /// ordre ne peut pas être refusé pendant qu'une longue phrase s'écrit, ce qui laisserait
-    /// l'échéance tomber au milieu de l'ordre.
-    pub fn annoncer(&self, verrou: &Mutex<()>, attente: Duration) -> std::result::Result<(), String> {
-        if self.prolonger() {
+    /// Renouvellement d'un ordre de `pilote-ordre` déjà en cours (`ordre` : son identifiant, déjà
+    /// annoncé sous le verrou) : compté tout de suite, sans le verrou ; il ne peut pas être refusé
+    /// pendant qu'une longue phrase s'écrit, ce qui laisserait l'échéance tomber au milieu de
+    /// l'ordre. Tout autre préavis (une autre sous-commande, même pendant un geste en cours)
+    /// attend le verrou : son geste ne part pas pendant que `deliver` tape.
+    pub fn annoncer(&self, verrou: &Mutex<()>, attente: Duration, ordre: Option<&str>) -> std::result::Result<(), String> {
+        if ordre.is_some_and(|o| self.prolonger(o)) {
             return Ok(());
         }
         let limite = Instant::now() + attente;
         loop {
             match verrou.try_lock() {
                 Ok(_g) => {
-                    self.debut();
+                    self.debut(ordre);
                     return Ok(());
                 }
                 Err(std::sync::TryLockError::Poisoned(p)) => {
                     let _g = p.into_inner();
-                    self.debut();
+                    self.debut(ordre);
                     return Ok(());
                 }
                 Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= limite => {
@@ -375,12 +383,12 @@ impl Gestes {
         }
     }
 
-    /// Un geste est-il en cours, échéance pas encore passée ? Alors un préavis de plus est compté
-    /// et l'échéance relancée.
-    fn prolonger(&self) -> bool {
+    /// L'ordre `ordre` est-il en cours, échéance pas encore passée ? Alors un préavis de plus est
+    /// compté et l'échéance relancée.
+    fn prolonger(&self, ordre: &str) -> bool {
         let mut e = self.etat();
         match e.1 {
-            Some(t) if Instant::now() < t => {
+            Some(t) if Instant::now() < t && e.2.iter().any(|o| o == ordre) => {
                 e.0 += 1;
                 e.1 = Some(Instant::now() + DUREE_MAX_GESTE);
                 self.epoch.fetch_add(1, Ordering::Relaxed);
@@ -390,8 +398,14 @@ impl Gestes {
         }
     }
 
-    fn debut(&self) {
+    fn debut(&self, ordre: Option<&str>) {
         let mut e = self.etat();
+        if let Some(o) = ordre.filter(|o| o.len() <= ORDRE_ID_MAX)
+            && e.2.len() < ORDRES_MAX
+            && !e.2.iter().any(|x| x == o)
+        {
+            e.2.push(o.to_string());
+        }
         e.0 += 1;
         e.1 = Some(Instant::now() + DUREE_MAX_GESTE);
         self.epoch.fetch_add(1, Ordering::Relaxed);
@@ -403,6 +417,7 @@ impl Gestes {
         e.0 = e.0.saturating_sub(1);
         if e.0 == 0 {
             e.1 = None;
+            e.2.clear();
         }
         self.epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -415,7 +430,7 @@ impl Gestes {
             if Instant::now() < t {
                 return self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
             }
-            *e = (0, None);
+            *e = (0, None, Vec::new());
             self.epoch.fetch_add(1, Ordering::Relaxed);
         }
         self.epoch.load(Ordering::Relaxed)
@@ -2153,7 +2168,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
 
     // 4. Vocabulaire et canaux du pipeline.
     let vocab = VocabStore::load(&data_dir).context("chargement du vocabulaire")?;
-    let snap = vocab.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize);
+    let snap = vocab.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize, cfg.commands.correct_enabled);
     info!(
         mots = snap.words.len(),
         remplacements = snap.replacements.len(),
@@ -2272,12 +2287,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         // Geste injecté par `pilote-souris` ou `pilote-ui` (processus à part) : ce qui a été dicté
         // avant, et pendant, n'est plus effaçable ni corrigeable (voir [`Gestes`]).
         let gestes = clean.gestes();
-        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone(), move |fin| {
+        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone(), move |fin, ordre| {
             if fin {
                 gestes.finir();
                 Ok(())
             } else {
-                gestes.annoncer(&INPUT_LOCK, ATTENTE_GESTE)
+                gestes.annoncer(&INPUT_LOCK, ATTENTE_GESTE, ordre)
             }
         });
     }
@@ -3442,6 +3457,8 @@ impl App {
                 self.correct_enabled.store(on, Ordering::Relaxed);
                 info!(actif = on, "commande vocale « Amboary » (corriger)");
                 self.save_config();
+                // Son mot-clé entre dans le prompt de Whisper ou en sort.
+                self.push_vocab();
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCorrectionAuto => {
@@ -3780,7 +3797,7 @@ impl App {
 
     /// Nouveau vocabulaire → moteur (segment suivant) et thread de sortie.
     fn push_vocab(&mut self) {
-        let snap = self.vocab.snapshot(self.cfg.engine.use_prompt, self.cfg.engine.max_prompt_chars as usize);
+        let snap = self.vocab.snapshot(self.cfg.engine.use_prompt, self.cfg.engine.max_prompt_chars as usize, self.cfg.commands.correct_enabled);
         if let Some(e) = self.engine.as_ref() {
             e.update_vocab(snap.clone());
         }
@@ -4539,7 +4556,7 @@ mod tests_geste {
         let epoch = Arc::new(AtomicU64::new(7));
         let g = Gestes::new(epoch.clone());
         // Verrou libre : epoch changé, geste permis.
-        assert_eq!(g.annoncer(&verrou, Duration::from_millis(50)), Ok(()));
+        assert_eq!(g.annoncer(&verrou, Duration::from_millis(50), None), Ok(()));
         assert_eq!(epoch.load(Ordering::SeqCst), 8);
         g.finir();
         assert_eq!(epoch.load(Ordering::SeqCst), 9);
@@ -4555,7 +4572,7 @@ mod tests_geste {
             std::thread::yield_now();
         }
         let t0 = Instant::now();
-        assert_eq!(g.annoncer(&verrou, Duration::from_secs(2)), Ok(()));
+        assert_eq!(g.annoncer(&verrou, Duration::from_secs(2), None), Ok(()));
         assert!(t0.elapsed() >= Duration::from_millis(100), "le geste n'a pas attendu");
         assert_eq!(epoch.load(Ordering::SeqCst), 10);
         t.join().unwrap();
@@ -4563,7 +4580,7 @@ mod tests_geste {
         // Verrou tenu trop longtemps : geste refusé, epoch inchangé, aucun geste en cours.
         let _v = verrou.lock().unwrap();
         let avant = epoch.load(Ordering::SeqCst);
-        assert!(g.annoncer(&verrou, Duration::from_millis(60)).is_err());
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), None).is_err());
         assert_eq!(epoch.load(Ordering::SeqCst), avant);
         assert_eq!(g.epoch_de_contexte(), g.epoch_de_contexte());
     }
@@ -4578,11 +4595,11 @@ mod tests_geste {
         let g = Gestes::new(epoch.clone());
         let stable = g.epoch_de_contexte();
         assert_eq!(g.epoch_de_contexte(), stable);
-        g.annoncer(&verrou, Duration::from_millis(50)).unwrap();
+        g.annoncer(&verrou, Duration::from_millis(50), None).unwrap();
         let pendant: Vec<u64> = (0..4).map(|_| g.epoch_de_contexte()).collect();
         assert!(pendant.windows(2).all(|w| w[0] != w[1]) && !pendant.contains(&stable));
         // Deux sous-commandes : la fin de l'une laisse l'autre en cours.
-        g.annoncer(&verrou, Duration::from_millis(50)).unwrap();
+        g.annoncer(&verrou, Duration::from_millis(50), None).unwrap();
         g.finir();
         assert_ne!(g.epoch_de_contexte(), g.epoch_de_contexte());
         g.finir();
@@ -4590,7 +4607,7 @@ mod tests_geste {
         assert_eq!(g.epoch_de_contexte(), apres);
         assert!(!pendant.contains(&apres));
         // Sous-commande tuée sans fin : le geste expire, l'epoch change une dernière fois.
-        g.annoncer(&verrou, Duration::from_millis(50)).unwrap();
+        g.annoncer(&verrou, Duration::from_millis(50), None).unwrap();
         let dans = g.epoch_de_contexte();
         g.expirer_maintenant();
         let fini = g.epoch_de_contexte();
@@ -4598,9 +4615,30 @@ mod tests_geste {
         assert_eq!(g.epoch_de_contexte(), fini);
     }
 
+    /// Relecture I2 : un préavis d'une AUTRE sous-commande, pendant qu'un geste est en cours et que
+    /// Sooavoice écrit (verrou des saisies tenu), attend le verrou et, au-delà, est refusé : seul
+    /// le renouvellement du même ordre passe sans attendre.
+    #[test]
+    fn geste_d_une_autre_sous_commande_attend_le_verrou() {
+        let verrou = Mutex::new(());
+        let g = Gestes::new(Arc::new(AtomicU64::new(0)));
+        g.annoncer(&verrou, Duration::from_millis(50), Some("12-1")).unwrap();
+        let tenu = verrou.lock().unwrap();
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), None).is_err(), "geste parti pendant la frappe");
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), Some("13-1")).is_err(), "un autre ordre attend aussi");
+        // Le renouvellement du même ordre passe sans attendre.
+        assert_eq!(g.annoncer(&verrou, Duration::from_millis(60), Some("12-1")), Ok(()));
+        drop(tenu);
+        // Plus aucun geste en cours : l'identifiant ne vaut plus rien, le verrou est de nouveau attendu.
+        g.finir();
+        g.finir();
+        let _tenu = verrou.lock().unwrap();
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), Some("12-1")).is_err());
+    }
+
     /// Quatrième relecture (V1, V4) : le compte du client (`capture::prevenir_par`, `fins_par`)
     /// et celui de l'application (`Gestes`) s'accordent, préavis répétés compris (`defiler` en
-    /// envoie deux) ; un renouvellement pendant un geste en cours est compté sans attendre le
+    /// envoie deux) ; le renouvellement d'un ordre en cours est compté sans attendre le
     /// verrou des saisies (une longue phrase ne fait pas tomber l'échéance d'un ordre) ; le geste
     /// expiré, un préavis attend de nouveau le verrou.
     #[test]
@@ -4615,18 +4653,22 @@ mod tests_geste {
                 gv.finir();
                 Ok(serde_json::json!({}))
             } else {
-                gv.annoncer(&vv, Duration::from_millis(60)).map(|()| serde_json::json!({})).or_else(|e| Ok(serde_json::json!({ "erreur": e })))
+                gv.annoncer(&vv, Duration::from_millis(60), req.get("ordre").and_then(serde_json::Value::as_str))
+                    .map(|()| serde_json::json!({}))
+                    .or_else(|e| Ok(serde_json::json!({ "erreur": e })))
             }
         };
         let compte = AtomicUsize::new(0);
         let stable = g.epoch_de_contexte();
-        capture::prevenir_par(&canal, || true, &compte).unwrap();
-        capture::prevenir_par(&canal, || true, &compte).unwrap();
+        capture::prevenir_par(&canal, || true, &compte, Some("40-1")).unwrap();
+        capture::prevenir_par(&canal, || true, &compte, None).unwrap();
         assert_eq!(compte.load(Ordering::SeqCst), 2);
         assert_ne!(g.epoch_de_contexte(), g.epoch_de_contexte());
-        // Une longue phrase s'écrit (verrou tenu) : le renouvellement passe quand même.
+        // Une longue phrase s'écrit (verrou tenu) : le renouvellement de l'ordre passe quand même,
+        // pas le geste d'une autre sous-commande (relecture I2).
         let tenu = verrou.lock().unwrap();
-        capture::prevenir_par(&canal, || true, &compte).unwrap();
+        capture::prevenir_par(&canal, || true, &compte, Some("40-1")).unwrap();
+        assert!(capture::prevenir_par(&canal, || true, &compte, None).is_err());
         assert_eq!(compte.load(Ordering::SeqCst), 3);
         capture::fins_par(&canal, &compte);
         assert_eq!(compte.load(Ordering::SeqCst), 0);
@@ -4634,14 +4676,14 @@ mod tests_geste {
         assert_eq!(g.epoch_de_contexte(), apres);
         assert_ne!(apres, stable);
         // Plus de geste en cours, verrou tenu : le préavis attend, puis est refusé, rien compté.
-        assert!(capture::prevenir_par(&canal, || true, &compte).is_err());
+        assert!(capture::prevenir_par(&canal, || true, &compte, None).is_err());
         assert_eq!(compte.load(Ordering::SeqCst), 0);
         // Un geste expiré (sous-commande tuée) ne se prolonge pas sans le verrou.
         drop(tenu);
-        capture::prevenir_par(&canal, || true, &compte).unwrap();
+        capture::prevenir_par(&canal, || true, &compte, None).unwrap();
         g.expirer_maintenant();
         let tenu = verrou.lock().unwrap();
-        assert!(capture::prevenir_par(&canal, || true, &compte).is_err());
+        assert!(capture::prevenir_par(&canal, || true, &compte, None).is_err());
         drop(tenu);
         capture::fins_par(&canal, &compte);
         assert_eq!(g.epoch_de_contexte(), g.epoch_de_contexte());
