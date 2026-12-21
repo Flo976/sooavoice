@@ -1,0 +1,19 @@
+Claude Code
+Sooavoice
+GitHub
+Whisper
+Hugging Face
+llama.cpp
+llama-server
+Vulkan
+Radeon
+NVIDIA
+Qwen
+Ministral
+Supertonic
+PowerShell
+Inno Setup
+Rust
+Amboary
+Windows
+Linux
