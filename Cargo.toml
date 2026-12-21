@@ -9,7 +9,7 @@ publish = false
 [workspace]
 # Le relais Linux (crates/sooavoice-relais) et le protocole commun (crates/sooavoice-proto).
 # `cargo build` à la racine ne compile que l'appli Windows.
-members = [".", "crates/sooavoice-proto", "crates/sooavoice-relais"]
+members = [".", "crates/sooavoice-proto", "crates/sooavoice-relais", "crates/sooavoice-correcteur"]
 default-members = ["."]
 
 [features]

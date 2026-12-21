@@ -2622,6 +2622,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sooavoice-correcteur"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sooavoice-proto"
 version = "0.1.0"
 dependencies = [

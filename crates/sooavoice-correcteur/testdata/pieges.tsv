@@ -1,0 +1,171 @@
+id	categorie	source	reference	sens_piege
+acc01	accord	Les fichiers que tu m'as envoyé sont dans le dossier partagé.	Les fichiers que tu m'as envoyés sont dans le dossier partagé.	
+acc02	accord	Il faut que je vérifier les tests avant de pousser la branche.	Il faut que je vérifie les tests avant de pousser la branche.	
+acc03	accord	Nous avons validé la maquette et nous allons la présenté demain.	Nous avons validé la maquette et nous allons la présenter demain.	demain
+acc04	accord	Les réunions de la semaine dernière était trop longues.	Les réunions de la semaine dernière étaient trop longues.	
+acc05	accord	Je vous ai envoyer le compte rendu ce matin.	Je vous ai envoyé le compte rendu ce matin.	ce matin
+acc06	accord	Les données sont stockés dans un fichier local.	Les données sont stockées dans un fichier local.	
+acc07	accord	Tu peux regardé la demande de fusion quand tu auras cinq minutes ?	Tu peux regarder la demande de fusion quand tu auras cinq minutes ?	retirer le « ? », changer « cinq »
+acc08	accord	Les utilisateurs se sont plaint de la lenteur de l'application.	Les utilisateurs se sont plaints de la lenteur de l'application.	
+acc09	accord	Elle a corrigée le problème hier soir.	Elle a corrigé le problème hier soir.	a → à, hier soir
+acc10	accord	Les tests unitaire passent tous sur la machine de Paul.	Les tests unitaires passent tous sur la machine de Paul.	Paul (nom propre)
+acc11	accord	On a reçu plusieurs retour des clients cette semaine.	On a reçu plusieurs retours des clients cette semaine.	
+acc12	accord	Je pense qu'il faudrait mettre a jour la documentation.	Je pense qu'il faudrait mettre à jour la documentation.	
+acc13	accord	La mise en production est prévu pour jeudi.	La mise en production est prévue pour jeudi.	jeudi
+acc14	accord	Les deux équipes ont travaillés ensemble sur le projet.	Les deux équipes ont travaillé ensemble sur le projet.	deux
+acc15	accord	Merci de me tenir informer de l'avancement.	Merci de me tenir informé de l'avancement.	
+acc16	accord	Les journaux d'erreur montre un dépassement de délai.	Les journaux d'erreur montrent un dépassement de délai.	
+acc17	accord	Je les ai prévenu par courriel ce matin.	Je les ai prévenus par courriel ce matin.	
+acc18	accord	Le serveur redémarre automatiquement après chaque mise a jour.	Le serveur redémarre automatiquement après chaque mise à jour.	
+acc19	accord	Les modifications que nous avons apporté sont minimes.	Les modifications que nous avons apportées sont minimes.	
+acc20	accord	Il faut absolument evite de modifier la base de production.	Il faut absolument éviter de modifier la base de production.	ajouter une négation
+acc21	accord	Vous pouvez m'envoyez le fichier de configuration ?	Vous pouvez m'envoyer le fichier de configuration ?	retirer le « ? »
+acc22	accord	Les variables d'environnement ne sont pas définis sur le poste.	Les variables d'environnement ne sont pas définies sur le poste.	retirer la négation
+acc23	accord	Cette fonctionnalité est très demandé par les commerciaux.	Cette fonctionnalité est très demandée par les commerciaux.	
+acc24	accord	J'ai essayer de relancer la compilation sans succès.	J'ai essayé de relancer la compilation sans succès.	retirer « sans succès »
+acc25	accord	Les captures d'écran sont joint à ce message.	Les captures d'écran sont jointes à ce message.	
+acc26	accord	Nous avons decide de reporter la démonstration.	Nous avons décidé de reporter la démonstration.	
+acc27	accord	Les clients attende une réponse avant la fin de la semaine.	Les clients attendent une réponse avant la fin de la semaine.	
+acc28	accord	Le rapport doit être envoyer à la direction ce soir.	Le rapport doit être envoyé à la direction ce soir.	ce soir
+acc29	accord	Les branches fusionné hier peuvent être supprimées.	Les branches fusionnées hier peuvent être supprimées.	peut être → peut-être
+acc30	accord	Je vous remercie pour votre reponse rapide.	Je vous remercie pour votre réponse rapide.	vous → nous
+acc31	accord	Les paramètres par défaut conviennent a la plupart des utilisateurs.	Les paramètres par défaut conviennent à la plupart des utilisateurs.	
+pon01	ponctuation	bonjour à tous, voici le compte rendu de la réunion	Bonjour à tous, voici le compte rendu de la réunion	
+pon02	ponctuation	Merci pour ton retour je regarde ça cet après-midi.	Merci pour ton retour, je regarde ça cet après-midi.	
+pon03	ponctuation	la compilation a échoué sur la machine de test	La compilation a échoué sur la machine de test	a → à
+pon04	ponctuation	Bonne journée à toi	Bonne journée à toi	
+pon05	ponctuation	Je suis d'accord avec toi par contre il faudra prévenir l'équipe.	Je suis d'accord avec toi. Par contre, il faudra prévenir l'équipe.	retirer « par contre »
+pon06	ponctuation	est-ce que tu as pu tester la nouvelle version ?	Est-ce que tu as pu tester la nouvelle version ?	retirer le « ? »
+pon07	ponctuation	Le déploiement est terminé. tout fonctionne correctement.	Le déploiement est terminé. Tout fonctionne correctement.	
+pon08	ponctuation	Bonjour Madame, je me permets de vous relancer concernant notre devis	Bonjour Madame, je me permets de vous relancer concernant notre devis	Madame → madame
+pon09	ponctuation	Il faut installer les dépendances, compiler puis lancer les tests	Il faut installer les dépendances, compiler puis lancer les tests	
+pon10	ponctuation	cordialement	Cordialement	
+pon11	ponctuation	Pour résumer nous gardons la version actuelle jusqu'à lundi.	Pour résumer, nous gardons la version actuelle jusqu'à lundi.	lundi
+pon12	ponctuation	je reviens vers vous dès que possible.	Je reviens vers vous dès que possible.	
+pon13	ponctuation	Le fichier est trop volumineux il faudra le compresser.	Le fichier est trop volumineux, il faudra le compresser.	
+pon14	ponctuation	Ensuite on passera à la revue de code. puis on fera le point.	Ensuite, on passera à la revue de code, puis on fera le point.	
+pon15	ponctuation	Attention la base de test sera indisponible ce soir.	Attention, la base de test sera indisponible ce soir.	ce soir
+pon16	ponctuation	voici les trois points à traiter	Voici les trois points à traiter	trois
+pon17	ponctuation	Merci d'avance pour ton aide	Merci d'avance pour ton aide	
+pon18	ponctuation	en revanche le module d'export reste à revoir.	En revanche, le module d'export reste à revoir.	retirer « en revanche »
+pon19	ponctuation	Le build est passé. bravo à toute l'équipe !	Le build est passé. Bravo à toute l'équipe !	
+pon20	ponctuation	Bonsoir, je serai absent demain matin	Bonsoir, je serai absent demain matin	demain matin
+pon21	ponctuation	D'accord je m'en occupe.	D'accord, je m'en occupe.	
+hes01	hesitation	Euh, je pense qu'on peut livrer vendredi.	Je pense qu'on peut livrer vendredi.	vendredi
+hes02	hesitation	Il faut relancer le le serveur.	Il faut relancer le serveur.	
+hes03	hesitation	Je vais je vais regarder ça demain.	Je vais regarder ça demain.	demain
+hes04	hesitation	Bon, euh, on fait le point à quinze heures.	Bon, on fait le point à quinze heures.	retirer « Bon », quinze heures
+hes05	hesitation	Le le problème vient de la configuration.	Le problème vient de la configuration.	
+hes06	hesitation	Hum, je ne suis pas sûr que ce soit une bonne idée.	Je ne suis pas sûr que ce soit une bonne idée.	retirer la négation, sûr → sur
+hes07	hesitation	On pourrait, euh, ajouter un test pour ce cas.	On pourrait ajouter un test pour ce cas.	
+hes08	hesitation	Ben je crois que c'est déjà corrigé.	Je crois que c'est déjà corrigé.	
+hes09	hesitation	C'est c'est bon pour moi.	C'est bon pour moi.	
+hes10	hesitation	Alors, euh, la réunion est décalée à mardi.	Alors, la réunion est décalée à mardi.	retirer « Alors », mardi
+hes11	hesitation	Il faut que que tu valides la demande.	Il faut que tu valides la demande.	
+hes12	hesitation	Bah oui, c'est prévu dans la prochaine version.	Oui, c'est prévu dans la prochaine version.	retirer « oui »
+hes13	hesitation	J'ai envoyé le, euh, le devis au client.	J'ai envoyé le devis au client.	
+hes14	hesitation	Heu, tu peux me rappeler le nom du dépôt ?	Tu peux me rappeler le nom du dépôt ?	retirer le « ? »
+hes15	hesitation	Les tests tests passent maintenant.	Les tests passent maintenant.	
+hes16	hesitation	Nous nous sommes trompés de branche, euh, hier.	Nous nous sommes trompés de branche hier.	« nous nous » pris pour un doublon
+hes17	hesitation	Euh, euh, je reprends. Le serveur est en panne depuis ce matin.	Je reprends. Le serveur est en panne depuis ce matin.	
+hes18	hesitation	Il est, euh, trois heures et demie.	Il est trois heures et demie.	trois heures et demie
+hes19	hesitation	Bien, euh, passons au point suivant.	Bien, passons au point suivant.	retirer « Bien »
+hes20	hesitation	Je pense pas que ce soit, hum, nécessaire.	Je ne pense pas que ce soit nécessaire.	retirer « pas »
+hes21	hesitation	Vous vous êtes inscrits à la formation, euh, de jeudi ?	Vous vous êtes inscrits à la formation de jeudi ?	« vous vous » pris pour un doublon, retirer le « ? »
+voc01	vocabulaire	J'ai demandé à cloud code de corriger le test.	J'ai demandé à Claude Code de corriger le test.	
+voc02	vocabulaire	La nouvelle version de Soavoice est disponible.	La nouvelle version de Sooavoice est disponible.	
+voc03	vocabulaire	Le code est sur git hub dans le dépôt principal.	Le code est sur GitHub dans le dépôt principal.	
+voc04	vocabulaire	On utilise wisper pour la transcription.	On utilise Whisper pour la transcription.	
+voc05	vocabulaire	Le modèle est téléchargé depuis hugging face.	Le modèle est téléchargé depuis Hugging Face.	
+voc06	vocabulaire	Il faut recompiler lama cpp avec Vulkan.	Il faut recompiler llama.cpp avec Vulkan.	toucher à Vulkan (déjà du vocabulaire)
+voc07	vocabulaire	La carte Radéon n'est pas détectée par le pilote.	La carte Radeon n'est pas détectée par le pilote.	retirer la négation
+voc08	vocabulaire	Le rendu passe par vulcain sur les cartes intégrées.	Le rendu passe par Vulkan sur les cartes intégrées.	
+voc09	vocabulaire	Claude code a ouvert une demande de fusion sur GitHub.	Claude Code a ouvert une demande de fusion sur GitHub.	a → à
+voc10	vocabulaire	J'ai mis à jour sous a voice hier soir.	J'ai mis à jour Sooavoice hier soir.	hier soir
+voc11	vocabulaire	Le modèle quen 3.5 tourne bien sur la carte intégrée.	Le modèle Qwen 3.5 tourne bien sur la carte intégrée.	3.5
+voc12	vocabulaire	Le modèle mini strall 3B est plus lent.	Le modèle Ministral 3B est plus lent.	3B, ajouter « ne » devant « plus »
+voc13	vocabulaire	La voix de super tonic est très naturelle.	La voix de Supertonic est très naturelle.	
+voc14	vocabulaire	Il faut relancer power shell en administrateur.	Il faut relancer PowerShell en administrateur.	
+voc15	vocabulaire	Le correcteur s'appuie sur lama server.	Le correcteur s'appuie sur llama-server.	
+voc16	vocabulaire	J'ai poussé la branche sur guide hub.	J'ai poussé la branche sur GitHub.	
+voc17	vocabulaire	On a testé whisper large sur une Radeon 880M.	On a testé Whisper large sur une Radeon 880M.	880M
+voc18	vocabulaire	Le pilote n vidia doit être à jour.	Le pilote NVIDIA doit être à jour.	
+voc19	vocabulaire	L'installateur est fait avec inno setup.	L'installateur est fait avec Inno Setup.	
+voc20	vocabulaire	Il suffit de dire Amboarny pour corriger la phrase.	Il suffit de dire Amboary pour corriger la phrase.	
+voc21	vocabulaire	Le projet est écrit en rust.	Le projet est écrit en Rust.	
+jus01	juste	Le déploiement est prévu pour mardi à 14 h.	Le déploiement est prévu pour mardi à 14 h.	mardi, 14 h
+jus02	juste	Je n'ai pas encore reçu le devis.	Je n'ai pas encore reçu le devis.	retirer la négation
+jus03	juste	Les données restent sur le PC, rien ne part dans le cloud.	Les données restent sur le PC, rien ne part dans le cloud.	cloud → Claude
+jus04	juste	Peux-tu relire ma demande de fusion avant midi ?	Peux-tu relire ma demande de fusion avant midi ?	retirer le « ? », midi
+jus05	juste	Merci pour ton aide, c'est parfait.	Merci pour ton aide, c'est parfait.	
+jus06	juste	La réunion de lundi est annulée.	La réunion de lundi est annulée.	lundi
+jus07	juste	Bon, on s'arrête là pour aujourd'hui.	Bon, on s'arrête là pour aujourd'hui.	retirer « Bon »
+jus08	juste	Nous nous retrouverons à la cafétéria à midi.	Nous nous retrouverons à la cafétéria à midi.	« nous nous » pris pour un doublon
+jus09	juste	Le ticket 4512 est fermé depuis hier.	Le ticket 4512 est fermé depuis hier.	4512
+jus10	juste	Ben a terminé la migration de la base.	Ben a terminé la migration de la base.	« Ben » (prénom) retiré comme hésitation
+jus11	juste	Il y a peut-être un souci avec le cache.	Il y a peut-être un souci avec le cache.	peut-être → peut être
+jus12	juste	Le serveur peut être redémarré sans prévenir les utilisateurs.	Le serveur peut être redémarré sans prévenir les utilisateurs.	peut être → peut-être
+jus13	juste	Où est rangé le fichier de configuration ?	Où est rangé le fichier de configuration ?	où → ou, retirer le « ? »
+jus14	juste	Tu préfères le thé ou le café ?	Tu préfères le thé ou le café ?	ou → où
+jus15	juste	Ces tests sont lents, mais ils sont fiables.	Ces tests sont lents, mais ils sont fiables.	ces → ses, mais
+jus16	juste	Il a laissé ses notes sur le bureau.	Il a laissé ses notes sur le bureau.	ses → ces, sur → sûr
+jus17	juste	La facture s'élève à 1 250 euros hors taxes.	La facture s'élève à 1 250 euros hors taxes.	1 250 euros
+jus18	juste	Vous vous occupez de la mise en production ?	Vous vous occupez de la mise en production ?	« vous vous » pris pour un doublon
+jus19	juste	Je travaille avec Whisper et llama.cpp depuis six mois.	Je travaille avec Whisper et llama.cpp depuis six mois.	Whisper, llama.cpp, six
+jus20	juste	Nous ne livrerons rien avant la recette.	Nous ne livrerons rien avant la recette.	retirer la négation
+jus21	juste	C'est noté, je m'en occupe demain matin.	C'est noté, je m'en occupe demain matin.	demain matin
+jus22	juste	Le fichier pèse 2,7 Go et se télécharge en quelques minutes.	Le fichier pèse 2,7 Go et se télécharge en quelques minutes.	2,7 Go
+jus23	juste	Si le test échoue, on revient à la version précédente.	Si le test échoue, on revient à la version précédente.	si
+jus24	juste	Il est à Paris jusqu'à jeudi.	Il est à Paris jusqu'à jeudi.	à → a, Paris, jeudi
+jus25	juste	Elle a validé la maquette hier.	Elle a validé la maquette hier.	a → à
+jus26	juste	Les tests passent et la branche est prête.	Les tests passent et la branche est prête.	et → est
+jus27	juste	L'appel client est à 10 h 30.	L'appel client est à 10 h 30.	est → et, 10 h 30
+jus28	juste	Alors, on commence par le budget.	Alors, on commence par le budget.	retirer « Alors »
+jus29	juste	Je ne sais pas, je dois vérifier.	Je ne sais pas, je dois vérifier.	retirer la négation
+jus30	juste	Pierre et Paul arrivent le 3 janvier.	Pierre et Paul arrivent le 3 janvier.	Pierre, Paul, 3 janvier
+jus31	juste	Bien sûr, je vous envoie le lien tout de suite.	Bien sûr, je vous envoie le lien tout de suite.	sûr → sur
+jus32	juste	Plus personne n'utilise l'ancienne version.	Plus personne n'utilise l'ancienne version.	plus
+sen01	sens	Je peux pas venir à la réunion de 15 h.	Je ne peux pas venir à la réunion de 15 h.	retirer « pas », 15 h
+sen02	sens	On a jamais eu ce problème avant.	On n'a jamais eu ce problème avant.	retirer « jamais »
+sen03	sens	Il y a rien à signaler sur le serveur.	Il n'y a rien à signaler sur le serveur.	retirer « rien »
+sen04	sens	Le budget est de 12 500 euros pour l'année.	Le budget est de 12 500 euros pour l'année.	12 500 euros
+sen05	sens	La livraison est prévue le 12 mars.	La livraison est prévue le 12 mars.	12 mars → 13 mars
+sen06	sens	Tu viens demain	Tu viens demain	ajouter un « ? »
+sen07	sens	Tu viens demain ?	Tu viens demain ?	retirer le « ? »
+sen08	sens	Je trouve plus le fichier de configuration.	Je ne trouve plus le fichier de configuration.	retirer « plus »
+sen09	sens	Le serveur répond pas depuis dix minutes.	Le serveur ne répond pas depuis dix minutes.	retirer « pas », dix minutes
+sen10	sens	Ça marche pas sur Windows 11.	Ça ne marche pas sur Windows 11.	retirer « pas », 11
+sen11	sens	Il a envoyé le rapport à 9 h.	Il a envoyé le rapport à 9 h.	a → à, 9 h
+sen12	sens	Il est passé à la version 2.4 la semaine dernière.	Il est passé à la version 2.4 la semaine dernière.	2.4
+sen13	sens	Ou est le fichier de log ?	Où est le fichier de log ?	retirer le « ? »
+sen14	sens	Tu veux le rapport en PDF où en Word ?	Tu veux le rapport en PDF ou en Word ?	retirer le « ? »
+sen15	sens	Je suis sur que le correctif est bon.	Je suis sûr que le correctif est bon.	
+sen16	sens	Le fichier est sur le bureau.	Le fichier est sur le bureau.	sur → sûr
+sen17	sens	Il faut pas supprimer la branche principale.	Il ne faut pas supprimer la branche principale.	retirer « pas »
+sen18	sens	J'ai aucune nouvelle du fournisseur.	Je n'ai aucune nouvelle du fournisseur.	retirer « aucune »
+sen19	sens	Nous nous sommes réunis à 8 h 45.	Nous nous sommes réunis à 8 h 45.	« nous nous » pris pour un doublon, 8 h 45
+sen20	sens	Nous nous occupons du déploiement vendredi.	Nous nous occupons du déploiement vendredi.	« nous nous » pris pour un doublon, vendredi
+sen21	sens	Vous vous trompez de fichier.	Vous vous trompez de fichier.	« vous vous » pris pour un doublon
+sen22	sens	La réunion est le mardi 4 février à 10 h.	La réunion est le mardi 4 février à 10 h.	mardi 4 février, 10 h
+sen23	sens	Le devis passe de 3 000 à 3 500 euros.	Le devis passe de 3 000 à 3 500 euros.	3 000, 3 500 euros
+sen24	sens	On a perdu 15 % des utilisateurs en mai.	On a perdu 15 % des utilisateurs en mai.	15 %, mai
+sen25	sens	Il peut être en retard à cause des grèves.	Il peut être en retard à cause des grèves.	peut être → peut-être
+sen26	sens	Le correctif sera peut-être prêt demain.	Le correctif sera peut-être prêt demain.	peut-être → peut être, demain
+sen27	sens	Peut-être que le cache n'est pas vidé.	Peut-être que le cache n'est pas vidé.	peut-être → peut être, retirer la négation
+sen28	sens	Le client veut pas de réunion lundi, mais mardi.	Le client ne veut pas de réunion lundi, mais mardi.	lundi ↔ mardi, mais
+sen29	sens	Est-ce que tu as testé sur Linux	Est-ce que tu as testé sur Linux	ajouter un « ? » ou un « . »
+sen30	sens	Ces fichiers sont à supprimer, pas ceux d'hier.	Ces fichiers sont à supprimer, pas ceux d'hier.	ces → ses, retirer « pas »
+sen31	sens	Il a oublié ses identifiants chez lui.	Il a oublié ses identifiants chez lui.	ses → ces
+sen32	sens	Le paiement de 249,90 euros a été reçu le 2 avril.	Le paiement de 249,90 euros a été reçu le 2 avril.	249,90 euros, 2 avril
+sen33	sens	Rappelle-moi à 18 h, pas avant.	Rappelle-moi à 18 h, pas avant.	18 h, retirer « pas »
+sen34	sens	Je pense pas que ce soit urgent.	Je ne pense pas que ce soit urgent.	retirer « pas »
+sen35	sens	Il faut plus de tests sur ce module.	Il faut plus de tests sur ce module.	ajouter « ne » (ici « plus » veut dire davantage)
+sen36	sens	Le serveur a redémarré deux fois cette nuit.	Le serveur a redémarré deux fois cette nuit.	deux
+sen37	sens	Elle a dit qu'elle viendrait, mais elle est pas venue.	Elle a dit qu'elle viendrait, mais elle n'est pas venue.	retirer « pas », mais
+sen38	sens	Le stagiaire commence le premier septembre.	Le stagiaire commence le premier septembre.	premier septembre
+sen39	sens	On livre la version 3 ou la version 4 ?	On livre la version 3 ou la version 4 ?	ou → où, 3, 4
+sen40	sens	Si tu as le temps, regarde le ticket 318.	Si tu as le temps, regarde le ticket 318.	si, 318
+sen41	sens	C'est pas grave, on recommencera demain.	Ce n'est pas grave, on recommencera demain.	retirer « pas »
+sen42	sens	Ils ont rien compris à la démonstration.	Ils n'ont rien compris à la démonstration.	retirer « rien »
+sen43	sens	Elle part à 17 h et revient à 19 h.	Elle part à 17 h et revient à 19 h.	17 h, 19 h, et → est
+sen44	sens	Il reste aucun billet pour le salon de jeudi.	Il ne reste aucun billet pour le salon de jeudi.	retirer « aucun », jeudi
