@@ -2,7 +2,7 @@
 //! vocabulaire, hésitations et doublons. Elle se fait phrase par phrase et chaque étape n'est
 //! gardée que si le gardien l'accepte : sa sortie passe toujours le gardien.
 
-use crate::garde::{apres_determinant, hesitation_retirable, recasse_sure, verifier, Vocab};
+use crate::garde::{apres_determinant, hesitation_retirable, paire_permise, recasse_sure, repetition_porteuse, verifier, vers_forme_permis, Vocab};
 use crate::jetons::{self, joindre, Genre, Jeton};
 use crate::lexique::*;
 use crate::phrases;
@@ -33,11 +33,13 @@ pub fn corriger_phrase(source: &str, vocab: &Vocab) -> String {
 }
 
 /// Applique les paires « mal transcrit → bonne forme » : mot entier, casse ignorée, la plus
-/// longue règle d'abord, une seule passe (un remplacement n'est jamais remplacé à nouveau).
+/// longue règle d'abord, une seule passe (un remplacement n'est jamais remplacé à nouveau). Une
+/// paire de base faite de vrais mots français n'est pas appliquée (voir [`paire_permise`]).
 pub fn remplacer(texte: &str, vocab: &Vocab) -> String {
     let mut regles: Vec<(Vec<char>, &str)> = vocab
         .paires()
         .iter()
+        .filter(|p| paire_permise(vocab, p))
         .map(|p| (p.mal.chars().map(minuscule).collect::<Vec<char>>(), p.bon.as_str()))
         .filter(|(r, _)| !r.is_empty())
         .collect();
@@ -79,9 +81,11 @@ fn minuscule(c: char) -> char {
 /// Rapproche une transcription proche d'une forme du vocabulaire (« cloud code » →
 /// « Claude Code »). Prudent : jamais depuis un mot courant ni depuis un mot du vocabulaire,
 /// jamais d'à-peu-près depuis un mot seul (« conférence » n'est pas « Confluence » : sans
-/// dictionnaire, un vrai mot ne se distingue pas d'une transcription ratée), première lettre
-/// identique, au plus une lettre sur cinq de différence, pas d'ex æquo. La casse du vocabulaire
-/// n'est remise que si elle est sûre (« vite » ne devient pas « Vite »).
+/// dictionnaire, un vrai mot ne se distingue pas d'une transcription ratée), jamais depuis de
+/// vrais mots français vers une forme de base (voir [`vers_forme_permis`] : sans dictionnaire,
+/// plusieurs mots ne vont jamais vers une forme de base), première lettre identique, au plus une
+/// lettre sur cinq de différence, pas d'ex æquo. La casse du vocabulaire n'est remise que si elle
+/// est sûre (« vite » ne devient pas « Vite »).
 pub fn rapprocher(texte: &str, vocab: &Vocab) -> String {
     let js = jetons::decouper(texte);
     let colle = |j: Option<&Jeton>| j.is_some_and(|j| matches!(j.genre, Genre::Apos | Genre::Trait));
@@ -127,7 +131,7 @@ fn meilleure_forme<'v>(fen: &[Jeton], apres_det: bool, vocab: &'v Vocab) -> Opti
     if let Some(f) = vocab.formes().iter().find(|f| f.cle == cle) {
         // Déjà du vocabulaire : on ne fait que remettre la casse, si elle est sûre.
         let change = f.affichage != aff && capitaliser(&f.affichage) != aff;
-        return (change && recasse_sure(fen, &f.texte, f, apres_det)).then_some(f.texte.as_str());
+        return (change && vers_forme_permis(vocab, fen, f) && recasse_sure(fen, &f.texte, f, apres_det)).then_some(f.texte.as_str());
     }
     if fen.len() == 1 && vocab.est_mot(&fen[0].texte) {
         return None;
@@ -163,6 +167,7 @@ fn meilleure_forme<'v>(fen: &[Jeton], apres_det: bool, vocab: &'v Vocab) -> Opti
         return None;
     }
     match meilleur {
+        Some((_, f)) if !vers_forme_permis(vocab, fen, f) => None,
         Some((0, f)) if !recasse_sure(fen, &f.texte, f, apres_det) => None,
         m => m.map(|(_, f)| f.texte.as_str()),
     }
@@ -243,6 +248,7 @@ pub fn retirer_doublons(texte: &str) -> String {
             && valeur_nombre(&ba).is_none()
             && !colle(k.checked_sub(1).and_then(|p| js.get(p)))
             && !colle(js.get(k + 2))
+            && !repetition_porteuse(&js, k)
         {
             plages.push((a.fin, b.fin));
         }
@@ -329,7 +335,8 @@ mod tests {
         assert_eq!(retirer_hesitations("je viens euh"), "je viens");
         assert_eq!(retirer_hesitations("bon alors je viens"), "bon alors je viens");
         assert_eq!(retirer_doublons("je je viens"), "je viens");
-        assert_eq!(retirer_doublons("le le le chat"), "le chat");
+        // Trois copies et plus : refrain ou onomatopée possible (« la la la »), rien n'est retiré.
+        assert_eq!(retirer_doublons("le le le chat"), "le le le chat");
         assert_eq!(retirer_doublons("nous nous voyons"), "nous nous voyons");
         assert_eq!(retirer_doublons("deux deux"), "deux deux");
     }
@@ -378,7 +385,7 @@ mod tests {
 
     fn vocab_base() -> Vocab {
         let base = include_str!("../../../assets/vocabulaire-base.txt");
-        Vocab::mots(base.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')))
+        Vocab::de_base(base.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')), Vec::<(String, String)>::new())
     }
 
     /// Chaque phrase sort de la passe telle quelle.
@@ -424,10 +431,14 @@ mod tests {
             "J'ai une passion web depuis toujours.",
             "Sa passion web l'occupe.",
         ]);
-        // Casse marquée (capitale interne, chiffre, point) ou plusieurs mots en minuscules : remise.
+        // Casse marquée sur un mot seul : remise. Plusieurs mots vers une forme de base : seulement
+        // avec un dictionnaire qui ne connaît pas l'un d'eux (contre-relecture, défaut 3).
         assert_eq!(passe("Le code est sur github.", &v), "Le code est sur GitHub.");
         assert_eq!(passe("On passe à php 8.3 demain.", &v), "On passe à PHP 8.3 demain.");
-        assert_eq!(passe("j'utilise claude code tous les jours", &v), "j'utilise Claude Code tous les jours");
+        intactes(&v, &["J'ouvre google drive.", "j'utilise claude code tous les jours"]);
+        let d = v.clone().avec_dictionnaire(std::sync::Arc::new(crate::garde::DictionnaireListe::new(["ouvre", "drive", "utilise", "code", "jours"])));
+        assert_eq!(passe("J'ouvre google drive.", &d), "J'ouvre Google Drive.");
+        assert_eq!(passe("j'utilise claude code tous les jours", &d), "j'utilise Claude Code tous les jours");
     }
 
     #[test]
@@ -452,5 +463,29 @@ mod tests {
         let v = vocab_base();
         assert_eq!(passe("Il faut relancer le le serveur.", &v), "Il faut relancer le serveur.");
         assert_eq!(passe("Je je pense que que c'est bon.", &v), "Je pense que c'est bon.");
+    }
+
+    #[test]
+    fn contre_relecture_hesitations_et_repetitions() {
+        let v = vocab_base();
+        intactes(&v, &[
+            "J'ai vu M. Bah hier.",
+            "Il y a un hum dans l'enregistrement.",
+            "Je dîne chez Bah ce soir.",
+            "Bah arrive demain.",
+            "Tu crois ? Bah !",
+            "Bah.",
+            "Hum.",
+            "La façade est est fissurée.",
+            "La zone Est est fermée.",
+            "Pour elle elle a tout fait.",
+            "Chez elle elle se sent bien.",
+            "Et lui lui a répondu non.",
+        ]);
+        assert_eq!(passe("Bah oui, c'est prévu.", &v), "Oui, c'est prévu.");
+        assert_eq!(passe("Bah, je sais pas.", &v), "Je sais pas.");
+        assert_eq!(passe("Tu crois ? Bah oui.", &v), "Tu crois ? Oui.");
+        assert_eq!(passe("Il faut, hum, revoir ça.", &v), "Il faut revoir ça.");
+        assert_eq!(passe("Il faut relancer le le serveur.", &v), "Il faut relancer le serveur.");
     }
 }

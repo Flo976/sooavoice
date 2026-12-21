@@ -137,6 +137,19 @@ impl LineFile {
     }
 }
 
+/// Table de remplacements de base livrée (copiée dans remplacements.tsv au premier lancement).
+pub fn base_replacements() -> Vec<Replacement> {
+    parse_replacements(BASE_REPLACEMENTS)
+}
+
+/// Paires de la table de base faites de vrais mots français, que le correcteur n'applique jamais
+/// (la dictée, si : voir assets/remplacements-base-vrais-mots.tsv).
+const BASE_VRAIS_MOTS: &str = include_str!("../assets/remplacements-base-vrais-mots.tsv");
+
+pub fn base_replacements_vrais_mots() -> Vec<Replacement> {
+    parse_replacements(BASE_VRAIS_MOTS)
+}
+
 /// Termes d'une liste : une ligne par terme, `#` et lignes vides ignorés.
 pub fn parse_word_list(text: &str) -> Vec<String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -403,6 +416,7 @@ impl VocabStore {
         } else {
             String::new()
         };
+        let personnels = dedup(self.prompt_words.iter().chain(self.words.iter())).len();
         let words = dedup(
             self.prompt_words
                 .iter()
@@ -410,7 +424,7 @@ impl VocabStore {
                 .chain(base_prompt.iter())
                 .chain(base_words.iter()),
         );
-        Arc::new(VocabSnapshot { prompt, words, replacements: self.replacements.clone() })
+        Arc::new(VocabSnapshot { prompt, words, personnels, replacements: self.replacements.clone() })
     }
 }
 

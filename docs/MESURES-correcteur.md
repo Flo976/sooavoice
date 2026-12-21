@@ -133,6 +133,93 @@ Contre-relecture (même jour) : « son » et « ton » sortis de `BEGAIEMENTS` (
 
 Rapports ligne par ligne (hors dépôt, `%USERPROFILE%\dev\correcteur-modeles\rapports\`) : `m3-pieges-passe.tsv`, `m3-pieges170-passe.tsv`, `m3-pieges-4B-RTX.tsv`, `m3-pieges170-4B-RTX.tsv`.
 
+## Mesure 4 (21/12/2026) : après la contre-relecture (vrais mots et vocabulaire de base)
+
+Changements de la crate (contre-relecture de c86e68d, défauts 1 à 5) :
+- **Vrais mots français jamais vers une forme de base** (défauts 1 à 3, fermés comme une classe) :
+  chaque forme du vocabulaire garde son origine (utilisateur ou base). Le rapprochement approximatif,
+  le collage et la remise en casse vers une forme de base ne partent plus jamais d'une suite de vrais
+  mots français, en tête de phrase comme ailleurs, ni dans la passe ni au gardien (« mal caché » →
+  « malgache », « ma botte » → « Mayotte », « pont est » → « pentest », « son net » → « Sonnet »,
+  « qui vit est » → « Vitest », « vraie passion web » → « Passion Web », « Claude a codé » →
+  « Claude Code », « Google arrive » → « Google Drive » : acceptés avant, refusés maintenant). Le
+  dictionnaire est celui de Windows (fr-FR, trait `Dictionnaire` du crate, `src/win/orthographe.rs`) ;
+  sans lui, plusieurs mots ne vont jamais vers une forme de base. Paires exactes et formes de
+  l'utilisateur : inchangées.
+- **Hésitations qui sont des noms** (défaut 4) : « hum », « hm », « ben », « bah », « beh » restent
+  après un titre (« M. Bah » : le point d'un titre ne finit plus la phrase), un déterminant (« un
+  hum »), une préposition (« chez Bah »), avec une majuscule hors tête de phrase, et « Bah » en tête
+  devant un verbe (« Bah arrive demain ») ; une hésitation seule dans sa phrase (« Bah. », « Tu
+  crois ? Bah ! ») reste.
+- **Répétitions qui portent le sens** (défaut 5) : « est », « elle », « elles », « lui » sortis de
+  `BEGAIEMENTS`, et comptés deux fois par les invariants (le gardien refuse aussi la perte venant du
+  modèle).
+
+**Test de propriété** (`crates/sooavoice-correcteur/tests/propriete_vocabulaire.rs`) : 351 phrases
+ordinaires inventées (`testdata/phrases-ordinaires.txt`), voisines des entrées, croisées avec tout
+`assets/vocabulaire-base.txt` : 49 410 candidats (chaque fenêtre de 1 à 3 mots remplacée par une forme
+de base proche). Sans dictionnaire et avec un dictionnaire qui connaît tous les mots du corpus : 0
+phrase modifiée par la passe, 0 candidat accepté. Avec l'ancienne règle (toutes les formes
+traitées comme celles de l'utilisateur) : 40 fautes, passe et gardien confondus.
+
+**Banc, jeu piégé (195 cas), passe seule**, build de publication du banc. Le banc compte comme de base
+un terme de `assets/vocabulaire-base.txt` ou la bonne forme d'une paire de la table de base, les autres
+comme ajoutés par l'utilisateur ; `--dictionnaire` donne la liste des mots du jeu que le
+vérificateur de Windows connaît (`testdata/dico-pieges.txt`, 616 mots sur 646).
+
+| Dictionnaire | Justes intactes | ≠ réf. | Précision | Rappel | Sens modifié (final) |
+|---|---|---|---|---|---|
+| Contre-relecture de la mesure 3 (avant) | 100 % (91/91) | 34,4 % | 100 % (38/38) | 35,2 % | 0/199 |
+| Aucun (mode coupé) | 100 % (91/91) | 35,4 % | 100 % (36/36) | 33,3 % | 0/199 |
+| Mots du jeu connus de Windows | 100 % (91/91) | 35,9 % | 100 % (35/35) | 32,4 % | 0/199 |
+
+Deuxième contre-relecture (même jour, paires de la table de base, hésitations-noms, répétitions
+porteuses, accents d'un mot seul) : mesures ci-dessus, rapports `m5-pieges-passe.tsv` et
+`m5-pieges-passe-dico.tsv` refaits. Perdus sans dictionnaire : voc03 (« git hub », paire de vrais
+mots, retirée du correcteur) et voc05 (« hugging face », paire de casse seule : deux mots sans
+dictionnaire). Avec le dictionnaire, voc05 revient, mais voc01 (« cloud code ») et voc16 (« guide
+hub ») sont perdus : le banc compte comme de base toute paire dont la bonne forme est de base, et
+leurs mots sont tous connus ; dans l'appli, ces paires de `remplacements-pieges.tsv` seraient à
+l'utilisateur et s'appliqueraient. Le test de propriété compte maintenant 381 phrases (30 de la
+deuxième contre-relecture) croisées avec le vocabulaire et la table de base : 55 220 candidats, 0
+faute dans les deux modes ; en remettant l'ancienne règle de chaque classe, 8 fautes (paires de
+base), 10 (hésitations-noms), 2 (répétitions) et 4 (accents, sans dictionnaire).
+
+**Qwen3.5-4B non remesuré** : la RTX 5070 Ti n'avait que 4313 à 4336 Mio libres (un autre modèle y
+était chargé), sous les 4608 Mio que l'appli exige pour le 4B ; le modèle n'a pas été lancé. Les
+propositions du modèle passent par le même gardien : rien de ce qu'il accepte ne peut aller d'une
+suite de vrais mots vers une forme de base.
+
+**Ce qui est perdu en rappel** (18 transcriptions inventées de noms du vocabulaire de base, passe
+seule, sans paire) :
+
+| Transcription | Avant | Sans dictionnaire | Dictionnaire de Windows |
+|---|---|---|---|
+| j'utilise claude code | Claude Code | inchangé | Claude Code |
+| j'utilise cloude code | Claude Code | inchangé | Claude Code |
+| j'ouvre google drive | Google Drive | inchangé | inchangé |
+| on passe sur google meet | Google Meet | inchangé | Google Meet |
+| je lance vs code | VS Code | inchangé | inchangé |
+| on déploie sur google cloud | Google Cloud | inchangé | inchangé |
+| le modèle hugging face | Hugging Face | inchangé | Hugging Face |
+| on utilise github actions | GitHub Actions | GitHub actions | GitHub Actions |
+| la commande cloud run | Cloud Run | inchangé | inchangé |
+| on part à nosy be | Nosy Be | inchangé | Nosy Be |
+| on code en next js | Next.js | inchangé | Next.js |
+| il travaille sur mondial relay | Mondial Relay | inchangé | Mondial Relay |
+| il passe à php 8.3 | PHP 8.3 | PHP 8.3 | PHP 8.3 |
+| on teste avec play right | Playwright | inchangé | Playwright |
+| on utilise lexik jwt | Lexik JWT | inchangé | Lexik JWT |
+| une passion web, il vit à sainte marie, on a lu l'ai act | inchangés | inchangés | inchangés |
+
+Avec le dictionnaire de Windows, 4 noms sur 15 ne se corrigent plus : ceux dont tous les mots sont
+français pour lui (« google », « drive », « vs », « code », « cloud », « run »). Sans dictionnaire
+(langue française absente), seuls les noms d'un mot restent (« PHP 8.3 » passe par « PHP » seul).
+Remède dans les deux cas : le nom dans le vocabulaire personnel, ou une paire dans
+`remplacements.tsv`. Le jeu privé n'a pas été remesuré.
+
+Rapports ligne par ligne (hors dépôt) : `m5-pieges-passe.tsv`, `m5-pieges-passe-dico.tsv`.
+
 ## Ce qui est livré
 
 Les choix mesurés ci-dessus sont ceux de l'appli (`src/correct.rs`) : carte NVIDIA dédiée → Qwen3.5-4B Q4_K_M sur la carte (llama-server Vulkan, délai 2 s) ; circuit intégré ou processeur seul → Qwen3.5-2B Q4_K_M sur le processeur (llama-server CPU, délai 4 s ; l'iGPU Intel était deux fois plus lent que le processeur, la Radeon 880M n'est pas mesurée : `materiel = "gpu"` force la carte). llama-server vient des archives officielles de llama.cpp b13559 (`llama-b13559-bin-win-vulkan-x64.zip`, `llama-b13559-bin-win-cpu-x64.zip`), celles de ces mesures, dont `scripts/paquet-llama.ps1` vérifie le SHA-256. Les modèles sont téléchargés à la demande (`scripts/fetch-models.ps1 -Correcteur auto`) et vérifiés par l'appli avant leur premier chargement. Usage : [`docs/UTILISATION.md`](UTILISATION.md#commande-vocale--amboary--corriger).

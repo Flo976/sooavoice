@@ -12,6 +12,7 @@ pub mod foreground;
 pub mod hotkeys;
 pub mod inject;
 pub mod instance;
+pub mod orthographe;
 pub mod selection;
 pub mod ptt;
 pub mod session;

@@ -18,10 +18,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use sooavoice_correcteur::llama::{corriger_texte, Client, ConfigServeur, Issue};
-use sooavoice_correcteur::{invariants_de_sens, Vocab};
+use sooavoice_correcteur::{invariants_de_sens, DictionnaireListe, Origine, Vocab};
 
 /// Table de remplacements générique du dépôt (aucune donnée personnelle).
 const REMPLACEMENTS_BASE: &str = include_str!("../../../../assets/remplacements-base.tsv");
+/// Paires de base de vrais mots, que l'appli ne donne jamais au correcteur.
+const REMPLACEMENTS_BASE_VRAIS_MOTS: &str = include_str!("../../../../assets/remplacements-base-vrais-mots.tsv");
+/// Vocabulaire de base livré : un terme qui y figure (ou bonne forme d'une paire de base) compte
+/// comme de base, les autres comme ajoutés par l'utilisateur.
+const VOCABULAIRE_BASE: &str = include_str!("../../../../assets/vocabulaire-base.txt");
 
 const AIDE: &str = "\
 banc-correcteur : mesure du correcteur (passe sans modèle, modèle local, gardien)
@@ -34,6 +39,10 @@ Vocabulaire (sinon, pour --jeu : vocab-pieges.txt et remplacements-pieges.tsv à
   --vocab FICHIER          un terme par ligne (répétable)
   --remplacements FICHIER  mal<TAB>bon (répétable)
   --base                   ajoute assets/remplacements-base.tsv (toujours vrai avec --prive)
+  --dictionnaire FICHIER   mots français connus, un par ligne (sinon : pas de dictionnaire,
+                           aucun rapprochement de plusieurs mots vers le vocabulaire de base)
+Un terme de assets/vocabulaire-base.txt, ou bonne forme d'une paire de remplacements-base.tsv,
+compte comme vocabulaire de base ; les autres comme ajoutés par l'utilisateur.
 Moteur (sinon : passe seule) :
   --passe-seule            pas de modèle
   --serveur EXE --modele GGUF [--device NOM] [--ngl N] [--journal FICHIER]
@@ -53,6 +62,7 @@ struct Options {
     vocab: Vec<PathBuf>,
     remplacements: Vec<PathBuf>,
     base: bool,
+    dictionnaire: Option<PathBuf>,
     passe_seule: bool,
     serveur: Option<PathBuf>,
     modele: Option<PathBuf>,
@@ -74,6 +84,7 @@ fn lire_options() -> Result<Options, String> {
         vocab: vec![],
         remplacements: vec![],
         base: false,
+        dictionnaire: None,
         passe_seule: false,
         serveur: None,
         modele: None,
@@ -96,6 +107,7 @@ fn lire_options() -> Result<Options, String> {
             "--vocab" => o.vocab.push(valeur()?.into()),
             "--remplacements" => o.remplacements.push(valeur()?.into()),
             "--base" => o.base = true,
+            "--dictionnaire" => o.dictionnaire = Some(valeur()?.into()),
             "--passe-seule" => o.passe_seule = true,
             "--serveur" => o.serveur = Some(valeur()?.into()),
             "--modele" => o.modele = Some(valeur()?.into()),
@@ -197,6 +209,11 @@ fn lire(p: &Path) -> Result<String, String> {
     std::fs::read_to_string(p).map_err(|e| format!("{} : {e}", p.display()))
 }
 
+/// Clé d'un terme : blancs fusionnés, minuscules.
+fn cle_terme(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
 fn charger_vocab(o: &Options) -> Result<(Vocab, usize, usize), String> {
     let (mut vocab, mut rempl) = (o.vocab.clone(), o.remplacements.clone());
     if o.prive {
@@ -227,8 +244,24 @@ fn charger_vocab(o: &Options) -> Result<(Vocab, usize, usize), String> {
     for p in &rempl {
         ps.extend(paires(&lire(p)?));
     }
+    // Comme l'appli (src/correct.rs, `vocab_depuis`).
+    let exclues = paires(REMPLACEMENTS_BASE_VRAIS_MOTS);
+    ps.retain(|(a, b)| !exclues.iter().any(|(ea, eb)| ea.eq_ignore_ascii_case(a) && eb == b));
     let (nm, np) = (mots.len(), ps.len());
-    Ok((Vocab::new(mots, ps), nm, np))
+    let base: std::collections::HashSet<String> =
+        lignes_utiles(VOCABULAIRE_BASE).map(cle_terme).chain(paires(REMPLACEMENTS_BASE).iter().map(|(_, b)| cle_terme(b))).collect();
+    let de_base = |t: &str| base.contains(&cle_terme(t));
+    let mut v = Vocab::vide();
+    let aucune = Vec::<(String, String)>::new;
+    v.ajouter(mots.iter().filter(|m| !de_base(m)), aucune(), Origine::Utilisateur);
+    v.ajouter(mots.iter().filter(|m| de_base(m)), aucune(), Origine::Base);
+    v.ajouter(Vec::<String>::new(), ps.iter().filter(|(_, b)| !de_base(b)).cloned(), Origine::Utilisateur);
+    v.ajouter(Vec::<String>::new(), ps.iter().filter(|(_, b)| de_base(b)).cloned(), Origine::Base);
+    if let Some(p) = &o.dictionnaire {
+        let d = DictionnaireListe::new(lignes_utiles(&lire(p)?).map(String::from).collect::<Vec<_>>());
+        v = v.avec_dictionnaire(std::sync::Arc::new(d));
+    }
+    Ok((v, nm, np))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -538,6 +571,7 @@ fn lancer() -> Result<(), String> {
     println!("moteur                         : {moteur}");
     println!("entrée                         : {} ({} cas, {n_phr} phrases)", if o.prive { "historique privé" } else { "jeu" }, cas.len());
     println!("vocabulaire                    : {nb_mots} termes, {nb_paires} remplacements");
+    println!("dictionnaire                   : {}", if vocab.a_un_dictionnaire() { "liste de mots (--dictionnaire)" } else { "aucun (plusieurs mots jamais vers la base)" });
     if let Some(c) = &client {
         if o.modele.is_some() {
             println!("chargement du modèle           : {:.1} s", c.chargement.as_secs_f64());

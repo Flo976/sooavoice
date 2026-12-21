@@ -12,7 +12,9 @@
 //! sélectionnée, une mise en forme automatique qui a changé le texte tapé font refuser : le nombre
 //! de Retour arrière serait faux). Après la frappe, le champ est relu : s'il ne montre pas le texte
 //! attendu, l'appelant prévient (jamais « Corrigé »). Champ illisible : refusé en mode auto
-//! ([`Demande::relecture_exigee`]) ; pour « Amboary », écrit, mais la bulle dit « non relu ».
+//! ([`Demande::relecture_exigee`]), sans rien marquer ; pour « Amboary », écrit, mais la bulle dit
+//! « non relu ». Valeur (ValuePattern seul) qui contient le texte sans finir par lui (complétion en
+//! ligne, dictée au milieu d'un texte) : refusé dans les deux cas.
 //! Les écarts d'un caractère pour un que font les applications (apostrophe typographique,
 //! majuscule de début de phrase) ne comptent pas. Le contexte est revu juste avant d'effacer (la
 //! lecture prend du temps), et après la frappe le champ n'est relu que si personne n'a tapé.
@@ -91,8 +93,12 @@ pub enum Relecture {
     Conforme,
     /// Il n'y finit pas, ou une sélection est posée : le champ n'est pas ce que croit le tampon.
     Different,
-    /// Champ illisible, ou valeur qui contient le texte sans qu'on sache où est le curseur.
+    /// Champ illisible par UI Automation.
     Illisible,
+    /// ValuePattern seul : la valeur contient le texte attendu sans finir par lui (complétion en
+    /// ligne ajoutée après lui, ou dictée au milieu d'un texte) : on ne sait pas ce que des Retour
+    /// arrière effaceraient.
+    Incertaine,
 }
 
 /// Caractère ramené à une forme commune pour la relecture : espace insécable lue comme une espace
@@ -135,8 +141,9 @@ pub fn relecture(champ: Option<&Champ>, attendu: &str) -> Relecture {
         Some(Champ::AvantCurseur { texte, .. }) if finit_par(texte, attendu) => Relecture::Conforme,
         Some(Champ::AvantCurseur { .. }) => Relecture::Different,
         Some(Champ::Valeur(v)) if finit_par(v, attendu) => Relecture::Conforme,
-        // Dictée au milieu d'un texte : le curseur n'est pas à la fin, on ne sait pas.
-        Some(Champ::Valeur(v)) if normal(v).contains(&normal(attendu)) => Relecture::Illisible,
+        // Complétion en ligne ajoutée après le texte, ou dictée au milieu d'un texte : le curseur
+        // n'est peut-être pas au bout du texte, on ne sait pas.
+        Some(Champ::Valeur(v)) if normal(v).contains(&normal(attendu)) => Relecture::Incertaine,
         Some(Champ::Valeur(_)) => Relecture::Different,
     }
 }
@@ -199,8 +206,13 @@ pub enum Refus {
     /// (complétion en ligne, mise en forme automatique, texte changé par l'application) : le
     /// tampon est vidé, il ne décrit plus le champ.
     ChampDifferent,
-    /// Mode auto, champ illisible par UI Automation : rien n'est réécrit sans relecture.
+    /// Mode auto, champ illisible par UI Automation : rien n'est réécrit sans relecture, rien n'est
+    /// marqué (« Amboary » pourra encore l'écrire).
     ChampIllisible,
+    /// ValuePattern seul, valeur qui contient le texte sans finir par lui (complétion en ligne,
+    /// dictée au milieu d'un texte) : des Retour arrière pourraient effacer autre chose. Rien n'est
+    /// écrit, ni en mode auto ni pour « Amboary » ; le tampon est gardé, rien n'est marqué.
+    PositionIncertaine,
     /// UI Automation n'a pas pu dire si le champ est un mot de passe (application qui ne répond
     /// pas, processus élevé) : rien n'est réécrit, rien n'est marqué.
     NatureInconnue,
@@ -284,11 +296,11 @@ pub fn reecrire(cl: &mut impl Clavier, buf: &mut TypedBuffer, d: &Demande) -> Re
             buf.clear();
             return Resultat::Refuse(Refus::ChampDifferent);
         }
-        Relecture::Illisible if d.relecture_exigee => {
-            buf.marquer_corrige(d.fin_jugee(false), &d.ctx);
-            return Resultat::Refuse(Refus::ChampIllisible);
-        }
+        // Rien n'est marqué : « Amboary », qui écrit sans relecture, doit pouvoir encore la corriger
+        // (le mode auto la reproposera à la phrase suivante, refusée de même, sans rien dire).
+        Relecture::Illisible if d.relecture_exigee => return Resultat::Refuse(Refus::ChampIllisible),
         Relecture::Illisible => false,
+        Relecture::Incertaine => return Resultat::Refuse(Refus::PositionIncertaine),
     };
     if !cl.modificateurs_relaches() {
         return Resultat::NonEcrit(NotTypedReason::ModifiersHeld);
@@ -323,7 +335,7 @@ pub fn reecrire(cl: &mut impl Clavier, buf: &mut TypedBuffer, d: &Demande) -> Re
                 match r {
                     _ if !suivi => {}
                     Relecture::Conforme => relu = avant_conforme,
-                    Relecture::Illisible => {}
+                    Relecture::Illisible | Relecture::Incertaine => {}
                     Relecture::Different => {
                         buf.clear();
                         return Resultat::Different { original: e.a_effacer.to_string() };
@@ -759,13 +771,17 @@ mod tests {
         assert_eq!(reecrire(&mut k, &mut b, &demande(" il viens...", 0, " il vient...")), Resultat::Refuse(Refus::ChampDifferent));
         assert!(k.appels.is_empty());
         assert_eq!(k.champ, "Avant. il viens…");
-        // Illisible, mode auto : rien n'est écrit, jugé (pas repris à chaque pause).
+        // Illisible, mode auto : rien n'est écrit ni marqué (contre-relecture : « Amboary » doit
+        // pouvoir encore l'écrire, sans relecture).
         let (mut k, mut b) = monter(" il viens");
         k.illisible = true;
         let d = Demande { relecture_exigee: true, ..demande(" il viens", 0, " il vient") };
         assert_eq!(reecrire(&mut k, &mut b, &d), Resultat::Refuse(Refus::ChampIllisible));
         assert!(k.appels.is_empty());
-        assert_eq!(b.a_corriger(&ctx(0)), None);
+        assert_eq!(b.a_corriger(&ctx(0)), Some((0, " il viens")), "rien de marqué");
+        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
+        assert!(matches!(r, Resultat::Reecrit { relu: false, suivi: true, .. }), "{r:?}");
+        assert_eq!(k.champ, "Avant. il vient");
         // Illisible, « Amboary » : écrit, mais « non relu ».
         let (mut k, mut b) = monter(" il viens");
         k.illisible = true;
@@ -784,7 +800,7 @@ mod tests {
         assert_eq!(b.text_in(&ctx(0)), None);
         // Valeur seule (ValuePattern) : à la fin, conforme ; au milieu, on ne sait pas ; absente, différent.
         assert_eq!(relecture(Some(&Champ::Valeur("Avant. il viens".into())), " il viens"), Relecture::Conforme);
-        assert_eq!(relecture(Some(&Champ::Valeur("Avant. il viens, après".into())), " il viens"), Relecture::Illisible);
+        assert_eq!(relecture(Some(&Champ::Valeur("Avant. il viens, après".into())), " il viens"), Relecture::Incertaine);
         assert_eq!(relecture(Some(&Champ::Valeur("autre".into())), " il viens"), Relecture::Different);
         // Espace insécable de l'éditeur à la place d'une espace finale.
         assert_eq!(relecture(Some(&Champ::AvantCurseur { texte: "Bonjour\u{A0}".into(), selection: false }), "Bonjour "), Relecture::Conforme);
@@ -832,19 +848,23 @@ mod tests {
         let t = |s: &str| Champ::AvantCurseur { texte: s.into(), selection: false };
         assert_eq!(relecture(Some(&t("Il a dit \u{201C}oui\u{201D}")), "il a dit \"oui\""), Relecture::Conforme);
         assert_eq!(relecture(Some(&t("Il viens\u{2026}")), "il viens..."), Relecture::Different);
-        assert_eq!(relecture(Some(&Champ::Valeur("Je l\u{2019}ai vu, après".into())), "je l'ai vu"), Relecture::Illisible);
+        assert_eq!(relecture(Some(&Champ::Valeur("Je l\u{2019}ai vu, après".into())), "je l'ai vu"), Relecture::Incertaine);
     }
 
-    /// Contre-relecture : lecture d'avant illisible (ValuePattern, valeur qui contient le texte
-    /// sans finir par lui) : le champ est quand même relu après, et un écart est vu.
+    /// Contre-relecture : ValuePattern seul, valeur qui contient le texte sans finir par lui
+    /// (complétion en ligne ajoutée après lui) : rien n'est effacé, ni pour « Amboary » ni en mode
+    /// auto (avant : « il vienst »). Le tampon est gardé, rien n'est marqué.
     #[test]
-    fn illisible_avant_relu_apres() {
-        let (mut k, mut b) = monter(" il viens");
-        k.suggestion = Some("t-on");
-        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
-        assert_eq!(r, Resultat::Different { original: "s".into() });
-        assert_eq!(k.champ, "Avant. il vienst");
-        assert_eq!(b.text_in(&ctx(0)), None);
+    fn valeur_qui_ne_finit_pas_par_le_texte_rien_n_est_efface() {
+        for auto in [false, true] {
+            let (mut k, mut b) = monter(" il viens");
+            k.suggestion = Some("t-on");
+            let d = Demande { relecture_exigee: auto, ..demande(" il viens", 0, " il vient") };
+            assert_eq!(reecrire(&mut k, &mut b, &d), Resultat::Refuse(Refus::PositionIncertaine));
+            assert!(k.appels.is_empty(), "{:?}", k.appels);
+            assert_eq!(k.champ, "Avant. il viens");
+            assert_eq!(b.a_corriger(&ctx(0)), Some((0, " il viens")));
+        }
     }
 
     #[test]

@@ -1,0 +1,39 @@
+# Mots du côté gauche des paires de assets/remplacements-base.tsv que le vérificateur d'orthographe
+# de Windows (ISpellChecker, fr-FR) connaît, vérifiés comme le fait le correcteur (mot tout en
+# capitales vérifié en minuscules ; lettres seules et mots à chiffres jugés par le correcteur
+# lui-même). Généré le 21/12/2026 par le test ignoré `table_de_base_hors_dictionnaire`
+# (src/win/orthographe.rs). Sert au test `paires_de_base_hors_vrais_mots` sans Windows.
+Be
+Bert
+Bé
+Ville
+acte
+ai
+api
+chat
+code
+deux
+face
+fesse
+fy
+git
+hub
+java
+large
+open
+phase
+platform
+point
+script
+shad
+soi
+sois
+soit
+tech
+tek
+to
+tout
+turbo
+type
+voix
+vue

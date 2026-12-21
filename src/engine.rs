@@ -1548,6 +1548,7 @@ mod tests {
         let vocab = VocabSnapshot {
             prompt: "Sooatek, Tsiaro, Milo, Symfony.".into(),
             words: vec![],
+            personnels: 0,
             replacements: vec![Replacement { from: "soatek".into(), to: "Sooatek".into() }],
         };
         let (t, r) = postprocess(" Je travaille chez Soatek. ", 0.01, &vocab.prompt, &vocab, false, false);

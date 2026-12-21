@@ -90,12 +90,28 @@ pub fn decouper(texte: &str) -> Vec<Jeton> {
         out.push(Jeton { texte: texte[pos(i)..pos(j)].to_string(), genre, debut: pos(i), fin: pos(j), debut_phrase });
         match genre {
             Genre::Mot => debut_phrase = false,
+            // « M. Bah », « Dr. Martin » : le point d'un titre ne finit pas la phrase.
+            Genre::Ponct if c == '.' && j == i + 1 && titre_avant(&out) => {}
             Genre::Ponct if matches!(c, '.' | '!' | '?' | '…') => debut_phrase = true,
             _ => {}
         }
         i = j;
     }
     out
+}
+
+/// Titres abrégés suivis d'un point (« M. », « Mme. », « Dr. »).
+const TITRES: &[&str] = &["M", "MM", "Mme", "Mmes", "Mlle", "Mlles", "Dr", "Pr", "Me", "Mgr"];
+
+/// Le point qui vient d'être ajouté suit-il, collé, un titre abrégé ?
+fn titre_avant(out: &[Jeton]) -> bool {
+    let n = out.len();
+    n >= 2 && out[n - 2].genre == Genre::Mot && out[n - 2].fin == out[n - 1].debut && TITRES.contains(&out[n - 2].texte.as_str())
+}
+
+/// Le jeton k est-il un titre abrégé suivi de son point (« M. », « Dr. ») ?
+pub fn est_titre(js: &[Jeton], k: usize) -> bool {
+    js[k].genre == Genre::Mot && TITRES.contains(&js[k].texte.as_str()) && js.get(k + 1).is_some_and(|p| p.texte == "." && p.debut == js[k].fin)
 }
 
 /// Recompose des jetons : une espace entre deux jetons, sauf autour des apostrophes et traits d'union.
@@ -132,5 +148,8 @@ mod tests {
         assert_eq!(textes("Bon... fin"), ["Bon", "...", "fin"]);
         let js = decouper("Il vient. Paul aussi");
         assert!(js[0].debut_phrase && !js[1].debut_phrase && js[3].debut_phrase && !js[4].debut_phrase);
+        // Contre-relecture : le point d'un titre ne finit pas la phrase.
+        let js = decouper("J'ai vu M. Bah hier. Dr. Martin aussi");
+        assert!(!js[6].debut_phrase && js[9].debut_phrase && !js[11].debut_phrase);
     }
 }
