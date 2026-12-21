@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsHungAppWindow,
     IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement,
-    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WPF_RESTORETOMAXIMIZED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -294,6 +294,60 @@ pub fn apply(plan: &Plan, wins: &[WinInfo]) -> Report {
         activate(m);
     }
     rep
+}
+
+/// Ce qu'a donné `restaurer_sans_activer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Affichage {
+    /// Elle n'est plus réduite.
+    pub affichee: bool,
+    /// Elle était agrandie avant sa réduction (placement : `WPF_RESTORETOMAXIMIZED`).
+    pub agrandie_avant: bool,
+    /// Elle est agrandie une fois affichée.
+    pub agrandie: bool,
+}
+
+/// Affiche une fenêtre réduite à sa place d'avant, sans l'activer (SW_SHOWNOACTIVATE : le premier
+/// plan et le focus clavier ne changent pas). Son placement est lu avant : une fenêtre réduite depuis
+/// l'état agrandi le dit (`agrandie_avant`), et `agrandie` dit si Windows l'a bien rendue agrandie
+/// (non vérifié en réel : la documentation de SW_SHOWNOACTIVATE parle de la taille normale ; aucun
+/// ordre d'affichage agrandi n'existe sans activation, donc rien de plus n'est tenté).
+pub fn restaurer_sans_activer(hwnd_i: isize) -> Affichage {
+    let hwnd = h(hwnd_i);
+    let agrandie_avant = placement(hwnd).is_some_and(|p| (p.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+    // SAFETY : appels Win32 sur une fenêtre désignée ; sans effet si elle n'existe plus.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        Affichage { affichee: !IsIconic(hwnd).as_bool(), agrandie_avant, agrandie: IsZoomed(hwnd).as_bool() }
+    }
+}
+
+/// Réduit de nouveau une fenêtre sans l'activer (SW_SHOWMINNOACTIVE), après un affichage par
+/// `restaurer_sans_activer` resté sans geste. `agrandie_avant` : elle était agrandie avant sa
+/// réduction ; si elle a été affichée en taille normale, son placement est remis réduit avec
+/// `WPF_RESTORETOMAXIMIZED` (SetWindowPlacement), pour qu'elle se rouvre agrandie comme avant
+/// (à vérifier en réel). Vrai : elle est réduite.
+pub fn reduire_sans_activer(hwnd_i: isize, agrandie_avant: bool) -> bool {
+    let hwnd = h(hwnd_i);
+    // SAFETY : appels Win32 sur une fenêtre désignée ; sans effet si elle n'existe plus.
+    unsafe {
+        if !IsIconic(hwnd).as_bool() {
+            let mut fait = false;
+            if agrandie_avant && !IsZoomed(hwnd).as_bool() {
+                if let Some(mut p) = placement(hwnd) {
+                    p.flags = WINDOWPLACEMENT_FLAGS(p.flags.0 | WPF_RESTORETOMAXIMIZED.0);
+                    p.showCmd = SW_SHOWMINNOACTIVE.0 as u32;
+                    fait = SetWindowPlacement(hwnd, &p).is_ok();
+                }
+            }
+            if !fait {
+                let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
+        IsIconic(hwnd).as_bool()
+    }
 }
 
 /// Met la fenêtre au premier plan (restaurée si réduite). SetForegroundWindow, puis, si Windows le

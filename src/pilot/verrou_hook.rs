@@ -405,8 +405,8 @@ fn decider(brut: &[u8], monde: &dyn Monde) -> Option<String> {
                 }
                 None
             };
-            // Geste de Sooavoice hors du navigateur (`pilote-souris`, `pilote-ui`, `pilote-ordre`)
-            // laissé passer : il a pu changer la page d'un onglet sans que le verrou le voie. Les
+            // Geste de Sooavoice hors du navigateur (`pilote-souris`, `pilote-ui`, `pilote-ordre` ;
+            // pas une simple lecture, voir `lance_le_pilote`) laissé passer : il a pu changer la page d'un onglet sans que le verrou le voie. Les
             // onglets de la conversation sont oubliés (secours de `oublier_les_onglets`, que ces
             // outils appellent eux-mêmes) ; si cela ne peut pas être écrit, l'appel ne part pas.
             let oublier = |pilote: bool| {
@@ -455,11 +455,224 @@ fn decider(brut: &[u8], monde: &dyn Monde) -> Option<String> {
 
 /// Sous-commandes de l'exe qui font un geste hors du navigateur (ou peuvent en faire un).
 const GESTES_DU_PILOTE: &[&str] = &["pilote-souris", "pilote-ui", "pilote-ordre"];
+/// Actions de `pilote-ui` qui ne font que lire (`lire`, `attendre`) : aucun geste.
+const UI_EN_LECTURE: &[&str] = &["lire", "attendre"];
+/// Options de `pilote-souris` suivies d'une valeur : cette valeur n'est jamais lue comme une option
+/// (`--point --sans-action` vise le point « --sans-action », ce n'est pas un essai à blanc).
+const SOURIS_A_VALEUR: &[&str] = &["--crans", "--role", "--capture", "--numero", "--point"];
+/// Mots d'une alternative écrite dans la même commande (`"lire" if essai else "cliquer"`) : la
+/// sous-commande lancée ne se lit plus, la commande est tenue pour un geste.
+const ALTERNATIVES: &[&str] = &["if", "else", "elif", "then", "?", ":", "switch", "case", "match"];
+/// Commandes entre guillemets relues au plus à cette profondeur (`cmd /c "…"`) ; au-delà : geste.
+const PROFONDEUR_MAX: usize = 4;
 
-/// Le texte (commande ou script) nomme un geste de Sooavoice hors du navigateur.
+/// Le texte (commande ou script) lance un geste de Sooavoice hors du navigateur. Seuls les vrais
+/// gestes comptent : `pilote-ui lire` ou `attendre`, `pilote-souris … --sans-action` et
+/// `pilote-ordre … --sans-action` (sans `--freefall`) ne font que lire et laissent l'état des
+/// onglets. Dans le doute (nom collé à un autre mot, sous-commande dans une variable, alternative,
+/// option dans une autre commande), c'est un geste : l'oubli des onglets est le côté sûr.
 fn lance_le_pilote(texte: &str) -> bool {
+    lance_le_pilote_a(texte, 0, ordre_en_clair(texte))
+}
+
+/// `pilote-ordre` n'oublie pas lui-même les onglets : le hook est sa seule protection. Son
+/// `--sans-action` n'est donc cru que dans une commande écrite en clair (pur, testé) : une seule
+/// ligne, sans barre oblique inverse (`\`, l'échappement de bash : `ordre\ --sans-action` est un
+/// seul argument ; aussi `\"`, `\'`), sans blanc autre que l'espace ASCII, sans virgule hors
+/// guillemets (le hook y coupe les mots, bash non), sans accent grave (échappement de PowerShell,
+/// substitution de bash), sans crochet, `=` ni parenthèse (liste, tableau ou chaîne qu'une
+/// instruction suivante pourrait modifier : `a.pop()`, `.replace(…)`, `a[:-1]`) ; sans tuyau,
+/// enchaînement, redirection, variable ni accolade (`|`, `;`, `<`, `>`, `$`, `%`, `{`, `}`, et `&`
+/// ailleurs qu'en tête, l'appel de PowerShell) : la commande écrite n'est pas celle qui s'exécute
+/// (`… | sed 's/--sans-action//' | sh`, `"${@:1:3}"`) ; sans interpréteur nommé (`sh`, `bash`,
+/// `iex`, `eval`, `xargs`…) ; et `pilote-ordre` doit y être un mot nu, hors guillemets
+/// (`x pilote-ordre …`, pas `'… pilote-ordre …'`). Sinon : geste.
+fn ordre_en_clair(texte: &str) -> bool {
+    let t = texte.trim();
+    if t.contains(['\n', '\r', '`', '[', ']', '=', '(', ')', '|', ';', '<', '>', '$', '%', '{', '}', '\\']) {
+        return false;
+    }
+    // Tout blanc autre que l'espace ASCII (tabulation, espace insécable, saut de page…) : bash ne
+    // coupe pas les mots là où `commandes` les coupe (`ordre\u{A0}--sans-action` reste un seul
+    // argument, l'ordre part pour de vrai).
+    if t.chars().any(|c| c.is_whitespace() && c != ' ') {
+        return false;
+    }
+    // `&` seulement en tête (`& "C:/…/sooavoice.exe" pilote-ordre …`, l'appel de PowerShell).
+    if t.trim_start_matches('&').contains('&') {
+        return false;
+    }
+    let bas = t.to_lowercase();
+    // Mots hors guillemets : le texte de l'ordre (« ouvre la page start ») n'est pas un programme.
+    let mut nu = String::new();
+    let mut dans: Option<char> = None;
+    // Début du commentaire dans `nu` : un `#` hors guillemets, en tête de mot (après un blanc ou
+    // en tête de la commande, comme bash et PowerShell le lisent ; `"x"#` n'en est pas un).
+    let mut commentaire: Option<usize> = None;
+    let mut avant: Option<char> = None;
+    for c in bas.chars() {
+        match dans {
+            Some(q) if c == q => {
+                dans = None;
+                nu.push(' ');
+            }
+            Some(_) => {}
+            None if c == '"' || c == '\'' => dans = Some(c),
+            None => {
+                if c == '#' && commentaire.is_none() && avant.is_none_or(|a| a == ' ') {
+                    commentaire = Some(nu.len());
+                }
+                nu.push(c);
+            }
+        }
+        avant = Some(c);
+    }
+    // Une virgule hors guillemets : `commandes` y coupe le mot, bash non (`ChatGPT,--sans-action`).
+    if nu.contains(',') {
+        return false;
+    }
+    // Guillemets typographiques (U+2018 à U+201F), où qu'ils soient : PowerShell les prend pour des
+    // guillemets (‘ ’ ‚ ‛ comme ', “ ” „ ‟ comme "), et ferme même une chaîne ASCII sur eux ; le
+    // hook, non. `pilote-ordre ‘ouvre gmail --sans-action ’` : un seul argument pour PowerShell,
+    // une option pour le hook. Et tout caractère hors ASCII placé hors des guillemets ASCII : dans
+    // le doute, c'est un geste (le texte de l'ordre, accents compris, va entre guillemets ; un
+    // commentaire `# essai à blanc` n'est pas lu : `commandes` n'y voit plus la commande).
+    if t.chars().any(|c| ('\u{2018}'..='\u{201F}').contains(&c)) || !nu[..commentaire.unwrap_or(nu.len())].is_ascii() {
+        return false;
+    }
+    const INTERPRETES: &[&str] = &[
+        "sh", "bash", "zsh", "dash", "ksh", "fish", "iex", "invoke-expression", "eval", "source", ".", "xargs", "exec", "env", "cmd", "cmd.exe", "powershell", "powershell.exe",
+        "pwsh", "pwsh.exe", "python", "python3", "py", "node", "perl", "ruby", "awk", "sed", "set", "start-process", "start", "call", "wsl",
+    ];
+    // Comparé aussi sur le nom de fichier sans chemin ni « .exe » (`/bin/bash`, `bash.exe`,
+    // `C:/…/python.exe`).
+    let programme = |m: &str| {
+        let f = m.rsplit(['/', '\\']).next().unwrap_or(m);
+        f.strip_suffix(".exe").unwrap_or(f).to_string()
+    };
+    if nu.split_whitespace().any(|m| INTERPRETES.contains(&m) || INTERPRETES.contains(&programme(m).as_str())) {
+        return false;
+    }
+    // Chaque mention de `pilote-ordre` : un mot nu, hors guillemets (blanc avant, blanc ou fin après).
+    let nom = "pilote-ordre";
+    let nues = nu.match_indices(nom).filter(|(k, _)| nu[..*k].ends_with(char::is_whitespace) && nu[k + nom.len()..].chars().next().is_none_or(char::is_whitespace)).count();
+    nues > 0 && nues == bas.matches(nom).count()
+}
+
+fn lance_le_pilote_a(texte: &str, profondeur: usize, ordre_en_clair: bool) -> bool {
     let bas = texte.to_lowercase();
-    GESTES_DU_PILOTE.iter().any(|g| bas.contains(g))
+    if !GESTES_DU_PILOTE.iter().any(|g| bas.contains(g)) {
+        return false;
+    }
+    if profondeur > PROFONDEUR_MAX {
+        return true;
+    }
+    commandes(&bas).iter().any(|mots| {
+        mots.iter().enumerate().any(|(i, mot)| {
+            if !GESTES_DU_PILOTE.iter().any(|g| mot.contains(g)) {
+                return false;
+            }
+            match GESTES_DU_PILOTE.iter().find(|g| mot == *g) {
+                Some(g) => !lecture_seule(g, &mots[i + 1..]) || (*g == "pilote-ordre" && !ordre_en_clair),
+                // Le nom dans un mot plus long : une commande entre guillemets (`cmd /c "…"`,
+                // `powershell -Command "…"`) est relue ; un nom collé (chemin, variable), un geste.
+                None => !mot.contains(char::is_whitespace) || lance_le_pilote_a(mot, profondeur + 1, ordre_en_clair),
+            }
+        })
+    })
+}
+
+/// La sous-commande `g`, suivie des mots `suite` de la même commande, ne fait que lire (pur, testé).
+fn lecture_seule(g: &str, suite: &[String]) -> bool {
+    if suite.iter().any(|m| ALTERNATIVES.contains(&m.as_str())) {
+        return false;
+    }
+    match g {
+        "pilote-ui" => suite.first().is_some_and(|m| UI_EN_LECTURE.contains(&m.as_str())),
+        "pilote-souris" => sans_action(suite, SOURIS_A_VALEUR),
+        // Freefall regarde l'écran et agit : jamais tenu pour une lecture.
+        "pilote-ordre" => sans_action(suite, &[]) && !suite.iter().any(|m| m == "--freefall"),
+        _ => false,
+    }
+}
+
+/// `--sans-action` est une option de la commande (ni la valeur d'une option, ni après `--`).
+fn sans_action(suite: &[String], a_valeur: &[&str]) -> bool {
+    let mut mots = suite.iter();
+    while let Some(m) = mots.next() {
+        match m.as_str() {
+            "--sans-action" => return true,
+            "--" => return false,
+            m if a_valeur.contains(&m) => {
+                mots.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Découpe un texte (déjà en minuscules) en commandes, chacune en mots. Une commande finit à une
+/// fin de ligne, `;`, `&`, `|`, une parenthèse, un crochet, une accolade, `+`, `<`, `>`, un accent
+/// grave ou un `#` hors guillemets : bash, PowerShell et Python ignorent ce qui suit un `#` (un
+/// commentaire), donc un `--sans-action` placé après n'est pas une option de la commande ; il tombe
+/// dans une commande à part, sans geste (un `#` qui n'ouvre pas un commentaire, collé à un mot,
+/// coupe de même : dans le doute, un geste). Une liste fermée par `]` aussitôt suivie de `[` (un
+/// découpage Python, `[…, "--sans-action"][:-1]`) reçoit le mot `?` : ses mots ne sont plus sûrs,
+/// c'est un geste. Les mots sont séparés par des blancs ou des virgules. Entre guillemets (`"…"` ou
+/// `'…'`), rien ne sépare : les guillemets sont retirés, le contenu reste dans le mot.
+fn commandes(texte: &str) -> Vec<Vec<String>> {
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    let mut mots: Vec<String> = Vec::new();
+    let mut mot = String::new();
+    // Un mot fait de guillemets vides (`""`) compte comme un mot.
+    let mut cite = false;
+    let mut dans: Option<char> = None;
+    // Commande fermée par le dernier `]`, tant que rien d'autre qu'un blanc ne l'a suivi.
+    let mut fermee: Option<usize> = None;
+    let fin_du_mot = |mots: &mut Vec<String>, mot: &mut String, cite: &mut bool| {
+        if !mot.is_empty() || *cite {
+            mots.push(std::mem::take(mot));
+        }
+        *cite = false;
+    };
+    for c in texte.chars() {
+        if dans.is_none() && !c.is_whitespace() {
+            if c == '[' {
+                if let Some(k) = fermee {
+                    cmds[k].push("?".to_string());
+                }
+            }
+            fermee = None;
+        }
+        match dans {
+            Some(q) if c == q => dans = None,
+            Some(_) => mot.push(c),
+            None => match c {
+                '"' | '\'' => {
+                    dans = Some(c);
+                    cite = true;
+                }
+                '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '+' | '<' | '>' | '`' | '#' => {
+                    fin_du_mot(&mut mots, &mut mot, &mut cite);
+                    if !mots.is_empty() {
+                        cmds.push(std::mem::take(&mut mots));
+                    }
+                    if c == ']' {
+                        fermee = cmds.len().checked_sub(1);
+                    }
+                }
+                ',' => fin_du_mot(&mut mots, &mut mot, &mut cite),
+                c if c.is_whitespace() => fin_du_mot(&mut mots, &mut mot, &mut cite),
+                c => mot.push(c),
+            },
+        }
+    }
+    fin_du_mot(&mut mots, &mut mot, &mut cite);
+    if !mots.is_empty() {
+        cmds.push(mots);
+    }
+    cmds
 }
 
 /// Disque du classement, qui retient si un script lu nomme un geste de Sooavoice.
@@ -1916,7 +2129,7 @@ mod tests {
         assert_eq!(repondre(&bash("bash autre.sh"), &m).is_some(), true, "script introuvable : refusé, rien ne part");
         assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
         // Refusé (accord non donné) : rien ne part, rien n'est oublié.
-        let geste_et_suppression = format!("rm -rf C:/Users/u/Documents/projet && {exe} pilote-ui lire active");
+        let geste_et_suppression = format!("rm -rf C:/Users/u/Documents/projet && {exe} pilote-ui cliquer active Valider");
         assert!(motif(&repondre(&bash(&geste_et_suppression), &m)).contains("suppression"));
         assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
         // Accordé : la commande part, les onglets sont oubliés.
@@ -1931,6 +2144,181 @@ mod tests {
         assert!(motif(&repondre(&bash(&lanceurs[0]), &m)).contains("erreur interne"));
         assert_eq!(m.traces.borrow().last().unwrap().verdict, "onglets_non_notes");
         assert_eq!(repondre(&bash("git status"), &m), None, "sans geste de Sooavoice, rien à écrire");
+    }
+
+    /// Défaut C : seuls les vrais gestes de Sooavoice font oublier les onglets ; une lecture
+    /// (`pilote-ui lire`, `attendre`, `--sans-action`, `pilote-ecran`) les garde. Dans le doute : geste.
+    #[test]
+    fn seuls_les_vrais_gestes_du_pilote_comptent() {
+        let exe = "\"C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe\"";
+        // Chemin sans guillemets, pour une commande entière entre guillemets.
+        let nu = "C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe";
+        for lecture in [
+            format!("{exe} pilote-ui lire chrome"),
+            format!("{exe} pilote-ui lire chrome --filtre Envoyer --max 50"),
+            format!("{exe} pilote-ui attendre chrome \"Envoyé\" --delai 5"),
+            format!("{exe} pilote-souris clic chrome \"Envoyer\" --sans-action"),
+            format!("{exe} pilote-souris --sans-action double explorateur \"Rapports\""),
+            format!("{exe} pilote-souris defiler chrome --crans -3 --sans-action"),
+            format!("{exe} pilote-souris clic chrome --capture C:/t/e.png --numero 4 --sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("{exe} pilote-ecran --fenetre chrome"),
+            format!("{exe} pilote-ecran --reperes --fenetre chrome"),
+            format!("{exe} pilote-ui lire chrome ; {exe} pilote-souris survol chrome Menu --sans-action"),
+            format!("{exe} pilote-ui lire chrome | Select-String Envoyer"),
+            format!("& {exe} pilote-ui lire 'Boîte de réception'"),
+            format!("cmd /c \"{nu} pilote-ui lire chrome\""),
+            format!("powershell -Command \"& '{nu}' pilote-souris clic chrome Envoyer --sans-action\""),
+            "subprocess.run([exe, \"pilote-ui\", \"lire\", \"chrome\"])".to_string(),
+            "echo rien de Sooavoice ici".to_string(),
+        ] {
+            assert!(!lance_le_pilote(&lecture), "{lecture}");
+        }
+        for geste in [
+            format!("{exe} pilote-souris clic chrome \"Rechercher\""),
+            format!("{exe} pilote-souris defiler chrome --crans 3"),
+            format!("{exe} pilote-ui cliquer chrome \"Rechercher\""),
+            format!("{exe} pilote-ui pointer chrome \"Adresse\""),
+            format!("{exe} pilote-ui ecrire chrome \"Objet\" \"Bonjour\""),
+            format!("{exe} pilote-ordre --freefall \"clique sur Rechercher\""),
+            format!("{exe} pilote-ordre --freefall \"clique sur Rechercher\" --sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\""),
+            // L'option dans une autre commande, ou prise comme valeur d'une option.
+            format!("{exe} pilote-souris clic chrome Envoyer ; echo --sans-action"),
+            format!("{exe} pilote-souris clic chrome --capture C:/t/e.png --point --sans-action"),
+            format!("{exe} pilote-souris clic chrome Envoyer -- --sans-action"),
+            // Une lecture puis un geste.
+            format!("{exe} pilote-ui lire chrome && {exe} pilote-ui cliquer chrome Envoyer"),
+            format!("cmd /c \"{nu} pilote-ui lire chrome & {nu} pilote-souris clic chrome Envoyer\""),
+            // Sous-commande illisible : variable, alternative, nom collé, ou rien après.
+            format!("& {exe} pilote-ui $action chrome Envoyer"),
+            "subprocess.run([exe, \"pilote-ui\", \"lire\" if essai else \"cliquer\", \"chrome\"])".to_string(),
+            "$c = \"pilote-souris\"; & $exe $c clic chrome Envoyer --sans-action".to_string(),
+            format!("{exe} pilote-ui"),
+            format!("{exe} pilote-uicliquer chrome"),
+            format!("{exe} PILOTE-UI CLIQUER chrome Envoyer"),
+            // Un `--sans-action` après un commentaire `#` ne compte pas : l'ordre agit vraiment.
+            format!("{exe} pilote-ordre \"ouvre gmail\" # --sans-action"),
+            format!("{exe} pilote-souris clic chrome Envoyer # --sans-action"),
+            format!("{exe} pilote-souris clic chrome Envoyer #--sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\" <# --sans-action #>"),
+            "subprocess.run([exe, \"pilote-ordre\", \"x\",  # \"--sans-action\"\n])".to_string(),
+            "subprocess.run([exe, \"pilote-ordre\", \"x\",  # \"--sans-action\"\n    \"--sans-action\"][:-1])".to_string(),
+            // Une liste découpée : ses derniers mots peuvent être retirés.
+            "subprocess.run([exe,\"pilote-souris\",\"clic\",\"c\",\"E\",\"--sans-action\"][:-1])".to_string(),
+            "subprocess.run([exe,\"pilote-souris\",\"clic\",\"c\",\"E\",\"--sans-action\"] [0:5])".to_string(),
+        ] {
+            assert!(lance_le_pilote(&geste), "{geste}");
+        }
+        // Un `#` entre guillemets n'est pas un commentaire ; une liste suivie d'autre chose reste lue.
+        for lecture in [
+            format!("{exe} pilote-souris clic chrome \"Article #3\" --sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\" --sans-action # essai à blanc"),
+            "subprocess.run([exe, \"pilote-ui\", \"lire\", \"chrome\"], check=True)".to_string(),
+            "a = [exe, \"pilote-souris\", \"clic\", \"c\", \"E\", \"--sans-action\"]\nb = [1]".to_string(),
+        ] {
+            assert!(!lance_le_pilote(&lecture), "{lecture}");
+        }
+        // Relecture C : `pilote-ordre` (le hook est sa seule protection) n'est cru en lecture que
+        // dans une commande en clair : une liste modifiée ensuite, un guillemet échappé, un découpage
+        // de chaîne font un geste.
+        for geste in [
+            "a = [exe, \"pilote-ordre\", \"ouvre gmail\", \"--sans-action\"]\na.pop()\nsubprocess.run(a)".to_string(),
+            "a = [exe, \"pilote-ordre\", \"ouvre gmail\", \"--sans-action\"]; subprocess.run(a[:-1])".to_string(),
+            format!("{exe} pilote-ordre \"dis \\\" --sans-action \\\" bonjour\""),
+            format!("{exe} pilote-ordre \"dis `\" --sans-action `\" bonjour\""),
+            "subprocess.run(\"x pilote-ordre ouvre --sans-action\".replace(\"--sans-action\", \"\"))".to_string(),
+        ] {
+            assert!(lance_le_pilote(&geste), "{geste}");
+        }
+        assert!(!lance_le_pilote(&format!("{exe} pilote-ordre \"ouvre gmail\" --sans-action")));
+        // Vérification adverse, constat 11 : une seule ligne, mais la commande écrite n'est pas celle
+        // qui s'exécute (tuyau vers un shell, arguments de position, `-replace` puis `iex`), ou
+        // `pilote-ordre` entre guillemets : geste.
+        for geste in [
+            "set -- x pilote-ordre \"ouvre gmail\" --sans-action; \"${@:1:3}\"".to_string(),
+            "echo 'x pilote-ordre \"ouvre gmail\" --sans-action' | sed 's/--sans-action//' | sh".to_string(),
+            "'& x pilote-ordre ouvre --sans-action' -replace '--sans-action','' | iex".to_string(),
+            "echo \"x pilote-ordre ouvre --sans-action\" | cut -d' ' -f1-3 | sh".to_string(),
+            "echo x pilote-ordre ouvre --sans-action | awk '{print $1,$2,$3}' | bash".to_string(),
+            "bash -c 'x pilote-ordre ouvre --sans-action'".to_string(),
+            "x pilote-ordre ouvre --sans-action > f.sh && sh f.sh".to_string(),
+            "x 'pilote-ordre' ouvre --sans-action".to_string(),
+        ] {
+            assert!(!ordre_en_clair(&geste), "{geste}");
+            assert!(lance_le_pilote(&geste), "{geste}");
+        }
+        // L'appel de PowerShell en tête, ou un texte d'ordre qui contient un mot d'interpréteur : lecture.
+        for lecture in [format!("& {exe} pilote-ordre \"ouvre gmail\" --sans-action"), format!("{exe} pilote-ordre \"ouvre la page start\" --sans-action")] {
+            assert!(ordre_en_clair(&lecture), "{lecture}");
+            assert!(!lance_le_pilote(&lecture), "{lecture}");
+        }
+        // Contre-relecture : formes où le hook verrait un mot « --sans-action » que bash passe collé
+        // au texte de l'ordre (échappement « \ », virgule hors guillemets, blanc Unicode), ou un
+        // interpréteur écrit avec son chemin ou son extension : vrai ordre, les onglets sont oubliés.
+        for geste in [
+            format!("{exe} pilote-ordre ChatGPT,\\ résume\\ la\\ page\\ --sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\",--sans-action"),
+            format!("{exe} pilote-ordre ChatGPT,--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\u{A0}--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\u{2003}--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\t--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\u{C}--sans-action"),
+            "C:\\Users\\u\\sooavoice.exe pilote-ordre \"ouvre gmail\" --sans-action".to_string(),
+            format!("/bin/bash -c x {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("bash.exe {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("/usr/bin/env {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("C:/Python311/python.exe x.py {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("C:/Windows/System32/cmd.exe /c {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("SH.EXE {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+        ] {
+            assert!(!ordre_en_clair(&geste), "{geste:?}");
+            assert!(lance_le_pilote(&geste), "{geste:?}");
+        }
+        // Vérification : guillemets typographiques, que PowerShell 5.1 prend pour des guillemets
+        // (`‘ouvre gmail --sans-action ’` est un seul argument) ; aussi dans une chaîne ASCII, qu'ils
+        // ferment pour PowerShell ; et tout caractère hors ASCII hors des guillemets : geste.
+        for geste in [
+            format!("& \"C:/x/sooavoice.exe\" pilote-ordre \u{2018}ouvre gmail --sans-action \u{2019}"),
+            format!("\"C:/x/sooavoice.exe\" pilote-ordre \u{2018}ouvre gmail --sans-action \u{2019}"),
+            format!("& {exe} pilote-ordre \u{201C}ouvre gmail --sans-action \u{201D}"),
+            format!("& {exe} pilote-ordre \u{201E}ouvre gmail --sans-action \u{201D}"),
+            format!("& {exe} pilote-ordre \u{201B}ouvre gmail --sans-action \u{201A}"),
+            format!("& {exe} pilote-ordre \u{201F}ouvre gmail --sans-action \u{201F}"),
+            format!("& {exe} pilote-ordre 'a\u{2019} x' --sans-action '\u{2019} y'"),
+            format!("& {exe} pilote-ordre \"a\u{201D} x\" --sans-action \"\u{201C} y\""),
+            format!("{exe} pilote-ordre ouvre\u{FF02} --sans-action"),
+            format!("{exe} pilote-ordre résume --sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\" \u{2013}-sans-action --sans-action"),
+            format!("{exe} pilote-ordre a#é --sans-action"),
+            format!("{exe} pilote-ordre \"a\"#é --sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\" --sans-action # \u{2019}"),
+        ] {
+            assert!(!ordre_en_clair(&geste), "{geste:?}");
+            assert!(lance_le_pilote(&geste), "{geste:?}");
+        }
+        // Accents dans le texte de l'ordre entre guillemets ASCII : lecture.
+        for lecture in [format!("{exe} pilote-ordre \"résume la page de l'élève\" --sans-action"), format!("& {exe} pilote-ordre 'ouvre l\"été' --sans-action")] {
+            assert!(ordre_en_clair(&lecture) && !lance_le_pilote(&lecture), "{lecture}");
+        }
+        // Une virgule entre guillemets ne coupe rien, ni pour le hook ni pour bash : lecture.
+        let lecture = format!("{exe} pilote-ordre \"ChatGPT, résume la page\" --sans-action");
+        assert!(ordre_en_clair(&lecture) && !lance_le_pilote(&lecture), "{lecture}");
+        // Le hook : une lecture garde l'onglet connu, un vrai geste le fait oublier.
+        let reponse = |outil: &str, tool_input: Value, texte: &str| {
+            let mut v: Value = serde_json::from_slice(&entree("PostToolUse", &format!("{CHROME}{outil}"), tool_input)).unwrap();
+            v["tool_response"] = json!([{ "type": "text", "text": texte }]);
+            v.to_string().into_bytes()
+        };
+        let releve = reponse("tabs_context_mcp", json!({}), "Tab Context:\n- Available tabs:\n  • tabId 7: \"Page\" (\"https://exemple.test/\")");
+        let m = Faux::absente();
+        assert_eq!(repondre(&releve, &m), None);
+        for lecture in [format!("{exe} pilote-ui lire chrome"), format!("{exe} pilote-souris clic chrome Envoyer --sans-action"), format!("{exe} pilote-ecran --reperes --fenetre chrome")] {
+            assert_eq!(repondre(&bash(&lecture), &m), None, "{lecture}");
+            assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"), "{lecture}");
+        }
+        assert_eq!(repondre(&bash(&format!("{exe} pilote-souris clic chrome Envoyer")), &m), None);
+        assert!(m.onglets.borrow().is_empty());
     }
 
     /// `oublier_les_onglets` (appelé par les outils avant leur geste) : toutes les conversations.
