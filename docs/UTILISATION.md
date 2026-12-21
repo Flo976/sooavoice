@@ -262,7 +262,8 @@ tout effacer, Alefa = Entrée, Amboary = corriger ».
   l'ajout d'« Amboary » : 46 commandes reconnues sur 48 avec ce prompt, 33 avec l'ancien, 22 sans
   prompt ; docs/MESURES.md). « Amboary » y est malgré le risque qu'il soit recopié sur un bruit :
   le pire serait une correction non demandée, que le gardien du correcteur limite à l'orthographe
-  (le sens ne change jamais) et qu'on peut annuler. « Eny » (le oui du pilote) n'y est jamais.
+  (le sens ne change jamais) et qu'on peut annuler ; commande « Amboary » coupée (menu), il n'y est
+  pas. « Eny » (le oui du pilote) n'y est jamais.
 - **Si Whisper les écrit autrement chez vous** : lancez l'apprentissage (ci-dessous), ou ajoutez
   la transcription vue dans l'historique à `apetaho_variants`, `fafao_variants`,
   `fafao_daholo_variants`, `alefa_variants` ou `amboary_variants` (§ 8, relancer l'appli).
@@ -578,10 +579,11 @@ ce qu'il a tapé dans ce champ et qui n'a pas encore été corrigé (au plus les
 par le même mécanisme que « Amboary » : même gardien, même bulle « Annuler » quand le texte change.
 Éteint par défaut.
 
-- **Allumer / éteindre** : clic sur le **coin bas-droit du bouton flottant**, ou menu **Correction
-  automatique (après N s de silence)** (case à cocher). Une bulle confirme le changement. Allumé, un
-  **petit carré bleu cerné de blanc** est dessiné dans ce coin du bouton ; éteint, il n'y a pas de
-  carré (le coin reste cliquable). Le reste du bouton garde son clic (dictée) et le glisser.
+- **Allumer / éteindre** : menu **Correction automatique (après N s de silence)** (case à cocher).
+  Une bulle confirme le changement. Allumé, un **petit carré bleu cerné de blanc** est dessiné dans
+  le coin bas-droit du bouton flottant ; un clic sur ce carré l'éteint. Éteint, il n'y a pas de
+  carré et tout le bouton, coin compris, garde son clic (dictée) : un clic pour couper le micro
+  n'allume jamais la correction automatique. Le glisser ne change pas.
 - **Silence** : sous-menu **Correction automatique après** (1, 2, 3, 5 ou 10 secondes), ou
   `delai_silence_s` (1 à 10) dans `[correcteur]` de `config.toml` ; `correction_auto = true`
   l'allume.
@@ -727,9 +729,12 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
   sous-commande tuée avant de dire qu'elle a fini est attendue 15 s. Le préavis va au Sooavoice en
   service même si la sous-commande vient d'un autre programme (build d'un autre dossier) ; seul
   l'accord d'un geste verrouillé exige le même programme. `pilote-ordre` (ouverture, rangement,
-  ChatGPT, tâche de Freefall) prévient aussi, et renouvelle son préavis toutes les 5 s tant que
-  l'ordre dure (un renouvellement n'attend pas la fin d'une phrase en train de s'écrire : il ne
-  peut pas être refusé tant que le geste est en cours). Si Sooavoice tourne sans canal du pilote (démarrage en cours, pilote indisponible),
+  ChatGPT, tâche de Freefall) prévient aussi, une fois l'ordre reconnu (un ordre non reconnu rend
+  le code 2 sans rien invalider), et renouvelle son préavis toutes les 5 s tant que l'ordre dure.
+  Le renouvellement porte l'identifiant de l'ordre : lui seul n'attend pas la fin d'une phrase en
+  train de s'écrire (il ne peut pas être refusé tant que l'ordre est en cours) ; le geste d'une
+  autre sous-commande, même pendant l'ordre, attend la fin de l'écriture. Chaque préavis ferme sa
+  connexion au canal dès la réponse reçue. Si Sooavoice tourne sans canal du pilote (démarrage en cours, pilote indisponible),
   les gestes de `pilote-souris`, `pilote-ui` et les ordres de `pilote-ordre` sont refusés avec
   « refais le geste dans 10 s » ; un Sooavoice en service d'avant le préavis les refuse aussi
   (redémarrez-le). Un préavis refusé ne consomme pas la capture numérotée. Seul Sooavoice absent

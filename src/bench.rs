@@ -150,7 +150,7 @@ impl Pipeline {
         let models_dir = config::models_dir()?;
         let settings = engine_settings(cfg, opts);
         let store = VocabStore::load(&config::data_dir()?).context("chargement du vocabulaire")?;
-        let snapshot = store.snapshot(settings.use_prompt, settings.max_prompt_chars as usize);
+        let snapshot = store.snapshot(settings.use_prompt, settings.max_prompt_chars as usize, cfg.commands.correct_enabled);
 
         let (ev_tx, ev_rx) = unbounded::<AppEvent>();
         let sink = EventSink::detached(ev_tx);

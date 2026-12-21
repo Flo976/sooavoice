@@ -388,6 +388,18 @@ impl KillJob {
         unsafe { AssignProcessToJobObject(self.0, windows::Win32::Foundation::HANDLE(child.as_raw_handle())).map_err(std::io::Error::other) }
     }
 
+    /// Le processus est-il dans ce job ? (tests)
+    #[cfg(test)]
+    pub fn contient(&self, child: &Child) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        let mut dedans = windows::core::BOOL(0);
+        // SAFETY : poignées valides (job ouvert, processus tenu par `child`), sortie locale.
+        let r = unsafe {
+            windows::Win32::System::JobObjects::IsProcessInJob(windows::Win32::Foundation::HANDLE(child.as_raw_handle()), Some(self.0), &mut dedans)
+        };
+        r.is_ok() && dedans.as_bool()
+    }
+
     /// Termine tous les processus du job (Freefall et ses enfants).
     pub fn terminate(&self) -> bool {
         // SAFETY : poignée de job ouverte.

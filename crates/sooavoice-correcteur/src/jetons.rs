@@ -119,6 +119,12 @@ fn initiale_avant(out: &[Jeton]) -> bool {
     }
 }
 
+/// Le jeton k est-il une initiale suivie de son point collé (« A. », « J. ») ? On ne sait pas si
+/// la phrase finit là (« l'option A. », « A. Bah »).
+pub fn est_initiale(js: &[Jeton], k: usize) -> bool {
+    k + 1 < js.len() && initiale_avant(&js[..k + 2]) && js[k + 1].texte == "."
+}
+
 /// Le jeton k est-il un titre abrégé suivi de son point (« M. », « Dr. ») ?
 pub fn est_titre(js: &[Jeton], k: usize) -> bool {
     js[k].genre == Genre::Mot && TITRES.contains(&js[k].texte.as_str()) && js.get(k + 1).is_some_and(|p| p.texte == "." && p.debut == js[k].fin)

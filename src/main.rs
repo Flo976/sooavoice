@@ -520,16 +520,8 @@ fn real_main() -> Result<i32> {
             return pilot::essai(&phrase, faux, sans_action, touche, attendre, local);
         }
         // Un ordre agit dans ce processus (frappes injectées, raccourcis, tâche de Freefall) :
-        // Sooavoice en est prévenu comme d'un geste (voir `capture::pendant_un_ordre`).
-        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) if !sans_action => {
-            return match pilot::outils::souris::capture::pendant_un_ordre(|| pilot::ordre(&ordre, freefall, false, lire)) {
-                Ok(r) => r,
-                Err(e) => {
-                    println!("échec : {e} ; rien n'a été fait");
-                    Ok(1)
-                }
-            };
-        }
+        // Sooavoice en est prévenu comme d'un geste, une fois l'ordre reconnu (voir
+        // `capture::preavis_d_ordre`, pris dans `pilot::ordre`).
         Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) => return pilot::ordre(&ordre, freefall, sans_action, lire),
         Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
         // Les gestes annoncés à Sooavoice sont dits finis à la sortie (voir `capture::fin_des_gestes`).
@@ -573,7 +565,7 @@ fn real_main() -> Result<i32> {
             let (eng, mut opts) = engine.load()?;
             // --vocab : même post-traitement que l'appli (engine::postprocess)
             let snap = if vocab {
-                let s = vocab::VocabStore::load(&vocab::default_data_dir())?.snapshot(true, 600);
+                let s = vocab::VocabStore::load(&vocab::default_data_dir())?.snapshot(true, 600, true);
                 if opts.prompt.is_none() {
                     opts.prompt = Some(eng.fit_prompt(&s.prompt));
                 }

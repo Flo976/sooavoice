@@ -397,14 +397,16 @@ impl VocabStore {
     }
 
     /// Vocabulaire compilé pour le moteur.
-    /// Ordre du prompt : liste courte personnelle, liste courte générique, puis liste personnelle
-    /// complète ; tronqué à `max_prompt_chars` (le moteur borne en plus en jetons).
-    pub fn snapshot(&self, use_prompt: bool, max_prompt_chars: usize) -> Arc<VocabSnapshot> {
+    /// Ordre du prompt : mots-clés des commandes, liste courte personnelle, liste courte générique,
+    /// puis liste personnelle complète ; tronqué à `max_prompt_chars` (le moteur borne en plus en
+    /// jetons). `amboary` : commande « Amboary » activée (`[commandes] correct_enabled`) ; coupée,
+    /// son mot-clé n'est pas dans le prompt (une recopie sur un bruit ne sert à rien).
+    pub fn snapshot(&self, use_prompt: bool, max_prompt_chars: usize, amboary: bool) -> Arc<VocabSnapshot> {
         let base_prompt = parse_word_list(BASE_PROMPT);
         let base_words = parse_word_list(BASE_WORDS);
 
         let prompt = if use_prompt {
-            let commands: Vec<String> = COMMAND_PROMPT.iter().map(|w| w.to_string()).collect();
+            let commands: Vec<String> = COMMAND_PROMPT.iter().filter(|w| amboary || **w != "Amboary").map(|w| w.to_string()).collect();
             let cands = dedup(
                 commands
                     .iter()
@@ -1225,13 +1227,16 @@ mod tests {
         assert!(s.add_word("   ").is_err());
         assert!(s.add_word(&"x".repeat(100)).is_err());
 
-        let snap = s.snapshot(true, 600);
+        let snap = s.snapshot(true, 600, true);
         // Mots-clés malgaches des commandes vocales d'abord, puis la liste courte personnelle.
         assert!(snap.prompt.starts_with("Apetaho, Fafao, Fafao daholo, Alefa, Amboary, Sooavoice, Sooatek, Tsingy, VeloNova, PHP2Shell"), "{}", snap.prompt);
         assert_eq!(snap.prompt.matches("Sooatek").count(), 1, "pas de doublon");
         assert!(snap.prompt.chars().count() <= 600);
         assert!(snap.words.iter().any(|w| w == "Sooatek"));
-        assert_eq!(s.snapshot(false, 600).prompt, "");
+        assert_eq!(s.snapshot(false, 600, true).prompt, "");
+        // Relecture M5 : « Amboary » coupé, son mot-clé n'est pas dans le prompt.
+        let coupe = s.snapshot(true, 600, false);
+        assert!(!coupe.prompt.contains("Amboary") && coupe.prompt.starts_with("Apetaho, Fafao, Fafao daholo, Alefa, Sooavoice"), "{}", coupe.prompt);
 
         // relecture depuis le disque
         let s2 = VocabStore::load(&dir).unwrap();

@@ -520,7 +520,7 @@ fn local_app_data() -> Result<PathBuf, String> {
 /// Un préavis refusé ne consomme donc rien : la même commande, refaite, vaut encore. `Err` : aucun
 /// geste ne doit partir (code 1).
 pub fn noter_geste_maintenant(hwnd: isize) -> Result<(), String> {
-    prevenir_l_application()?;
+    prevenir_l_application(None)?;
     dossier_des_empreintes().and_then(|d| noter_geste(&d, hwnd as i64, chrono::Utc::now().timestamp_millis()))
 }
 
@@ -534,16 +534,65 @@ static GESTES_ANNONCES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atom
 /// l'application accepte ensuite (il resterait sans fin).
 const DELAI_PREAVIS: std::time::Duration = std::time::Duration::from_secs(4);
 
-/// Un ordre de `pilote-ordre`, qui agit dans ce processus (frappes injectées dans ChatGPT,
-/// raccourcis, tâche de Freefall) : Sooavoice est prévenu comme d'un geste (voir
-/// [`prevenir_l_application`]) avant `agir`, le préavis est renouvelé toutes les
-/// [`RENOUVELLEMENT_ORDRE`] tant que l'ordre dure (une tâche de Freefall dure plus que l'échéance
-/// de l'application), puis les fins sont dites. `Err` : préavis refusé, rien n'est fait.
-pub fn pendant_un_ordre<T>(agir: impl FnOnce() -> T) -> Result<T, String> {
-    pendant_un_ordre_par(prevenir_l_application, fin_des_gestes, RENOUVELLEMENT_ORDRE, REESSAI_RENOUVELLEMENT, agir)
+/// Préavis d'un ordre de `pilote-ordre`, qui agit dans ce processus (frappes injectées dans
+/// ChatGPT, raccourcis, tâche de Freefall) : Sooavoice est prévenu comme d'un geste (voir
+/// [`prevenir_l_application`]) une fois l'ordre reconnu, avant qu'il agisse (un ordre non reconnu
+/// n'invalide rien) ; le préavis est renouvelé toutes les [`RENOUVELLEMENT_ORDRE`] tant qu'il vit
+/// (une tâche de Freefall dure plus que l'échéance de l'application), puis les fins sont dites
+/// quand il est lâché.
+pub struct PreavisDOrdre<'a> {
+    stop: Option<crossbeam_channel::Sender<()>>,
+    fil: Option<std::thread::JoinHandle<()>>,
+    finir: Option<Box<dyn FnOnce() + 'a>>,
 }
 
-/// [`pendant_un_ordre`], le préavis, les fins et les délais donnés (tests).
+impl Drop for PreavisDOrdre<'_> {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(t) = self.fil.take() {
+            let _ = t.join();
+        }
+        if let Some(f) = self.finir.take() {
+            f();
+        }
+    }
+}
+
+/// Préavis d'un ordre de ce processus auprès de Sooavoice. Ses renouvellements portent
+/// l'identifiant de l'ordre : Sooavoice ne les compte sans attendre le verrou des saisies que
+/// pour cet ordre-là (voir `Gestes::annoncer`).
+pub fn preavis_d_ordre() -> Result<PreavisDOrdre<'static>, String> {
+    let id = format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
+    preavis_d_ordre_par(move || prevenir_l_application(Some(&id)), fin_des_gestes, RENOUVELLEMENT_ORDRE, REESSAI_RENOUVELLEMENT)
+}
+
+/// [`preavis_d_ordre`], le préavis, les fins et les délais donnés (tests).
+pub(crate) fn preavis_d_ordre_par<'a>(
+    prevenir: impl Fn() -> Result<(), String> + Send + 'static,
+    finir: impl FnOnce() + 'a,
+    periode: std::time::Duration,
+    reessai: std::time::Duration,
+) -> Result<PreavisDOrdre<'a>, String> {
+    prevenir()?;
+    let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(0);
+    let fil = std::thread::Builder::new()
+        .name("sv-preavis-ordre".into())
+        .spawn(move || {
+            // Un renouvellement refusé est retenté vite. Sooavoice compte le renouvellement d'un
+            // ordre en cours sans attendre le verrou des saisies (voir `Gestes::annoncer`) :
+            // l'échéance ne tombe pas pendant l'ordre, même pendant une longue phrase.
+            let mut attente = periode;
+            while let Err(crossbeam_channel::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(attente) {
+                attente = if prevenir().is_ok() { periode } else { reessai };
+            }
+        })
+        .ok();
+    Ok(PreavisDOrdre { stop: Some(stop_tx), fil, finir: Some(Box::new(finir)) })
+}
+
+/// L'ordre `agir` sous un préavis donné par [`preavis_d_ordre_par`] (tests). `Err` : préavis
+/// refusé, rien n'est fait.
+#[cfg(test)]
 pub(crate) fn pendant_un_ordre_par<T>(
     prevenir: impl Fn() -> Result<(), String> + Send + 'static,
     finir: impl FnOnce(),
@@ -551,24 +600,8 @@ pub(crate) fn pendant_un_ordre_par<T>(
     reessai: std::time::Duration,
     agir: impl FnOnce() -> T,
 ) -> Result<T, String> {
-    prevenir()?;
-    let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(0);
-    let renouvelle = std::thread::Builder::new().name("sv-preavis-ordre".into()).spawn(move || {
-        // Un renouvellement refusé est retenté vite. Sooavoice compte un renouvellement sans
-        // attendre le verrou des saisies tant que le geste est en cours (voir `Gestes::annoncer`) :
-        // l'échéance ne tombe pas pendant l'ordre, même pendant une longue phrase.
-        let mut attente = periode;
-        while let Err(crossbeam_channel::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(attente) {
-            attente = if prevenir().is_ok() { periode } else { reessai };
-        }
-    });
-    let r = agir();
-    drop(stop_tx);
-    if let Ok(t) = renouvelle {
-        let _ = t.join();
-    }
-    finir();
-    Ok(r)
+    let _preavis = preavis_d_ordre_par(prevenir, finir, periode, reessai)?;
+    Ok(agir())
 }
 
 /// Renouvellement du préavis d'un ordre qui dure : le tiers de l'échéance de l'application
@@ -582,7 +615,7 @@ const REESSAI_RENOUVELLEMENT: std::time::Duration = std::time::Duration::from_se
 /// par « Amboary » (un clic injecté ne compte pas comme saisie de l'utilisateur, un `SetValue`
 /// n'est pas une saisie du tout : sans cela, le tampon croirait encore le curseur au bout de la
 /// dernière dictée). Voir [`issue_du_preavis`].
-fn prevenir_l_application() -> Result<(), String> {
+fn prevenir_l_application(ordre: Option<&str>) -> Result<(), String> {
     // Les tests ne parlent jamais à l'application qui tourne peut-être sur ce poste.
     if cfg!(test) {
         return Ok(());
@@ -590,15 +623,20 @@ fn prevenir_l_application() -> Result<(), String> {
     // À l'application en service, quel que soit son programme (un build d'un autre dossier peut
     // la prévenir) : un préavis ne donne aucun droit, il ne fait qu'invalider le tampon. Seul
     // l'accord d'un geste verrouillé exige le même programme (`demander_a_l_application`).
-    prevenir_par(&crate::pilot::canal::demander, crate::win::instance::is_running, &GESTES_ANNONCES)
+    prevenir_par(&crate::pilot::canal::demander, crate::win::instance::is_running, &GESTES_ANNONCES, ordre)
 }
 
 /// Requête au canal du pilote (`canal::demander`, ou un canal factice dans les tests).
 pub(crate) type Demande<'a> = &'a dyn Fn(&serde_json::Value, std::time::Duration) -> Result<serde_json::Value, String>;
 
 /// Un préavis par `demander` ; accepté, il est compté dans `compte` (une fin lui sera dite).
-pub(crate) fn prevenir_par(demander: Demande, lancee: impl Fn() -> bool, compte: &std::sync::atomic::AtomicUsize) -> Result<(), String> {
-    let r = demander(&serde_json::json!({ "type": "geste" }), DELAI_PREAVIS);
+/// `ordre` : identifiant de l'ordre de `pilote-ordre` qui le renouvelle (None : un geste).
+pub(crate) fn prevenir_par(demander: Demande, lancee: impl Fn() -> bool, compte: &std::sync::atomic::AtomicUsize, ordre: Option<&str>) -> Result<(), String> {
+    let mut req = serde_json::json!({ "type": "geste" });
+    if let Some(o) = ordre {
+        req["ordre"] = o.into();
+    }
+    let r = demander(&req, DELAI_PREAVIS);
     if issue_du_preavis(r, lancee)? {
         compte.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1113,27 +1151,35 @@ mod tests {
             source[d..f].to_string()
         };
         let n = corps("noter_geste_maintenant");
-        assert!(n.find("prevenir_l_application()").unwrap() < n.find("noter_geste(").unwrap());
+        assert!(n.find("prevenir_l_application(None)").unwrap() < n.find("noter_geste(").unwrap());
         let p = corps("prevenir_l_application");
         assert!(p.contains("canal::demander,") && !p.contains("demander_a_l_application("));
         assert!(DELAI_PREAVIS > std::time::Duration::from_millis(2500 + 1000));
     }
 
-    /// Relecture souris (B3) : `pilote-ordre` (hors `--sans-action`) passe par le préavis, et
-    /// l'ordre n'est fait qu'une fois, ses fins dites ensuite ; le renouvellement reste sous
-    /// l'échéance de l'application (15 s).
+    /// Relecture souris (B3) : `pilote-ordre` (hors `--sans-action`) passe par le préavis ; le
+    /// renouvellement reste sous l'échéance de l'application (15 s).
     #[test]
     fn pilote_ordre_previent_sooavoice() {
-        let main = include_str!("../../../main.rs");
-        let d = main.find("Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) if !sans_action").expect("ordre sans préavis");
-        assert!(main[d..d + 400].contains("pendant_un_ordre(|| pilot::ordre("));
-        let mut fois = 0;
-        assert_eq!(pendant_un_ordre(|| { fois += 1; 7 }), Ok(7));
-        assert_eq!(fois, 1);
+        let pilote = include_str!("../../mod.rs");
+        let d = pilote.find("fn dire(phrase").expect("dire");
+        let corps = &pilote[d..d + pilote[d..].find("\n}\n").unwrap()];
+        assert!(corps.contains("admettre_ordre(&d, freefall, || if sans_action { Ok(None) } else { capture::preavis_d_ordre().map(Some) })"));
+        assert!(preavis_d_ordre().is_ok());
         // Deux renouvellements manqués de suite (refus au bout de 2,5 s, nouvel essai 1 s plus
         // tard) tiennent encore sous l'échéance de 15 s.
         let manque = std::time::Duration::from_millis(2500) + REESSAI_RENOUVELLEMENT;
         assert!(RENOUVELLEMENT_ORDRE + manque * 2 < std::time::Duration::from_secs(15));
+    }
+
+    /// Relecture M4 : le préavis d'un ordre ne part qu'une fois l'ordre reconnu (un ordre non
+    /// reconnu rend 2 sans invalider le tampon) : il n'enveloppe plus `pilot::ordre` dans main.rs
+    /// (voir aussi `pilot::tests::ordre_admis_avant_le_preavis`).
+    #[test]
+    fn preavis_apres_reconnaissance_de_l_ordre() {
+        let main = include_str!("../../../main.rs");
+        assert!(!main.contains("pendant_un_ordre(|| pilot::ordre("), "préavis avant la reconnaissance de l'ordre");
+        assert!(!main.contains("preavis_d_ordre("));
     }
 
     /// Quatrième relecture (V2) : toutes les fins sont tentées, même après une fin en erreur ;
