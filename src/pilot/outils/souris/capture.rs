@@ -516,9 +516,60 @@ fn local_app_data() -> Result<PathBuf, String> {
 
 /// Note maintenant l'instant d'un geste dans la fenêtre `hwnd` (tout geste de `pilote-souris` et de
 /// `pilote-ui` : `cliquer`, `pointer`, `ecrire`), juste avant qu'il parte : les captures numérotées
-/// de la fenêtre faites avant sont consommées. `Err` : aucun geste ne doit partir (code 1).
+/// de la fenêtre faites avant sont consommées, et Sooavoice est prévenu (voir
+/// [`prevenir_l_application`]). `Err` : aucun geste ne doit partir (code 1).
 pub fn noter_geste_maintenant(hwnd: isize) -> Result<(), String> {
-    dossier_des_empreintes().and_then(|d| noter_geste(&d, hwnd as i64, chrono::Utc::now().timestamp_millis()))
+    dossier_des_empreintes().and_then(|d| noter_geste(&d, hwnd as i64, chrono::Utc::now().timestamp_millis()))?;
+    prevenir_l_application()
+}
+
+/// Un préavis a été accepté par Sooavoice : la fin des gestes lui sera dite (voir [`fin_des_gestes`]).
+static GESTE_ANNONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prévient Sooavoice (canal du pilote, requête `geste`) qu'un geste injecté va partir : ce qui a
+/// été dicté avant, et jusqu'à la fin des gestes, n'est plus effaçable par « Fafao » ni corrigeable
+/// par « Amboary » (un clic injecté ne compte pas comme saisie de l'utilisateur, un `SetValue`
+/// n'est pas une saisie du tout : sans cela, le tampon croirait encore le curseur au bout de la
+/// dernière dictée). Voir [`issue_du_preavis`].
+fn prevenir_l_application() -> Result<(), String> {
+    // Les tests ne parlent jamais à l'application qui tourne peut-être sur ce poste.
+    if cfg!(test) {
+        return Ok(());
+    }
+    use crate::pilot::canal;
+    let r = canal::demander_a_l_application(&serde_json::json!({ "type": "geste" }), std::time::Duration::from_secs(3));
+    let lancee = || crate::win::instance::is_running();
+    if issue_du_preavis(r, lancee)? {
+        GESTE_ANNONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// Issue d'un préavis : `Ok(true)` annoncé, `Ok(false)` Sooavoice absent (rien à prévenir), `Err` :
+/// aucun geste. Tube absent alors que Sooavoice tourne (`lancee` : sa fenêtre de messages existe ;
+/// canal non démarré, pilote en panne) : aucun geste non plus, sinon il partirait sans que le tampon
+/// soit invalidé.
+fn issue_du_preavis(r: Result<serde_json::Value, String>, lancee: impl Fn() -> bool) -> Result<bool, String> {
+    use crate::pilot::canal;
+    match r {
+        Ok(v) => match v.get("erreur").and_then(serde_json::Value::as_str) {
+            None => Ok(true),
+            Some(e) => Err(format!("Sooavoice n'a pas pu être prévenu du geste ({e})")),
+        },
+        Err(e) if canal::absent(&e) && !lancee() => Ok(false),
+        Err(e) if canal::absent(&e) => Err("Sooavoice tourne mais son canal du pilote ne répond pas : il ne peut pas être prévenu du geste".into()),
+        Err(e) => Err(format!("Sooavoice n'a pas pu être prévenu du geste ({e})")),
+    }
+}
+
+/// À la sortie de `pilote-souris` et de `pilote-ui` : dit à Sooavoice que les gestes annoncés sont
+/// finis (sinon il les attend jusqu'à 30 s, sans rien rendre effaçable entre-temps). Sans réponse,
+/// rien de plus : l'attente expire d'elle-même.
+pub fn fin_des_gestes() {
+    if cfg!(test) || !GESTE_ANNONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _ = crate::pilot::canal::demander_a_l_application(&serde_json::json!({ "type": "geste", "fin": true }), std::time::Duration::from_secs(2));
 }
 
 /// Empreinte SHA-256 du contenu, en hexadécimal.
@@ -949,6 +1000,18 @@ pub fn placer_etiquettes(cadres: &[(Rect, usize)], image: (usize, usize)) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Contre-relecture V3 : tube absent alors que Sooavoice tourne (pilote en panne, canal non
+    /// démarré) : aucun geste ; Sooavoice absent : le geste part sans préavis.
+    #[test]
+    fn preavis_refuse_si_l_application_tourne_sans_canal() {
+        use crate::pilot::canal::ABSENT;
+        assert_eq!(issue_du_preavis(Ok(serde_json::json!({})), || true), Ok(true));
+        assert!(issue_du_preavis(Ok(serde_json::json!({"erreur": "occupé"})), || true).is_err());
+        assert_eq!(issue_du_preavis(Err(ABSENT.into()), || false), Ok(false));
+        assert!(issue_du_preavis(Err(ABSENT.into()), || true).is_err());
+        assert!(issue_du_preavis(Err("délai dépassé".into()), || false).is_err());
+    }
     use crate::pilot::outils::ui::Noeud;
 
     fn zone(left: i32, top: i32, largeur: i32, hauteur: i32) -> Zone {

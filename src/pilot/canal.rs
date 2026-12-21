@@ -8,7 +8,12 @@
 //!   à la voix), `memoire_ecrire` / `memoire_lire` (petite mémoire en RAM), `outil` (premier outil
 //!   appelé par Claude après une demande), `reponse` (réponse de Claude remise par son hook ; champ
 //!   facultatif `session` : identifiant de la conversation qui répond, comparé à celui de la
-//!   conversation du pilote, une réponse d'une autre conversation est acquittée puis jetée).
+//!   conversation du pilote, une réponse d'une autre conversation est acquittée puis jetée),
+//!   `geste` (geste injecté de `pilote-souris` ou `pilote-ui` sur le point de partir : l'application
+//!   invalide le tampon de « Fafao » et d'« Amboary » sous le verrou des saisies avant de répondre, et
+//!   rien de ce qui est tapé ensuite n'est effaçable ni corrigeable jusqu'à la fin du geste ;
+//!   `erreur` si elle écrit encore au bout de 2,5 s, et le geste ne part pas ; champ `fin` à vrai :
+//!   la sous-commande a fini ses gestes).
 //! - Fin d'un essai (`evt: fin`), pour une machine, sans lire aucun texte :
 //!   - `ok` : le chemin de la phrase est allé à son terme (ordre fait, réponse de Claude reçue,
 //!     tâche Freefall finie, réponse de ChatGPT dite en entier). Ce n'est PAS « la demande est
@@ -306,6 +311,9 @@ pub struct Etat {
     suivi: Box<dyn Fn(u64) -> Suivi + Send + Sync>,
     /// Identifiant de la conversation Claude du pilote (None : inconnu, rien n'est filtré).
     session: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Requête `geste` : un geste injecté par `pilote-souris` ou `pilote-ui` va partir (l'App
+    /// invalide le tampon de « Fafao » et d'« Amboary » avant de répondre).
+    geste: Box<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
 }
 
 /// Identifiant de session écrit par `claude::Session` au lancement de la conversation du pilote.
@@ -467,7 +475,15 @@ impl Etat {
             essais: AtomicU64::new(0),
             suivi: Box::new(|n| crate::voix::poignee().suivi(n)),
             session: Box::new(|| None),
+            geste: Box::new(|_| Ok(())),
         }
+    }
+
+    /// Ce que fait la requête `geste` (appelé avant la réponse : le geste part après ; argument
+    /// vrai : la fin des gestes). `Err` : rendu en `erreur`, le geste ne part pas.
+    pub fn avec_geste(mut self, f: impl Fn(bool) -> Result<(), String> + Send + Sync + 'static) -> Self {
+        self.geste = Box::new(f);
+        self
     }
 
     /// La conversation du pilote se reconnaît à l'identifiant écrit dans ce fichier (relu à chaque
@@ -496,6 +512,10 @@ impl Etat {
                 json!({})
             }
             "reponse" => self.reponse(req),
+            "geste" => match (self.geste)(req.get("fin").and_then(Value::as_bool) == Some(true)) {
+                Ok(()) => json!({}),
+                Err(e) => erreur(&e),
+            },
             _ => erreur("type de requête inconnu"),
         };
         debug!(requete = %nom_d_outil(genre), ms = t0.elapsed().as_millis() as u64, "canal : requête servie");
@@ -1291,8 +1311,10 @@ fn tenir_ouvert(nom: &str, etat: &Arc<Etat>, r: Reprise, avertir: &dyn Fn(&'stat
 
 /// Démarre le canal dans l'application (jamais dans une sous-commande) : tube de l'utilisateur,
 /// et relais des réponses de la conversation Claude vers les essais en cours. `session` : fichier
-/// de l'identifiant de la conversation Claude du pilote ; `sink` : bulles si le canal manque.
-pub fn demarrer(pilot: PilotHandle, session: Option<PathBuf>, sink: crate::types::EventSink) {
+/// de l'identifiant de la conversation Claude du pilote ; `sink` : bulles si le canal manque ;
+/// `geste` : appelé à chaque requête `geste` (geste injecté d'une sous-commande du pilote ; vrai :
+/// fin des gestes).
+pub fn demarrer(pilot: PilotHandle, session: Option<PathBuf>, sink: crate::types::EventSink, geste: impl Fn(bool) -> Result<(), String> + Send + Sync + 'static) {
     let diffusion = pilot.diffusion().clone();
     let (tx, rx) = unbounded();
     claude::abonner(tx);
@@ -1313,7 +1335,7 @@ pub fn demarrer(pilot: PilotHandle, session: Option<PathBuf>, sink: crate::types
         warn!("canal du pilote : relais des réponses de Claude impossible : {e}");
     }
     let nom = nom_du_tube();
-    let etat = Arc::new(Etat::new(pilot, fichier_destinataires()).avec_session(session));
+    let etat = Arc::new(Etat::new(pilot, fichier_destinataires()).avec_session(session).avec_geste(geste));
     let bulles = sink.clone();
     let r = std::thread::Builder::new().name("sv-canal-veille".into()).spawn(move || {
         tenir_ouvert(&nom, &etat, REPRISE, &|texte, kind| bulles.send(AppEvent::Notify { text: texte.into(), kind }));
@@ -1857,6 +1879,31 @@ mod tests {
         assert!(une(&b.etat, json!({"type": "reponse", "id": "1", "texte": "Fait."}))["erreur"].is_string());
         assert!(une(&b.etat, json!({"type": "reponse"}))["erreur"].is_string());
         assert_eq!(une(&b.etat, json!({"type": "reponse", "texte": "  "})), json!({}));
+    }
+
+    /// Contre-relecture (B1) : un geste de `pilote-souris` ou `pilote-ui` prévient l'application
+    /// avant de partir ; la réponse n'arrive qu'une fois le tampon invalidé.
+    #[test]
+    fn geste_annonce_avant_de_partir() {
+        let b = Banc::new("geste", PilotBrain::Freefall);
+        let n = Arc::new(AtomicU64::new(0));
+        let m = n.clone();
+        let fins = Arc::new(AtomicU64::new(0));
+        let f = fins.clone();
+        let etat = Etat::new(b.pilot.clone(), None).avec_geste(move |fin| {
+            if fin { &f } else { &m }.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(une(&etat, json!({"type": "geste"})), json!({}));
+        assert_eq!((n.load(Ordering::SeqCst), fins.load(Ordering::SeqCst)), (1, 0));
+        // Fin des gestes de la sous-commande (contre-relecture V2).
+        assert_eq!(une(&etat, json!({"type": "geste", "fin": true})), json!({}));
+        assert_eq!((n.load(Ordering::SeqCst), fins.load(Ordering::SeqCst)), (1, 1));
+        // L'application ne peut pas le prendre en compte à temps : erreur, le geste ne part pas.
+        let refuse = Etat::new(b.pilot.clone(), None).avec_geste(|_| Err("occupé".into()));
+        assert_eq!(une(&refuse, json!({"type": "geste"})), json!({"erreur": "occupé"}));
+        // Sans réglage, la requête est acquittée sans rien faire.
+        assert_eq!(une(&b.etat, json!({"type": "geste"})), json!({}));
     }
 
     #[test]

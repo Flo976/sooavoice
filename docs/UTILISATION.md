@@ -482,12 +482,21 @@ corrige ce qu'il vient de taper dans le champ (noms du vocabulaire mal transcrit
 ponctuation, hésitations « euh », « heu », « hum », « ben », « bah », mots-outils doublés comme « le le »),
 **sans jamais changer le sens** et sans rien envoyer sur Internet. « Ben » prénom reste (« Ben arrive
 demain », « Ben vous appelle », « oui, ben est là ») : « ben » n'est retiré que devant « je »,
-« tu », « on », « c' », « ça », « oui », « non », « si », « voilà », « alors », « bon ». « son
-son », « ton ton » (noms) restent aussi. Par prudence, un mot seul n'est jamais remplacé par un
-nom du vocabulaire qui lui ressemble, ni mis en majuscule s'il peut être un mot courant (« vite »,
-« signal »), et un nom de plusieurs mots ne prend pas sa majuscule juste après un déterminant
-(« une passion web » reste) : pour un nom que Whisper écrit mal ou en minuscules, ajoutez une
-paire dans `remplacements.tsv`.
+« tu », « on », « c' », « ça », « oui », « non », « si », « voilà », « alors », « bon ». « hum »,
+« bah », « ben » qui sont des noms restent (« un hum dans l'enregistrement », « M. Bah », « chez
+Ben », « Bah arrive demain ») ; une hésitation seule dans sa phrase (« Bah. », « Hum ! ») aussi.
+« son son », « ton ton » (noms), « est est », « elle elle », « lui lui » (« La zone Est est
+fermée », « Pour elle elle a tout fait ») restent aussi. Par prudence, un mot seul n'est jamais
+remplacé par un nom du vocabulaire qui lui ressemble, ni mis en majuscule s'il peut être un mot
+courant (« vite », « signal »), et un nom de plusieurs mots ne prend pas sa majuscule juste après
+un déterminant (« une passion web » reste). **De vrais mots français ne deviennent jamais un nom de
+la liste de base livrée** (« mal caché » ne devient pas « malgache », « ma botte » pas « Mayotte »,
+« son net » pas « Sonnet », « Claude a codé » pas « Claude Code ») : pour le savoir, Sooavoice
+demande au dictionnaire français de Windows (installé avec la langue française, rien n'est
+téléchargé) si chaque mot est connu ; s'il ne l'a pas, aucun nom de base n'est jamais rapproché
+ni mis en majuscule depuis plusieurs mots. Les noms que **vous** avez ajoutés (vocabulaire, ou
+une paire de `remplacements.tsv` à vous) se rapprochent toujours. Pour un nom que Whisper écrit
+mal ou en minuscules, ajoutez-le à votre vocabulaire ou une paire dans `remplacements.tsv`.
 
 - **Portée** : ce que Sooavoice a tapé dans le champ depuis votre dernière frappe ou votre dernier
   clic, et depuis la dernière correction (une phrase déjà corrigée ne l'est jamais deux fois), au
@@ -504,7 +513,8 @@ paire dans `remplacements.tsv`.
   administrateur) n'est pas corrigé non plus, avec sa propre bulle (« le champ ne se laisse pas
   lire »), et reste à corriger plus tard ; une phrase dictée en malgache, ni ce qui la précède (le correcteur est
   français : seule la phrase française qui suit est reprise) ; ce qui a été tapé avant un ordre du
-  pilote (touche du pilote, Ctrl+V, Entrée, clic, tâche de Freefall : le champ a pu changer). Curseur
+  pilote (touche du pilote, Ctrl+V, Entrée, clic, tâche de Freefall, geste de Claude par
+  `pilote-souris` ou `pilote-ui` : le champ a pu changer). Curseur
   Synergy sur une autre machine : refusé (« curseur sur l'écran … »), le texte local n'est pas touché.
 - **Modèle sans réponse** (délai dépassé, erreur, modèle absent) : la bulle ne dit ni « Corrigé » ni
   « rien à corriger » mais « Correction simple seulement (…) » ou « rien de vérifié, … », et ces
@@ -614,7 +624,10 @@ une sélection y est posée (complétion en ligne de la barre d'adresse, d'Excel
 (« le champ ne finit pas par ce que Sooavoice a tapé »). Après la frappe, il est relu de nouveau :
 s'il ne montre pas le texte attendu, la bulle demande de vérifier (jamais « Corrigé »). Champ qui
 ne se relit pas : le mode auto n'y écrit rien ; « Amboary » y écrit, mais la bulle dit « champ non
-relu (vérifiez) ».
+relu (vérifiez) », et une phrase que le mode auto n'a pas pu y écrire reste à corriger. Champ dont
+on ne lit que la valeur, qui contient le texte tapé sans finir par lui (complétion en ligne,
+dictée au milieu d'un texte) : rien n'est écrit, ni par le mode auto ni par « Amboary » (« le
+curseur n'est peut-être pas juste après »), car des Retour arrière pourraient effacer autre chose.
 
 Limite de « Fafao » : il ne relit pas le champ. Si l'application **modifie elle-même** ce
 qui vient d'être tapé (correction automatique de Word ou Outlook : « ... » → « … »,
@@ -633,7 +646,7 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
 - **Relecture du champ** : seulement là où l'application expose son texte à UI Automation
   (TextPattern ou ValuePattern). Ailleurs, le mode auto ne corrige plus rien et « Amboary » écrit
   sans relecture (bulle « non relu »). Avec la seule valeur du champ (sans position du curseur),
-  une dictée au milieu d'un texte n'est pas vérifiable. Les changements d'un caractère pour un
+  une dictée au milieu d'un texte n'est pas vérifiable : rien n'y est corrigé. Les changements d'un caractère pour un
   que font les applications (apostrophe ou guillemets droits devenus typographiques, majuscule de
   début de phrase) sont acceptés ; ceux qui changent le nombre de caractères (« ... » → « … »,
   guillemets français avec espaces de Word) font refuser la correction et vider le tampon (« Fafao »
@@ -643,8 +656,49 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
   réel dans Word, Outlook, Excel ou la barre d'adresse : le comportement de ces applications n'a
   pas été observé. « Fafao » ne relit pas le champ.
 - **Hésitations et doublons** : par prudence, « ben » devant « il », « nous », « vous » ou une
-  virgule reste (« ben il faut » n'est pas nettoyé) ; « la la » reste un bégaiement retiré si un
-  mot suit (« chanter la la la » perd un « la »).
+  virgule reste (« ben il faut » n'est pas nettoyé) ; « hum », « hm », « bah », « beh », « ben » ne
+  partent qu'en tête de proposition (début de phrase, après une virgule, « et », « mais »…) :
+  « il est hum parti » reste tel quel, comme « un léger hum » ou « il a dit bah » ; en tête de
+  phrase avec une majuscule, seulement devant une virgule ou « je », « oui », « non »… (« Hum, je
+  crois », pas « Hum est une onomatopée »). « est est » et « elle elle » ne sont plus nettoyés même
+  quand ce sont de vrais bégaiements ; un mot répété trois fois ou plus (« le le le chat », « la la
+  la ») ou dont une copie a une majuscule hors tête de phrase (« La La Land ») reste aussi ; « Ben
+  c'est mon frère » (prénom sans virgule devant « c' ») perd encore « Ben ».
+- **Noms de la liste de base** (contre-relecture du 21/12/2026) : depuis plusieurs mots, ils ne se
+  rapprochent et ne prennent leur casse que si le dictionnaire de Windows ne connaît pas l'un des
+  mots (« claude code » → « Claude Code » : « claude » en minuscules y est inconnu). Ce qui est
+  perdu : un nom dont tous les mots sont français (« google drive » → « Google Drive », « cloud
+  code » → « Claude Code » : « google », « cloud » et « code » y sont connus) et, sans langue française
+  installée, tout rapprochement de plusieurs mots vers la liste de base (« cloude code » reste) :
+  ajoutez le nom à votre vocabulaire, ou une paire. Le dictionnaire de Windows connaît aussi
+  « Claude », « Google », « malgache » : la règle porte sur les mots dictés, jamais sur le nom visé.
+  Sans langue française installée, un mot seul ne change que de casse vers la liste de base, jamais
+  d'accent (« Haïku » reste).
+- **Paires de la table de base** (`assets/remplacements-base.tsv`) : le correcteur n'applique pas
+  celles dont le côté gauche n'est fait que de vrais mots français (« soit voix », « type script »,
+  « java script », « git hub », « open AI », « API platform », « AI acte », « IA acte » : liste
+  `assets/remplacements-base-vrais-mots.tsv`), ni celles qui ne changent que la casse (« claude
+  code » → « Claude Code », « github » → « GitHub » : elles suivent les règles de la casse ci-dessus).
+  **La dictée, elle, les applique toujours** à la transcription, depuis votre `remplacements.tsv`
+  (copié de la table de base au premier lancement) : « Il choisit soit voix soit texte » y devient
+  encore « Il choisit Sooavoice soit texte ». Retirez la ligne de `remplacements.tsv` si cela
+  vous gêne. Une de ces paires que vous auriez ajoutée vous-même, à l'identique, est aussi ignorée
+  par le correcteur (elle ne se distingue pas de la copie). Hors de cette liste, la table livrée ne
+  garde que des paires dont un mot de gauche est inconnu du dictionnaire de Windows (test
+  `table_de_base_hors_dictionnaire`, vérifié le 21/12/2026) ; un sigle épelé (« R G P D ») compte
+  comme inconnu.
+- **Gestes de Claude** (`pilote-souris`, `pilote-ui`) : chaque geste prévient Sooavoice par le canal
+  du pilote juste avant de partir, et ce qui a été dicté avant n'est plus effaçable ni corrigeable.
+  Le geste attend que Sooavoice ait fini ce qu'il écrit (phrase, « Fafao », « Amboary ») ; au-delà
+  de 2,5 s il est refusé (rien d'autre ne change) et Claude le refait. Du préavis à la sortie de la
+  sous-commande, ce qui est dicté n'entre pas non plus dans ce qui est effaçable ou corrigeable, et
+  « Fafao » ou « Amboary » dits pendant ce temps ne font rien (« rien à effacer ») ; une
+  sous-commande tuée avant de dire qu'elle a fini est attendue 30 s. Si Sooavoice tourne sans canal
+  du pilote (bulle « Canal du pilote indisponible »), les gestes de `pilote-souris` et `pilote-ui`
+  sont refusés. Seul Sooavoice absent les laisse partir sans préavis. Les outils du navigateur de Claude (claude-in-chrome) ne préviennent
+  pas : après un clic de Claude dans une page web pendant que vous dictez dans la même page,
+  « Fafao », et « Amboary » sur un champ qui ne se relit pas, peuvent écrire dans le champ où
+  Claude a cliqué (là où le champ se relit, « Amboary » et le mode auto refusent).
 - **Mémoire de la carte** : mesurée au lancement seulement, par `nvidia-smi`, et seulement pour une
   carte NVIDIA. Un modèle chargé sur la carte après le correcteur (Freefall, Whisper rechargé) peut
   encore manquer de place : rien n'est déchargé ni d'un côté ni de l'autre. Une autre carte forcée

@@ -53,9 +53,9 @@ Le modèle propose, **un gardien écrit en Rust décide**. Le modèle n'est jama
 | Accents | même mot sans accents | a/à, ou/où, sur/sûr : liste fermée seulement |
 | Finale | accords (é/er/ez/ait…, s/x/e/nt) sur le même radical | changement de temps qui s'entend |
 | Élision, trait d'union | « l'ami », « est-ce » | « peut être » ↔ « peut-être » |
-| Hésitation | retirer euh, heu, hum, ben, bah | retirer bon, bien, alors ; « Ben » prénom (« Ben arrive », « j'ai appelé ben ») ; rien ajouter |
-| Doublon | retirer un mot-outil court répété à côté et suivi d'un mot (« le le serveur »), ou une suite répétée qui en contient un (« je vais je vais ») | tout autre mot répété (« son son. », « très très fort », « kif kif », « mora mora »), « nous nous », « vous vous » |
-| Vocabulaire | vers une paire de `remplacements.tsv`, ou depuis plusieurs mots proches d'une forme de `vocabulaire.txt` | depuis un mot déjà du vocabulaire ; à-peu-près depuis un mot seul (« conférence » → « Confluence ») |
+| Hésitation | retirer euh, heu, hum, ben, bah | retirer bon, bien, alors ; « Ben » prénom (« Ben arrive », « j'ai appelé ben ») ; hum, hm, ben, bah, beh qui sont des noms : après un titre (« M. Bah »), un déterminant (« un hum ») ou une préposition (« chez Ben »), avec une majuscule hors tête de phrase, « Bah » en tête devant un verbe (« Bah arrive ») ; plus généralement ces cinq-là hors tête de proposition (« un léger hum », « chaque hum », « il a dit bah ») ; une hésitation seule dans sa phrase (« Bah. », « Hum ! ») ; rien ajouter |
+| Doublon | retirer un mot-outil court répété à côté et suivi d'un mot (« le le serveur »), ou une suite répétée qui en contient un (« je vais je vais ») | tout autre mot répété (« son son. », « très très fort », « kif kif », « mora mora »), « nous nous », « vous vous », « est est », « elle elle », « elles elles », « lui lui » (« La zone Est est fermée », « Pour elle elle a tout fait ») ; trois copies et plus (« la la la ») ; une copie à majuscule hors tête de phrase (« La La Land ») |
+| Vocabulaire | vers une paire de `remplacements.tsv` (exacte ; une paire de base seulement si un mot de gauche est inconnu du dictionnaire et si elle ne change pas que la casse), ou depuis plusieurs mots proches d'une forme du vocabulaire ; vers une forme **de base** (listes livrées), seulement si l'un des mots dictés est inconnu du dictionnaire (§ 2.5) | depuis un mot déjà du vocabulaire ; à-peu-près depuis un mot seul (« conférence » → « Confluence ») ; de vrais mots français vers une forme de base, par rapprochement, collage ou casse (« mal caché » → « malgache », « son net » → « Sonnet », « qui vit est » → « Vitest », « Claude a codé » → « Claude Code »), en tête de phrase comme ailleurs |
 | Négation | ajouter « ne/n' » devant pas, jamais, rien, plus, aucun | retirer une négation |
 
 3. Invariants vérifiés en second filet, indépendamment de l'alignement : mêmes nombres (chiffres
@@ -64,6 +64,31 @@ Le modèle propose, **un gardien écrit en Rust décide**. Le modèle n'est jama
    au plus max(2, un quart des mots) éditions et 20 % de lettres changées.
 4. Des paires piégées en tests unitaires doivent toutes être refusées (« ne viens pas » →
    « viens », « 12 mars » → « 13 mars », « Paul » → « Pierre », « viens ? » → « viens. »…).
+5. **Vrais mots et vocabulaire de base** (contre-relecture du 21/12/2026). Chaque forme du
+   vocabulaire garde son origine : de l'utilisateur (`vocabulaire.txt`, `vocabulaire-prompt.txt`,
+   paires de `remplacements.tsv` qu'il a ajoutées) ou de base (listes livrées, paires de la table
+   de base). Le rapprochement approximatif, le collage et la remise en casse vers une forme de
+   base ne partent jamais d'une suite de mots qui sont tous de vrais mots français. Le dictionnaire
+   est celui de Windows (ISpellChecker, fr-FR), branché par l'appli derrière le trait
+   `Dictionnaire` du crate ; les mots courants, les élisions et les nombres comptent d'office comme
+   français, et un mot que le dictionnaire ne sait pas juger aussi. La règle porte sur les mots
+   dictés, jamais sur la forme visée (le dictionnaire connaît « Claude », « Malgache »). Sans
+   dictionnaire, plusieurs mots ne vont jamais vers une forme de base ; un mot seul garde ses
+   règles (mêmes lettres accents compris, casse marquée). Les formes de l'utilisateur ne sont pas
+   concernées. Les paires de la table de base le sont : une paire de casse seule (« claude code » →
+   « Claude Code ») suit les règles de la casse, une paire dont un mot de gauche est connu du
+   dictionnaire n'est pas appliquée ; sans dictionnaire, la table livrée est tenue à cette règle
+   par ses tests, et les paires de vrais mots (`assets/remplacements-base-vrais-mots.tsv` : « soit
+   voix », « IA acte »…) ne sont jamais données au correcteur, même copiées dans
+   `remplacements.tsv` (la dictée, elle, les applique). Pour le dictionnaire, un mot tout en
+   capitales est vérifié en minuscules, une lettre seule hors des mots courants et un sigle à
+   chiffres (« W2V ») sont inconnus. Test de propriété : 381 phrases ordinaires inventées
+   (`crates/sooavoice-correcteur/testdata/phrases-ordinaires.txt`) croisées avec tout
+   `assets/vocabulaire-base.txt` et la table de base : la passe les rend intactes, et le gardien
+   refuse chaque candidat qui remplace ou recase une fenêtre de 1 à 3 de leurs mots par une forme
+   de base proche, sans dictionnaire et avec un dictionnaire qui connaît tous leurs mots. Deux
+   autres tests de classe : une hésitation qui peut être un nom et une répétition qui porte le
+   sens ne sont jamais retirées.
 
 Conséquence assumée : le correcteur laissera passer des fautes plutôt que de risquer le sens.
 

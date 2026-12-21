@@ -78,12 +78,26 @@ pub const HESITATIONS: &[&str] = &["euh", "euhh", "euuh", "heu", "heuu", "heuh",
 /// devant un mot qui ne peut pas suivre un sujet nommé (« Ben je crois », « Ben oui »).
 pub const HESITATIONS_PRENOMS: &[&str] = &["ben"];
 
+/// Hésitations qui sont aussi des noms (« un hum », « M. Bah », « chez Ben ») : jamais retirées après un
+/// titre, un déterminant ou une préposition, ni avec une majuscule hors tête de phrase.
+pub const HESITATIONS_NOMS: &[&str] = &["hum", "hmm", "hm", "ben", "bah", "beh"];
+
+/// Prépositions devant un nom (« chez Bah », « avec Ben », « sans hum ») ; pas « a » (« il a hum… »).
+pub const PREPOSITIONS_NOM: &[&str] =
+    &["de", "d", "du", "des", "à", "au", "aux", "en", "sur", "dans", "pour", "avec", "par", "sans", "sous", "chez", "entre", "vers", "contre"];
+
+/// Titres écrits en entier devant un nom (« Monsieur Bah », « docteur Ben »).
+pub const TITRES_LONGS: &[&str] = &["monsieur", "madame", "mademoiselle", "docteur", "maître", "professeur"];
+
 /// Mots qui suivent « ben » hésitation (« Ben je crois », « et ben oui ») et jamais « Ben » prénom
 /// sujet (« Ben a terminé », « Ben arrive ») : pronoms sujets, oui, non, si, voilà. Ni « nous »,
 /// « vous » (« Ben vous appelle demain », « Ben nous rejoint » : pronoms compléments après le
 /// prénom), ni « écoute » (« Ben écoute la radio »).
 pub const APRES_BEN_HESITATION: &[&str] =
     &["je", "j", "tu", "on", "c", "ça", "oui", "non", "si", "voilà", "voila", "alors", "bon", "écoutez"];
+
+/// Mots élidés (devant une apostrophe) : toujours des mots français.
+pub const ELIDES: &[&str] = &["l", "d", "j", "m", "t", "s", "n", "c", "qu", "jusqu", "lorsqu", "puisqu", "quoiqu", "presqu"];
 
 /// Mots de négation (hors « ne », compté à part).
 pub const NEGATIONS: &[&str] = &[
@@ -138,13 +152,20 @@ pub const LOCUTIONS_SANS_VIRGULE: &[&str] = &[
 /// serveur », « que que tu »). Liste fermée : un autre mot répété porte souvent le sens (« très
 /// très fort », « Oh là là », « kif kif », redoublements malgaches). Ni « son » ni « ton », qui
 /// sont aussi des noms (« son son de guitare », « Baisse ton ton de voix », « Le son son est
-/// parfait »). Même pour ceux de la liste, le doublon n'est retiré que si un mot suit.
+/// parfait »). Ni « est » (« La zone Est est fermée », « La façade est est fissurée »), ni « elle »,
+/// « elles », « lui » (complément puis sujet : « Pour elle elle a tout fait », « Et lui lui a
+/// répondu ») : voir [`REPETITIONS_PORTEUSES`]. Même pour ceux de la liste, le doublon n'est retiré
+/// que si un mot suit.
 pub const BEGAIEMENTS: &[&str] = &[
-    "je", "j", "tu", "il", "ils", "elle", "elles", "on", "le", "la", "les", "l", "des", "du", "de", "d", "au", "aux",
-    "ce", "c", "cet", "cette", "ces", "est", "mon", "ma", "mes", "ta", "tes", "sa", "ses", "notre", "nos",
+    "je", "j", "tu", "il", "ils", "on", "le", "la", "les", "l", "des", "du", "de", "d", "au", "aux",
+    "ce", "c", "cet", "cette", "ces", "mon", "ma", "mes", "ta", "tes", "sa", "ses", "notre", "nos",
     "votre", "vos", "leur", "leurs", "que", "qu", "qui", "et", "mais", "donc", "à", "en", "y", "dans", "sur", "pour",
-    "par", "avec", "ne", "n", "se", "s", "me", "m", "te", "t", "lui",
+    "par", "avec", "ne", "n", "se", "s", "me", "m", "te", "t",
 ];
+
+/// Mots dont la répétition juste à côté porte souvent le sens (point cardinal puis verbe, pronom
+/// complément puis sujet) : jamais retirés comme doublons, et comptés deux fois par les invariants.
+pub const REPETITIONS_PORTEUSES: &[&str] = &["est", "elle", "elles", "lui"];
 
 /// Mots répétés qui ne sont pas des doublons.
 /// « faire faire » est le factitif (« je vais faire faire les travaux » : par quelqu'un d'autre).

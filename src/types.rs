@@ -172,6 +172,9 @@ pub struct VocabSnapshot {
     /// Texte passé à `set_initial_prompt` (vide = pas de prompt).
     pub prompt: String,
     pub words: Vec<String>,
+    /// Les `personnels` premiers termes de `words` viennent des listes de l'utilisateur
+    /// (vocabulaire.txt, vocabulaire-prompt.txt) ; les suivants des listes de base livrées.
+    pub personnels: usize,
     pub replacements: Vec<Replacement>,
 }
 

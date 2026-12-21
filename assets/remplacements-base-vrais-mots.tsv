@@ -1,0 +1,16 @@
+# Sooavoice — paires de la table de base (remplacements-base.tsv) que le CORRECTEUR n'applique pas
+# Format : celui de remplacements-base.tsv. Lignes # et vides ignorées.
+# Leur côté gauche n'est fait que de vrais mots français : « Il choisit soit voix soit texte »,
+# « Cette IA acte la décision », « un type script ». La dictée les applique toujours à la
+# transcription (remplacements.tsv) ; le correcteur (passe sans modèle et gardien) jamais, même
+# copiées dans remplacements.tsv au premier lancement. Liste tenue par le test
+# `table_de_base_hors_dictionnaire` (src/win/orthographe.rs, dictionnaire fr-FR du poste) et par
+# crates/sooavoice-correcteur/testdata/dico-table-base.txt.
+soit voix	Sooavoice
+type script	TypeScript
+java script	JavaScript
+API platform	API Platform
+git hub	GitHub
+open AI	OpenAI
+AI acte	AI Act
+IA acte	AI Act

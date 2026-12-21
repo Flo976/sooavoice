@@ -521,8 +521,17 @@ fn real_main() -> Result<i32> {
         }
         Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) => return pilot::ordre(&ordre, freefall, sans_action, lire),
         Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
-        Some(Cmd::PiloteUi { action }) => return Ok(pilot::outils::ui::executer(&action)),
-        Some(Cmd::PiloteSouris(a)) => return Ok(pilot::outils::souris::executer(&a)),
+        // Les gestes annoncés à Sooavoice sont dits finis à la sortie (voir `capture::fin_des_gestes`).
+        Some(Cmd::PiloteUi { action }) => {
+            let code = pilot::outils::ui::executer(&action);
+            pilot::outils::souris::capture::fin_des_gestes();
+            return Ok(code);
+        }
+        Some(Cmd::PiloteSouris(a)) => {
+            let code = pilot::outils::souris::executer(&a);
+            pilot::outils::souris::capture::fin_des_gestes();
+            return Ok(code);
+        }
         Some(Cmd::PiloteFichier { action }) => return Ok(pilot::outils::fichier::executer(&action)),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,

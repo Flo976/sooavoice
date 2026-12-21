@@ -203,6 +203,8 @@ pub struct CleanCtx {
     pub fallback_ctrl_backspace: bool,
     /// Numéro d'activation de l'écoute (l'App l'incrémente à chaque mise en route).
     pub epoch: Arc<AtomicU64>,
+    /// Gestes injectés des sous-commandes du pilote (voir [`Gestes`]), sur le même epoch.
+    gestes: Arc<Gestes>,
     typed: Mutex<TypedBuffer>,
     prev_forced_cut: AtomicBool,
     /// Jonction après une réécriture de « Amboary » (autre thread) : reprise par `deliver`, sous
@@ -224,6 +226,7 @@ impl CleanCtx {
             all_enabled,
             words,
             fallback_ctrl_backspace: settings.clean_fallback_ctrl_backspace,
+            gestes: Arc::new(Gestes::new(epoch.clone())),
             epoch,
             typed: Mutex::new(TypedBuffer::default()),
             prev_forced_cut: AtomicBool::new(false),
@@ -271,7 +274,12 @@ impl CleanCtx {
 
     /// Contexte de frappe actuel pour cette fenêtre et ce contrôle.
     fn context(&self, hwnd: isize, focus: isize) -> TypingContext {
-        TypingContext { hwnd, focus, input_seq: userinput::strict_seq(), epoch: self.epoch.load(Ordering::Relaxed) }
+        TypingContext { hwnd, focus, input_seq: userinput::strict_seq(), epoch: self.gestes.epoch_de_contexte() }
+    }
+
+    /// Les gestes des sous-commandes du pilote, pour le canal.
+    pub fn gestes(&self) -> Arc<Gestes> {
+        self.gestes.clone()
     }
 
     fn buffer(&self) -> std::sync::MutexGuard<'_, TypedBuffer> {
@@ -301,6 +309,99 @@ impl CleanCtx {
     pub fn invalider(&self) {
         self.reset();
         self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Attente au plus du verrou des saisies pour un geste annoncé (le client du canal attend 3 s).
+const ATTENTE_GESTE: Duration = Duration::from_millis(2500);
+/// Un geste annoncé et jamais dit fini (sous-commande tuée) cesse d'être attendu au bout de ce délai.
+const DUREE_MAX_GESTE: Duration = Duration::from_secs(30);
+
+/// Gestes injectés par `pilote-souris` ou `pilote-ui` (processus à part, requête `geste` du canal),
+/// que `userinput` ne compte pas (clic injecté, `SetValue`). Du préavis à la fin du geste (requête
+/// `geste` avec `fin`, envoyée à la sortie de la sous-commande, ou `DUREE_MAX_GESTE` passée),
+/// chaque lecture du contexte de frappe change l'epoch : une phrase tapée pendant ce temps n'est
+/// jamais effaçable ni corrigeable, et « Fafao » ou « Amboary » lancés pendant ce temps ne trouvent
+/// aucun tampon valable. La fin change encore l'epoch : rien de ce qui précède ne reste valable.
+pub struct Gestes {
+    epoch: Arc<AtomicU64>,
+    /// Gestes annoncés et pas encore finis, et l'instant où on cesse de les attendre.
+    en_cours: Mutex<(usize, Option<Instant>)>,
+}
+
+impl Gestes {
+    pub fn new(epoch: Arc<AtomicU64>) -> Self {
+        Self { epoch, en_cours: Mutex::new((0, None)) }
+    }
+
+    fn etat(&self) -> std::sync::MutexGuard<'_, (usize, Option<Instant>)> {
+        self.en_cours.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Requête `geste` (préavis) : SOUS le verrou des saisies, donc après une phrase, un « Fafao »
+    /// ou un « Amboary » en train d'écrire, et avant que le geste parte (le client attend la
+    /// réponse) : la fin d'un effacement ne peut pas tomber dans le champ où Claude va cliquer.
+    /// Verrou tenu au-delà de `attente` : le geste est refusé (l'agent le refait un instant plus
+    /// tard) et RIEN ne change : la réécriture en cours, qui relit l'epoch à chaque étape, n'est
+    /// pas interrompue pour un geste qui n'a pas lieu.
+    pub fn annoncer(&self, verrou: &Mutex<()>, attente: Duration) -> std::result::Result<(), String> {
+        let limite = Instant::now() + attente;
+        loop {
+            match verrou.try_lock() {
+                Ok(_g) => {
+                    self.debut();
+                    return Ok(());
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let _g = p.into_inner();
+                    self.debut();
+                    return Ok(());
+                }
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= limite => {
+                    return Err("Sooavoice est en train d'écrire dans le champ ; refais le geste dans un instant".into());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    fn debut(&self) {
+        let mut e = self.etat();
+        e.0 += 1;
+        e.1 = Some(Instant::now() + DUREE_MAX_GESTE);
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Requête `geste` avec `fin` : la sous-commande a fini ses gestes.
+    pub fn finir(&self) {
+        let mut e = self.etat();
+        e.0 = e.0.saturating_sub(1);
+        if e.0 == 0 {
+            e.1 = None;
+        }
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// L'epoch d'un contexte de frappe lu maintenant : pendant un geste, un nouveau à chaque
+    /// lecture (deux lectures ne se ressemblent jamais).
+    fn epoch_de_contexte(&self) -> u64 {
+        let mut e = self.etat();
+        if let Some(t) = e.1 {
+            if Instant::now() < t {
+                return self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            *e = (0, None);
+            self.epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn expirer_maintenant(&self) {
+        let mut e = self.etat();
+        if e.1.is_some() {
+            e.1 = Some(Instant::now());
+        }
     }
 }
 
@@ -1009,6 +1110,10 @@ impl Ecrivain {
                 ToastKind::Info,
             ),
             R::Refuse(Refus::ChampIllisible) => (format!("{nom} : {quoi}, le champ ne se relit pas."), ToastKind::Info),
+            R::Refuse(Refus::PositionIncertaine) => (
+                format!("{nom} : {quoi}, le champ contient le texte mais le curseur n'est peut-être pas juste après (complétion ou texte qui suit) : rien n'est effacé."),
+                ToastKind::Info,
+            ),
             R::Different { original } => {
                 let copie = crate::win::clipboard::set_text_private(original).is_ok();
                 let fin = if copie { " La fin d'origine est dans le presse-papiers (Ctrl+V), à la place de votre copie." } else { "" };
@@ -2133,9 +2238,20 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             None
         }
     };
+    let clean = Arc::new(CleanCtx::new(&cfg.commands, clean_enabled.clone(), clean_all_enabled.clone(), clean_words.clone(), listen_epoch.clone()));
     // Canal local du pilote (essais par la voie réelle, accords vocaux, hooks de Claude).
     if let Some(p) = pilot.as_ref() {
-        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone());
+        // Geste injecté par `pilote-souris` ou `pilote-ui` (processus à part) : ce qui a été dicté
+        // avant, et pendant, n'est plus effaçable ni corrigeable (voir [`Gestes`]).
+        let gestes = clean.gestes();
+        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone(), move |fin| {
+            if fin {
+                gestes.finir();
+                Ok(())
+            } else {
+                gestes.annoncer(&INPUT_LOCK, ATTENTE_GESTE)
+            }
+        });
     }
     let ctx = OutputCtx {
         pilot: pilot.clone(),
@@ -2152,13 +2268,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         )),
         relays: Some(relays.clone()),
         remote_copy: Mutex::new(None),
-        clean: Some(Arc::new(CleanCtx::new(
-            &cfg.commands,
-            clean_enabled.clone(),
-            clean_all_enabled.clone(),
-            clean_words.clone(),
-            listen_epoch.clone(),
-        ))),
+        clean: Some(clean),
         correct: Some(Arc::new(CorrectCtx::new(
             &cfg.commands,
             correct_enabled.clone(),
@@ -4361,6 +4471,80 @@ fn create_float_shown(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sin
     let mut f = FloatButton::create(pos, size, status, sink)?;
     f.set_visible(true);
     Ok(f)
+}
+
+#[cfg(test)]
+mod tests_geste {
+    use super::*;
+
+    /// Contre-relecture (B1) : un geste annoncé par le canal attend la fin de ce que Sooavoice est
+    /// en train d'écrire, et change l'epoch (le tampon n'est plus valable) avant de partir.
+    /// Contre-relecture V1 : au-delà de l'attente, le geste est refusé et l'epoch ne change pas (la
+    /// réécriture en cours n'est pas coupée entre ses Retour arrière et sa frappe).
+    #[test]
+    fn geste_attend_l_ecriture_en_cours() {
+        let verrou = Arc::new(Mutex::new(()));
+        let epoch = Arc::new(AtomicU64::new(7));
+        let g = Gestes::new(epoch.clone());
+        // Verrou libre : epoch changé, geste permis.
+        assert_eq!(g.annoncer(&verrou, Duration::from_millis(50)), Ok(()));
+        assert_eq!(epoch.load(Ordering::SeqCst), 8);
+        g.finir();
+        assert_eq!(epoch.load(Ordering::SeqCst), 9);
+        // Écriture en cours (verrou tenu 150 ms) : le geste attend, puis part.
+        let (v, pris) = (verrou.clone(), Arc::new(AtomicBool::new(false)));
+        let p = pris.clone();
+        let t = std::thread::spawn(move || {
+            let _g = v.lock().unwrap();
+            p.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        while !pris.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let t0 = Instant::now();
+        assert_eq!(g.annoncer(&verrou, Duration::from_secs(2)), Ok(()));
+        assert!(t0.elapsed() >= Duration::from_millis(100), "le geste n'a pas attendu");
+        assert_eq!(epoch.load(Ordering::SeqCst), 10);
+        t.join().unwrap();
+        g.finir();
+        // Verrou tenu trop longtemps : geste refusé, epoch inchangé, aucun geste en cours.
+        let _v = verrou.lock().unwrap();
+        let avant = epoch.load(Ordering::SeqCst);
+        assert!(g.annoncer(&verrou, Duration::from_millis(60)).is_err());
+        assert_eq!(epoch.load(Ordering::SeqCst), avant);
+        assert_eq!(g.epoch_de_contexte(), g.epoch_de_contexte());
+    }
+
+    /// Contre-relecture V2 : du préavis à la fin du geste, aucun contexte lu n'en vaut un autre (une
+    /// phrase tapée entre le préavis et le clic n'est jamais effaçable ni corrigeable), et après la
+    /// fin rien de ce qui a été lu pendant ne vaut plus. Un geste jamais dit fini expire.
+    #[test]
+    fn contexte_jamais_valable_pendant_un_geste() {
+        let verrou = Mutex::new(());
+        let epoch = Arc::new(AtomicU64::new(0));
+        let g = Gestes::new(epoch.clone());
+        let stable = g.epoch_de_contexte();
+        assert_eq!(g.epoch_de_contexte(), stable);
+        g.annoncer(&verrou, Duration::from_millis(50)).unwrap();
+        let pendant: Vec<u64> = (0..4).map(|_| g.epoch_de_contexte()).collect();
+        assert!(pendant.windows(2).all(|w| w[0] != w[1]) && !pendant.contains(&stable));
+        // Deux sous-commandes : la fin de l'une laisse l'autre en cours.
+        g.annoncer(&verrou, Duration::from_millis(50)).unwrap();
+        g.finir();
+        assert_ne!(g.epoch_de_contexte(), g.epoch_de_contexte());
+        g.finir();
+        let apres = g.epoch_de_contexte();
+        assert_eq!(g.epoch_de_contexte(), apres);
+        assert!(!pendant.contains(&apres));
+        // Sous-commande tuée sans fin : le geste expire, l'epoch change une dernière fois.
+        g.annoncer(&verrou, Duration::from_millis(50)).unwrap();
+        let dans = g.epoch_de_contexte();
+        g.expirer_maintenant();
+        let fini = g.epoch_de_contexte();
+        assert_ne!(fini, dans);
+        assert_eq!(g.epoch_de_contexte(), fini);
+    }
 }
 
 #[cfg(test)]

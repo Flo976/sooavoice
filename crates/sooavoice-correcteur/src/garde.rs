@@ -6,7 +6,9 @@
 //! écart hors liste fait refuser la phrase entière.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -60,6 +62,56 @@ impl Verdict {
     }
 }
 
+/// D'où vient une forme du vocabulaire. Seules les entrées de l'utilisateur (vocabulaire.txt,
+/// remplacements.tsv ajoutés par lui) se rapprochent depuis de vrais mots français ; celles de base
+/// (listes livrées) seulement depuis une suite qui a au moins un mot hors du dictionnaire (voir
+/// [`Dictionnaire`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origine {
+    Base,
+    Utilisateur,
+}
+
+/// Dictionnaire du français, fourni par l'appli (vérificateur d'orthographe de Windows) : dit si un
+/// mot, tel qu'écrit, est un mot français connu. `None` : on ne sait pas (le mot compte alors comme
+/// français : dans le doute, on ne corrige rien).
+pub trait Dictionnaire: Send + Sync {
+    fn est_francais(&self, mot: &str) -> Option<bool>;
+}
+
+/// Dictionnaire fait d'une liste de mots (banc, tests) : un mot est français s'il y figure tel quel
+/// ou en minuscules ; tout autre mot ne l'est pas.
+#[derive(Debug, Clone, Default)]
+pub struct DictionnaireListe {
+    mots: HashSet<String>,
+}
+
+impl DictionnaireListe {
+    pub fn new<E, S>(mots: E) -> Self
+    where
+        E: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self { mots: mots.into_iter().map(|m| m.as_ref().trim().to_string()).filter(|m| !m.is_empty()).collect() }
+    }
+}
+
+impl Dictionnaire for DictionnaireListe {
+    fn est_francais(&self, mot: &str) -> Option<bool> {
+        Some(self.mots.contains(mot) || self.mots.contains(&mot.to_lowercase()))
+    }
+}
+
+/// Le dictionnaire branché dans un [`Vocab`] (aucun par défaut).
+#[derive(Clone, Default)]
+struct DicoPartage(Option<Arc<dyn Dictionnaire>>);
+
+impl fmt::Debug for DicoPartage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "Some(Dictionnaire)" } else { "None" })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Forme {
     /// L'expression telle qu'écrite par l'utilisateur.
@@ -70,6 +122,7 @@ pub(crate) struct Forme {
     pub cle: String,
     /// Lettres et chiffres seuls, sans accents.
     pub norme: String,
+    pub origine: Origine,
 }
 
 #[derive(Debug, Clone)]
@@ -78,11 +131,13 @@ pub(crate) struct Paire {
     pub mal_cle: String,
     pub bon: String,
     pub bon_cle: String,
+    pub origine: Origine,
 }
 
-/// Le vocabulaire de l'utilisateur : mots et expressions (vocabulaire.txt) et paires
+/// Le vocabulaire : mots et expressions (vocabulaire.txt et listes de base) et paires
 /// « mal transcrit → bonne forme » (remplacements.tsv). Les bonnes formes des paires comptent
-/// aussi comme mots du vocabulaire.
+/// aussi comme mots du vocabulaire. Chaque forme garde son [`Origine`] ; un [`Dictionnaire`]
+/// peut être branché (voir [`Vocab::avec_dictionnaire`]).
 #[derive(Debug, Clone, Default)]
 pub struct Vocab {
     formes: Vec<Forme>,
@@ -90,9 +145,11 @@ pub struct Vocab {
     mots: HashSet<String>,
     /// Les mots des expressions, avec leur casse (« GitHub », « NVIDIA »).
     mots_affiches: HashSet<String>,
+    dico: DicoPartage,
 }
 
 impl Vocab {
+    /// Vocabulaire de l'utilisateur (toutes les formes sont à lui).
     pub fn new<E, S, P, A, B>(expressions: E, paires: P) -> Self
     where
         E: IntoIterator<Item = S>,
@@ -102,26 +159,55 @@ impl Vocab {
         B: AsRef<str>,
     {
         let mut v = Vocab::default();
+        v.ajouter(expressions, paires, Origine::Utilisateur);
+        v
+    }
+
+    /// Vocabulaire de base livré (toutes les formes sont de base).
+    pub fn de_base<E, S, P, A, B>(expressions: E, paires: P) -> Self
+    where
+        E: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        P: IntoIterator<Item = (A, B)>,
+        A: AsRef<str>,
+        B: AsRef<str>,
+    {
+        let mut v = Vocab::default();
+        v.ajouter(expressions, paires, Origine::Base);
+        v
+    }
+
+    /// Ajoute des expressions et des paires d'une origine donnée. Une forme déjà là garde son
+    /// origine, sauf une forme de base que l'utilisateur ajoute aussi : elle devient la sienne.
+    pub fn ajouter<E, S, P, A, B>(&mut self, expressions: E, paires: P, origine: Origine)
+    where
+        E: IntoIterator<Item = S>,
+        S: AsRef<str>,
+        P: IntoIterator<Item = (A, B)>,
+        A: AsRef<str>,
+        B: AsRef<str>,
+    {
         for e in expressions {
-            v.ajouter_forme(e.as_ref());
+            self.ajouter_forme(e.as_ref(), origine);
         }
         for (a, b) in paires {
             let (a, b) = (a.as_ref().trim(), b.as_ref().trim());
             if a.is_empty() || b.is_empty() {
                 continue;
             }
-            v.paires.push(Paire {
-                mal: a.to_string(),
-                mal_cle: cle(&jetons::decouper(a)),
-                bon: b.to_string(),
-                bon_cle: cle(&jetons::decouper(b)),
-            });
-            v.ajouter_forme(b);
+            let mal_cle = cle(&jetons::decouper(a));
+            if let Some(p) = self.paires.iter_mut().find(|p| p.mal_cle == mal_cle && p.bon == b) {
+                if origine == Origine::Utilisateur {
+                    p.origine = origine;
+                }
+            } else {
+                self.paires.push(Paire { mal: a.to_string(), mal_cle, bon: b.to_string(), bon_cle: cle(&jetons::decouper(b)), origine });
+            }
+            self.ajouter_forme(b, origine);
         }
-        v
     }
 
-    /// Vocabulaire sans paires.
+    /// Vocabulaire de l'utilisateur sans paires.
     pub fn mots<E, S>(expressions: E) -> Self
     where
         E: IntoIterator<Item = S>,
@@ -134,17 +220,49 @@ impl Vocab {
         Self::default()
     }
 
-    fn ajouter_forme(&mut self, t: &str) {
+    /// Branche un dictionnaire du français : sans lui, aucun rapprochement ni aucune casse de
+    /// plusieurs mots vers une forme de base (voir [`vers_forme_permis`]).
+    pub fn avec_dictionnaire(mut self, d: Arc<dyn Dictionnaire>) -> Self {
+        self.dico = DicoPartage(Some(d));
+        self
+    }
+
+    /// Un dictionnaire est-il branché ?
+    pub fn a_un_dictionnaire(&self) -> bool {
+        self.dico.0.is_some()
+    }
+
+    /// Les paires de base que la passe et le gardien n'appliquent pas parce que leur côté gauche
+    /// n'est fait que de vrais mots français selon le dictionnaire branché (voir [`paire_permise`]).
+    pub fn paires_de_vrais_mots(&self) -> Vec<(String, String)> {
+        self.paires
+            .iter()
+            .filter(|p| p.origine == Origine::Base && paire_de_vrais_mots(self, p))
+            .map(|p| (p.mal.clone(), p.bon.clone()))
+            .collect()
+    }
+
+    pub(crate) fn dictionnaire(&self) -> Option<&dyn Dictionnaire> {
+        self.dico.0.as_deref()
+    }
+
+    fn ajouter_forme(&mut self, t: &str, origine: Origine) {
         let t = t.trim();
         let js = jetons::decouper(t);
-        if js.is_empty() || self.formes.iter().any(|f| f.texte == t) {
+        if js.is_empty() {
+            return;
+        }
+        if let Some(f) = self.formes.iter_mut().find(|f| f.texte == t) {
+            if origine == Origine::Utilisateur {
+                f.origine = origine;
+            }
             return;
         }
         for j in js.iter().filter(|j| j.est_mot()) {
             self.mots.insert(j.bas());
             self.mots_affiches.insert(j.texte.clone());
         }
-        self.formes.push(Forme { texte: t.to_string(), affichage: joindre(&js), cle: cle(&js), norme: norme(t) });
+        self.formes.push(Forme { texte: t.to_string(), affichage: joindre(&js), cle: cle(&js), norme: norme(t), origine });
     }
 
     /// L'expression est-elle dans le vocabulaire (casse ignorée) ?
@@ -904,7 +1022,7 @@ fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result
     let s_cle = cle(sj);
     let c_aff = joindre(cj);
     let c_cle = c_aff.to_lowercase();
-    if vocab.paires().iter().any(|p| p.mal_cle == s_cle && p.bon_cle == c_cle) {
+    if vocab.paires().iter().any(|p| p.mal_cle == s_cle && p.bon_cle == c_cle && paire_permise(vocab, p)) {
         return Ok(());
     }
     if sj.iter().any(|j| j.genre == Genre::Ponct) || !cj.iter().any(Jeton::est_mot) {
@@ -917,6 +1035,11 @@ fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result
         .ok_or("cible hors vocabulaire")?;
     if vocab.contient_cle(&s_cle) {
         return Err("depuis un mot déjà du vocabulaire".into());
+    }
+    // De vrais mots français ne deviennent jamais une forme de base (« mal caché » → « malgache »,
+    // « son net » → « Sonnet », « Claude a codé » → « Claude Code ») : voir [`vers_forme_permis`].
+    if !vers_forme_permis(vocab, sj, forme) {
+        return Err("de vrais mots français vers le vocabulaire de base".into());
     }
     // Une négation, un pronom, un connecteur, une date ne disparaissent pas dans un nom
     // (« sans sonnet » → « Sansonnet », « Paul et tienne » → « Paul Etienne ») : les invariants
@@ -938,8 +1061,10 @@ fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result
         return Err("depuis un mot courant".into());
     }
     // Depuis un nom propre, seulement les mêmes lettres aux accents près (« Radéon » → « Radeon ») :
-    // jamais un autre nom (« Claudia » → « Claude »).
-    if sj.iter().any(|j| j.est_mot() && majuscule_initiale(&j.texte) && !j.debut_phrase) && norme(&joindre(sj)) != forme.norme {
+    // jamais un autre nom (« Claudia » → « Claude »). En tête de phrase aussi quand le mot est
+    // déjà un nom du vocabulaire (« Claude a codé » → « Claude Code »).
+    let nom_propre = |j: &Jeton| j.est_mot() && majuscule_initiale(&j.texte) && (!j.debut_phrase || vocab.est_mot_affiche(&j.texte));
+    if sj.iter().any(nom_propre) && norme(&joindre(sj)) != forme.norme {
         return Err("depuis un nom propre".into());
     }
     // Après un déterminant, le mot est un nom commun (« la justice », « la patrie »).
@@ -1008,9 +1133,87 @@ fn casse_du_vocab(ctx: &Ctx, si: usize, ci: usize) -> bool {
             let cible = joindre(cw);
             (cible == f.affichage || cible == capitaliser(&f.affichage))
                 && cle(sw) == f.cle
+                && vers_forme_permis(ctx.vocab, sw, f)
                 && recasse_sure(sw, &cible, f, apres_determinant(ctx.js, s0))
         })
     })
+}
+
+/// Le rapprochement, le collage ou la remise en casse des mots sj vers la forme f est-il permis ?
+/// Toujours vers une forme de l'utilisateur. Vers une forme de base (listes livrées), jamais
+/// depuis une suite de vrais mots français (« mal caché » → « malgache », « ma botte » →
+/// « Mayotte », « son net » → « Sonnet », « qui vit est » → « Vitest », « Google arrive » →
+/// « Google Drive ») : il faut qu'au moins un mot de sj soit inconnu du dictionnaire. Sans
+/// dictionnaire, rien ne les distingue d'une transcription ratée : plusieurs mots ne vont jamais
+/// vers une forme de base (seules les paires exactes le font) ; un mot seul garde ses règles
+/// (mêmes lettres, casse marquée : voir [`recasse_sure`]).
+pub(crate) fn vers_forme_permis(vocab: &Vocab, sj: &[Jeton], f: &Forme) -> bool {
+    if f.origine == Origine::Utilisateur {
+        return true;
+    }
+    let mots: Vec<&Jeton> = sj.iter().filter(|j| j.est_mot()).collect();
+    match vocab.dictionnaire() {
+        // Un mot seul : la casse seule peut changer, jamais un accent (« Haïku » n'est pas
+        // « Haiku ») ; le reste est contrôlé par [`recasse_sure`].
+        None => mots.len() < 2 && memes_lettres_casse_pres(&mots, f),
+        Some(d) => mots.iter().any(|j| !mot_francais(d, &j.texte)),
+    }
+}
+
+/// Les mots ont-ils exactement les lettres de la forme, accents compris, à la casse près ?
+fn memes_lettres_casse_pres(mots: &[&Jeton], f: &Forme) -> bool {
+    let a: String = mots.iter().flat_map(|j| j.texte.chars()).filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    let b: String = f.texte.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    a == b
+}
+
+/// Une paire « mal transcrit → bonne forme » s'applique-t-elle ? Toujours celles de l'utilisateur.
+/// Une paire de la table de base, seulement si son côté gauche a un mot que le dictionnaire ne
+/// connaît pas (« clode code », pas « claude code » : « Claude code sans relâche ») ; sans
+/// dictionnaire, la table livrée est tenue à cette règle par ses tests (dictionnaire du poste,
+/// testdata/dico-table-base.txt).
+pub(crate) fn paire_permise(vocab: &Vocab, p: &Paire) -> bool {
+    if p.origine == Origine::Utilisateur {
+        return true;
+    }
+    // Paire de casse seule (« claude code » → « Claude Code », « github » → « GitHub ») : ce n'est
+    // pas une transcription ratée mais une remise en casse, aux règles de [`vers_forme_permis`] et
+    // de [`recasse_sure`] (« Claude code sans relâche », la personne qui code, reste).
+    if p.mal.to_lowercase() == p.bon.to_lowercase() {
+        return false;
+    }
+    !paire_de_vrais_mots(vocab, p)
+}
+
+/// Le côté gauche de la paire n'est-il fait que de vrais mots français, selon le dictionnaire
+/// branché (faux sans dictionnaire) ?
+fn paire_de_vrais_mots(vocab: &Vocab, p: &Paire) -> bool {
+    let Some(d) = vocab.dictionnaire() else { return false };
+    jetons::decouper(&p.mal).iter().filter(|j| j.est_mot()).all(|j| mot_francais(d, &j.texte))
+}
+
+/// Le mot est-il un vrai mot français ? Les mots courants, les élisions (« l », « qu ») et les
+/// nombres le sont d'office ; sinon le dictionnaire décide, et dans le doute (`None`) le mot l'est.
+fn mot_francais(d: &dyn Dictionnaire, mot: &str) -> bool {
+    let b = mot.to_lowercase();
+    if dans(COMMUNS, &b) || dans(ELIDES, &b) {
+        return true;
+    }
+    // Un nombre (« 10 », « 2e », « 1er ») est français ; un sigle ou une version à chiffres
+    // (« W2V », « V3 », « PHP2 ») ne l'est pas : le vérificateur de Windows ne regarde pas ces mots.
+    if b.chars().any(|c| c.is_ascii_digit()) {
+        let lettres: String = b.chars().skip_while(char::is_ascii_digit).collect();
+        return b.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (lettres.is_empty() || matches!(lettres.as_str(), "e" | "er" | "re" | "ère" | "ème" | "nd" | "nde" | "es" | "ers" | "èmes"));
+    }
+    // Il ne regarde pas non plus les mots tout en capitales (« JS », « GPT ») : on lui donne la
+    // forme en minuscules.
+    // Une lettre seule hors des mots courants (« R G P D », « O V H ») est une lettre épelée.
+    if b.chars().count() == 1 {
+        return false;
+    }
+    let capitales = mot.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
+    d.est_francais(if capitales { &b } else { mot }) != Some(false)
 }
 
 /// La forme porte une casse ou une graphie qu'aucun mot français courant n'a : capitale après la
@@ -1057,7 +1260,36 @@ pub(crate) fn recasse_sure(sj: &[Jeton], cible: &str, f: &Forme, apres_det: bool
 /// minuscules (pas « j'ai appelé ben ce matin »), en tête de phrase avec une majuscule.
 pub(crate) fn hesitation_retirable(js: &[Jeton], k: usize) -> bool {
     let j = &js[k];
-    if !dans(HESITATIONS_PRENOMS, &j.bas()) {
+    let b = j.bas();
+    // Seule dans sa phrase (« Bah. », « Hum. », « Tu crois ? Bah ! ») : le doute ou l'indifférence
+    // dits ne s'effacent pas en laissant un signe orphelin.
+    if seule_dans_sa_phrase(js, k) {
+        return false;
+    }
+    if dans(HESITATIONS_NOMS, &b) {
+        // Un nom (« un hum dans l'enregistrement », « M. Bah », « chez Bah ») : après un titre, un
+        // déterminant ou une préposition, ou avec une majuscule hors tête de phrase.
+        let avant = k.checked_sub(1).map(|p| &js[p]);
+        let titre = avant.is_some_and(|p| p.texte == ".") && k >= 2 && jetons::est_titre(js, k - 2);
+        let mot_avant = avant.filter(|p| p.est_mot()).map(Jeton::bas);
+        let outil = mot_avant.as_deref().is_some_and(|m| dans(DETERMINANTS, m) || dans(PREPOSITIONS_NOM, m) || dans(TITRES_LONGS, m));
+        if titre || outil || (majuscule_initiale(&j.texte) && !j.debut_phrase) {
+            return false;
+        }
+        // Ailleurs qu'en tête de proposition, c'est peut-être le nom : après un adjectif (« un
+        // léger hum »), un déterminant hors liste (« chaque hum », « trois hum »), un verbe (« il a
+        // écrit hum », « il a dit bah »), un nom (« le mot hum »). Reste.
+        if !hesitation_en_tete(js, k) {
+            return false;
+        }
+        // En tête de phrase avec une majuscule, un nom sujet (« Bah arrive demain », « Hum est une
+        // onomatopée ») : seulement devant une virgule ou un mot de [`APRES_BEN_HESITATION`]
+        // (« Bah, je sais pas », « Bah oui », « Hum je crois »). « Ben » : voir plus bas.
+        if majuscule_initiale(&j.texte) && !dans(HESITATIONS_PRENOMS, &b) {
+            return js.get(k + 1).is_some_and(|n| n.texte == "," || (n.est_mot() && dans(APRES_BEN_HESITATION, &n.bas())));
+        }
+    }
+    if !dans(HESITATIONS_PRENOMS, &b) {
         return true;
     }
     if !js.get(k + 1).is_some_and(|n| n.est_mot() && dans(APRES_BEN_HESITATION, &n.bas())) {
@@ -1067,6 +1299,13 @@ pub(crate) fn hesitation_retirable(js: &[Jeton], k: usize) -> bool {
         return j.debut_phrase;
     }
     hesitation_en_tete(js, k)
+}
+
+/// Le mot k est-il le seul mot de sa phrase, hésitations comprises (« Bah. », « Hum ! ») ?
+fn seule_dans_sa_phrase(js: &[Jeton], k: usize) -> bool {
+    let debut = (0..=k).rev().find(|&i| js[i].debut_phrase).unwrap_or(0);
+    let fin = (k + 1..js.len()).find(|&i| js[i].debut_phrase).unwrap_or(js.len());
+    !js[debut..fin].iter().any(|x| x.est_mot() && !dans(HESITATIONS, &x.bas()))
 }
 
 /// L'hésitation k ouvre-t-elle une proposition (début, ponctuation, autre hésitation, « et ben ») ?
@@ -1097,6 +1336,12 @@ fn begaiement_sur(js: &[Jeton], s: &Range<usize>, unites: &[String]) -> bool {
     if mots.len() > 1 {
         return true;
     }
+    // Un mot seul : jamais une répétition qui porte le sens (voir [`repetition_porteuse`]).
+    if let Some(k) = s.clone().find(|&k| js[k].est_mot()) {
+        if repetition_porteuse(js, k) {
+            return false;
+        }
+    }
     let hesitation = |j: &Jeton| j.est_mot() && dans(HESITATIONS, &j.bas());
     let mut p = s.end;
     while js.get(p).is_some_and(|j| j.texte == "," || hesitation(j)) {
@@ -1120,6 +1365,24 @@ fn begaiement_sur(js: &[Jeton], s: &Range<usize>, unites: &[String]) -> bool {
         }
     }
     js.get(p).is_some_and(Jeton::est_mot)
+}
+
+/// Le mot k est-il pris dans une répétition qui porte le sens ? Un titre ou un nom (une copie à
+/// majuscule hors tête de phrase : « La La Land », « J'ai vu La La Land »), ou trois copies et plus
+/// côte à côte (refrain, onomatopée : « il chante la la la », « le le le » n'est plus un simple
+/// bégaiement sûr). Les copies voisines sont les mots identiques (casse ignorée) juste à côté.
+pub(crate) fn repetition_porteuse(js: &[Jeton], k: usize) -> bool {
+    let b = js[k].bas();
+    let meme = |i: usize| js.get(i).is_some_and(|j| j.est_mot() && j.bas() == b);
+    let mut debut = k;
+    while debut > 0 && meme(debut - 1) {
+        debut -= 1;
+    }
+    let mut fin = k + 1;
+    while meme(fin) {
+        fin += 1;
+    }
+    fin - debut >= 3 || js[debut..fin].iter().any(|j| majuscule_initiale(&j.texte) && !j.debut_phrase)
 }
 
 /// Le mot k suit-il directement un déterminant (« le », « la », « l' », « mon »…) ?
@@ -2493,7 +2756,7 @@ fn dedoublonner(mut m: Vec<MotN>) -> Vec<MotN> {
             if i + 2 * n > m.len() || m[i + 2 * n - 1].rang - m[i].rang != 2 * n - 1 {
                 continue;
             }
-            if n == 1 && dans(DOUBLONS_PERMIS, &m[i].bas) {
+            if n == 1 && (dans(DOUBLONS_PERMIS, &m[i].bas) || dans(REPETITIONS_PORTEUSES, &m[i].bas)) {
                 continue;
             }
             if (0..n).all(|x| m[i + x].bas == m[i + n + x].bas) {
@@ -2514,7 +2777,7 @@ fn suite(m: &[MotN], filtre: impl Fn(&str) -> Option<String>, fusion: bool) -> V
     let mut out: Vec<(String, usize)> = Vec::new();
     for w in m {
         let Some(x) = filtre(&w.bas) else { continue };
-        if fusion && !dans(DOUBLONS_PERMIS, &x) {
+        if fusion && !dans(DOUBLONS_PERMIS, &x) && !dans(REPETITIONS_PORTEUSES, &x) {
             if let Some(d) = out.last_mut() {
                 if d.0 == x && d.1 + 1 == w.rang {
                     d.1 = w.rang;
@@ -2791,8 +3054,11 @@ mod tests {
         assert_eq!(accepte("euh je viens demain", "je viens demain"), [Hesitation]);
         assert_eq!(accepte("Je viens, euh, demain.", "Je viens demain."), [Hesitation]);
         assert_eq!(accepte("Euh, je viens demain.", "Je viens demain."), [Hesitation, Casse]);
-        // « bah », « ben » sont des hésitations (décision du 21/12/2026).
-        assert_eq!(accepte("je viens bah demain", "je viens demain"), [Hesitation]);
+        // « bah », « ben » sont des hésitations (décision du 21/12/2026), en tête de proposition ;
+        // ailleurs (après un verbe, un adjectif, un nom), c'est peut-être le nom : reste.
+        assert_eq!(accepte("je viens, bah, demain", "je viens demain"), [Hesitation]);
+        assert_eq!(accepte("Bah je viens demain", "Je viens demain"), [Hesitation, Casse]);
+        refuse("je viens bah demain", "je viens demain");
     }
 
     #[test]
@@ -3619,7 +3885,12 @@ mod tests {
 
     fn vocab_base() -> Vocab {
         let base = include_str!("../../../assets/vocabulaire-base.txt");
-        Vocab::mots(base.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')))
+        Vocab::de_base(base.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')), Vec::<(String, String)>::new())
+    }
+
+    /// Vocabulaire de base avec un dictionnaire qui connaît ces mots (et eux seuls).
+    fn base_avec(mots: &[&str]) -> Vocab {
+        vocab_base().avec_dictionnaire(std::sync::Arc::new(DictionnaireListe::new(mots)))
     }
 
     #[test]
@@ -3653,10 +3924,17 @@ mod tests {
         ] {
             refuse_avec(&v, s, c);
         }
-        // Une casse marquée, ou plusieurs mots tout en minuscules, se remet encore.
+        // Une casse marquée sur un mot seul se remet encore ; plusieurs mots vers une forme de base,
+        // seulement avec un dictionnaire qui ne connaît pas l'un d'eux (contre-relecture, défaut 3).
         assert!(verifier("Le code est sur github.", "Le code est sur GitHub.", &v).est_accepte());
         assert!(verifier("On passe à php 8.3 demain.", "On passe à PHP 8.3 demain.", &v).est_accepte());
-        assert!(verifier("j'utilise claude code", "j'utilise Claude Code", &v).est_accepte());
+        refuse_avec(&v, "j'ouvre google drive", "j'ouvre Google Drive");
+        refuse_avec(&v, "j'utilise claude code", "j'utilise Claude Code");
+        let d = base_avec(&["code", "utilise", "ouvre", "drive"]);
+        assert!(verifier("j'ouvre google drive", "j'ouvre Google Drive", &d).est_accepte());
+        assert!(verifier("j'utilise claude code", "j'utilise Claude Code", &d).est_accepte());
+        // L'entrée ajoutée par l'utilisateur, elle, se remet sans dictionnaire.
+        assert!(verifier("j'utilise claude code", "j'utilise Claude Code", &Vocab::mots(["Claude Code"])).est_accepte());
         // Contre-relecture : après un déterminant, l'expression, pas le nom du produit.
         refuse_avec(&v, "J'ai une passion web depuis toujours.", "J'ai une Passion Web depuis toujours.");
         refuse_avec(&v, "Sa passion web l'occupe.", "Sa Passion Web l'occupe.");
@@ -3706,5 +3984,81 @@ mod tests {
         refuse("Ben nous rejoint ce soir.", "Nous rejoint ce soir.");
         refuse("Ben nous a envoyé le devis.", "Nous a envoyé le devis.");
         assert_eq!(accepte("Alors ben je crois que oui.", "Alors je crois que oui."), [Hesitation]);
+    }
+
+    // --- Contre-relecture du 21/12/2026 : de vrais mots français ne deviennent pas une forme de base. ---
+
+    #[test]
+    fn contre_relecture_vrais_mots_jamais_vers_la_base() {
+        let mots = ["défaut", "est", "mal", "caché", "haché", "perdu", "ma", "botte", "hotte", "chaque", "pont", "contrôlé",
+            "malgré", "son", "net", "recul", "reste", "tête", "tout", "ce", "qui", "vit", "mortel", "vraie", "passion", "web",
+            "Claude", "a", "codé", "ça", "hier", "décode", "message", "Google", "arrive", "en", "dérive", "émet", "communiqué"];
+        for v in [vocab_base(), base_avec(&mots)] {
+            for (s, c) in [
+                ("Le défaut est mal caché.", "Le défaut est malgache."),
+                ("Le persil est mal haché.", "Le persil est malgache."),
+                ("J'ai perdu ma botte.", "J'ai perdu Mayotte."),
+                ("Chaque pont est contrôlé.", "Chaque pentest contrôlé."),
+                ("Malgré son net recul, il reste en tête.", "Malgré Sonnet recul, il reste en tête."),
+                ("Tout ce qui vit est mortel.", "Tout ce qui Vitest mortel."),
+                ("Il a une vraie passion web.", "Il a une vraie Passion Web."),
+                ("Claude a codé ça hier.", "Claude Code ça hier."),
+                ("Claude décode le message.", "Claude Code le message."),
+                ("Google arrive en tête.", "Google Drive en tête."),
+                ("Google dérive vers la publicité.", "Google Drive vers la publicité."),
+                ("Google émet un communiqué.", "Google Meet un communiqué."),
+            ] {
+                refuse_avec(&v, s, c);
+            }
+        }
+        // Un mot inconnu du dictionnaire (transcription ratée) se rapproche encore ; l'entrée de
+        // l'utilisateur aussi, sans dictionnaire.
+        let d = base_avec(&["code", "utilise"]);
+        assert!(verifier("j'utilise cloude code", "j'utilise Claude Code", &d).est_accepte());
+        refuse_avec(&vocab_base(), "j'utilise cloude code", "j'utilise Claude Code");
+        let mut u = vocab_base();
+        u.ajouter(["Claude Code"], Vec::<(String, String)>::new(), Origine::Utilisateur);
+        assert!(verifier("j'utilise cloude code", "j'utilise Claude Code", &u).est_accepte());
+        // Une paire exacte reste permise, même depuis de vrais mots.
+        let p = Vocab::de_base(Vec::<String>::new(), [("soit voix", "Sooavoice")]);
+        assert!(verifier("Il a dit soit voix.", "Il a dit Sooavoice.", &p).est_accepte());
+    }
+
+    #[test]
+    fn contre_relecture_hesitations_qui_sont_des_noms() {
+        for (s, c) in [
+            ("J'ai vu M. Bah hier.", "J'ai vu M. Hier."),
+            ("J'ai vu M. Bah hier.", "J'ai vu M. hier."),
+            ("Il y a un hum dans l'enregistrement.", "Il y a un dans l'enregistrement."),
+            ("Je dîne chez Bah ce soir.", "Je dîne chez ce soir."),
+            ("J'ai appelé Bah hier.", "J'ai appelé hier."),
+            ("Bah arrive demain.", "Arrive demain."),
+            ("Tu crois ? Bah !", "Tu crois ? !"),
+            ("Bah.", "."),
+            ("Hum.", "."),
+        ] {
+            refuse(s, c);
+        }
+        // L'hésitation, elle, part encore (décision du 21/12/2026).
+        assert_eq!(accepte("Bah oui, c'est prévu.", "Oui, c'est prévu."), [Hesitation, Casse]);
+        assert_eq!(accepte("Bah, je sais pas.", "Je sais pas."), [Hesitation, Casse]);
+        assert_eq!(accepte("et bah je viens", "et je viens"), [Hesitation]);
+        assert_eq!(accepte("Il faut, hum, revoir ça.", "Il faut revoir ça."), [Hesitation]);
+        assert_eq!(accepte("Tu crois ? Bah oui.", "Tu crois ? Oui."), [Hesitation, Casse]);
+    }
+
+    #[test]
+    fn contre_relecture_repetitions_qui_portent_le_sens() {
+        for (s, c) in [
+            ("La façade est est fissurée.", "La façade est fissurée."),
+            ("La zone Est est fermée.", "La zone Est fermée."),
+            ("Pour elle elle a tout fait.", "Pour elle a tout fait."),
+            ("Chez elle elle se sent bien.", "Chez elle se sent bien."),
+            ("Et lui lui a répondu non.", "Et lui a répondu non."),
+            ("Avec elles elles partent.", "Avec elles partent."),
+        ] {
+            refuse(s, c);
+        }
+        assert_eq!(accepte("je je viens", "je viens"), [Doublon]);
     }
 }

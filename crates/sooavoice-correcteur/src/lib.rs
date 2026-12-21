@@ -16,7 +16,7 @@ pub mod phrases;
 mod jetons;
 mod lexique;
 
-pub use garde::{invariants_de_sens, verifier, Edition, TypeEdition, Verdict, Vocab};
+pub use garde::{invariants_de_sens, verifier, Dictionnaire, DictionnaireListe, Edition, Origine, TypeEdition, Verdict, Vocab};
 pub use llama::{corriger_texte, corriger_une, Client, ConfigServeur, DetailPhrase, Issue};
 pub use passe::passe;
 pub use phrases::{decouper, recoller, Phrase};

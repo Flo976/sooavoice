@@ -505,9 +505,34 @@ pub fn verifier_modele(chemin: &Path, attendu: Option<&Empreinte>) -> Integrite 
 // ------------------------------------------------------------------ vocabulaire
 
 /// Vocabulaire du correcteur, construit sur l'instantané de l'appli (mêmes mots, mêmes
-/// remplacements, table de base comprise), sans relire les fichiers.
+/// remplacements, table de base comprise), sans relire les fichiers. Chaque forme garde son
+/// origine : les termes des listes personnelles et les remplacements ajoutés par l'utilisateur sont
+/// à lui ; les listes de base et les remplacements de la table de base (copiée dans
+/// remplacements.tsv au premier lancement) sont de base. Sans dictionnaire (voir
+/// [`vocab_du_poste`]), plusieurs mots ne vont jamais vers une forme de base. Les paires de base
+/// faites de vrais mots français (assets/remplacements-base-vrais-mots.tsv : « soit voix », « IA
+/// acte ») ne sont jamais reprises, même copiées dans remplacements.tsv.
 pub fn vocab_depuis(snap: &VocabSnapshot) -> Vocab {
-    Vocab::new(&snap.words, snap.replacements.iter().map(|r| (r.from.as_str(), r.to.as_str())))
+    let base = crate::vocab::base_replacements();
+    let vrais_mots = crate::vocab::base_replacements_vrais_mots();
+    let meme = |a: &crate::types::Replacement, b: &crate::types::Replacement| a.from.eq_ignore_ascii_case(&b.from) && a.to == b.to;
+    let de_base = |r: &&crate::types::Replacement| base.iter().any(|b| meme(b, r));
+    let paire = |r: &crate::types::Replacement| (r.from.clone(), r.to.clone());
+    let n = snap.personnels.min(snap.words.len());
+    let gardees: Vec<&crate::types::Replacement> = snap.replacements.iter().filter(|r| !vrais_mots.iter().any(|b| meme(b, r))).collect();
+    let mut v = Vocab::vide();
+    v.ajouter(&snap.words[..n], gardees.iter().filter(|r| !de_base(r)).map(|r| paire(r)), corr::Origine::Utilisateur);
+    v.ajouter(&snap.words[n..], gardees.iter().filter(|r| de_base(r)).map(|r| paire(r)), corr::Origine::Base);
+    v
+}
+
+/// [`vocab_depuis`], avec le dictionnaire fr-FR de Windows quand le poste l'a (sinon sans).
+fn vocab_du_poste(snap: &VocabSnapshot) -> Vocab {
+    let v = vocab_depuis(snap);
+    match crate::win::orthographe::francais() {
+        Some(d) => v.avec_dictionnaire(d),
+        None => v,
+    }
 }
 
 // ------------------------------------------------------------------ annulation
@@ -1197,7 +1222,7 @@ impl Boucle {
         match &self.vocab {
             Some((s, v)) if Arc::ptr_eq(s, &snap) => v.clone(),
             _ => {
-                let v = Arc::new(vocab_depuis(&snap));
+                let v = Arc::new(vocab_du_poste(&snap));
                 self.vocab = Some((snap, v.clone()));
                 v
             }
@@ -1604,12 +1629,39 @@ mod tests {
         let snap = VocabSnapshot {
             prompt: String::new(),
             words: vec!["Sooavoice".into(), "Claude Code".into()],
+            personnels: 0,
             replacements: vec![Replacement { from: "soit voice".into(), to: "Sooavoice".into() }],
         };
         let v = vocab_depuis(&snap);
         assert!(v.contient("Claude Code") && v.contient("Sooavoice"));
         assert_eq!(corr::passe("j'utilise soit voice tous les jours", &v), "j'utilise Sooavoice tous les jours");
         assert!(vocab_depuis(&VocabSnapshot::default()).est_vide());
+        // Contre-relecture : « Claude Code » de base ne se rapproche pas sans dictionnaire ; ajouté
+        // par l'utilisateur (en tête de la liste), si.
+        assert_eq!(corr::passe("j'utilise cloude code", &v), "j'utilise cloude code");
+        let perso = VocabSnapshot { personnels: 1, words: vec!["Claude Code".into(), "Sooavoice".into()], ..snap.clone() };
+        assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&perso)), "j'utilise Claude Code");
+        // Une paire ajoutée par l'utilisateur rend sa bonne forme à lui.
+        let paire = VocabSnapshot { replacements: vec![Replacement { from: "klod code".into(), to: "Claude Code".into() }], ..snap.clone() };
+        assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&paire)), "j'utilise Claude Code");
+        // Une paire de la table de base (copiée dans remplacements.tsv) reste de base, mais exacte.
+        let base = VocabSnapshot { replacements: vec![Replacement { from: "clode code".into(), to: "Claude Code".into() }], ..snap.clone() };
+        assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&base)), "j'utilise cloude code");
+        assert_eq!(corr::passe("j'utilise clode code", &vocab_depuis(&base)), "j'utilise Claude Code");
+        // Contre-relecture A1 : une paire de base faite de vrais mots n'est jamais reprise, même
+        // copiée dans remplacements.tsv ; une paire de casse seule suit les règles de la casse.
+        let vrais = VocabSnapshot {
+            replacements: vec![
+                Replacement { from: "soit voix".into(), to: "Sooavoice".into() },
+                Replacement { from: "IA acte".into(), to: "AI Act".into() },
+                Replacement { from: "claude code".into(), to: "Claude Code".into() },
+            ],
+            words: vec!["Sooavoice".into(), "AI Act".into(), "Claude Code".into()],
+            ..snap.clone()
+        };
+        for p in ["Il choisit soit voix soit texte.", "Cette IA acte la décision.", "Claude code sans relâche.", "Pendant que Claude code, je lis."] {
+            assert_eq!(corr::passe(p, &vocab_depuis(&vrais)), p);
+        }
     }
 
     #[test]
@@ -2286,6 +2338,7 @@ mod tests {
         let snap = VocabSnapshot {
             prompt: String::new(),
             words: vec!["Sooavoice".into(), "Claude Code".into()],
+            personnels: 0,
             replacements: vec![Replacement { from: "soit voice".into(), to: "Sooavoice".into() }],
         };
         let v = vocab_depuis(&snap);

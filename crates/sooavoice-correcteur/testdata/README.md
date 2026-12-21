@@ -28,6 +28,29 @@ on »), « ne » ajouté seulement devant pas, jamais, rien, plus,
 aucun ; a/à, ou/où, sur/sûr seulement ; et/est, ces/ses, peut être/peut-être ne sont jamais
 corrigés (seules des phrases justes les contiennent).
 
+## phrases-ordinaires.txt
+
+381 phrases françaises ordinaires inventées, voisines des entrées du vocabulaire de base (« mal
+caché », « ma botte », « son net », « qui vit est », « Claude a codé », « Google arrive »…) et des
+paires de la table de base (« Claude code sans relâche », « Cette IA acte la décision », « soit voix
+soit texte ») : test de propriété `tests/propriete_vocabulaire.rs` (la passe les rend telles quelles,
+le gardien refuse tout candidat qui en remplace ou recase des mots par une forme du vocabulaire de
+base). Sans hésitation ni mot répété, sauf les 30 dernières, où le mot est un nom ou la répétition
+porte le sens (« un léger hum », « M. Bah », « La La Land », « la la la », « La zone Est est
+fermée ») : elles doivent rester.
+
+## dico-table-base.txt
+
+Les mots du côté gauche des paires de `assets/remplacements-base.tsv` que le vérificateur
+d'orthographe de Windows (fr-FR) connaît, vérifiés comme le fait le correcteur (relevé par le test
+ignoré `table_de_base_hors_dictionnaire` de l'appli) : le test `paires_de_base_hors_vrais_mots`
+vérifie sans Windows que chaque paire donnée au correcteur a un mot de gauche hors de cette liste.
+
+## dico-pieges.txt
+
+Les mots de `pieges.tsv` que le vérificateur d'orthographe de Windows (fr-FR) connaît, tels qu'écrits :
+dictionnaire du banc (`--dictionnaire`), pour mesurer comme dans l'appli.
+
 ## vocab-pieges.txt et remplacements-pieges.tsv
 
 Le vocabulaire (un mot ou une expression par ligne) et les remplacements (`mal<TAB>bon`)
