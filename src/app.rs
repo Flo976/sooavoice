@@ -933,12 +933,11 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     }
     // Tâche du pilote en cours hors du mode pilote (sortie pendant la tâche) : « Ajanony »,
     // « Eny », « Tsia » dits seuls vont au pilote, jamais tapés.
-    // Dictée en malgache : jamais (« Eny », « Tsia » y sont des mots ordinaires ; le pilote reste
-    // en français, ses mots de contrôle passent par le mode pilote).
+    // Dictée en malgache : « Ajanony » seul (l'arrêt), jamais « Eny » ni « Tsia » (mots ordinaires
+    // en malgache, qui ne doivent rien confirmer ; ils passent par le mode pilote).
     if let Some(p) = ctx.pilot.as_ref().filter(|p| p.task_active())
         && !t.forced_cut
-        && !t.malagasy
-        && p.is_control_word(&t.text)
+        && if t.malagasy { p.is_stop_word(&t.text) } else { p.is_control_word(&t.text) }
     {
         info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
         annuler_corrections(ctx);
@@ -1028,6 +1027,10 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // Curseur Synergy sur une autre machine : JAMAIS de frappe ici (le 02/11/2026, 4 phrases
     // dictées pour le portable sont arrivées dans Windows Terminal). Relais ou presse-papiers.
     let det = synergy::active_screen();
+    // Tests (garde-fou `only_into: Some(-1)`) : jamais le vrai presse-papiers, même si le
+    // curseur Synergy est sur une autre machine pendant `cargo test`.
+    #[cfg(test)]
+    let det = if ctx.only_into == Some(-1) { synergy::Detection { screen: ActiveScreen::Local, ..det } } else { det };
     match route(&det.screen, ctx.relays.as_deref()) {
         Route::Local => {}
         Route::Relay(name) | Route::CopyOnly(name) => {
@@ -1975,6 +1978,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 7. Raccourcis, icône, bouton flottant.
     app.init_ui();
     app.maj_voix_possible();
+    // Démarrage en malgache : "fr" sur le disque pendant le chargement du modèle (`save_config`),
+    // "mg" de nouveau à sa réussite. Un arrêt brutal pendant ce chargement ne se répète pas à
+    // chaque relance.
+    if app.mg_menu.awaiting_load() {
+        app.save_config();
+    }
     for w in cfg_warnings {
         toast::show(&w, ToastKind::Warning);
     }
@@ -2390,8 +2399,19 @@ impl App {
         self.refresh_ui();
     }
 
+    /// Enregistre config.toml. Pendant un chargement du modèle malgache (menu ou démarrage),
+    /// `dictation_language` y est écrit "fr" quoi que dise la mémoire : si sherpa termine le
+    /// processus pendant ce chargement, le lancement suivant repart en français au lieu de
+    /// replanter. "mg" n'est écrit qu'à la réponse `DictationMode` réussie.
     fn save_config(&self) {
-        if let Err(e) = self.cfg.save(&self.cfg_path) {
+        let saved = if self.mg_menu.awaiting_load() && !self.cfg.engine.dictation_language.eq_ignore_ascii_case("fr") {
+            let mut c = self.cfg.clone();
+            c.engine.dictation_language = "fr".into();
+            c.save(&self.cfg_path)
+        } else {
+            self.cfg.save(&self.cfg_path)
+        };
+        if let Err(e) = saved {
             warn!("sauvegarde de la configuration : {e:#}");
             toast::show(&format!("Configuration non enregistrée : {e:#}"), ToastKind::Error);
         }
@@ -3071,9 +3091,15 @@ impl App {
     fn toggle_dictation_malagasy(&mut self) {
         if self.meeting.live.is_some() || self.meeting.finishing() {
             toast::show(crate::malgache::MSG_MEETING, ToastKind::Warning);
+        } else if self.pilot.as_ref().is_some_and(|p| p.task_active() || p.accord_ouvert()) {
+            // Tâche du pilote ou accord vocal en cours : ses mots (Ajanony, Eny, Tsia) changeraient
+            // de sens en pleine attente.
+            toast::show(crate::malgache::MSG_PILOT_BUSY, ToastKind::Warning);
         } else {
             let on = !crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
             let bubble = self.mg_menu.request(on, &mut self.cfg.engine.dictation_language);
+            // Pendant le chargement, `save_config` écrit "fr" (voir sa note) : "mg" n'atteint
+            // config.toml qu'une fois le modèle chargé.
             self.save_config();
             if let Some(e) = self.engine.as_ref() {
                 e.set_dictation_mode(on);
@@ -3171,8 +3197,9 @@ impl App {
                 }
                 let (bubble, changed) =
                     self.mg_menu.on_engine(malagasy, error.as_deref(), &mut self.cfg.engine.dictation_language);
-                if changed {
-                    // Échec : la case se décoche, le réglage revient au français.
+                if changed || (malagasy && error.is_none()) {
+                    // Échec : la case se décoche, le réglage revient au français. Réussite :
+                    // « mg » est enregistré maintenant seulement (voir `save_config`).
                     self.save_config();
                 }
                 if let Some((msg, kind)) = bubble {
@@ -4685,18 +4712,39 @@ mod tests {
         assert_eq!(h[0].dest.as_deref(), Some("→ non tapée (tâche du pilote en cours)"));
         assert!(!h[0].delivered);
         assert!(rx.try_iter().any(|e| matches!(e, AppEvent::Notify { .. })));
-        // Dictée en malgache : « Ajanony », « Eny » y sont des mots ordinaires, jamais transmis au
-        // pilote (le pilote reste en français) ; non tapés non plus, la tâche continue.
+        // Dictée en malgache : « Eny », « Tsia » y sont des mots ordinaires, jamais transmis au
+        // pilote ; non tapés non plus, la tâche continue.
         let mg = |text: &str, id: u64| Transcript { malagasy: true, ..seg(text, id, false) };
-        assert_eq!(deliver(&mg("Ajanony.", 5), &ctx, &mut last), "");
-        assert_eq!(deliver(&mg("Eny.", 6), &ctx, &mut last), "");
+        assert_eq!(deliver(&mg("Eny.", 5), &ctx, &mut last), "");
+        assert_eq!(deliver(&mg("Tsia.", 6), &ctx, &mut last), "");
         assert!(pilot.task_active());
         assert_eq!(history.recent(10).unwrap().len(), 3, "phrases malgaches « non tapées »");
-        // « Ajanony » dit en dictée pendant la tâche : transmis au pilote (arrêt), pas tapé.
-        assert_eq!(deliver(&seg("Ajanony !", 4, false), &ctx, &mut last), "");
+        // « Ajanony » dit seul pendant la tâche, en dictée malgache comme en français : transmis
+        // au pilote (arrêt), pas tapé.
+        assert_eq!(deliver(&mg("Ajanony.", 4), &ctx, &mut last), "");
         wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::TaskEnded { .. })));
         assert!(!pilot.task_active());
         assert_eq!(history.recent(10).unwrap().len(), 3, "le mot de contrôle n'est pas « non tapé »");
+        // Accord vocal en attente : « Tsia. » dicté en malgache n'y répond pas (mot ordinaire,
+        // jamais un refus ; « Eny » non plus, et un oui sans la touche serait ignoré de toute
+        // façon) ; en français, « Non. » le refuse.
+        let d = crate::pilot::AccordDemande { categorie: "envoi".into(), question: "Envoyer ?".into(), resume: "envoi".into(), retenir: vec![], fichier: None, delai: Duration::from_secs(20) };
+        pilot.set_voix_possible(true);
+        let (_id, verdict) = pilot.accord(d);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !pilot.accord_ouvert() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pilot.accord_ouvert());
+        std::thread::sleep(Duration::from_millis(50));
+        let apres = |t: Transcript| Transcript { speech_end_at: Instant::now() + Duration::from_secs(1), audio_ms: 100, ..t };
+        deliver(&apres(mg("Tsia.", 7)), &ctx, &mut last);
+        assert!(verdict.recv_timeout(Duration::from_millis(500)).is_err(), "« Tsia » malgache pris pour une réponse");
+        assert!(pilot.accord_ouvert());
+        assert_eq!(deliver(&apres(seg("Non.", 8, false)), &ctx, &mut last), "");
+        let v = verdict.recv_timeout(Duration::from_secs(10)).expect("verdict attendu");
+        // Motif « non » : le refus vient bien de la phrase, pas du délai de l'accord « muet ».
+        assert!(!v.accorde && v.motif == "non", "{v:?}");
         pilot.shutdown();
         assert!(!pilot.task_active());
         std::fs::remove_dir_all(dir).ok();

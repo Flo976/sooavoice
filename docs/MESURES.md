@@ -132,8 +132,8 @@ Phrase par phrase : l'export sherpa fait mieux sur 11 phrases, moins bien sur 17
 écart non significatif (test du signe, p ≈ 0,34). Au seuil du contrat (0,5 point), le contrôle
 **passe** avec la normalisation des mesures Python (jiwer, celle du tableau du § 1 du contrat) et
 **dépasse** de 0,11 point avec `wer::normalize` (qui coupe aussi aux tirets et apostrophes).
-Décision laissée à l'utilisateur : garder l'export int8 de sherpa (876 Mo) ou réexporter en fp32
-(2,4 Go, plus lent, non mesuré dans Sooavoice).
+Sur les 958 phrases du jeu court l'écart n'est que de 0,04 point : l'export int8 de sherpa
+(876 Mo) est gardé (décision : § « Quantification de l'export sherpa : décision » plus bas).
 - Chargement : 1,6 à 1,75 s, dont 0,32 s de vérification SHA-256 (876 Mo).
 - Rejet du bruit (`malgache::reject_reason`) : débit des sorties brutes sur les 200 phrases,
   min 3,6 lettres/s, 1er centile 4,2, médiane 9,7 ; seuil 2,0 lettres/s sous 3 mots : aucune
@@ -146,7 +146,7 @@ Décision laissée à l'utilisateur : garder l'export int8 de sherpa (876 Mo) ou
   exclu. Mémoire : processus `bench-fichiers` seul (sans Whisper chargé).
 - **Non mesuré** (contrat § 6) : WER de phrases dictées par l'utilisateur (`sooavoice.exe bench
   --moteur malgache --textes <phrases malgaches>`, ou `--replay <session>`, existe mais n'a pas
-  tourné : il faut le micro) ; comparaison avec le Whisper actuel forcé en `mg` ; mémoire de l'appli
+  tourné : il faut le micro) ; mémoire de l'appli
   complète (Whisper + modèle malgache) ; build CUDA ; délai et rejet du bruit en dictée réelle au
   micro (l'appli n'a pas été lancée) ; passe finale des réunions AVEC transcription sous 2.0.4
   (seule la diarisation est remesurée, ci-dessous) ; voix de synthèse : seulement au travers du
@@ -678,6 +678,7 @@ inutilisable comme moteur malgache.
 ### Quantification de l'export sherpa : décision
 
 Sur 958 phrases courtes (Python, WSL, appariées) : export sherpa int8 15,44 %, int8 publié 15,41 %, fp32 15,11 % ;
-écart sherpa − publié +0,04 point, IC95 [−0,33 ; +0,42]. Sur 200 phrases : +0,42 à +0,61 point selon la normalisation,
+écart sherpa − publié d'environ +0,03 point (15,44 − 15,41 ; le calcul apparié d'origine donnait
++0,04, sans doute un effet d'arrondi), IC95 [−0,33 ; +0,42]. Sur 200 phrases : +0,42 à +0,61 point selon la normalisation,
 non significatif (11 phrases meilleures, 17 moins bonnes). L'échantillon de 958 est le plus fiable : l'export int8
 est gardé (seuil du contrat : 0,5 point).
