@@ -423,17 +423,6 @@ const LOCUTIONS_CADRE_PAIEMENT: &[&str] = &[
     "numero de carte", "numero de la carte", "n de carte", "no de carte", "check out",
 ];
 
-/// Mots d'un nom gardé dans le cadre À TOUTE DISTANCE (`grave_a_distance`) : plus stricts que
-/// `CADRE_PAIEMENT`, sans « pay » seul (« Apple Pay et Google Pay acceptés ») ni les locutions de
-/// commande (« Suivre votre commande ») : un nom lointain doit dire l'étape de paiement elle-même.
-const PAIEMENT_A_DISTANCE: &[&str] = &["paiement", "paiements", "payment", "payments", "checkout", "payer", "payez", "cryptogramme", "cvv", "cvc"];
-const LOCUTIONS_PAIEMENT_A_DISTANCE: &[&str] =
-    &["carte bancaire", "carte de credit", "credit card", "card number", "numero de carte", "numero de la carte", "n de carte", "no de carte", "check out"];
-
-/// Participes des verbes de suppression (« Ces éléments seront supprimés définitivement »), pour
-/// un nom lointain : il doit dire une suppression, pas seulement « définitif ».
-const SUPPRIMES: &[&str] = &["supprimes", "supprimee", "supprimees", "effaces", "effacee", "effacees", "deleted", "erased", "removed"];
-
 /// Programme sans « .exe », normalisé.
 fn programme_nu(programme: &str) -> String {
     let p = programme.trim();
@@ -553,45 +542,31 @@ pub fn geste_verrouille(nom: &str, programme: &str) -> Option<(Categorie, String
 /// Catégorie dite par le cadre d'un bouton de confirmation : étape de paiement ou suppression
 /// définitive. (Pas d'envoi : un titre qui parle d'envoyer ne dit pas que « OK » envoie.)
 pub(crate) fn categorie_du_cadre(cadre: &[String]) -> Option<Categorie> {
-    let mut vue = None;
+    match graves_du_cadre(cadre) {
+        (true, _) => Some(Categorie::Paiement),
+        (false, true) => Some(Categorie::Suppression),
+        (false, false) => None,
+    }
+}
+
+/// Ce que dit le cadre, les deux cas lus séparément : (paiement, suppression définitive). Un cadre
+/// peut dire les deux (page « Paiements », dialogue « Supprimer définitivement cette carte ? ») :
+/// le paiement ne masque pas la suppression, un « Supprimer » y reste verrouillé.
+fn graves_du_cadre(cadre: &[String]) -> (bool, bool) {
+    let (mut paiement, mut suppression) = (false, false);
     for texte in cadre {
         let n = normalize(texte);
         let mots: Vec<&str> = n.split(' ').filter(|m| !m.is_empty()).collect();
         if rang_mot(&mots, CADRE_PAIEMENT).is_some() || rang_locution(&mots, LOCUTIONS_CADRE_PAIEMENT).is_some() || rang_locution(&mots, LOCUTIONS_PAIEMENT).is_some() {
-            return Some(Categorie::Paiement);
+            paiement = true;
         }
         let definitif = rang_mot(&mots, DEFINITIF).is_some() || rang_locution(&mots, SANS_RETOUR).is_some();
         let compte = rang_mot(&mots, VERBES_SUPPRESSION).is_some() && rang_mot(&mots, COMPTES).is_some();
         if definitif || compte || rang_locution(&mots, LOCUTIONS_SUPPRESSION).is_some() {
-            vue = Some(Categorie::Suppression);
+            suppression = true;
         }
     }
-    vue
-}
-
-/// Catégorie d'un nom du voisinage gardé dans le cadre SANS limite de distance (pur, testé) : plus
-/// strict que `categorie_du_cadre`, pour ne pas poser la question en trop sur « OK » ou
-/// « Continuer » à cause d'un texte lointain. Un nom court (`MOTS_NOM_COURT_GRAVE` mots au plus :
-/// un paragraphe de conditions générales qui cite « le paiement » n'en est pas un) qui dit l'étape
-/// de paiement elle-même (`PAIEMENT_A_DISTANCE`, « Numéro de carte », « Carte bancaire »), ou une
-/// suppression : un verbe de suppression avec « définitif » ou « compte », ou une locution
-/// (« Vider la corbeille »). « Définitif » ou « permanent » seuls (« Résultat définitif des
-/// élections », « Permanent address ») ne suffisent pas.
-pub(crate) fn grave_a_distance(nom: &str) -> Option<Categorie> {
-    let n = normalize(nom);
-    let mots: Vec<&str> = n.split(' ').filter(|m| !m.is_empty()).collect();
-    if mots.is_empty() || mots.len() > MOTS_NOM_COURT_GRAVE {
-        return None;
-    }
-    if rang_mot(&mots, PAIEMENT_A_DISTANCE).is_some() || rang_locution(&mots, LOCUTIONS_PAIEMENT_A_DISTANCE).is_some() || rang_locution(&mots, LOCUTIONS_PAIEMENT).is_some() {
-        return Some(Categorie::Paiement);
-    }
-    let verbe = rang_mot(&mots, VERBES_SUPPRESSION).is_some() || rang_mot(&mots, SUPPRIMES).is_some();
-    let definitif = rang_mot(&mots, DEFINITIF).is_some() || rang_locution(&mots, SANS_RETOUR).is_some() || rang_mot(&mots, COMPTES).is_some();
-    if (verbe && definitif) || rang_locution(&mots, LOCUTIONS_SUPPRESSION).is_some() {
-        return Some(Categorie::Suppression);
-    }
-    None
+    (paiement, suppression)
 }
 
 /// Geste verrouillé, en tenant compte de ce qui entoure l'élément :
@@ -623,9 +598,13 @@ pub fn geste_verrouille_dans(nom: &str, programme: &str, porteurs: &[String], ca
     if !confirme && !supprime {
         return None;
     }
-    let c = match categorie_du_cadre(cadre)? {
-        Categorie::Paiement if !confirme => return None,
-        c => c,
+    // Un mot de confirmation est verrouillé par un paiement ou une suppression du cadre ; un verbe
+    // de suppression (« Supprimer », « Delete ») par une suppression du cadre, même si le cadre dit
+    // aussi un paiement (lu séparément : « Payments » ne libère pas « Delete this card permanently? »).
+    let c = match graves_du_cadre(cadre) {
+        (true, _) if confirme => Categorie::Paiement,
+        (_, true) => Categorie::Suppression,
+        _ => return None,
     };
     Some((c, question(VERBE_CLIC, nom, &prog, c, ", d'après ce qui l'entoure")))
 }
@@ -685,6 +664,93 @@ fn accord_en_resultat(issue: Issue, categorie: Categorie) -> Result<bool, String
 mod tests {
     use super::*;
     use crate::pilot::arrange::Rect;
+
+    #[test]
+    fn cadre_sur_ensemble_du_lexique_de_0a4bf15() {
+        // Oracle : la décision de 0a4bf15 pour un bouton passe-partout dans un cadre, avec son
+        // lexique de paiement (copié ici). Tout ce qu'elle verrouillait l'est encore, y compris
+        // quand un mot de paiement ajouté depuis (« Payments », « CVV », « Numéro de la carte »)
+        // voisine avec une suppression définitive dans le même cadre.
+        const CADRE_PAIEMENT_0A4BF15: &[&str] = &["paiement", "payment", "checkout", "payer", "payez", "pay"];
+        const LOCUTIONS_CADRE_PAIEMENT_0A4BF15: &[&str] = &[
+            "ma commande", "votre commande", "la commande", "cette commande", "your order", "my order", "place order", "carte bancaire", "carte de credit", "credit card", "card number",
+            "numero de carte", "check out",
+        ];
+        let categorie_0a4bf15 = |cadre: &[String]| -> Option<Categorie> {
+            let mut vue = None;
+            for texte in cadre {
+                let n = normalize(texte);
+                let mots: Vec<&str> = n.split(' ').filter(|m| !m.is_empty()).collect();
+                if rang_mot(&mots, CADRE_PAIEMENT_0A4BF15).is_some() || rang_locution(&mots, LOCUTIONS_CADRE_PAIEMENT_0A4BF15).is_some() || rang_locution(&mots, LOCUTIONS_PAIEMENT).is_some() {
+                    return Some(Categorie::Paiement);
+                }
+                let definitif = rang_mot(&mots, DEFINITIF).is_some() || rang_locution(&mots, SANS_RETOUR).is_some();
+                let compte = rang_mot(&mots, VERBES_SUPPRESSION).is_some() && rang_mot(&mots, COMPTES).is_some();
+                if definitif || compte || rang_locution(&mots, LOCUTIONS_SUPPRESSION).is_some() {
+                    vue = Some(Categorie::Suppression);
+                }
+            }
+            vue
+        };
+        let verrou_0a4bf15 = |nom: &str, cadre: &[String]| -> bool {
+            if geste_verrouille(nom, "chrome.exe").is_some() {
+                return true;
+            }
+            let n = normalize(nom);
+            let mots: Vec<&str> = n.split(' ').filter(|m| !m.is_empty()).collect();
+            if mots.is_empty() || mots.len() > MOTS_CONFIRMATION {
+                return false;
+            }
+            let confirme = rang_mot(&mots, CONFIRMATIONS).is_some();
+            let supprime = rang_mot(&mots, VERBES_SUPPRESSION).is_some() || mots.contains(&"vider");
+            if !confirme && !supprime {
+                return false;
+            }
+            match categorie_0a4bf15(cadre) {
+                None => false,
+                Some(Categorie::Paiement) => confirme,
+                Some(_) => true,
+            }
+        };
+        let textes = [
+            "Payments", "Paiements - Paramètres", "CVV", "CVC", "Cryptogramme visuel", "Numéro de la carte : 4242", "N° de carte", "Paiement", "Pay with card", "Votre commande",
+            "Delete this card permanently?", "Supprimer définitivement cette carte ?", "This card will be permanently removed", "Cette action est irréversible.",
+            "This action cannot be undone.", "Supprimer le compte", "Vider la corbeille", "Bienvenue", "Livraison",
+        ];
+        let gestes = ["OK", "Confirmer", "Continuer", "Supprimer", "Delete", "Remove", "Effacer", "Vider", "Oui, supprimer", "Annuler", "Fermer"];
+        let mut cadres: Vec<Vec<String>> = textes.iter().map(|t| vec![t.to_string()]).collect();
+        for a in textes {
+            for b in textes {
+                cadres.push(vec![a.to_string(), b.to_string()]);
+            }
+        }
+        let (mut cas, mut verrouilles) = (0usize, 0usize);
+        for cadre in &cadres {
+            for geste in gestes {
+                cas += 1;
+                if verrou_0a4bf15(geste, cadre) {
+                    verrouilles += 1;
+                    assert!(geste_verrouille_dans(geste, "chrome.exe", &[], cadre).is_some(), "verrouillé à 0a4bf15, libre maintenant : {geste:?} dans {cadre:?}");
+                }
+            }
+        }
+        assert!(verrouilles > 100 && verrouilles < cas, "{cas} cas, {verrouilles} verrouillés");
+        // Les quatre cas de la vérification : verrouillés, comme suppression.
+        for (geste, cadre) in [
+            ("Delete", ["Payments", "Delete this card permanently?"]),
+            ("Supprimer", ["Supprimer définitivement cette carte ?", "Numéro de la carte : 4242"]),
+            ("Remove", ["CVV", "This card will be permanently removed"]),
+            ("Supprimer", ["Paiements - Paramètres", "Cette action est irréversible."]),
+        ] {
+            let cadre: Vec<String> = cadre.iter().map(|t| t.to_string()).collect();
+            assert_eq!(geste_verrouille_dans(geste, "chrome.exe", &[], &cadre).map(|(c, _)| c), Some(Categorie::Suppression), "{geste} dans {cadre:?}");
+        }
+        // Un cadre de paiement seul ne verrouille pas « Supprimer » (retirer une carte du panier
+        // n'est pas un paiement), mais verrouille « Confirmer ».
+        let cadre = vec!["Payments".to_string()];
+        assert_eq!(geste_verrouille_dans("Supprimer", "chrome.exe", &[], &cadre), None);
+        assert_eq!(geste_verrouille_dans("Confirmer", "chrome.exe", &[], &cadre).map(|(c, _)| c), Some(Categorie::Paiement));
+    }
 
     /// Oubli des onglets autour d'un geste (`cliquer`, `pointer`, `ecrire`) : avant, un échec
     /// arrête tout (code 1, « rien n'a été fait ») ; après, il est dit sans changer le code.

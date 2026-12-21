@@ -468,8 +468,8 @@ pub fn contexte_de(noeuds: &[Noeud], i: usize, titre: &str) -> (Vec<String>, Vec
     let textes = (boite..fin_du_sous_arbre(noeuds, boite))
         .filter(|k| *k != i)
         .map(|k| &noeuds[k])
-        // Comme le cadre de `pilote-souris` (`cherche::du_cadre`) : textes, en-têtes, champs, et les
-        // états de la page (case, option, onglet, élément d'étape) ; pas un autre bouton ou lien.
+        // Textes, en-têtes, champs, et les états de la page (case, option, onglet, élément d'étape) ;
+        // pas un autre bouton ou lien (le cadre de `pilote-souris`, lui, prend tous les rôles).
         .filter(|n| matches!(n.role, Role::Texte | Role::Entete | Role::Champ | Role::Case | Role::Option | Role::Onglet | Role::Element) && !n.nom.trim().is_empty());
     // Les noms porteurs d'un mot grave (paiement, suppression définitive, comme le verrou des
     // gestes les reconnaît) entrent tous, hors du plafond : une liste de 30 fichiers ne doit pas
@@ -514,7 +514,9 @@ pub fn est_infobulle(classe: &str, type_id: Option<i32>) -> bool {
 }
 
 /// Une infobulle est apparue entre `avant` et `apres` (pur, testé) : un changement de l'écran
-/// autour du point peut alors venir d'elle seule.
+/// autour du point peut alors venir d'elle seule. Seulement pour les tests : le vrai chemin juge
+/// par `infobulle_en_jeu` (apparue, mais aussi déjà là ou fermée).
+#[cfg(test)]
 pub fn infobulle_apparue(avant: &Instantane, apres: &Instantane) -> bool {
     apres.fenetres.iter().any(|f| f.infobulle && !avant.fenetres.iter().any(|a| a.hwnd == f.hwnd))
 }

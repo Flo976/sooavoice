@@ -711,6 +711,18 @@ fn surgissante_vue(classe: &str, type_lu: Option<i32>, exe: &str) -> (String, bo
     }
 }
 
+/// Fenêtre titrée vue au constat (pur, testé) : vrai si elle ne compte jamais comme preuve. Une
+/// infobulle par sa classe Win32, ou par le type UI Automation lu de sa racine (`TYPE_INFOBULLE`,
+/// ou une enveloppe qui en porte une, `ui::type_d_infobulle`). Type illisible (`None`) : jugée par
+/// sa classe seule, comme avant. Ce n'est pas un trou de sûreté : une preuve en trop rend
+/// « constaté » au lieu de « sans effet », elle ne fait aucun geste et n'ouvre aucun verrou (chaque
+/// clic suivant est jugé à part) ; à l'inverse, tenir pour infobulle une vraie fenêtre titrée au type
+/// illisible (un dialogue « Enregistrer sous » encore occupé) rendrait « sans effet » et pousserait à
+/// refaire un geste déjà fait.
+fn titree_infobulle(classe: &str, type_lu: Option<i32>) -> bool {
+    ui::est_infobulle(classe, type_lu)
+}
+
 /// Ce qui est vu aujourd'hui de la fenêtre et de la cible (instantané limité).
 fn instantane(s: &uia::Session, w: &WinInfo, plat: Option<&Plat>, cible: &Lu, el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> (Instantane, bool) {
     let wins = arrange::win::list();
@@ -720,7 +732,13 @@ fn instantane(s: &uia::Session, w: &WinInfo, plat: Option<&Plat>, cible: &Lu, el
     let mut fenetres: Vec<FenetreVue> = wins
         .iter()
         .filter(|o| o.visible && !o.cloaked && !o.title.trim().is_empty() && !super::fenetre_de_sooavoice(o, &propre))
-        .map(|o| FenetreVue { hwnd: o.hwnd, pid: o.pid, libelle: super::libelle(o), infobulle: ui::est_infobulle(&o.class, None) })
+        .map(|o| {
+            // Fenêtre titrée du programme actionné (hors la fenêtre elle-même) : son type est lu, une
+            // infobulle portée par une fenêtre titrée (WinUI « PopupHost », Qt, Java) n'est pas une preuve.
+            let a_lire = o.pid == w.pid && o.hwnd != w.hwnd && !ui::est_infobulle(&o.class, None);
+            let type_lu = if a_lire { s.type_de_fenetre(o.hwnd) } else { None };
+            FenetreVue { hwnd: o.hwnd, pid: o.pid, libelle: super::libelle(o), infobulle: titree_infobulle(&o.class, type_lu) }
+        })
         .collect();
     // Surgissante : menu, liste, ou infobulle (sa classe, sinon le type UI Automation de sa racine,
     // seul moyen de la distinguer d'un menu dans Chrome) ; l'infobulle n'est jamais une preuve.
@@ -1007,11 +1025,7 @@ fn derouler(a: &SourisArgs, out: &mut Sortie) -> i32 {
     }
     // Jugement complet sur ce qui est sous le point (voisinage lu en entier, sinon pas de geste).
     let par_point = vise.as_ref().is_some_and(Vise::par_point);
-    // Rayon du cadre à l'échelle de la fenêtre (le plus grand des deux DPI : un cadre plus large
-    // demande l'accord plus souvent, jamais moins).
-    let (_, dpi_fenetre, dpi_ecran) = super::reperes::dpi_de(w.hwnd);
-    let rayon_cadre = cherche::rayon_du_cadre(dpi_fenetre.max(dpi_ecran));
-    let jugee = FenetreJugee { geste: a.geste, exe: &w.exe, classe: &w.class, titre: &w.title, sensible, presse_papiers_multiligne: &presse_papiers_multiligne, par_point, rayon_cadre };
+    let jugee = FenetreJugee { geste: a.geste, exe: &w.exe, classe: &w.class, titre: &w.title, sensible, presse_papiers_multiligne: &presse_papiers_multiligne, par_point };
     let juger_au_point = |chaine: &[Maillon], rang: usize, fenetre_ancetre: Option<&windows::Win32::UI::Accessibility::IUIAutomationElement>| -> Result<Verdict, String> {
         verdict_au_point(&jugee, chaine, rang, session.voisins(fenetre_ancetre, w.hwnd), point)
     };
@@ -1855,8 +1869,6 @@ struct FenetreJugee<'a> {
     presse_papiers_multiligne: &'a dyn Fn() -> bool,
     /// La cible est un point de capture (`--point`) : un conteneur sous le point ne prête pas son nom.
     par_point: bool,
-    /// Rayon du voisinage gardé dans le cadre du verrou (`cherche::rayon_du_cadre`).
-    rayon_cadre: i32,
 }
 
 /// Verdict sur ce qui est sous le point (pur, testé sur un bureau fictif) : nom, porteurs et cadre
@@ -1864,7 +1876,7 @@ struct FenetreJugee<'a> {
 /// `Err` (code 1, aucun geste) : un dialogue de suppression manqué laisserait passer un « OK ».
 fn verdict_au_point(f: &FenetreJugee, chaine: &[Maillon], rang: usize, voisins: Result<Vec<Voisin>, String>, point: (i32, i32)) -> Result<Verdict, String> {
     let voisins = voisins.map_err(|e| format!("voisinage illisible ({e})"))?;
-    let (nom, porteurs, cadre) = if f.par_point { cherche::contexte_d_un_point_dans(chaine, &voisins, point, f.titre, f.rayon_cadre) } else { cherche::contexte_plat_dans(chaine, &voisins, point, f.titre, f.rayon_cadre) };
+    let (nom, porteurs, cadre) = if f.par_point { cherche::contexte_d_un_point(chaine, &voisins, point, f.titre) } else { cherche::contexte_plat(chaine, &voisins, point, f.titre) };
     let voisin = cherche::texte_voisin(&voisins, point);
     Ok(surete::juger(&surete::Situation {
         geste: f.geste,
@@ -2133,7 +2145,7 @@ mod tests {
     }
 
     fn jugee<'a>(geste: GesteSouris, exe: &'a str, sensible: bool) -> FenetreJugee<'a> {
-        FenetreJugee { geste, exe, classe: "Chrome_WidgetWin_1", titre: "Boîte de réception - Gmail", sensible, presse_papiers_multiligne: &|| false, par_point: false, rayon_cadre: cherche::CADRE_MAX_PX }
+        FenetreJugee { geste, exe, classe: "Chrome_WidgetWin_1", titre: "Boîte de réception - Gmail", sensible, presse_papiers_multiligne: &|| false, par_point: false }
     }
 
     #[test]
@@ -2463,6 +2475,25 @@ mod tests {
         let m = |t: i32, n: &str| Maillon { type_id: t, nom: n.into(), ..Default::default() };
         let c = [m(50006, ""), m(50000, ""), m(50005, "Exporter le rapport"), m(50030, "Page")];
         assert_eq!(decrire_chaine(&c, 2), "Image « » dans Bouton « » dans Lien « Exporter le rapport »");
+    }
+
+    #[test]
+    fn fenetre_titree_infobulle_par_le_type() {
+        // Relecture : infobulle WinUI dans une fenêtre titrée « PopupHost » (Xaml_WindowedPopupClass) :
+        // son type lu (50022, ou une enveloppe qui en porte une) en fait une infobulle, jamais une preuve.
+        assert!(titree_infobulle("Xaml_WindowedPopupClass", Some(ui::TYPE_INFOBULLE)));
+        assert!(titree_infobulle("Qt5QWindowToolTipSaveBits", ui::type_d_infobulle(Some(50033), &[ui::TYPE_INFOBULLE])));
+        assert!(titree_infobulle("tooltips_class32", None));
+        // Un dialogue au type lu (fenêtre 50032) ou illisible : jugé par sa classe, il reste une preuve.
+        assert!(!titree_infobulle("#32770", Some(50032)));
+        assert!(!titree_infobulle("#32770", None));
+        // Au constat : la fenêtre titrée surgie qui est une infobulle ne prouve rien.
+        let f = |h: isize, infobulle: bool| ui::FenetreVue { hwnd: h, pid: 5, libelle: format!("p « {h} »"), infobulle };
+        let avant = ui::Instantane { titre: Some("Paramètres".into()), fenetres: vec![f(1, false)], ..Default::default() };
+        let bulle = ui::Instantane { fenetres: vec![f(1, false), f(9, titree_infobulle("Xaml_WindowedPopupClass", Some(ui::TYPE_INFOBULLE)))], ..avant.clone() };
+        assert!(ui::constat(&avant, &avant, &bulle, 5).preuves.is_empty());
+        let dialogue = ui::Instantane { fenetres: vec![f(1, false), f(9, titree_infobulle("#32770", None))], ..avant.clone() };
+        assert!(!ui::constat(&avant, &avant, &dialogue, 5).preuves.is_empty());
     }
 
     #[test]

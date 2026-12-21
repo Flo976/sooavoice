@@ -215,7 +215,7 @@ fn voisins_de(lus: &[Lu]) -> Vec<Voisin> {
 // ------------------------------------------------------------------ Windows
 
 /// DPI de la fenêtre : (DPI par écran, DPI de la fenêtre, DPI effectif de son écran).
-pub(super) fn dpi_de(hwnd: isize) -> (bool, u32, u32) {
+fn dpi_de(hwnd: isize) -> (bool, u32, u32) {
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_PER_MONITOR_AWARE, GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetDpiForWindow, GetWindowDpiAwarenessContext, MDT_EFFECTIVE_DPI};
     let h = arrange::win_handle(hwnd);

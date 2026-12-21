@@ -154,12 +154,18 @@ clic de souris doit donc rester **dans l'outil**, comme pour `cliquer`.
      sous-commande dans une variable, alternative, option après `--` ou dans une autre commande),
      c'est un geste. `pilote-ordre` n'oublie pas lui-même les onglets : le hook est sa seule
      protection. Son `--sans-action` n'est donc cru que dans une commande écrite en clair
-     (`verrou_hook::ordre_en_clair`) : une seule ligne, sans guillemet échappé (`\"`, `\'`), sans
-     accent grave, crochet, `=` ni parenthèse (une liste modifiée ensuite, `a.pop()`, un
+     (`verrou_hook::ordre_en_clair`) : une seule ligne, sans barre oblique inverse (`\`, échappement
+     de bash : `ordre\ --sans-action` est un seul argument ; donc ni `\"` ni `\'`), sans blanc autre
+     que l'espace ASCII (espace insécable, tabulation : bash n'y coupe pas les mots), sans virgule
+     hors guillemets (`"ChatGPT, …",--sans-action` : le hook y coupe, bash non), sans guillemet
+     typographique (U+2018 à U+201F, où qu'il soit : PowerShell 5.1 les prend pour des guillemets,
+     `‘ouvre gmail --sans-action ’` y est un seul argument), sans caractère hors ASCII hors des
+     guillemets ASCII, sans accent grave, crochet, `=` ni parenthèse (une liste modifiée ensuite, `a.pop()`, un
      `.replace(…)`, un découpage `a[:-1]`), sans tuyau, enchaînement, redirection, variable ni
      accolade (`|`, `;`, `<`, `>`, `$`, `%`, `{`, `}`, `&` hors de l'appel de PowerShell en tête :
      `… | sed 's/--sans-action//' | sh`, `"${@:1:3}"`), sans interpréteur nommé hors guillemets
-     (`sh`, `bash`, `iex`, `eval`, `xargs`, `cmd`, `python`…), et `pilote-ordre` en mot nu hors
+     (`sh`, `bash`, `iex`, `eval`, `xargs`, `cmd`, `python`…, comparés aussi sur le nom de fichier
+     sans chemin ni « .exe » : `/bin/bash`, `bash.exe`, `C:/…/python.exe`), et `pilote-ordre` en mot nu hors
      guillemets ; sinon c'est un geste. S'il ne peut pas écrire, l'appel est refusé, comme `panne()` (`verrou_hook.rs:401`) ;
    - tests : `pilote-souris` puis clic par référence étiquetée « Envoyer » → `MOTIF_ONGLET` ;
      après `tabs_context_mcp` → jugé à nouveau ; `read_page` seul ne suffit pas ; même chose
@@ -446,34 +452,39 @@ changement de ses listes :
 - **porteurs** : l'élément lui-même et ses parents **actionnables** (lien, bouton, élément de
   liste avec motif d'action) : un texte « 12,90 € » dans un lien « Payer » est un paiement ;
 - **cadre** : titre de la fenêtre, noms des simples ancêtres (document, groupe, barre), et noms
-  du voisinage lus à plat dans le plus proche ancêtre fenêtre ou dialogue (80 au plus, à 600 px
-  au plus du point à 100 %, rayon agrandi à l'échelle de la fenêtre : 1 200 px physiques à 200 %,
-  `cherche::rayon_du_cadre`, sans les autres gestes voisins : liens, boutons, menus, nœuds
-  d'arbre ; les cases, options, onglets et éléments d'étape restent : ce sont des états de la
-  page, « Je comprends que cette suppression est définitive », « Carte bancaire », « Paiement »).
-  **Sans limite de distance ni plafond** : tout nom du cadre (texte, en-tête, champ, case, option,
-  liste déroulante, onglet, élément d'étape, groupe, document, volet, image…) qui dit à lui seul,
-  en 12 mots au plus, l'étape de paiement ou une suppression (`outils::grave_a_distance`, plus
-  strict que `categorie_du_cadre` : « Paiement », « Numéro de carte », « N° de carte »,
-  « Cryptogramme visuel (CVV) », « Carte bancaire », un groupe ou une barre d'étapes « Paiement »,
-  un cadre de paiement intégré ; « Supprimer définitivement le compte », « Je comprends que la
-  suppression est définitive », « Ces éléments seront supprimés définitivement ») : sur une page
-  au titre neutre, un « Continuer » à plus de 600 px de son formulaire de paiement reste verrouillé,
-  et un élément sans nom hors programme sensible demande l'accord (`cherche::grave_sans_limite`).
-  Le rayon et le plafond de 80 ne bornent que le reste ; les boutons, liens et menus éloignés
-  restent hors du cadre, même graves, et un nom lointain qui ne dit que « définitif » ou
-  « permanent » (« Résultat définitif des élections »), « Apple Pay », « votre commande », ou un
-  paragraphe de plus de 12 mots (conditions générales) n'y entre pas : pas de question en trop sur
-  le « OK » ou le « Continuer sans accepter » d'un bandeau de cookies (proches, ces noms comptent
-  comme avant). Choix assumé : un texte court « Paiement sécurisé » ou « Paiement 100 % sécurisé »
-  de pied de page fait poser la question sur un « Continuer » de la même page. « Règlement »
-  n'est pas un mot de paiement (« règlement intérieur ») : « Règlement de votre achat » éloigné
-  n'est pas reconnu.
-  Fonction pure `contexte_plat_dans`, testée comme `ui::contexte_de` (`ui.rs:435`), qui garde
-  les mêmes rôles mais reste bornée par la structure (80 éléments) : `pilote-ui` ne lit pas les
-  rectangles. Son plafond de 60 noms, dans l'ordre de l'arbre, ne compte pas les noms graves :
-  ceux-ci entrent tous (une liste de 30 fichiers n'éjecte plus « Ces éléments seront supprimés
-  définitivement. »).
+  du voisinage lus à plat dans le plus proche ancêtre fenêtre ou dialogue : **les 80 plus proches
+  du point, tous rôles confondus (textes, champs, cases, options, mais aussi boutons, liens, menus,
+  nœuds), sans limite de distance**, jugés par `categorie_du_cadre` (`cherche::contexte_plat`,
+  pur). C'est exactement le cadre de 0a4bf15, rétabli après contre-relecture : la version
+  intermédiaire (rayon de 600 px, boutons, liens, menus et nœuds écartés, lexique plus strict au
+  loin) laissait partir sans question des cas que 0a4bf15 verrouillait (« Cette action est
+  irréversible » ou « Pay with card » à plus de 600 px, bouton « Supprimer définitivement » à 80 px
+  d'un « OK », étape de paiement dont les mots graves sont sur des boutons ou des liens). Le test
+  `cadre_sur_ensemble_de_0a4bf15` garde une copie de l'ancien calcul comme oracle et affirme, sur
+  quelques dizaines de milliers de voisinages construits (rôles × distances × textes graves ou
+  anodins × nombre de voisins jusqu'à 120), « verrouillé à 0a4bf15 ⇒ verrouillé maintenant ».
+  Seul ajout gardé, utile à la sûreté : le lexique de `categorie_du_cadre` reconnaît aussi
+  « paiements », « payments », « cryptogramme », « CVV », « CVC », « numéro de la carte », « n° de
+  carte ». Seul, cet ajout n'était pas additif : un cadre qui disait à la fois un de ces mots et une
+  suppression définitive passait de « suppression » à « paiement », et un « Delete », « Supprimer »
+  ou « Remove » (qui ne sont pas des mots de confirmation) y partait sans question. Le cadre lit
+  donc désormais les deux cas séparément (`graves_du_cadre`) : un mot de confirmation est
+  verrouillé par un paiement ou une suppression, un verbe de suppression par une suppression, même
+  si le cadre dit aussi un paiement. Le test `cadre_sur_ensemble_du_lexique_de_0a4bf15` garde
+  comme oracle le lexique et la décision de 0a4bf15 et affirme, sur tous les cadres d'un ou deux
+  textes (paiement ancien ou ajouté, suppression, anodin) × gestes, « verrouillé à 0a4bf15 ⇒
+  verrouillé maintenant » ; `cadre_sur_ensemble_de_0a4bf15` ne surveille que le voisinage.
+  `ui::contexte_de` (`pilote-ui cliquer`) reste borné par la structure (80 éléments) : `pilote-ui`
+  ne lit pas les rectangles. Son plafond de 60 noms, dans l'ordre de l'arbre, ne compte pas les noms
+  graves : ceux-ci entrent tous (une liste de 30 fichiers n'éjecte plus « Ces éléments seront
+  supprimés définitivement. »).
+- **Proposition hors v1, à soumettre à l'utilisateur** : réduire les questions en trop de ce cadre
+  (un « OK » de bandeau de cookies sur une page qui parle de « Paiement sécurisé » en pied de page,
+  un lien « Moyens de paiement » voisin, « Résultat définitif des élections »). Toute réduction
+  (rayon, rôles écartés, lexique plus strict au loin) retire des cas verrouillés : elle ne se fait
+  qu'avec l'accord explicite de l'utilisateur, et en gardant le test d'oracle (ou en le remplaçant
+  par une liste des cas retirés qu'il aura validée). Règle de l'utilisateur : entre une question en
+  trop et un clic grave sans question, la question en trop gagne.
 
 Il s'applique à `clic` et `double` (l'accord pour un élément sans nom, à `clic` seul : un
 double clic sans nom en contexte sensible est refusé). `droit`, `survol` et `defiler` ne valident rien (ils ouvrent un menu, montrent ou font défiler) : pas d'accord, sauf
@@ -882,6 +893,12 @@ Chacun testé seul, suite complète verte à la fin de chaque lot, un commit par
      surgissante dont le type UI Automation est illisible (`type_de_fenetre` en échec : délai,
      fenêtre fugace) est dite « fenêtre surgissante inconnue » et n'est jamais une preuve, à
      l'apparition comme à la fermeture (`souris::surgissante_vue`) : dans le doute, pas de preuve.
+     Une fenêtre titrée du programme actionné (hors la fenêtre visée) a aussi son type lu : une
+     infobulle portée par une fenêtre titrée (WinUI « PopupHost », Qt, Java) n'est pas une preuve
+     (`souris::titree_infobulle`). Type illisible pour une fenêtre titrée : jugée par sa classe
+     seule, comme avant ; ce n'est pas un trou de sûreté (une preuve en trop rend « constaté », ne
+     fait aucun geste et n'ouvre aucun verrou), alors que tenir pour infobulle un vrai dialogue au
+     type illisible rendrait « sans effet » et pousserait à refaire un geste déjà fait.
      Les pixels d'après sont capturés avant la liste des fenêtres de l'instantané d'après : une
      infobulle qui change la zone est déjà dans cette liste.
    - Écart : `fenetre()` de `ui.rs` n'est pas appelée telle quelle : `pilote-souris` en a sa copie
@@ -889,9 +906,8 @@ Chacun testé seul, suite complète verte à la fin de chaque lot, un commit par
      juste après la cible ; la sortie entière est imprimée à la fin de la commande.
    - Écart : voisinage du cadre et du texte voisin : les noms visibles lus à plat sous le plus
      proche ancêtre fenêtre (sinon toute la fenêtre), tous lus (20 000 au plus) puis triés par
-     distance, dont les 80 plus proches du point, à 600 px au plus à 100 % (agrandi à l'échelle,
-     `rayon_du_cadre`) et hors boutons, liens, menus et nœuds (`cherche::du_cadre`), vont au cadre,
-     plus, à toute distance, les noms courts graves de tout rôle du cadre (`grave_sans_limite`). Lecture en échec ou trop grande :
+     distance, dont les 80 plus proches du point, tous rôles, sans limite de distance (le cadre de
+     0a4bf15, rétabli), vont au cadre. Lecture en échec ou trop grande :
      code 1, aucun geste (le verrou ne juge pas sur un voisinage vide ou coupé).
    - Écart : la dernière lecture du point (premier plan, point, élément, rectangle exact, à 8 px
      après un oui) est faite après l'instantané d'avant, l'oubli des onglets et une nouvelle

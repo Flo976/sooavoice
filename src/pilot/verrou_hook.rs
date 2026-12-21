@@ -477,7 +477,9 @@ fn lance_le_pilote(texte: &str) -> bool {
 
 /// `pilote-ordre` n'oublie pas lui-même les onglets : le hook est sa seule protection. Son
 /// `--sans-action` n'est donc cru que dans une commande écrite en clair (pur, testé) : une seule
-/// ligne, sans guillemet échappé (`\"`, `\'`), sans accent grave (échappement de PowerShell,
+/// ligne, sans barre oblique inverse (`\`, l'échappement de bash : `ordre\ --sans-action` est un
+/// seul argument ; aussi `\"`, `\'`), sans blanc autre que l'espace ASCII, sans virgule hors
+/// guillemets (le hook y coupe les mots, bash non), sans accent grave (échappement de PowerShell,
 /// substitution de bash), sans crochet, `=` ni parenthèse (liste, tableau ou chaîne qu'une
 /// instruction suivante pourrait modifier : `a.pop()`, `.replace(…)`, `a[:-1]`) ; sans tuyau,
 /// enchaînement, redirection, variable ni accolade (`|`, `;`, `<`, `>`, `$`, `%`, `{`, `}`, et `&`
@@ -487,7 +489,13 @@ fn lance_le_pilote(texte: &str) -> bool {
 /// (`x pilote-ordre …`, pas `'… pilote-ordre …'`). Sinon : geste.
 fn ordre_en_clair(texte: &str) -> bool {
     let t = texte.trim();
-    if t.contains(['\n', '\r', '`', '[', ']', '=', '(', ')', '|', ';', '<', '>', '$', '%', '{', '}']) || t.contains("\\\"") || t.contains("\\'") {
+    if t.contains(['\n', '\r', '`', '[', ']', '=', '(', ')', '|', ';', '<', '>', '$', '%', '{', '}', '\\']) {
+        return false;
+    }
+    // Tout blanc autre que l'espace ASCII (tabulation, espace insécable, saut de page…) : bash ne
+    // coupe pas les mots là où `commandes` les coupe (`ordre\u{A0}--sans-action` reste un seul
+    // argument, l'ordre part pour de vrai).
+    if t.chars().any(|c| c.is_whitespace() && c != ' ') {
         return false;
     }
     // `&` seulement en tête (`& "C:/…/sooavoice.exe" pilote-ordre …`, l'appel de PowerShell).
@@ -498,6 +506,10 @@ fn ordre_en_clair(texte: &str) -> bool {
     // Mots hors guillemets : le texte de l'ordre (« ouvre la page start ») n'est pas un programme.
     let mut nu = String::new();
     let mut dans: Option<char> = None;
+    // Début du commentaire dans `nu` : un `#` hors guillemets, en tête de mot (après un blanc ou
+    // en tête de la commande, comme bash et PowerShell le lisent ; `"x"#` n'en est pas un).
+    let mut commentaire: Option<usize> = None;
+    let mut avant: Option<char> = None;
     for c in bas.chars() {
         match dans {
             Some(q) if c == q => {
@@ -506,14 +518,39 @@ fn ordre_en_clair(texte: &str) -> bool {
             }
             Some(_) => {}
             None if c == '"' || c == '\'' => dans = Some(c),
-            None => nu.push(c),
+            None => {
+                if c == '#' && commentaire.is_none() && avant.is_none_or(|a| a == ' ') {
+                    commentaire = Some(nu.len());
+                }
+                nu.push(c);
+            }
         }
+        avant = Some(c);
+    }
+    // Une virgule hors guillemets : `commandes` y coupe le mot, bash non (`ChatGPT,--sans-action`).
+    if nu.contains(',') {
+        return false;
+    }
+    // Guillemets typographiques (U+2018 à U+201F), où qu'ils soient : PowerShell les prend pour des
+    // guillemets (‘ ’ ‚ ‛ comme ', “ ” „ ‟ comme "), et ferme même une chaîne ASCII sur eux ; le
+    // hook, non. `pilote-ordre ‘ouvre gmail --sans-action ’` : un seul argument pour PowerShell,
+    // une option pour le hook. Et tout caractère hors ASCII placé hors des guillemets ASCII : dans
+    // le doute, c'est un geste (le texte de l'ordre, accents compris, va entre guillemets ; un
+    // commentaire `# essai à blanc` n'est pas lu : `commandes` n'y voit plus la commande).
+    if t.chars().any(|c| ('\u{2018}'..='\u{201F}').contains(&c)) || !nu[..commentaire.unwrap_or(nu.len())].is_ascii() {
+        return false;
     }
     const INTERPRETES: &[&str] = &[
         "sh", "bash", "zsh", "dash", "ksh", "fish", "iex", "invoke-expression", "eval", "source", ".", "xargs", "exec", "env", "cmd", "cmd.exe", "powershell", "powershell.exe",
         "pwsh", "pwsh.exe", "python", "python3", "py", "node", "perl", "ruby", "awk", "sed", "set", "start-process", "start", "call", "wsl",
     ];
-    if nu.split_whitespace().any(|m| INTERPRETES.contains(&m)) {
+    // Comparé aussi sur le nom de fichier sans chemin ni « .exe » (`/bin/bash`, `bash.exe`,
+    // `C:/…/python.exe`).
+    let programme = |m: &str| {
+        let f = m.rsplit(['/', '\\']).next().unwrap_or(m);
+        f.strip_suffix(".exe").unwrap_or(f).to_string()
+    };
+    if nu.split_whitespace().any(|m| INTERPRETES.contains(&m) || INTERPRETES.contains(&programme(m).as_str())) {
         return false;
     }
     // Chaque mention de `pilote-ordre` : un mot nu, hors guillemets (blanc avant, blanc ou fin après).
@@ -2216,6 +2253,57 @@ mod tests {
             assert!(ordre_en_clair(&lecture), "{lecture}");
             assert!(!lance_le_pilote(&lecture), "{lecture}");
         }
+        // Contre-relecture : formes où le hook verrait un mot « --sans-action » que bash passe collé
+        // au texte de l'ordre (échappement « \ », virgule hors guillemets, blanc Unicode), ou un
+        // interpréteur écrit avec son chemin ou son extension : vrai ordre, les onglets sont oubliés.
+        for geste in [
+            format!("{exe} pilote-ordre ChatGPT,\\ résume\\ la\\ page\\ --sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\",--sans-action"),
+            format!("{exe} pilote-ordre ChatGPT,--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\u{A0}--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\u{2003}--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\t--sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\"\u{C}--sans-action"),
+            "C:\\Users\\u\\sooavoice.exe pilote-ordre \"ouvre gmail\" --sans-action".to_string(),
+            format!("/bin/bash -c x {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("bash.exe {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("/usr/bin/env {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("C:/Python311/python.exe x.py {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("C:/Windows/System32/cmd.exe /c {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("SH.EXE {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+        ] {
+            assert!(!ordre_en_clair(&geste), "{geste:?}");
+            assert!(lance_le_pilote(&geste), "{geste:?}");
+        }
+        // Vérification : guillemets typographiques, que PowerShell 5.1 prend pour des guillemets
+        // (`‘ouvre gmail --sans-action ’` est un seul argument) ; aussi dans une chaîne ASCII, qu'ils
+        // ferment pour PowerShell ; et tout caractère hors ASCII hors des guillemets : geste.
+        for geste in [
+            format!("& \"C:/x/sooavoice.exe\" pilote-ordre \u{2018}ouvre gmail --sans-action \u{2019}"),
+            format!("\"C:/x/sooavoice.exe\" pilote-ordre \u{2018}ouvre gmail --sans-action \u{2019}"),
+            format!("& {exe} pilote-ordre \u{201C}ouvre gmail --sans-action \u{201D}"),
+            format!("& {exe} pilote-ordre \u{201E}ouvre gmail --sans-action \u{201D}"),
+            format!("& {exe} pilote-ordre \u{201B}ouvre gmail --sans-action \u{201A}"),
+            format!("& {exe} pilote-ordre \u{201F}ouvre gmail --sans-action \u{201F}"),
+            format!("& {exe} pilote-ordre 'a\u{2019} x' --sans-action '\u{2019} y'"),
+            format!("& {exe} pilote-ordre \"a\u{201D} x\" --sans-action \"\u{201C} y\""),
+            format!("{exe} pilote-ordre ouvre\u{FF02} --sans-action"),
+            format!("{exe} pilote-ordre résume --sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\" \u{2013}-sans-action --sans-action"),
+            format!("{exe} pilote-ordre a#é --sans-action"),
+            format!("{exe} pilote-ordre \"a\"#é --sans-action"),
+            format!("{exe} pilote-ordre \"ouvre gmail\" --sans-action # \u{2019}"),
+        ] {
+            assert!(!ordre_en_clair(&geste), "{geste:?}");
+            assert!(lance_le_pilote(&geste), "{geste:?}");
+        }
+        // Accents dans le texte de l'ordre entre guillemets ASCII : lecture.
+        for lecture in [format!("{exe} pilote-ordre \"résume la page de l'élève\" --sans-action"), format!("& {exe} pilote-ordre 'ouvre l\"été' --sans-action")] {
+            assert!(ordre_en_clair(&lecture) && !lance_le_pilote(&lecture), "{lecture}");
+        }
+        // Une virgule entre guillemets ne coupe rien, ni pour le hook ni pour bash : lecture.
+        let lecture = format!("{exe} pilote-ordre \"ChatGPT, résume la page\" --sans-action");
+        assert!(ordre_en_clair(&lecture) && !lance_le_pilote(&lecture), "{lecture}");
         // Le hook : une lecture garde l'onglet connu, un vrai geste le fait oublier.
         let reponse = |outil: &str, tool_input: Value, texte: &str| {
             let mut v: Value = serde_json::from_slice(&entree("PostToolUse", &format!("{CHROME}{outil}"), tool_input)).unwrap();
