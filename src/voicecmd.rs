@@ -3,7 +3,9 @@
 //! - « Fafao » (« efface-le », ~ « fafaou ») : efface les 5 derniers mots tapés par Sooavoice ;
 //! - « Fafao daholo » (« efface tout », ~ « fafaou daoulou ») : efface tout ce qu'il a tapé ici ;
 //! - « Alefa » (« envoie », ~ « aléf ») : touche Entrée, avec les garde-fous de pauses
-//!   ([`check_enter`]) pour TOUTES ses formes (« Alpha » est un mot technique courant).
+//!   ([`check_enter`]) pour TOUTES ses formes (« Alpha » est un mot technique courant) ;
+//! - « Amboary » (« répare-le », ~ « am-bou-ari ») : corrige ce que Sooavoice vient de taper
+//!   (correcteur local, `crates/sooavoice-correcteur`).
 //!
 //! Pourquoi le malgache : l'ancien préfixe « Sooa » était transcrit « Soit », « So », « sous »…
 //! (mots français courants) ; ces mots n'ont pas d'équivalent français plausible.
@@ -19,7 +21,7 @@
 //! ou à une lettre près (distance d'édition 1) si elle est assez longue, commence par la même
 //! lettre et n'est pas une forme française exclue (« à pétaux », « fa fa », « à l'effet »…).
 //! S'y ajoutent les variantes de `config.toml` (`apetaho_variants`, `fafao_variants`,
-//! `fafao_daholo_variants`, `alefa_variants`), comparées à l'identique après normalisation ; le
+//! `fafao_daholo_variants`, `alefa_variants`, `amboary_variants`), comparées à l'identique après normalisation ; le
 //! mode apprentissage (`sooavoice.exe apprendre-commandes`) les remplit.
 //!
 //! ANCIENNES COMMANDES (`[commands] legacy_sooa = true`, désactivées par défaut) : « Sooa colle »,
@@ -62,6 +64,8 @@ pub enum Command {
     CleanAll,
     /// « Sooa valide » : touche Entrée.
     Enter,
+    /// « Amboary » : corrige ce que Sooavoice vient de taper dans le champ.
+    Correct,
 }
 
 /// Transcriptions connues de « Sooa » (forme compacte, normalisée).
@@ -191,6 +195,20 @@ const ALEFA: Keyword = Keyword {
     excluded: &["aleffet", "alefet", "alerta", "alerte", "alfa", "allez", "allais"],
     first: 'a',
     fuzzy_min_chars: 5,
+};
+
+/// « Amboary » (« répare-le », de *amboatra*, ~ « am-bou-ari ») : corrige ce que Sooavoice vient
+/// de taper. Loin des autres mots-clés en « a » (Apetaho, Alefa, Ajanony : plus de 3 lettres
+/// d'écart). « amboarny » : première graphie relevée en dictée réelle (Whisper, sans le mot dans
+/// le prompt). Exclus : « Amboise », « Ambroise » (noms propres français proches).
+const AMBOARY: Keyword = Keyword {
+    forms: &[
+        "amboary", "amboarny", "amboari", "amboarie", "amboarri", "amboarni", "ambouari", "ambouary", "ambouarie",
+        "amboaris",
+    ],
+    excluded: &["amboise", "ambroise", "amboire", "ambiance"],
+    first: 'a',
+    fuzzy_min_chars: 6,
 };
 
 // ------------------------------------------------------------ mots de contrôle du pilote
@@ -497,6 +515,27 @@ impl EnterCommand {
             return Some(EnterForm::Soit);
         }
         VALID_FORMS.iter().filter_map(|v| c.strip_suffix(v)).any(call_ok).then_some(EnterForm::Call)
+    }
+}
+
+/// Reconnaisseur de « Amboary » (corriger ce que Sooavoice vient de taper), variantes de la
+/// configuration comprises. Pas d'ancienne forme « Sooa ».
+#[derive(Debug, Clone, Default)]
+pub struct CorrectCommand {
+    /// Variantes « Amboary » (`amboary_variants`).
+    extra_mg: Vec<String>,
+}
+
+impl CorrectCommand {
+    /// Depuis la section `[commands]`.
+    pub fn from_settings(s: &CommandSettings) -> Self {
+        Self { extra_mg: prep_variants(&s.amboary_variants) }
+    }
+
+    /// Vrai si le segment entier est la commande « corriger ».
+    pub fn matches(&self, text: &str) -> bool {
+        short_segment(text, MG_MAX_WORDS, MG_MAX_COMPACT_CHARS)
+            .is_some_and(|(_, c)| self.extra_mg.contains(&c) || AMBOARY.accepts(&c))
     }
 }
 
@@ -1316,14 +1355,27 @@ mod tests {
 
     // ------------------------------------------------------------ mots-clés malgaches
 
-    /// Réglages par défaut : mots malgaches seuls (anciennes commandes « Sooa » désactivées).
-    fn mg() -> (PasteCommand, CleanCommand, EnterCommand) {
-        let s = CommandSettings::default();
-        (PasteCommand::from_settings(&s), CleanCommand::from_settings(&s), EnterCommand::from_settings(&s))
+    /// Tous les reconnaisseurs : commandes de la dictée, puis mots de contrôle du pilote.
+    type Tous = (PasteCommand, CleanCommand, EnterCommand, CorrectCommand, PilotWords);
+
+    fn tous(s: &CommandSettings, pilote: &PilotSettings) -> Tous {
+        (
+            PasteCommand::from_settings(s),
+            CleanCommand::from_settings(s),
+            EnterCommand::from_settings(s),
+            CorrectCommand::from_settings(s),
+            PilotWords::from_settings(pilote),
+        )
     }
 
-    /// Ce que le segment déclenche : "coller", "fafao", "daholo", "entree" ou "".
-    fn what(t: &str, (p, c, e): &(PasteCommand, CleanCommand, EnterCommand)) -> &'static str {
+    /// Réglages par défaut : mots malgaches seuls (anciennes commandes « Sooa » désactivées).
+    fn mg() -> Tous {
+        tous(&CommandSettings::default(), &PilotSettings::default())
+    }
+
+    /// Ce que le segment déclenche : "coller", "fafao", "daholo", "entree", "corriger",
+    /// "ajanony", "eny", "tsia" ou "". Plusieurs à la fois : échec (collision).
+    fn what(t: &str, (p, c, e, k, w): &Tous) -> &'static str {
         let mut found = Vec::new();
         if p.matches(t) {
             found.push("coller");
@@ -1335,6 +1387,15 @@ mod tests {
         }
         if e.form(t).is_some() {
             found.push("entree");
+        }
+        if k.matches(t) {
+            found.push("corriger");
+        }
+        match w.matches(t) {
+            Some(PilotControl::Stop) => found.push("ajanony"),
+            Some(PilotControl::Yes) => found.push("eny"),
+            Some(PilotControl::No) => found.push("tsia"),
+            None => {}
         }
         assert!(found.len() <= 1, "{t:?} déclenche plusieurs commandes : {found:?}");
         found.first().copied().unwrap_or("")
@@ -1400,6 +1461,60 @@ mod tests {
     }
 
     #[test]
+    fn amboary_vrais_positifs() {
+        let m = mg();
+        for t in [
+            "Amboary", "Amboary.", "amboary !", "AMBOARY", "Amboarny.", "Amboari.", "Ambouari.", "Ambo ari.",
+            "Ambo, ary.", "Am bou ari.", "Amboarie !", "Ambouary…",
+            // À une lettre près (assez long, commence par « a »).
+            "Amboiry.", "Ambhoari.", "Amboarry.",
+        ] {
+            assert_eq!(what(t, &m), "corriger", "devrait être « Amboary » : {t:?}");
+        }
+    }
+
+    #[test]
+    fn amboary_faux_positifs() {
+        let m = mg();
+        for t in [
+            "Amboise.", "Ambroise.", "Ambiance.", "En bois rit.", "Un bois rit.", "Ambre.", "Embarquer.", "Ambulance.",
+            "Amboary le texte.", "Il faut amboary.", "Amboary tout de suite.", "Amboarny maintenant.", "Amour.",
+            "Ah bon, ah oui.", "À bord.",
+        ] {
+            assert_eq!(what(t, &m), "", "ne doit PAS être une commande : {t:?}");
+        }
+    }
+
+    /// Chaque mot-clé ne déclenche que sa commande, mots du pilote compris (Ajanony, Eny, Tsia) :
+    /// `what` échoue dès qu'un segment en déclenche deux.
+    #[test]
+    fn aucune_collision_entre_commandes() {
+        let m = mg();
+        let cas: &[(&str, &[&str])] = &[
+            ("coller", &["Apetaho.", "À pétaou.", "Appétaux.", "Apetaha."]),
+            ("fafao", &["Fafao.", "Fafaou.", "Fa fa ou."]),
+            ("daholo", &["Fafao daholo.", "Fafa o da olo."]),
+            ("entree", &["Alefa.", "Alpha.", "A.L.I.F.", "Alif."]),
+            ("corriger", &["Amboary.", "Amboarny.", "Ambouari.", "Amboari."]),
+            ("ajanony", &["Ajanony.", "À jeanne honni.", "Adjanouni", "Ajani.", "Achanuni."]),
+            ("eny", &["Eny.", "Éni !", "Hé ni.", "E2"]),
+            ("tsia", &["Tsia.", "Tia.", "Tsi a", "Ciao."]),
+        ];
+        for (attendu, textes) in cas {
+            for t in *textes {
+                assert_eq!(what(t, &m), *attendu, "{t:?}");
+            }
+        }
+        // Les formes connues d'Amboary ne sont à une lettre d'aucune forme des autres mots-clés.
+        for f in AMBOARY.forms {
+            for k in [&APETAHO, &FAFAO, &DAHOLO, &ALEFA, &AJANONY, &ENY, &TSIA] {
+                assert!(!k.accepts(f), "« {f} » est aussi un autre mot-clé");
+                assert!(k.forms.iter().all(|g| levenshtein(f, g) > 2), "« {f} » trop proche d'un autre mot-clé");
+            }
+        }
+    }
+
+    #[test]
     fn legacy_sooa_on_off() {
         let off = CommandSettings { paste_variants: vec!["so colle".into()], enter_variants: vec!["zwa entree".into()], ..Default::default() };
         let on = CommandSettings { legacy_sooa: true, ..off.clone() };
@@ -1431,10 +1546,13 @@ mod tests {
             fafao_variants: vec!["Faf ah".into()],
             fafao_daholo_variants: vec!["Fafa hou dolo".into()],
             alefa_variants: vec!["Halefa".into()],
+            amboary_variants: vec!["En bois rit".into()],
             ..Default::default()
         };
-        let m = (PasteCommand::from_settings(&s), CleanCommand::from_settings(&s), EnterCommand::from_settings(&s));
+        let m = tous(&s, &PilotSettings::default());
         assert_eq!(what("Pétaou !", &m), "coller");
+        assert_eq!(what("En bois, rit.", &m), "corriger");
+        assert_eq!(what("En bois rit fort.", &m), "");
         assert_eq!(what("Faf, ah.", &m), "fafao");
         assert_eq!(what("Fafa hou dolo.", &m), "daholo");
         assert_eq!(what("Halefa.", &m), "entree");
@@ -1581,6 +1699,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&Command::CleanAll).unwrap(), r#"{"type":"clean_all"}"#);
         assert_eq!(serde_json::to_string(&Command::Paste).unwrap(), r#"{"type":"paste"}"#);
         assert_eq!(serde_json::to_string(&Command::Enter).unwrap(), r#"{"type":"enter"}"#);
+        assert_eq!(serde_json::to_string(&Command::Correct).unwrap(), r#"{"type":"correct"}"#);
         let back: Command = serde_json::from_str(r#"{"type":"clean","words":4}"#).unwrap();
         assert_eq!(back, Command::Clean { words: 4 });
     }

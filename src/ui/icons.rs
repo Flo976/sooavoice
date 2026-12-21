@@ -8,6 +8,11 @@
 //! point ambre = tâche Freefall en cours, cadre ambre + point = confirmation demandée,
 //! point ardoise = modèle non prêt.
 //! Priorité : erreur > transcription > écoute > coupé (cf. `types::UiStatus`).
+//! Bouton flottant seulement : petit carré bleu (`accent_text` du thème clair) cerné de blanc dans
+//! le coin bas-droit quand le mode « correction auto » est allumé ; absent quand il est éteint (pas
+//! de contour vide : illisible à 48 px sur la tuile nuit). Le liseré blanc le détache de toutes les
+//! couleurs de tuile, et du bureau clair comme sombre. Un clic dans ce coin bascule le mode
+//! (`dans_coin_correction`).
 
 use crate::types::{BackendState, ListenState, PilotPhase, UiStatus};
 use crate::ui::theme;
@@ -40,6 +45,26 @@ pub const COLOR_PILOT_TRANSCRIBING: Rgb = rgb(theme::SPEAKERS[1].1);
 pub const COLOR_PILOT_TASK: Rgb = COLOR_CPU_RING;
 /// Point « modèle non prêt » du pilote : ardoise claire.
 pub const COLOR_PILOT_NOT_READY: Rgb = (0xCB, 0xD5, 0xE1);
+/// Carré « correction auto » (bouton flottant) : bleu d'accent du thème clair, cerné de blanc.
+pub const COLOR_CORRECTION_AUTO: Rgb = rgb(theme::LIGHT.accent_text);
+
+/// Carré « correction auto », en fraction du côté du bouton : centre et demi-côté (côté = 25 %).
+const COIN_CX: f32 = 0.80;
+const COIN_CY: f32 = 0.77;
+const COIN_H: f32 = 0.125;
+/// Zone de clic du coin (fraction du côté) : un peu plus large que le carré, jusqu'au bord.
+const COIN_CLIC_X: f32 = 0.62;
+const COIN_CLIC_Y: f32 = 0.60;
+
+/// Vrai si le point (`x`, `y`, pixels du bouton depuis son coin haut-gauche) tombe dans le coin
+/// bas-droit du bouton de côté `size` : la zone du carré « correction auto ».
+pub fn dans_coin_correction(x: i32, y: i32, size: i32) -> bool {
+    if size <= 0 || x < 0 || y < 0 || x >= size || y >= size {
+        return false;
+    }
+    let s = size as f32;
+    (x as f32 + 0.5) / s >= COIN_CLIC_X && (y as f32 + 0.5) / s >= COIN_CLIC_Y
+}
 
 /// Ce qui est réellement affiché, déduit de `UiStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +183,13 @@ pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8> {
 /// Icône d'application (exe / fenêtres) : tuile nuit et « s » du logo, sans barre ni cadre.
 pub fn app_rgba(size: u32) -> Vec<u8> {
     let status =
-        UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: String::new() }, error: None, pilot: None };
+        UiStatus {
+        listen: ListenState::Off,
+        backend: BackendState::Gpu { device_name: String::new() },
+        error: None,
+        pilot: None,
+        correction_auto: false,
+    };
     render(&status, size.max(1), Style::App)
         .into_iter()
         .flat_map(|p| [p.r, p.g, p.b, p.a])
@@ -455,6 +486,13 @@ fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
                 acc.over(base, coverage(size, px, py, &|x, y| edge(x, y) && tile_in(x, y)));
                 acc.over(WHITE, coverage(size, px, py, &|x, y| bar(x, y) && tile_in(x, y)));
             }
+            if float && status.correction_auto {
+                // Carré « correction auto », coin bas-droit, cerné de blanc (au-dessus de la barre).
+                let rim = (1.0 / s).max(0.035);
+                let carre = move |h: f32| move |x: f32, y: f32| sd_round_box(x, y, COIN_CX, COIN_CY, h, h * 0.3) <= 0.0;
+                acc.over(WHITE, coverage(size, px, py, &carre(COIN_H + rim)));
+                acc.over(COLOR_CORRECTION_AUTO, coverage(size, px, py, &carre(COIN_H)));
+            }
             out.push(Px {
                 r: acc.r.round().clamp(0.0, 255.0) as u8,
                 g: acc.g.round().clamp(0.0, 255.0) as u8,
@@ -531,7 +569,7 @@ mod tests {
     use super::*;
 
     fn st(listen: ListenState, backend: BackendState, error: Option<&str>) -> UiStatus {
-        UiStatus { listen, backend, error: error.map(String::from), pilot: None }
+        UiStatus { listen, backend, error: error.map(String::from), pilot: None, correction_auto: false }
     }
     fn pilote(listen: ListenState, phase: PilotPhase) -> UiStatus {
         UiStatus { pilot: Some(phase), ..st(listen, gpu(), None) }
@@ -679,6 +717,38 @@ mod tests {
         assert!(pressed[i + 2] < buf[i + 2] || pressed[i] < buf[i]);
     }
 
+    /// Carré « correction auto » : seulement sur le bouton flottant et si le mode est allumé ;
+    /// zone de clic du coin bas-droit.
+    #[test]
+    fn carre_correction_auto() {
+        let size = 48u32;
+        let eteint = st(ListenState::Listening, gpu(), None);
+        let allume = UiStatus { correction_auto: true, ..eteint.clone() };
+        let (cx, cy) = ((COIN_CX * size as f32) as u32, (COIN_CY * size as f32) as u32);
+        let i = ((cy * size + cx) * 4) as usize;
+        let on = float_bgra(&allume, size, false);
+        let off = float_bgra(&eteint, size, false);
+        assert_eq!(&on[i..i + 4], &[COLOR_CORRECTION_AUTO.2, COLOR_CORRECTION_AUTO.1, COLOR_CORRECTION_AUTO.0, 255]);
+        assert_ne!(&off[i..i + 4], &on[i..i + 4]);
+        // Le reste de la tuile ne change pas ; l'icône de notification non plus.
+        let j = ((22 * size + 6) * 4) as usize;
+        assert_eq!(&on[j..j + 4], &off[j..j + 4]);
+        assert_eq!(tray_rgba_sized(&allume, 16), tray_rgba_sized(&eteint, 16));
+        // Zone de clic : le carré y est entier, le centre et les autres coins n'y sont pas.
+        let s = size as i32;
+        let (x0, y0) = (((COIN_CX - COIN_H) * s as f32) as i32, ((COIN_CY - COIN_H) * s as f32) as i32);
+        let (x1, y1) = (((COIN_CX + COIN_H) * s as f32) as i32, ((COIN_CY + COIN_H) * s as f32) as i32);
+        for (x, y) in [(x0 + 1, y0 + 1), (x1 - 1, y1 - 1), (cx as i32, cy as i32), (s - 1, s - 1)] {
+            assert!(dans_coin_correction(x, y, s), "({x}, {y})");
+        }
+        for (x, y) in [(s / 2, s / 2), (s - 2, 2), (2, s - 2), (2, 2), (s, s), (-1, 40)] {
+            assert!(!dans_coin_correction(x, y, s), "({x}, {y})");
+        }
+        assert!(!dans_coin_correction(0, 0, 0));
+        // Même proportion à 150 %.
+        assert!(dans_coin_correction(60, 58, 72) && !dans_coin_correction(40, 58, 72));
+    }
+
     /// Planche d'aperçu : chaque état aux tailles natives 16/20/24/32 puis agrandi (×6, ×4), sur
     /// barre des tâches claire et sombre ; bouton flottant (48 et 72 px, normal et enfoncé).
     /// target\\apercus\\icones.png et bouton-flottant.png. Aucune fenêtre.
@@ -701,6 +771,17 @@ mod tests {
             pilote(ListenState::Listening, PilotPhase::Confirm),
             pilote(ListenState::Listening, PilotPhase::NotReady),
         ];
+        // Bouton flottant seulement : mêmes états, mode « correction auto » allumé.
+        let auto: Vec<UiStatus> = [
+            st(ListenState::Off, gpu(), None),
+            st(ListenState::Listening, gpu(), None),
+            st(ListenState::Transcribing, gpu(), None),
+            st(ListenState::Listening, gpu(), Some("micro")),
+            pilote(ListenState::Listening, PilotPhase::Task),
+        ]
+        .into_iter()
+        .map(|s| UiStatus { correction_auto: true, ..s })
+        .collect();
         struct Sheet {
             w: i32,
             h: i32,
@@ -766,10 +847,11 @@ mod tests {
         // Bouton flottant : 48 px (100 %) et 72 px (150 %), normal puis enfoncé, fond clair et sombre.
         let sizes = [48u32, 72];
         let col_w = 48 + 72 + 3 * 12;
-        let mut fl = Sheet::new(col_w * 2 * 2, (72 + 24) * states.len() as i32);
+        let flottants: Vec<&UiStatus> = states.iter().chain(auto.iter()).collect();
+        let mut fl = Sheet::new(col_w * 2 * 2, (72 + 24) * flottants.len() as i32);
         fl.rect(0, 0, col_w * 2, fl.h, (0xf3, 0xf5, 0xf9));
         fl.rect(col_w * 2, 0, col_w * 2, fl.h, (0x07, 0x12, 0x2b));
-        for (r, stt) in states.iter().enumerate() {
+        for (r, stt) in flottants.iter().enumerate() {
             for panel in 0..2 {
                 for (pi, pressed) in [false, true].iter().enumerate() {
                     let mut x = panel * col_w * 2 + pi as i32 * col_w + 12;

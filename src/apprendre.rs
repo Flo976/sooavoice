@@ -2,7 +2,7 @@
 //! « Apprendre les commandes vocales… »).
 //!
 //! Il n'existe aucune voix malgache de synthèse : c'est la voix de Florent qui dit comment Whisper
-//! (forcé en français) écrit « Apetaho », « Fafao », « Fafao daholo » et « Alefa ». Pour chaque
+//! (forcé en français) écrit « Apetaho », « Fafao », « Fafao daholo », « Alefa » et « Amboary ». Pour chaque
 //! mot-clé : 5 essais (Entrée pour commencer, Entrée pour finir, comme le banc), transcrits par
 //! EXACTEMENT la chaîne de la dictée (micro → VAD Silero → découpage → modèle et prompt de
 //! vocabulaire → nettoyage → remplacements). Les formes obtenues que les reconnaisseurs ne
@@ -16,8 +16,8 @@
 
 use crate::bench::{BenchOpts, Pipeline, ask};
 use crate::config::{self, Config};
-use crate::types::{CaptureSource, CommandSettings};
-use crate::voicecmd::{self, CleanCommand, CleanKind, EnterCommand, PasteCommand};
+use crate::types::{CaptureSource, CommandSettings, PilotSettings};
+use crate::voicecmd::{self, CleanCommand, CleanKind, CorrectCommand, EnterCommand, PasteCommand, PilotControl, PilotWords};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -31,10 +31,11 @@ pub enum Keyword {
     Fafao,
     FafaoDaholo,
     Alefa,
+    Amboary,
 }
 
 impl Keyword {
-    pub const ALL: [Keyword; 4] = [Self::Apetaho, Self::Fafao, Self::FafaoDaholo, Self::Alefa];
+    pub const ALL: [Keyword; 5] = [Self::Apetaho, Self::Fafao, Self::FafaoDaholo, Self::Alefa, Self::Amboary];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -42,6 +43,7 @@ impl Keyword {
             Self::Fafao => "Fafao",
             Self::FafaoDaholo => "Fafao daholo",
             Self::Alefa => "Alefa",
+            Self::Amboary => "Amboary",
         }
     }
 
@@ -51,6 +53,7 @@ impl Keyword {
             Self::Fafao => "effacer les derniers mots dictés",
             Self::FafaoDaholo => "tout effacer (ce que Sooavoice a tapé ici)",
             Self::Alefa => "Entrée (valider), après une pause",
+            Self::Amboary => "corriger ce que Sooavoice vient de taper",
         }
     }
 
@@ -60,6 +63,7 @@ impl Keyword {
             Self::Fafao => "« fa-fa-ou »",
             Self::FafaoDaholo => "« fa-fa-ou da-ou-lou »",
             Self::Alefa => "« a-lé-f » (le « a » final presque muet)",
+            Self::Amboary => "« am-bou-ari »",
         }
     }
 
@@ -69,6 +73,7 @@ impl Keyword {
             Self::Fafao => "« efface-le »",
             Self::FafaoDaholo => "« efface tout »",
             Self::Alefa => "« envoie », « vas-y »",
+            Self::Amboary => "« répare-le »",
         }
     }
 
@@ -79,6 +84,7 @@ impl Keyword {
             Self::Fafao => "fafao_variants",
             Self::FafaoDaholo => "fafao_daholo_variants",
             Self::Alefa => "alefa_variants",
+            Self::Amboary => "amboary_variants",
         }
     }
 
@@ -93,20 +99,39 @@ impl Keyword {
             Self::Fafao => &mut c.fafao_variants,
             Self::FafaoDaholo => &mut c.fafao_daholo_variants,
             Self::Alefa => &mut c.alefa_variants,
+            Self::Amboary => &mut c.amboary_variants,
         }
     }
 }
 
-/// Reconnaisseurs de la configuration (comme le thread de sortie de l'appli).
+/// Reconnaisseurs de la configuration (comme le thread de sortie de l'appli), mots de contrôle
+/// du pilote compris (réglages par défaut : « Ajanony », « Eny », « Tsia »).
 struct Matchers {
     paste: PasteCommand,
     clean: CleanCommand,
     enter: EnterCommand,
+    correct: CorrectCommand,
+    pilot: PilotWords,
 }
 
 impl Matchers {
     fn new(c: &CommandSettings) -> Self {
-        Self { paste: PasteCommand::from_settings(c), clean: CleanCommand::from_settings(c), enter: EnterCommand::from_settings(c) }
+        Self {
+            paste: PasteCommand::from_settings(c),
+            clean: CleanCommand::from_settings(c),
+            enter: EnterCommand::from_settings(c),
+            correct: CorrectCommand::from_settings(c),
+            pilot: PilotWords::from_settings(&PilotSettings::default()),
+        }
+    }
+
+    /// Mot de contrôle du pilote que ce texte serait, le cas échéant.
+    fn pilot_word(&self, text: &str) -> Option<&'static str> {
+        self.pilot.matches(text).map(|p| match p {
+            PilotControl::Stop => "Ajanony",
+            PilotControl::Yes => "Eny",
+            PilotControl::No => "Tsia",
+        })
     }
 
     /// Commande que ce texte déclencherait (garde-fous de pauses d'Entrée non compris).
@@ -116,6 +141,9 @@ impl Matchers {
         }
         if self.enter.form(text).is_some() {
             return Some(Keyword::Alefa);
+        }
+        if self.correct.matches(text) {
+            return Some(Keyword::Amboary);
         }
         match self.clean.matches(text)? {
             CleanKind::Words => Some(Keyword::Fafao),
@@ -146,6 +174,10 @@ fn classify(m: &Matchers, kw: Keyword, text: &str) -> Candidate {
         Some(k) if k == kw => return Candidate::AlreadyKnown,
         Some(k) => return Candidate::OtherCommand(k),
         None => {}
+    }
+    // Un mot du pilote (« Eny » approuve un envoi) ne devient jamais une variante d'une commande.
+    if let Some(p) = m.pilot_word(&t) {
+        return Candidate::Unusable(format!("c'est le mot du pilote « {p} »"));
     }
     let (max_words, max_chars) = kw.limits();
     if t.split_whitespace().count() > max_words || t.chars().count() > max_chars {
@@ -421,6 +453,20 @@ mod tests {
         assert_eq!(classify(&m, Keyword::FafaoDaholo, "Fafao."), Candidate::OtherCommand(Keyword::Fafao));
         assert!(matches!(classify(&m, Keyword::Apetaho, "  "), Candidate::Unusable(_)));
         assert!(matches!(classify(&m, Keyword::Fafao, "Une phrase beaucoup trop longue pour une commande."), Candidate::Unusable(_)));
+        assert_eq!(classify(&m, Keyword::Amboary, "Amboarny."), Candidate::AlreadyKnown);
+        assert_eq!(classify(&m, Keyword::Amboary, "Alpha."), Candidate::OtherCommand(Keyword::Alefa));
+        assert_eq!(classify(&m, Keyword::Alefa, "Amboary."), Candidate::OtherCommand(Keyword::Amboary));
+        assert_eq!(classify(&m, Keyword::Amboary, "En bois rit."), Candidate::Propose(None));
+    }
+
+    /// Mots du pilote (Ajanony, Eny, Tsia) : jamais proposés comme variantes d'une commande.
+    #[test]
+    fn mots_du_pilote_jamais_ajoutes() {
+        let m = m();
+        for (kw, t) in [(Keyword::Amboary, "Eny."), (Keyword::Amboary, "Ajanony."), (Keyword::Fafao, "Tsia."), (Keyword::Apetaho, "Hé ni.")] {
+            assert!(matches!(classify(&m, kw, t), Candidate::Unusable(_)), "{t}");
+        }
+        assert_eq!(Keyword::ALL.iter().map(|k| k.field()).collect::<std::collections::HashSet<_>>().len(), Keyword::ALL.len());
     }
 
     #[test]

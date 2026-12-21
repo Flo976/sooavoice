@@ -469,6 +469,37 @@ ne relaie pas les frappes simulées. Correctifs :
   arrêtée. Limite : pas d'objet Job, un plantage de Sooavoice laisse Freefall finir seul sa tâche
   (bornée par `--max-turns`).
 
+### 2.17 Correcteur « Amboary » et correction auto (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-correcteur-design.md`)
+
+- **Crate `crates/sooavoice-correcteur`** (pur, sauf `llama`) : `garde` (le gardien du sens :
+  alignement mot à mot, liste blanche des éditions, invariants nombres / négations / noms / dates /
+  pronoms / « ? », point final ajouté retiré), `passe` (passe sans modèle : remplacements,
+  vocabulaire, hésitations, doublons), `phrases` (découpe et recollage à l'identique), `llama`
+  (`Client::lancer` / `distant`, `corriger_texte`). Banc `banc-correcteur` et jeu
+  `testdata/pieges.tsv` : [`docs/MESURES-correcteur.md`](MESURES-correcteur.md).
+- **`src/correct.rs`**, fil `sv-correct` (à part de `sv-output`) : palier selon la sonde de
+  `engine` (NVIDIA dédiée → Qwen3.5-4B sur la carte, llama-server Vulkan, délai 2 s ; sinon
+  Qwen3.5-2B sur le processeur, llama-server CPU, 4 s), lancement à la demande sur 127.0.0.1 dans
+  un job Windows KILL_ON_JOB_CLOSE, chauffe, arrêt après inactivité, repli sur la passe seule
+  (modèle absent ou abîmé, serveur en panne, trop lent), annulation, coexistence avec Whisper
+  (pas de requête pendant une transcription quand le calcul est partagé). **Intégrité** : avant
+  le premier chargement, taille puis SHA-256 contre `empreinte_connue` (mêmes valeurs que
+  `fetch-models.ps1`, vérifié par un test), mémorisés dans `<modèle>.verifie` avec la taille
+  et la date (`verifier_modele`, `memo_valide`) ; un fichier refusé n'est pas recalculé tant
+  qu'il ne change pas.
+- **`src/reecriture.rs`** : écart minimal (fin effacée par Retour arrière puis retapée), mêmes
+  garde-fous que `erase` (même champ, aucune saisie depuis), annulation, reprise d'un échec à
+  mi-chemin. **`src/correction_auto.rs`** : minuterie de silence (temps injecté), branchée dans
+  `app::output_loop` ; carré du coin du bouton flottant (`ui::float`) et case du menu.
+- **Livraison** : llama.cpp b13559 officiel, archives Vulkan et CPU vérifiées par SHA-256 et
+  réduites à `llama-server.exe` et ses DLL par `scripts/paquet-llama.ps1` (appelé par
+  `package.ps1`), dans `llama\vulkan` et `llama\cpu` des deux installateurs (~25 Mo
+  compressés). Modèle à la demande : tâche `correcteur` de l'installateur (décochée),
+  raccourci « Sooavoice - télécharger le correcteur », `fetch-models.ps1 -Correcteur
+  auto|2B|4B [-CorrecteurSeul]`, `SOOAVOICE_CORRECTEUR` pour `install.ps1`. Licences :
+  llama.cpp MIT (`installer/LICENCE-llama.cpp.txt`), Qwen3.5 Apache 2.0
+  (`installer/LICENCES-TIERS.txt`).
+
 ## 3. Arborescence et répartition
 
 ```
@@ -498,6 +529,11 @@ src/win/instance.rs        agent 3
 src/win/synergy.rs         ajout « Sooa colle » — écran Synergy actif
 src/voicecmd.rs            ajout « Sooa colle » / « Sooaclean » — reconnaissance des commandes
 src/erase.rs               ajout « Sooaclean » — tampon de ce qui a été tapé, calcul de l'effacement
+src/correct.rs             correcteur — fil sv-correct, palier, llama-server, intégrité du modèle
+src/reecriture.rs          correcteur — réécriture sûre dans le champ et « Annuler »
+src/correction_auto.rs     correcteur — minuterie du mode « correction auto »
+crates/sooavoice-correcteur correcteur — gardien du sens, passe sans modèle, client llama-server
+scripts/paquet-llama.ps1   correcteur — llama-server dans le paquet (archives vérifiées)
 src/voix.rs                mode pilote — réponses à voix haute (Supertonic-3, secours SAPI)
 src/pilot/mod.rs           mode pilote — fil du pilote, classement des phrases, tâche Freefall
 src/pilot/quick.rs         mode pilote — ordres simples (touches, molette, « ouvre X »)

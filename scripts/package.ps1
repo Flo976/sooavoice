@@ -8,6 +8,9 @@
      pour la seule carte de cette machine comme scripts\build.ps1.
   2. Rassemble l'exe, ses DLL (cuBLAS, sherpa-onnx, ONNX Runtime, exécution Visual C++), le script
      des modèles et les licences dans target\paquet.
+  2 bis. Ajoute llama-server du correcteur (llama.cpp b13559 officiel, Vulkan et processeur) dans
+     target\paquet\llama : archives vérifiées par SHA-256, réduites au nécessaire
+     (scripts\paquet-llama.ps1, archives gardées dans target\llama-b13559).
   3. Lance Inno Setup (installer\sooavoice.iss). L'installer : winget install JRSoftware.InnoSetup
 
 .EXAMPLE
@@ -65,6 +68,8 @@ foreach ($f in $files) {
 }
 Copy-Item -Force (Join-Path $PSScriptRoot 'fetch-models.ps1') (Join-Path $stage 'scripts')
 Copy-Item -Force (Join-Path $PSScriptRoot 'comparer.ps1') (Join-Path $stage 'scripts')
+# Correcteur : llama-server dans llama\vulkan et llama\cpu (les deux variantes de l'installateur).
+& (Join-Path $PSScriptRoot 'paquet-llama.ps1') -Stage $stage
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe", 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') |
     Where-Object { Test-Path $_ } | Select-Object -First 1

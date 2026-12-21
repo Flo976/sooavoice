@@ -60,6 +60,11 @@ pub fn set_pilot_capture(on: bool) {
     PILOT_CAPTURE.store(on, Ordering::SeqCst);
 }
 
+/// Mode pilote actif (correction auto : jamais en mode pilote).
+pub fn pilot_capture() -> bool {
+    PILOT_CAPTURE.load(Ordering::SeqCst)
+}
+
 /// En mode pilote, seul ce qui est dit touche maintenue est écouté (`[pilot] ecoute = "touche"`).
 static PILOT_KEY_ONLY: AtomicBool = AtomicBool::new(false);
 

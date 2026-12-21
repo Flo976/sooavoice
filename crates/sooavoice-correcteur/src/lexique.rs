@@ -68,8 +68,10 @@ pub fn capitaliser(s: &str) -> String {
     }
 }
 
-/// Hésitations que l'on peut retirer (jamais « bon », « bien », « alors »).
-pub const HESITATIONS: &[&str] = &["euh", "euhh", "euuh", "heu", "heuu", "heuh", "hum", "hmm", "hm", "ben", "bah", "beh"];
+/// Hésitations que l'on peut retirer (jamais « bon », « bien », « alors »). « ben », « bah » et
+/// « beh » n'en sont pas : ils portent une nuance de ton (« bah oui », « ben voyons ») et « Ben »
+/// est aussi un prénom. Décision de prudence.
+pub const HESITATIONS: &[&str] = &["euh", "euhh", "euuh", "heu", "heuu", "heuh", "hum", "hmm", "hm"];
 
 /// Mots de négation (hors « ne », compté à part).
 pub const NEGATIONS: &[&str] = &[
@@ -98,7 +100,6 @@ pub const NON_VERBES: &[&str] = &[
     "ici", "là", "oui", "non", "qui", "quoi", "dont", "tout", "tous", "toute", "toutes",
 ];
 
-/// Hésitations qui sont aussi des prénoms : jamais retirées avec une majuscule (« Ben arrive »).
 /// Marqueurs de discours : devant une hésitation encadrée de virgules (« Bon, euh, on y va »),
 /// leur virgule reste quand l'hésitation est retirée (« Bon, on y va »).
 pub const MARQUEURS_DISCOURS: &[&str] = &[
@@ -120,8 +121,6 @@ pub const LOCUTIONS_SANS_VIRGULE: &[&str] = &[
     "de plus en plus", "de moins en moins", "de mieux en mieux", "de pire en pire", "de temps en temps", "peu à peu",
     "petit à petit", "pas à pas", "au fur et à mesure", "tout à fait", "tout de suite", "en plus de",
 ];
-
-pub const HESITATIONS_PRENOMS: &[&str] = &["ben"];
 
 /// Mots répétés qui ne sont pas des doublons.
 /// « faire faire » est le factitif (« je vais faire faire les travaux » : par quelqu'un d'autre).

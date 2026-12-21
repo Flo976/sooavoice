@@ -2,6 +2,7 @@
 
 Banc : `banc-correcteur` (build de publication), délai de 4 s par phrase, température 0, raisonnement coupé.
 Jeu : `crates/sooavoice-correcteur/testdata/pieges.tsv` (170 cas, 174 phrases, dont 59 phrases déjà justes), avec `vocab-pieges.txt` et `remplacements-pieges.tsv`.
+Depuis ces mesures, « ben » et « bah » ne sont plus des hésitations (décision de prudence) : hes08 et hes12 attendent désormais la phrase inchangée. Les chiffres ci-dessous datent d'avant ce changement.
 Machine : RTX 5070 Ti 16 Go, Core Ultra 7 265K (iGPU Intel), 64 Go de RAM. llama.cpp en Vulkan et en version processeur.
 
 Définitions : « justes intactes » = part des phrases déjà justes qui ne sont pas touchées ; « ≠ réf. » = part des cas dont le texte final diffère de la référence ; précision et rappel = éditions mot à mot comparées à la référence ; « sens modifié » = textes finaux qui violent un invariant de sens (vérification automatique) ; « brut » = sortie du modèle avant le gardien.
@@ -97,3 +98,7 @@ Mémoire : « pic RAM » = pic de la mémoire de travail (PeakWorkingSet) du pro
 - Les chiffres de la passe seule changent par rapport à la section A parce que le jeu et la passe ont évolué depuis (64 phrases justes, au lieu de 59).
 
 Rapports ligne par ligne (hors dépôt, `%USERPROFILE%\dev\correcteur-modeles\rapports\`) : `m2-pieges-passe.tsv`, `m2-pieges-2B-RTX.tsv`, `m2-pieges-4B-RTX.tsv`, `m2-pieges-2B-CPU.tsv` ; privés (texte dicté, jamais dans le dépôt) : `prive-m2-passe.tsv`, `prive-m2-4B-RTX.tsv`, `prive-m2-2B-CPU.tsv`.
+
+## Ce qui est livré
+
+Les choix mesurés ci-dessus sont ceux de l'appli (`src/correct.rs`) : carte NVIDIA dédiée → Qwen3.5-4B Q4_K_M sur la carte (llama-server Vulkan, délai 2 s) ; circuit intégré ou processeur seul → Qwen3.5-2B Q4_K_M sur le processeur (llama-server CPU, délai 4 s ; l'iGPU Intel était deux fois plus lent que le processeur, la Radeon 880M n'est pas mesurée : `materiel = "gpu"` force la carte). llama-server vient des archives officielles de llama.cpp b13559 (`llama-b13559-bin-win-vulkan-x64.zip`, `llama-b13559-bin-win-cpu-x64.zip`), celles de ces mesures, dont `scripts/paquet-llama.ps1` vérifie le SHA-256. Les modèles sont téléchargés à la demande (`scripts/fetch-models.ps1 -Correcteur auto`) et vérifiés par l'appli avant leur premier chargement. Usage : [`docs/UTILISATION.md`](UTILISATION.md#commande-vocale--amboary--corriger).

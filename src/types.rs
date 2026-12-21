@@ -521,6 +521,8 @@ pub struct UiStatus {
     pub error: Option<String>,
     /// Phase du pilote, seulement en mode pilote.
     pub pilot: Option<PilotPhase>,
+    /// Mode « correction auto » allumé : petit carré dans le coin du bouton flottant.
+    pub correction_auto: bool,
 }
 
 /// Contenu dynamique du menu (reconstruit par `Tray::set_menu_state`).
@@ -557,6 +559,12 @@ pub struct MenuState {
     pub clean_all_command: bool,
     /// Commande vocale « Alefa » (Entrée) active.
     pub enter_command: bool,
+    /// Commande vocale « Amboary » (corriger) active.
+    pub correct_command: bool,
+    /// Mode « correction auto » (`[correcteur] correction_auto`).
+    pub correction_auto: bool,
+    /// Silence (s) avant la correction auto (`[correcteur] delai_silence_s`).
+    pub delai_silence_s: u32,
     /// « Soit valide » accepté (anciennes commandes « Sooa »).
     pub enter_accept_soit: bool,
     /// Anciennes commandes « Sooa… » actives (`legacy_sooa`).
@@ -628,6 +636,12 @@ pub enum MenuAction {
     ToggleEnterCommand,
     /// Accepte / refuse « Soit valide » (anciennes commandes « Sooa »).
     ToggleEnterSoit,
+    /// Active / désactive « Amboary » (corriger).
+    ToggleCorrectCommand,
+    /// Allume / éteint le mode « correction auto ».
+    ToggleCorrectionAuto,
+    /// Silence (s) avant la correction auto.
+    SetDelaiSilence(u32),
     /// Apprentissage des commandes vocales (console `apprendre-commandes`).
     LearnCommands,
     Quit,
@@ -643,6 +657,8 @@ pub enum MenuAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatEvent {
     Clicked,
+    /// Clic dans le coin bas-droit (zone du carré « correction auto ») : bascule du mode.
+    ToggleCorrectionAuto,
     /// Fin d'un glisser : nouvelle position (coin haut-gauche, pixels écran).
     Moved { x: i32, y: i32 },
     ContextMenu { x: i32, y: i32 },
@@ -687,6 +703,8 @@ pub enum AppEvent {
     /// Message à afficher en bulle, envoyé par un thread de travail (ex. capture de la sélection).
     /// Ajout de l'intégrateur au §4.1.
     Notify { text: String, kind: ToastKind },
+    /// Bulle avec un bouton (« Annuler » d'une correction), envoyée par un thread de travail.
+    NotifyAction { text: String, kind: ToastKind, action: ToastAction },
     /// Texte sélectionné capturé par le raccourci : à confirmer dans le dialogue du vocabulaire.
     SelectionCaptured(String),
     /// Session verrouillée / déconnectée (true) ou rouverte (false).
@@ -709,6 +727,20 @@ pub enum AppEvent {
     Pilot(PilotEvent),
     /// Touche du pilote enfoncée (vrai) ou relâchée (faux, un peu après, voir `win::ptt`).
     PilotKey(bool),
+}
+
+/// Bouton d'une bulle : libellé et action. L'action est appelée sur le thread principal, au plus
+/// une fois : elle doit rendre la main tout de suite (un travail long part sur son propre thread).
+#[derive(Clone)]
+pub struct ToastAction {
+    pub label: String,
+    pub run: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for ToastAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ToastAction({:?})", self.label)
+    }
 }
 
 /// Valeur transportée telle quelle entre threads (les modules d'interface n'en dépendent pas).
@@ -893,6 +925,11 @@ pub struct CommandSettings {
     pub enter_min_pause_ms: u32,      // 1200
     /// Accepter « Soit valide » (si `legacy_sooa`), entre deux vraies pauses seulement.
     pub enter_accept_soit: bool,      // true
+    /// « Amboary » prononcé seul → corrige ce que Sooavoice vient de taper dans le champ
+    /// (correcteur local ; le sens ne change jamais).
+    pub correct_enabled: bool,        // true
+    /// Transcriptions supplémentaires de « Amboary », 3 mots au plus.
+    pub amboary_variants: Vec<String>, // []
 }
 
 /// Relais appairé (`[[relays]]` de config.toml) : machine qui tape le texte dicté quand le curseur
@@ -1074,6 +1111,61 @@ pub const DEFAULT_CONSIGNES: &str = "Consignes : pour écrire dans un éditeur d
 /// Consigne de connexion (« ouvre Chrome avec le profil X et connecte-toi sur Y ») : Freefall
 /// clique, la saisie automatique de Chrome remplit, aucun mot de passe n'est jamais tapé.
 pub const DEFAULT_CONSIGNE_CONNEXION: &str = "Connexion : clique « Se connecter » ou « Continuer avec Google », choisis le compte proposé et laisse la saisie automatique de Chrome remplir les champs ; ne tape jamais de mot de passe ; si un mot de passe ou un code de validation (2FA) est demandé, arrête-toi (ask ou done) et laisse l'utilisateur le saisir.";
+
+text_setting! {
+    /// Matériel du correcteur (`[correcteur] materiel`).
+    CorrectorHardware {
+        /// Carte NVIDIA dédiée : Qwen3.5-4B sur la carte ; sinon Qwen3.5-2B sur le processeur.
+        #[default]
+        Auto => "auto",
+        /// Modèle sur la carte graphique, même un circuit intégré (Radeon 880M : non mesuré).
+        Gpu => "gpu" | "carte",
+        /// Modèle sur le processeur seul.
+        Cpu => "cpu" | "processeur",
+        /// Passe sans modèle seule (remplacements, vocabulaire, hésitations, doublons).
+        SansModele => "sans-modele" | "sans-modèle" | "sans_modele" | "aucun",
+    }
+}
+
+/// Correcteur local (`[correcteur]` de config.toml) : « Amboary » et mode correction auto.
+/// Contrat : docs/superpowers/specs/2026-12-21-correcteur-design.md.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CorrectorSettings {
+    /// « auto », « gpu », « cpu » ou « sans-modele ».
+    pub materiel: CorrectorHardware, // "auto"
+    /// Fichier .gguf dans le dossier des modèles (ou chemin complet) ; vide = selon le matériel
+    /// (Qwen3.5-4B-Q4_K_M.gguf sur NVIDIA, Qwen3.5-2B-Q4_K_M.gguf sinon).
+    pub modele: String,              // ""
+    /// Périphérique de llama-server (« Vulkan1 »…) ; vide = la carte choisie par Sooavoice.
+    pub carte: String,               // ""
+    /// Arrêt du serveur du modèle après ce nombre de minutes sans correction (0 = jamais).
+    pub arret_minutes: u32,          // 10
+    /// Abandon d'une correction au-delà de ce délai (ms) ; 0 = 2 s sur NVIDIA, 4 s sinon.
+    pub delai_ms: u32,               // 0
+    /// Dossier contenant vulkan\ et cpu\ (llama-server) ; vide = llama\ à côté de sooavoice.exe.
+    pub dossier_llama: String,       // ""
+    /// Mode « correction auto » : après `delai_silence_s` de silence qui suivent une phrase tapée,
+    /// corrige ce qui n'a pas encore été corrigé (carré du bouton flottant, case du menu).
+    pub correction_auto: bool,       // false
+    /// Silence (secondes, 1 à 10) avant la correction auto.
+    pub delai_silence_s: u32,        // 2
+}
+
+impl Default for CorrectorSettings {
+    fn default() -> Self {
+        Self {
+            materiel: CorrectorHardware::Auto,
+            modele: String::new(),
+            carte: String::new(),
+            arret_minutes: 10,
+            delai_ms: 0,
+            dossier_llama: String::new(),
+            correction_auto: false,
+            delai_silence_s: 2,
+        }
+    }
+}
 
 /// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
 /// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
@@ -1432,6 +1524,8 @@ impl Default for CommandSettings {
             enter_variants: Vec::new(),
             enter_min_pause_ms: 1_200,
             enter_accept_soit: true,
+            correct_enabled: true,
+            amboary_variants: Vec::new(),
         }
     }
 }

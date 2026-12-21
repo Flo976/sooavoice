@@ -39,6 +39,10 @@ foreach ($f in @('sooavoice.exe', 'cublas64_13.dll', 'cublasLt64_13.dll', 'sherp
     Copy-Item -Force $from $to
     Write-Host "Copié : $f"
 }
+if (-not (Test-Path (Join-Path $dest 'llama\cpu\llama-server.exe'))) {
+    Write-Host "Correcteur : llama-server absent (seule la correction simple s'appliquera). Pour l'ajouter :"
+    Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\paquet-llama.ps1 -Stage `"$dest`""
+}
 Write-Host ""
 Write-Host "Installé dans $dest"
 Write-Host "Lancer : `"$dest\sooavoice.exe`""

@@ -187,7 +187,7 @@ fn is_opening(c: char) -> bool {
 
 /// Caractères qui prolongent le groupe précédent (jamais effacés seuls par un Retour arrière
 /// « par groupe »).
-fn is_extender(c: char) -> bool {
+pub fn is_extender(c: char) -> bool {
     matches!(c as u32,
         0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F // marques combinantes
         | 0x200D                // ZWJ
@@ -199,6 +199,15 @@ fn is_extender(c: char) -> bool {
 
 fn is_regional_indicator(c: char) -> bool {
     (0x1F1E6..=0x1F1FF).contains(&(c as u32))
+}
+
+/// Caractères composés à risque pour une réécriture (effacer puis retaper) : marques combinantes,
+/// liaisons ZWJ, sélecteurs de variante, couleurs de peau, drapeaux, et tout caractère hors du plan
+/// de base (deux unités UTF-16, comme la plupart des emojis). Selon l'application, un Retour arrière
+/// en efface une partie ou le tout : le nombre exact à envoyer est incertain, la réécriture est
+/// refusée (l'effacement simple, lui, reste prudent : il en efface moins).
+pub fn composed_risk(text: &str) -> bool {
+    text.chars().any(|c| is_extender(c) || is_regional_indicator(c) || c as u32 > 0xFFFF)
 }
 
 /// Nombre de groupes (approximation prudente des graphèmes étendus) : c'est le nombre de Retour
@@ -353,6 +362,16 @@ mod tests {
         assert_eq!(p.keep, 0);
         assert_eq!(p.words, 6);
         assert_eq!(p.backspaces, t.chars().count());
+    }
+
+    #[test]
+    fn caracteres_composes_a_risque() {
+        for t in ["Bonjour, ça va ?", "« Déjà » — l’été… œuvre ÉCOLE", "", "l'ami 12 €"] {
+            assert!(!composed_risk(t), "{t:?}");
+        }
+        for t in ["e\u{301}te\u{301}", "ok 😀", "👍🏽", "🇫🇷", "❤\u{FE0F}", "a\u{200D}b", "𝔸"] {
+            assert!(composed_risk(t), "{t:?}");
+        }
     }
 
     #[test]

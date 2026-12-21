@@ -4,6 +4,11 @@
 //! visible, sinon en bas à droite de la zone de travail. Une seule à la fois (la
 //! nouvelle remplace l'ancienne). Clic = fermeture. Thread principal uniquement.
 //!
+//! Bulle avec un bouton (`show_action`, « Annuler » d'une correction) : affichée 10 s ; un clic sur
+//! le bouton lance l'action puis ferme, ailleurs ferme seulement. La fenêtre ne prend jamais le
+//! focus (WS_EX_NOACTIVATE, MA_NOACTIVATE) : le curseur reste dans le champ de l'utilisateur, et un
+//! clic sur une fenêtre de Sooavoice ne compte pas comme une saisie (`userinput`).
+//!
 //! Bulle « persistante » (`set_sticky`, question de confirmation du mode pilote) : affichée
 //! jusqu'à son retrait (60 s au plus), et réaffichée quand une autre bulle qui l'a remplacée se
 //! ferme. Pendant une tâche du pilote (`set_click_through`), les bulles laissent passer les
@@ -12,9 +17,9 @@
 //! Pas de notifications système : tray-icon ne les gère pas sous Windows et les toasts WinRT
 //! exigent un AUMID (raccourci du menu Démarrer), absent puisqu'il n'y a pas d'installeur.
 
-use crate::types::ToastKind;
+use crate::types::{ToastAction, ToastKind};
 use crate::ui::float::FLOAT_CLASS;
-use crate::ui::paint::{self, LEFT_WRAP};
+use crate::ui::paint::{self, ButtonStyle, LEFT_WRAP};
 use crate::ui::theme::{self, FontKind, Palette, Rgb, size, space};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -22,7 +27,7 @@ use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GWLP_USERDATA, GetWindowLongPtrW,
+    CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
     GetWindowRect, IsWindow, IsWindowVisible, MA_NOACTIVATE, RegisterClassExW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WM_ERASEBKGND,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
@@ -38,6 +43,11 @@ pub const TOAST_MS: u32 = 2_500;
 fn duration_ms(text: &str) -> u32 {
     (1_000 + 45 * text.chars().count().min(1_000) as u32).clamp(TOAST_MS, 15_000)
 }
+/// Durée d'affichage d'une bulle avec un bouton (le temps de décider d'« Annuler »).
+pub const ACTION_MS: u32 = 10_000;
+/// Bouton d'une bulle (px logiques).
+const BUTTON_W: i32 = 88;
+const BUTTON_H: i32 = 28;
 /// Durée maximale d'une bulle persistante (filet de sécurité : elle est retirée avant).
 pub const STICKY_MS: u32 = 60_000;
 const TIMER_ID: usize = 1;
@@ -61,13 +71,15 @@ struct ToastData {
     kind: ToastKind,
     dpi: u32,
     sticky: bool,
+    /// Bouton (pris au premier clic dessus).
+    action: Option<ToastAction>,
 }
 
 /// Bulle persistante (Some) jusqu'à son retrait (None). Thread principal uniquement.
 pub fn set_sticky(toast: Option<(&str, ToastKind)>) {
     STICKY.with(|s| *s.borrow_mut() = toast.map(|(t, k)| (t.to_string(), k)));
     match toast {
-        Some((text, kind)) => show_window(text, kind, true),
+        Some((text, kind)) => show_window(text, kind, true, None),
         None => {
             if CURRENT_STICKY.with(Cell::get) {
                 close();
@@ -120,20 +132,36 @@ pub fn place(work: (i32, i32, i32, i32), anchor: Option<(i32, i32, i32, i32)>, w
 
 /// Géométrie (px physiques) : (largeur, hauteur) de la bulle pour un texte de hauteur `text_h`
 /// et de largeur `text_w`.
-fn toast_size(dpi: u32, text_w: i32, text_h: i32) -> (i32, i32) {
+fn toast_size(dpi: u32, text_w: i32, text_h: i32, button: bool) -> (i32, i32) {
     let p = |v: i32| theme::px(v, dpi);
     let w = p(BAR_W) + p(space::S4) + text_w + p(space::S4);
-    let h = p(space::S3) + p(size::LABEL + 6) + p(space::S1) + text_h + p(space::S3) + p(2);
+    let mut h = p(space::S3) + p(size::LABEL + 6) + p(space::S1) + text_h + p(space::S3) + p(2);
+    if button {
+        h += p(BUTTON_H) + p(space::S2);
+    }
     (w, h)
+}
+
+/// Bouton d'une bulle de zone client `rc` : en bas à droite (dessin et clic).
+pub fn button_rect(rc: RECT, dpi: u32) -> RECT {
+    let p = |v: i32| theme::px(v, dpi);
+    let right = rc.right - p(space::S4);
+    let bottom = rc.bottom - p(space::S3);
+    RECT { left: right - p(BUTTON_W), top: bottom - p(BUTTON_H), right, bottom }
 }
 
 /// Petite bulle non activante, topmost, près du bouton flottant (ou en bas à droite), 2,5 s.
 /// Une seule à la fois (la nouvelle remplace l'ancienne). Thread principal uniquement.
 pub fn show(text: &str, kind: ToastKind) {
-    show_window(text, kind, false);
+    show_window(text, kind, false, None);
 }
 
-fn show_window(text: &str, kind: ToastKind, sticky: bool) {
+/// Bulle avec un bouton (« Annuler »), 10 s, non activante. Thread principal uniquement.
+pub fn show_action(text: &str, kind: ToastKind, action: ToastAction) {
+    show_window(text, kind, false, Some(action));
+}
+
+fn show_window(text: &str, kind: ToastKind, sticky: bool, action: Option<ToastAction>) {
     close();
     theme::load_fonts();
     unsafe {
@@ -160,7 +188,7 @@ fn show_window(text: &str, kind: ToastKind, sticky: bool) {
             ReleaseDC(None, dc);
             (tw, th)
         };
-        let (w, h) = toast_size(dpi, tw, th);
+        let (w, h) = toast_size(dpi, tw.max(if action.is_some() { p(BUTTON_W) } else { 0 }), th, action.is_some());
 
         let anchor = {
             let f = FindWindowW(FLOAT_CLASS, PCWSTR::null()).ok().filter(|h| !h.is_invalid());
@@ -172,7 +200,14 @@ fn show_window(text: &str, kind: ToastKind, sticky: bool) {
         };
         let (x, y) = place(work_area(), anchor, w, h, p(8));
 
-        let data = Box::into_raw(Box::new(ToastData { text: text.to_string(), kind, dpi, sticky }));
+        let ms = if sticky {
+            STICKY_MS
+        } else if action.is_some() {
+            duration_ms(text).max(ACTION_MS)
+        } else {
+            duration_ms(text)
+        };
+        let data = Box::into_raw(Box::new(ToastData { text: text.to_string(), kind, dpi, sticky, action }));
         let through = CLICK_THROUGH.with(Cell::get);
         let mut ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if through {
@@ -209,7 +244,7 @@ fn show_window(text: &str, kind: ToastKind, sticky: bool) {
         CURRENT.with(|c| c.set(hwnd.0 as isize));
         CURRENT_STICKY.with(|c| c.set(sticky));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), TIMER_ID, if sticky { STICKY_MS } else { duration_ms(text) }, None);
+        SetTimer(Some(hwnd), TIMER_ID, ms, None);
     }
 }
 
@@ -244,7 +279,11 @@ fn paint_toast(c: &paint::Canvas, rc: RECT, d: &ToastData) {
     let lh = p(size::LABEL + 6);
     c.text(label(d.kind), RECT { left, top: y, right, bottom: y + lh }, FontKind::Mono, size::LABEL, col, paint::LINE);
     y += lh + p(space::S1);
-    c.text(&d.text, RECT { left, top: y, right, bottom: rc.bottom - p(space::S3) }, FontKind::Text, size::BODY, pal.text, LEFT_WRAP);
+    let bottom = if d.action.is_some() { rc.bottom - p(space::S3) - p(BUTTON_H) - p(space::S2) } else { rc.bottom - p(space::S3) };
+    c.text(&d.text, RECT { left, top: y, right, bottom }, FontKind::Text, size::BODY, pal.text, LEFT_WRAP);
+    if let Some(a) = &d.action {
+        c.button(button_rect(rc, d.dpi), &a.label, ButtonStyle::Secondary, false);
+    }
 }
 
 /// Ferme la bulle affichée, s'il y en a une.
@@ -280,6 +319,16 @@ unsafe extern "system" fn toast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER | WM_LBUTTONUP | WM_RBUTTONUP => {
             let sticky = !ptr.is_null() && unsafe { (*ptr).sticky };
+            // Clic gauche sur le bouton : son action, après la fermeture.
+            let action = if msg == WM_LBUTTONUP && !ptr.is_null() {
+                let (x, y) = ((lparam.0 & 0xFFFF) as u16 as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32);
+                let mut rc = RECT::default();
+                let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+                let d = unsafe { &mut *ptr };
+                if paint::hit(&button_rect(rc, d.dpi), x, y) { d.action.take() } else { None }
+            } else {
+                None
+            };
             let was_current = CURRENT.with(|c| c.get()) == hwnd.0 as isize;
             if was_current {
                 CURRENT.with(|c| c.set(0));
@@ -293,7 +342,10 @@ unsafe extern "system" fn toast_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 STICKY.with(|s| *s.borrow_mut() = None);
             } else if was_current && let Some((text, kind)) = STICKY.with(|s| s.borrow().clone()) {
                 // Une autre bulle avait remplacé la question en attente : la question revient.
-                show_window(&text, kind, true);
+                show_window(&text, kind, true, None);
+            }
+            if let Some(a) = action {
+                (a.run)();
             }
             LRESULT(0)
         }
@@ -340,6 +392,22 @@ mod tests {
         assert_eq!(place(work, Some((100, 0, 148, 48)), 300, 50, 8), (0, 56));
         // Bulle plus large que l'écran : collée à gauche.
         assert_eq!(place((0, 0, 200, 200), None, 400, 50, 8).0, 0);
+    }
+
+    #[test]
+    fn bouton_en_bas_a_droite_et_place_reservee() {
+        let rc = RECT { left: 0, top: 0, right: 300, bottom: 120 };
+        let b = button_rect(rc, 96);
+        assert_eq!((b.right, b.bottom), (300 - space::S4, 120 - space::S3));
+        assert_eq!((b.right - b.left, b.bottom - b.top), (BUTTON_W, BUTTON_H));
+        assert!(paint::hit(&b, b.left + 1, b.top + 1) && !paint::hit(&b, 10, 10));
+        let (w0, h0) = toast_size(96, 200, 40, false);
+        let (w1, h1) = toast_size(96, 200, 40, true);
+        assert_eq!(w0, w1);
+        assert_eq!(h1 - h0, BUTTON_H + space::S2);
+        // Le bouton reste sous le texte : la hauteur ajoutée le contient.
+        let rc = RECT { left: 0, top: 0, right: w1, bottom: h1 };
+        assert!(button_rect(rc, 96).top >= h0 - space::S3 - 2);
     }
 
     #[test]

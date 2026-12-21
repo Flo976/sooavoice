@@ -808,18 +808,6 @@ fn typer_segment(ctx: &Ctx, s: Range<usize>, c: Range<usize>) -> Result<(TypeEdi
         if !sj.iter().all(|j| j.est_mot() || j.genre == Genre::Apos || (j.genre == Genre::Ponct && ponct_permise(&j.texte))) {
             return Err(hors_liste(sj, cj));
         }
-        if let Some(p) =
-            sj.iter().find(|j| j.est_mot() && dans(HESITATIONS_PRENOMS, &j.bas()) && majuscule_initiale(&j.texte))
-        {
-            return Err(format!("« {} » peut être un prénom", p.texte));
-        }
-        // « ben » en minuscules ne s'enlève qu'en tête de proposition (« ben oui », « et ben ») :
-        // ailleurs, c'est peut-être un prénom (« j'ai appelé ben ce matin »).
-        if let Some(k) = s.clone().find(|&k| ctx.js[k].est_mot() && dans(HESITATIONS_PRENOMS, &ctx.js[k].bas())) {
-            if !hesitation_en_tete(ctx.js, k) {
-                return Err(format!("« {} » peut être un prénom", ctx.js[k].texte));
-            }
-        }
         let mots: Vec<String> = sj.iter().filter(|j| j.est_mot()).map(Jeton::bas).collect();
         if !apos && mots.iter().all(|m| dans(HESITATIONS, m)) {
             return Ok((TypeEdition::Hesitation, 0));
@@ -1294,19 +1282,6 @@ fn virgules_hesitation_ok(js: &[Jeton], jc: &[Jeton], pas: &[Pas]) -> Result<(),
         }
     }
     Ok(())
-}
-
-/// L'hésitation k ouvre-t-elle une proposition (début, ponctuation, autre hésitation, « et ben ») ?
-fn hesitation_en_tete(js: &[Jeton], k: usize) -> bool {
-    match k.checked_sub(1).map(|p| &js[p]) {
-        None => true,
-        Some(j) if j.genre == Genre::Ponct => true,
-        Some(j) if j.est_mot() => {
-            let b = j.bas();
-            dans(HESITATIONS, &b) || matches!(b.as_str(), "et" | "mais" | "alors" | "donc" | "puis" | "eh" | "oh" | "ah")
-        }
-        _ => false,
-    }
 }
 
 /// Mots retirés répétés à côté (« je je », « on va on va »), apostrophes comprises (« c'est
@@ -2669,7 +2644,8 @@ mod tests {
         assert_eq!(accepte("euh je viens demain", "je viens demain"), [Hesitation]);
         assert_eq!(accepte("Je viens, euh, demain.", "Je viens demain."), [Hesitation]);
         assert_eq!(accepte("Euh, je viens demain.", "Je viens demain."), [Hesitation, Casse]);
-        assert_eq!(accepte("je viens bah demain", "je viens demain"), [Hesitation]);
+        // « bah », « ben » portent une nuance de ton : jamais retirés.
+        refuse("je viens bah demain", "je viens demain");
     }
 
     #[test]
@@ -2859,9 +2835,10 @@ mod tests {
         refuse("On a pas mal avancé sur le projet.", "On n'a pas mal avancé sur le projet.");
         refuse("Il avance pas à pas sur le dossier.", "Il n'avance pas à pas sur le dossier.");
         refuse("j'ai appelé ben ce matin", "j'ai appelé ce matin");
-        // « ben » en tête de proposition reste une hésitation.
-        assert_eq!(accepte("ben je viens demain", "je viens demain"), [Hesitation]);
-        assert_eq!(accepte("et ben je viens demain", "et je viens demain"), [Hesitation]);
+        // « ben », même en tête de proposition, n'est plus une hésitation (nuance de ton).
+        refuse("ben je viens demain", "je viens demain");
+        refuse("et ben je viens demain", "et je viens demain");
+        refuse("Bah oui, c'est prévu.", "Oui, c'est prévu.");
     }
 
     #[test]
@@ -3055,7 +3032,7 @@ mod tests {
     #[test]
     fn corrections3_hesitations_et_typographie() {
         assert_eq!(accepte("euh je sais pas", "Je ne sais pas"), [Hesitation, Casse, Negation]);
-        assert_eq!(accepte("bah je sais pas", "Je ne sais pas"), [Hesitation, Casse, Negation]);
+        refuse("bah je sais pas", "Je ne sais pas");
         assert_eq!(accepte("euh oui je viens", "Oui, je viens"), [Hesitation, Casse, Ponctuation]);
         assert_eq!(accepte("euh c'est pas grave", "Ce n'est pas grave"), [Hesitation, Negation]);
         assert_eq!(accepte("il a dit “oui” hier", "Il a dit « oui » hier"), [Casse]);

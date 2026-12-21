@@ -60,10 +60,10 @@ Dites à Claude Code :
 
 | Votre carte graphique | Installateur | Taille |
 |:--|:--|--:|
-| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.3.exe` | 528 Mo |
-| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-0.1.3-vulkan.exe` | 15 Mo |
+| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.3.exe` | ~555 Mo |
+| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-0.1.3-vulkan.exe` | ~40 Mo |
 
-La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque.
+La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque. Les deux installateurs contiennent aussi le **correcteur** (« Amboary », correction auto ; ~25 Mo de llama.cpp) ; son modèle n'est téléchargé que si vous cochez **Correcteur automatique** : **2,7 Go** avec une carte NVIDIA, **1,3 Go** sinon (4,5 à 6 Go de disque au total).
 
 > [!NOTE]
 > **Windows affiche « Windows a protégé votre ordinateur » ?** L'installateur n'est pas signé. Cliquez sur **Informations complémentaires**, puis **Exécuter quand même**. Vous pouvez vérifier le fichier avec le `.sha256` publié à côté.
@@ -123,7 +123,7 @@ Enregistre deux pistes (micro + son du PC), transcrit en direct, puis sépare le
 <td valign="top">
 
 ### 🗣️ Commandes vocales en malgache
-**Apetaho** colle, **Fafao** efface, **Alefa** envoie Entrée. Ce sont des mots qu'aucune phrase française ne contient, donc ils ne se déclenchent pas par erreur.
+**Apetaho** colle, **Fafao** efface, **Alefa** envoie Entrée, **Amboary** corrige ce qui vient d'être dicté. Ce sont des mots qu'aucune phrase française ne contient, donc ils ne se déclenchent pas par erreur.
 
 </td>
 <td valign="top">
@@ -156,11 +156,12 @@ Le script affiche cinq étapes, `[1/5]` à `[5/5]` : recherche de la version, t�
 | `$env:SOOAVOICE_VERSION = 'v0.1.0'` | installe cette version au lieu de la dernière |
 | `$env:SOOAVOICE_VARIANTE = 'vulkan'` | force la variante : `'cuda'` (NVIDIA ou processeur) ou `'vulkan'` (Radeon, Arc). Par défaut, choisie selon la carte |
 | `$env:SOOAVOICE_SANS_MODELES = '1'` | ne télécharge pas les modèles (1,9 Go) |
+| `$env:SOOAVOICE_CORRECTEUR = '1'` | télécharge aussi le modèle du correcteur : 2,7 Go avec une carte NVIDIA, 1,3 Go sinon (`'2B'` ou `'4B'` pour forcer). Par défaut, non |
 | `$env:SOOAVOICE_SANS_LANCEMENT = '1'` | ne lance pas l'application à la fin |
 | `$env:SOOAVOICE_SANS_DEMARRAGE = '1'` | ne lance pas Sooavoice au démarrage de Windows |
 | `$env:SOOAVOICE_DOSSIER = 'D:\Sooavoice'` | autre dossier d'installation |
 
-Avec l'installateur déjà téléchargé : `Sooavoice-Setup-X.Y.Z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. Ajoutez `/MERGETASKS="!modeles"` pour ne pas télécharger les modèles, `"!demarrage"` pour ne pas lancer Sooavoice avec Windows.
+Avec l'installateur déjà téléchargé : `Sooavoice-Setup-X.Y.Z.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`. Ajoutez `/MERGETASKS="!modeles"` pour ne pas télécharger les modèles, `"!demarrage"` pour ne pas lancer Sooavoice avec Windows, `"correcteur"` pour télécharger aussi le modèle du correcteur.
 
 ### Vérifier
 
@@ -219,7 +220,7 @@ flowchart LR
     ENG -. repli CPU<br/>small-q5_1 .-> TXT
     TXT --> CMD{"🗣️ Commande<br/>vocale ?"}
     CMD -- non --> WIN["⌨️ SendInput<br/>au curseur"]
-    CMD -- oui --> ACT["Apetaho · Fafao · Alefa"]
+    CMD -- oui --> ACT["Apetaho · Fafao · Alefa · Amboary"]
     WIN -. curseur Synergy<br/>sur une autre machine .-> RELAY["🖧 Relais Linux<br/>ChaCha20-Poly1305"]
 
     classDef night fill:#0a1b3d,stroke:#3b82f6,color:#fff
@@ -263,9 +264,12 @@ Dites le mot **seul, entre deux pauses**. Dans une phrase, il est tapé normalem
 | **Fafao** | *fa-fa-ou* | « efface-le » | efface les **5 derniers mots** dictés |
 | **Fafao daholo** | *fa-fa-ou da-ou-lou* | « efface tout » | efface **tout** ce que Sooavoice vient de taper |
 | **Alefa** | *a-lé-f* | « vas-y », « envoie » | `Entrée`, avec des garde-fous de pause |
+| **Amboary** | *am-bou-ari* | « répare-le » | corrige ce que Sooavoice vient de taper, sans changer le sens (bulle avec « Annuler ») |
 
 > [!TIP]
 > Comme Whisper est forcé en français, il écrit ces mots de façons variables. Sooavoice accepte des dizaines de variantes (« Apetao », « Aleph », « Fafaux »…). Le prompt les fait reconnaître **46 fois sur 48**. Si Whisper les écrit encore autrement avec votre voix, l'apprentissage intégré les ajoute.
+
+**Correction auto** : sans rien dire, Sooavoice corrige ce qu'il a tapé après 2 s de silence (réglable de 1 à 10 s). Elle s'allume et s'éteint d'un clic sur le petit carré du coin du bouton flottant, ou par le menu. Le correcteur reprend l'orthographe, les accords, la ponctuation, les « euh » et les noms de votre vocabulaire. Il ne change jamais le sens et n'ajoute jamais de point final ; « Annuler » rend le texte d'origine. Tout se fait sur ce PC : le texte n'est envoyé nulle part. Détails : [`docs/UTILISATION.md`](docs/UTILISATION.md#commande-vocale--amboary--corriger).
 
 ---
 
@@ -390,6 +394,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Vulkan
 | 👥 Réunion : segmentation | `pyannote-segmentation-3-0.onnx` | 6 Mo |
 | 👥 Réunion : empreinte de locuteur | `3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` | 27 Mo |
 | 🟣 Pilote : voix | `sherpa-onnx-supertonic-3-tts-int8` | 123 Mo |
+| 🩹 Correcteur, carte NVIDIA *(sur demande : `-Correcteur 4B`)* | `Qwen3.5-4B-Q4_K_M.gguf` (Apache 2.0) | 2,7 Go |
+| 🩹 Correcteur, processeur *(sur demande : `-Correcteur 2B`)* | `Qwen3.5-2B-Q4_K_M.gguf` (Apache 2.0) | 1,3 Go |
+
+`-Correcteur auto` choisit selon la carte, `-CorrecteurSeul` ne vérifie pas les autres modèles. Le serveur du modèle (`llama-server`, llama.cpp b13559, licence MIT) est livré dans `llama\vulkan` et `llama\cpu` ; `scripts\package.ps1` le prend dans les archives officielles, vérifiées par SHA-256 (`scripts\paquet-llama.ps1`). Mesures : [`docs/MESURES-correcteur.md`](docs/MESURES-correcteur.md).
 
 </details>
 

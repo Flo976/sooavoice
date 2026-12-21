@@ -22,6 +22,12 @@ jamais.** Tout tourne sur le PC, sans Internet ni Claude.
 - Une phrase déjà corrigée n'est jamais recorrigée.
 - Le silence est mesuré par le détecteur de voix existant (`src/vad.rs`), qui découpe déjà les
   phrases sur les pauses.
+- Réalisé (`src/correction_auto.rs`, branché dans `app::output_loop`) : silence 2 s par défaut,
+  `[correcteur] delai_silence_s` (1 à 10) et `correction_auto` ; carré bleu (`accent_text`) cerné
+  de blanc dans le coin bas-droit, absent quand le mode est éteint ; zone de clic = coin bas-droit
+  (au-delà de 62 % en largeur et 60 % en hauteur). Une parole sans phrase fait repartir l'attente,
+  une frappe ou un clic l'arrête jusqu'à la phrase suivante. Rien n'est dit ni gardé dans
+  l'historique quand rien n'est corrigé.
 
 ## 2. La garantie du sens (exigence principale)
 
@@ -39,7 +45,7 @@ Le modèle propose, **un gardien écrit en Rust décide**. Le modèle n'est jama
 | Accents | même mot sans accents | a/à, ou/où, sur/sûr : liste fermée seulement |
 | Finale | accords (é/er/ez/ait…, s/x/e/nt) sur le même radical | changement de temps qui s'entend |
 | Élision, trait d'union | « l'ami », « est-ce » | « peut être » ↔ « peut-être » |
-| Hésitation | retirer euh, heu, hum, ben, bah | retirer bon, bien, alors ; rien ajouter |
+| Hésitation | retirer euh, heu, hum | retirer bon, bien, alors, ben, bah ; rien ajouter |
 | Doublon | retirer un mot répété à côté | « nous nous », « vous vous » |
 | Vocabulaire | vers un mot de `vocabulaire.txt` ou `remplacements.tsv` | depuis un mot déjà du vocabulaire |
 | Négation | ajouter « ne/n' » devant pas, jamais, rien, plus, aucun | retirer une négation |
@@ -106,7 +112,7 @@ Un banc intégré (sous-commande, comme le banc de transcription) :
 | Délai | médiane ≤ 1,5 s, pire cas ≤ 3 s ; abandon au-delà de 4 s (2 s sur NVIDIA) |
 | Installation | **validé :** llama-server dans l'installateur (~30 Mo) ; modèle téléchargé à la demande (case dans l'installateur, hash vérifié) |
 
-## 6 bis. Écarts proposés après la mesure 2 (à valider)
+## 6 bis. Écarts après la mesure 2 (point final : validé le 21/12/2026)
 
 - **Point final** : quand la phrase n'a pas de ponctuation de fin et que le modèle en ajoute une, le
   gardien retire ce point et juge le reste, au lieu de refuser toute la phrase. Le point n'est

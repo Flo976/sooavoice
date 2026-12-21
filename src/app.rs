@@ -15,10 +15,13 @@ use crate::relay::{self, RelayHub, SendResult};
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
+use crate::correct::{Annulation, CorrectHandle, CorrectService, Moteur, Reponse};
+use crate::correction_auto::{self, Action as AutoAction, Minuterie, Observation};
+use crate::reecriture::{self, Demande};
 use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
 use crate::voicecmd::{
-    CleanCommand, CleanKind, Command, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext, EnterRefusal,
-    PasteCommand, check_enter,
+    CleanCommand, CleanKind, Command, CorrectCommand, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext,
+    EnterRefusal, PasteCommand, check_enter,
 };
 use crate::voix::{Reglage, Voix};
 use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
@@ -59,6 +62,8 @@ pub struct OutputCtx {
     pub remote_copy: Mutex<Option<RemoteCopy>>,
     /// Commandes « Sooaclean » / « Sooaclean full » (None = jamais reconnues).
     pub clean: Option<Arc<CleanCtx>>,
+    /// Commande « Amboary » (corriger ; None = jamais reconnue, ex. banc d'essai).
+    pub correct: Option<Arc<CorrectCtx>>,
     /// Mode pilote : reçoit les phrases marquées pilote ; rien n'est tapé pendant une tâche.
     pub pilot: Option<PilotHandle>,
 }
@@ -200,6 +205,9 @@ pub struct CleanCtx {
     pub epoch: Arc<AtomicU64>,
     typed: Mutex<TypedBuffer>,
     prev_forced_cut: AtomicBool,
+    /// Jonction après une réécriture de « Amboary » (autre thread) : reprise par `deliver`, sous
+    /// `INPUT_LOCK`, dans le `*last` de `sv-output`.
+    last_pending: Mutex<Option<Option<LastInjection>>>,
 }
 
 impl CleanCtx {
@@ -219,7 +227,18 @@ impl CleanCtx {
             epoch,
             typed: Mutex::new(TypedBuffer::default()),
             prev_forced_cut: AtomicBool::new(false),
+            last_pending: Mutex::new(None),
         }
+    }
+
+    /// Nouvelle jonction après une réécriture (à appeler sous `INPUT_LOCK`).
+    fn set_last(&self, last: Option<LastInjection>) {
+        *self.last_pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(last);
+    }
+
+    /// Jonction laissée par une réécriture depuis la dernière phrase, s'il y en a une.
+    fn take_last(&self) -> Option<Option<LastInjection>> {
+        self.last_pending.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Avec les réglages de la configuration, tout activé (tests, essais).
@@ -276,11 +295,563 @@ impl CleanCtx {
     }
 }
 
+/// Commande « Amboary » (corriger ce que Sooavoice vient de taper) : réglages vus par le thread
+/// de sortie.
+pub struct CorrectCtx {
+    pub matcher: CorrectCommand,
+    /// Partagé avec l'App (case du menu).
+    pub enabled: Arc<AtomicBool>,
+    /// Service de correction (thread `sv-correct`) ; None = indisponible (tests, banc).
+    pub service: Option<CorrectHandle>,
+    /// Mode « correction auto » (partagé avec l'App).
+    pub auto: AutoPartage,
+    prev_forced_cut: AtomicBool,
+}
+
+/// Mode « correction auto » : réglages et blocage, écrits par l'App, lus par `sv-output`.
+#[derive(Clone, Default)]
+pub struct AutoPartage {
+    /// Mode allumé (`[correcteur] correction_auto`).
+    pub actif: Arc<AtomicBool>,
+    /// Silence (s) avant la correction (`[correcteur] delai_silence_s`).
+    pub delai_s: Arc<AtomicU32>,
+    /// Mode pilote ou réunion : jamais de correction auto.
+    pub bloque: Arc<AtomicBool>,
+}
+
+impl AutoPartage {
+    pub fn new(s: &CorrectorSettings) -> Self {
+        Self {
+            actif: Arc::new(AtomicBool::new(s.correction_auto)),
+            delai_s: Arc::new(AtomicU32::new(s.delai_silence_s)),
+            bloque: Arc::default(),
+        }
+    }
+}
+
+impl CorrectCtx {
+    pub fn new(settings: &CommandSettings, enabled: Arc<AtomicBool>, service: Option<CorrectHandle>, auto: AutoPartage) -> Self {
+        Self { matcher: CorrectCommand::from_settings(settings), enabled, service, auto, prev_forced_cut: AtomicBool::new(false) }
+    }
+
+    /// Avec les réglages de la configuration, activée, sans service ni mode auto (tests).
+    #[cfg(test)]
+    pub fn for_tests(settings: &CommandSettings) -> Self {
+        Self::new(settings, Arc::new(AtomicBool::new(true)), None, AutoPartage::default())
+    }
+
+    /// La correction auto peut tourner : mode allumé, hors pilote et réunion, service présent.
+    fn auto_possible(&self) -> bool {
+        self.auto.actif.load(Ordering::Relaxed)
+            && !self.auto.bloque.load(Ordering::Relaxed)
+            && !crate::vad::pilot_capture()
+            && self.service.is_some()
+    }
+
+    /// `Correct` si ce segment est « Amboary » prononcé seul entre deux pauses, et si la commande
+    /// est activée. À appeler pour CHAQUE segment (suivi des coupes forcées).
+    fn command(&self, t: &Transcript) -> Option<Command> {
+        let after_cut = self.prev_forced_cut.swap(t.forced_cut, Ordering::Relaxed);
+        if t.forced_cut || after_cut {
+            return None;
+        }
+        (self.enabled.load(Ordering::Relaxed) && self.matcher.matches(&t.text)).then_some(Command::Correct)
+    }
+}
+
+/// Libellés de « Amboary » dans l'historique.
+pub const CORRECT_COMMAND_LABEL: &str = "[Amboary]";
+pub const CORRECT_UNDO_LABEL: &str = "[Amboary annulé]";
+/// Longueur maximale de chaque côté de l'écart montré dans la bulle.
+const ECART_MAX_CHARS: usize = 60;
+
+/// Correction lancée : son jeton d'annulation, et « la réponse est traitée ».
+struct Lancee {
+    annulation: Annulation,
+    fini: Arc<AtomicBool>,
+}
+
+/// « Amboary » reconnu : la correction est demandée tout de suite.
+fn correction_demandee(t: &Transcript, ctx: &OutputCtx) {
+    let _ = lancer_correction(ctx, t.segment_id, t.backend, false);
+}
+
+/// Capture, sous le verrou du tampon, ce que Sooavoice a tapé dans ce champ depuis la dernière
+/// correction (et depuis la dernière frappe ou le dernier clic de l'utilisateur), l'envoie au
+/// service (thread `sv-correct`, hors `INPUT_LOCK` : la dictée continue), qui garde au plus les 3
+/// dernières phrases. La réponse est écrite par [`Ecrivain::ecrire`]. « Amboary » (`auto` faux) :
+/// une bulle le confirme tout de suite. Mode auto : rien n'est dit tant que rien n'est corrigé.
+/// None si rien n'a été demandé.
+fn lancer_correction(ctx: &OutputCtx, segment: u64, backend: BackendKind, auto: bool) -> Option<Lancee> {
+    let nom = if auto { "correction auto" } else { "commande « Amboary »" };
+    let (Some(service), Some(cc)) = (ctx.correct.as_ref().and_then(|c| c.service.as_ref()), ctx.clean.as_ref()) else {
+        info!(segment, "{nom} : correcteur indisponible");
+        return None;
+    };
+    let fg = foreground::foreground_window();
+    let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
+    if ctx.only_into.is_some_and(|h| h != hwnd) {
+        return None;
+    }
+    let focus = fg.as_ref().map(foreground::target_details).map_or(0, |d| d.focus);
+    let tctx = cc.context(hwnd, focus);
+    let notify = |text: &str, kind| {
+        if !auto {
+            ctx.events.send(AppEvent::Notify { text: text.into(), kind });
+        }
+    };
+    // Sans suivi des frappes, impossible de savoir si le curseur a bougé : rien.
+    let capture = if userinput::active() {
+        let b = cc.buffer();
+        b.a_corriger(&tctx).map(|(debut, reste)| {
+            (b.text_in(&tctx).unwrap_or_default().to_string(), debut, reste.to_string(), b.segments_depuis(debut))
+        })
+    } else {
+        None
+    };
+    let Some((attendu, debut, texte, segments)) = capture else {
+        if auto {
+            debug!(segment, "{nom} : rien de nouveau à corriger dans ce champ");
+        } else {
+            info!(segment, "{nom} : rien de nouveau à corriger dans ce champ");
+        }
+        notify("« Amboary » : rien de nouveau à corriger ici.", ToastKind::Info);
+        return None;
+    };
+    // Emojis, accents décomposés : le nombre de Retour arrière serait incertain.
+    if erase::composed_risk(&texte) {
+        cc.buffer().marquer_corrige(usize::MAX, &tctx);
+        info!(segment, "{nom} : caractères composés, pas de correction");
+        notify("« Amboary » : emojis ou caractères composés, texte laissé tel quel.", ToastKind::Info);
+        return None;
+    }
+    info!(segment, segments, chars = texte.chars().count(), "{nom} : correction demandée");
+    notify("« Amboary » : correction…", ToastKind::Info);
+    let ecrivain = Ecrivain {
+        clean: cc.clone(),
+        injection: ctx.injection.clone(),
+        history: ctx.history.clone(),
+        events: ctx.events.clone(),
+        only_into: ctx.only_into,
+        backend,
+        auto,
+        pilot: ctx.pilot.clone(),
+    };
+    let jeton: Arc<std::sync::OnceLock<Annulation>> = Arc::default();
+    let fini = Arc::new(AtomicBool::new(false));
+    let (j, f) = (jeton.clone(), fini.clone());
+    // Fragment au milieu d'une phrase : le modèle le juge seul, il n'y met pas de majuscule.
+    let suite = crate::correct::continue_une_phrase(&attendu[..debut]);
+    let a = service.corriger(texte, suite, Some(tctx), move |r| {
+        ecrivain.ecrire(r, attendu, debut, &|| j.get().is_some_and(Annulation::est_annulee), segment);
+        f.store(true, Ordering::SeqCst);
+    });
+    let _ = jeton.set(a.clone());
+    Some(Lancee { annulation: a, fini })
+}
+
+/// Mode « correction auto » sur le thread `sv-output` : la minuterie de silence
+/// ([`correction_auto::Minuterie`]) et la correction qu'elle a lancée.
+#[derive(Default)]
+struct AutoCorrection {
+    minuterie: Minuterie,
+    lancee: Option<Lancee>,
+    /// Dernière phrase tapée (journal, historique).
+    derniere: Option<(u64, BackendKind)>,
+}
+
+impl AutoCorrection {
+    /// L'état du monde : frappes et clics, paroles.
+    fn observer() -> Observation {
+        Observation {
+            saisie: userinput::strict_seq(),
+            parole: crate::vad::last_dictation_onset(),
+            parle: crate::vad::user_speaking(),
+        }
+    }
+
+    /// Après chaque phrase : une phrase tapée arme la minuterie (et prépare le modèle), toute
+    /// autre la désarme.
+    fn apres_phrase(&mut self, t: &Transcript, envoye: &str, ctx: &OutputCtx) {
+        let Some(cc) = ctx.correct.as_ref().filter(|c| c.auto_possible()) else {
+            return;
+        };
+        if envoye.is_empty() || t.pilot || t.meeting {
+            self.minuterie.autre_phrase();
+            return;
+        }
+        self.minuterie.phrase_tapee(Instant::now(), Self::observer());
+        self.derniere = Some((t.segment_id, t.backend));
+        if let Some(s) = cc.service.as_ref() {
+            s.prechauffer();
+        }
+    }
+
+    /// Un tic : lance ou annule la correction. Renvoie l'attente avant le prochain tic (None :
+    /// attendre la prochaine phrase).
+    fn tic(&mut self, ctx: &OutputCtx) -> Option<Duration> {
+        let cc = ctx.correct.as_ref()?;
+        if self.lancee.as_ref().is_some_and(|l| l.fini.load(Ordering::SeqCst)) {
+            self.lancee = None;
+            self.minuterie.terminee();
+        }
+        // Tâche du pilote en cours (lancée à sa touche, hors mode pilote) : rien n'est tapé.
+        if !cc.auto_possible() || ctx.pilot.as_ref().is_some_and(PilotHandle::task_active) {
+            if self.minuterie.couper() {
+                self.annuler("mode coupé ou bloqué");
+            }
+            return None;
+        }
+        let delai = correction_auto::delai(cc.auto.delai_s.load(Ordering::Relaxed));
+        match self.minuterie.tic(Instant::now(), Self::observer(), delai) {
+            AutoAction::Attendre(d) => d,
+            AutoAction::Lancer => {
+                let (segment, backend) = self.derniere.unwrap_or((0, BackendKind::Gpu));
+                // Comme « Amboary » (appelé depuis `deliver`) : capture sous `INPUT_LOCK`.
+                self.lancee = {
+                    let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    lancer_correction(ctx, segment, backend, true)
+                };
+                if self.lancee.is_none() {
+                    self.minuterie.terminee();
+                    return None;
+                }
+                Some(correction_auto::SONDE)
+            }
+            AutoAction::Annuler => {
+                self.annuler("parole, frappe ou clic");
+                None
+            }
+        }
+    }
+
+    fn annuler(&mut self, pourquoi: &str) {
+        if let Some(l) = self.lancee.take() {
+            l.annulation.annuler();
+            info!(motif = pourquoi, "correction auto : abandonnée");
+        }
+    }
+}
+
+/// Le clavier réel de la réécriture : la fenêtre relevée au moment d'écrire.
+struct ClavierReel<'a> {
+    cc: &'a CleanCtx,
+    injection: &'a InjectionSettings,
+    cible: Option<WindowInfo>,
+    details: foreground::TargetDetails,
+    /// Une frappe interrompue a laissé son reste au presse-papiers (`inject::leave_in_clipboard`) :
+    /// la copie de l'utilisateur est remplacée.
+    presse_papiers: bool,
+}
+
+impl reecriture::Clavier for ClavierReel<'_> {
+    fn contexte(&self) -> TypingContext {
+        let fg = foreground::foreground_window();
+        let focus = fg.as_ref().map(foreground::target_details).map_or(0, |d| d.focus);
+        self.cc.context(fg.as_ref().map_or(0, |w| w.hwnd), focus)
+    }
+
+    fn modificateurs_relaches(&mut self) -> bool {
+        foreground::wait_modifiers_released(Duration::from_millis(self.injection.modifier_wait_ms as u64))
+    }
+
+    fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)> {
+        let hwnd = self.cible.as_ref().map_or(0, |w| w.hwnd);
+        inject::send_backspaces(n, false, hwnd, self.injection)
+    }
+
+    fn taper(&mut self, texte: &str) -> Result<(), (usize, NotTypedReason)> {
+        let Some(w) = self.cible.as_ref() else {
+            return Err((0, NotTypedReason::NoWindow));
+        };
+        match inject::inject_into(texte, self.injection, w, &self.details) {
+            o if o.delivered() => Ok(()),
+            InjectOutcome::NotTyped(n) => {
+                self.presse_papiers |= n.in_clipboard;
+                Err((n.typed_chars, n.reason))
+            }
+            _ => Err((0, NotTypedReason::NoWindow)),
+        }
+    }
+}
+
+/// Écriture d'une correction (thread `sv-correct`) et de son annulation (thread `sv-annuler`).
+#[derive(Clone)]
+struct Ecrivain {
+    clean: Arc<CleanCtx>,
+    injection: InjectionSettings,
+    history: Option<Arc<History>>,
+    events: EventSink,
+    only_into: Option<isize>,
+    backend: BackendKind,
+    /// Lancée par le mode auto : bulle seulement quand le texte a été touché.
+    auto: bool,
+    /// Rien n'est écrit pendant une tâche du pilote (comme la dictée, `deliver`).
+    pilot: Option<PilotHandle>,
+}
+
+/// Libellé de la correction auto dans l'historique.
+pub const CORRECT_AUTO_LABEL: &str = "[Correction auto]";
+
+impl Ecrivain {
+    fn notify(&self, text: String, kind: ToastKind) {
+        self.events.send(AppEvent::Notify { text, kind });
+    }
+
+    /// Début des bulles : « « Amboary » » ou « Correction auto ».
+    fn nom(&self) -> &'static str {
+        if self.auto { "Correction auto" } else { "« Amboary »" }
+    }
+
+    fn label(&self) -> &'static str {
+        if self.auto { CORRECT_AUTO_LABEL } else { CORRECT_COMMAND_LABEL }
+    }
+
+    fn historique(&self, app: String, text: String, delivered: bool, latency_ms: u32) {
+        if let Some(h) = &self.history {
+            let entry = HistoryEntry {
+                at: chrono::Local::now(),
+                app,
+                text,
+                delivered,
+                in_clipboard: false,
+                latency_ms,
+                backend: self.backend,
+                dest: None,
+            };
+            if let Err(e) = h.append(&entry) {
+                warn!("historique : {e:#}");
+            }
+        }
+    }
+
+    /// Sous `INPUT_LOCK` : annulation (relue une fois le verrou obtenu : une phrase ou un ordre du
+    /// pilote a pu passer pendant l'attente), tâche du pilote, garde-fous de la dictée, puis
+    /// réécriture sous le verrou du tampon ; la jonction de la phrase suivante (`*last` de
+    /// `sv-output`) suit. Renvoie aussi l'application cible (historique) et « le presse-papiers a
+    /// été remplacé ».
+    fn appliquer(&self, d: &Demande, ecrit: bool, annulee: &dyn Fn() -> bool) -> (reecriture::Resultat, String, bool) {
+        let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(refus) = reecriture::bloque(annulee(), self.pilot.as_ref().is_some_and(PilotHandle::task_active)) {
+            return (reecriture::Resultat::Refuse(refus), String::new(), false);
+        }
+        let fg = foreground::foreground_window();
+        let details = fg.as_ref().map(foreground::target_details);
+        let app = fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default();
+        let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
+        if self.only_into.is_some_and(|h| h != hwnd) {
+            return (reecriture::Resultat::NonEcrit(NotTypedReason::TestWindowLost), app, false);
+        }
+        if ecrit && let Err(r) = inject::erase_guards(fg.as_ref(), details.as_ref(), &self.injection) {
+            return (reecriture::Resultat::NonEcrit(r), app, false);
+        }
+        let mut clavier = ClavierReel {
+            cc: &self.clean,
+            injection: &self.injection,
+            cible: fg,
+            details: details.unwrap_or_default(),
+            presse_papiers: false,
+        };
+        let mut buf = self.clean.buffer();
+        let res = reecriture::reecrire(&mut clavier, &mut buf, d);
+        match &res {
+            reecriture::Resultat::Reecrit { suivi: true, .. } | reecriture::Resultat::Restaure(_) => {
+                self.clean.set_last(buf.last_injection(d.ctx, Instant::now(), userinput::seq()));
+            }
+            reecriture::Resultat::Reecrit { suivi: false, .. } | reecriture::Resultat::Perdu { .. } => self.clean.set_last(None),
+            _ => {}
+        }
+        (res, app, clavier.presse_papiers)
+    }
+
+    /// Réponse du service : écrit la correction si rien n'a changé depuis la demande, sinon rien
+    /// (et le dit). Une bulle montre l'écart avec « Annuler ».
+    /// `annulee` : le jeton de la requête (relu sous `INPUT_LOCK`).
+    fn ecrire(&self, r: Reponse, attendu: String, debut: usize, annulee: &dyn Fn() -> bool, segment: u64) {
+        let latency_ms = r.duree.as_millis().min(u32::MAX as u128) as u32;
+        if r.annulee || annulee() {
+            info!(segment, requete = r.id, auto = self.auto, "commande « Amboary » : correction abandonnée (le texte a changé)");
+            if !self.auto {
+                self.notify("« Amboary » : correction abandonnée, le texte a changé.".into(), ToastKind::Info);
+            }
+            return;
+        }
+        let Some(ctx) = r.contexte else { return };
+        let d = Demande { ctx, attendu, debut: debut + r.debut, source: r.source.clone(), nouveau: r.texte.clone() };
+        let (res, app, presse_papiers) = self.appliquer(&d, r.change(), annulee);
+        let editions: usize = r.phrases.iter().map(|p| p.editions.len()).sum();
+        info!(
+            segment,
+            requete = r.id,
+            editions,
+            refusees = r.refus(),
+            ms = latency_ms,
+            resultat = %resultat_label(&res),
+            auto = self.auto,
+            "commande « Amboary » (corriger)"
+        );
+        let sans_modele = match &r.moteur {
+            Moteur::PasseSeule(raison) => format!(" (sans modèle : {raison})"),
+            Moteur::Modele(_) => String::new(),
+        };
+        use reecriture::Resultat as R;
+        match res {
+            R::Reecrit { garde, avant, apres, suivi, .. } => {
+                let ecart = reecriture::resume(&r.source, &r.texte, ECART_MAX_CHARS);
+                self.historique(
+                    app,
+                    format!("{} « {} » → « {} »", self.label(), r.source.trim(), r.texte.trim()),
+                    true,
+                    latency_ms,
+                );
+                let text = format!("Corrigé : {ecart}{sans_modele}");
+                if suivi {
+                    let annul = reecriture::annulation(&d, garde, &avant, &apres);
+                    let moi = self.clone();
+                    let fait = Arc::new(AtomicBool::new(false));
+                    let run = Arc::new(move || {
+                        if fait.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        let (moi, annul) = (moi.clone(), annul.clone());
+                        let r = std::thread::Builder::new().name("sv-annuler".into()).spawn(move || moi.annuler(&annul));
+                        if let Err(e) = r {
+                            warn!("thread sv-annuler : {e}");
+                        }
+                    });
+                    self.events.send(AppEvent::NotifyAction {
+                        text,
+                        kind: ToastKind::Info,
+                        action: ToastAction { label: "Annuler".into(), run },
+                    });
+                } else {
+                    self.notify(text, ToastKind::Info);
+                }
+            }
+            // Mode auto : rien n'est dit ni gardé quand rien ne change (chaque pause en ferait une
+            // ligne).
+            R::Inchange if self.auto => {}
+            R::Inchange => {
+                self.historique(app, format!("{CORRECT_COMMAND_LABEL} rien à corriger"), true, latency_ms);
+                let refus = match r.refus() {
+                    0 => String::new(),
+                    1 => " (une proposition refusée par le gardien)".into(),
+                    n => format!(" ({n} propositions refusées par le gardien)"),
+                };
+                self.notify(format!("« Amboary » : rien à corriger{refus}{sans_modele}."), ToastKind::Info);
+            }
+            res => self.echec(&res, app, latency_ms, "rien corrigé", false, presse_papiers),
+        }
+    }
+
+    /// « Annuler » : retape l'original par le même mécanisme, tant que rien n'a changé.
+    fn annuler(&self, d: &Demande) {
+        let (res, app, presse_papiers) = self.appliquer(d, true, &|| false);
+        info!(resultat = %resultat_label(&res), "commande « Amboary » : annulation");
+        match res {
+            reecriture::Resultat::Reecrit { .. } => {
+                self.historique(
+                    app,
+                    format!("{CORRECT_UNDO_LABEL} « {} » → « {} »", d.source.trim(), d.nouveau.trim()),
+                    true,
+                    0,
+                );
+                self.notify("Correction annulée : texte d'origine rétabli.".into(), ToastKind::Info);
+            }
+            reecriture::Resultat::Inchange => {}
+            res => self.echec(&res, app, 0, "annulation impossible", true, presse_papiers),
+        }
+    }
+
+    /// Bulle et historique d'une réécriture non faite ou interrompue.
+    /// `demande` : l'utilisateur a cliqué (« Annuler ») : il a une réponse, même en mode auto.
+    /// `presse_papiers` : une frappe interrompue y a laissé son reste (copie de l'utilisateur
+    /// remplacée), ce que la bulle dit.
+    fn echec(&self, res: &reecriture::Resultat, app: String, latency_ms: u32, quoi: &str, demande: bool, presse_papiers: bool) {
+        use reecriture::{Refus, Resultat as R};
+        // Mode auto : un refus ou un champ protégé ne se dit pas (rien n'a été touché) ; seule une
+        // réécriture interrompue se dit, comme pour « Amboary ».
+        if self.auto && !demande && matches!(res, R::Refuse(_) | R::NonEcrit(_)) {
+            return;
+        }
+        let nom = self.nom();
+        let (text, kind) = match res {
+            R::Refuse(Refus::ContexteChange) => (format!("{nom} : {quoi}, le curseur a pu bouger (frappe, clic ou autre fenêtre)."), ToastKind::Info),
+            R::Refuse(Refus::TexteChange | Refus::Incoherente | Refus::Annulee) => (format!("{nom} : {quoi}, le texte a changé entre-temps."), ToastKind::Info),
+            R::Refuse(Refus::TachePilote) => (format!("{nom} : {quoi}, tâche du pilote en cours."), ToastKind::Info),
+            R::Refuse(Refus::Composes) => (format!("{nom} : {quoi}, emojis ou caractères composés."), ToastKind::Info),
+            R::NonEcrit(r) => (format!("{nom} : {quoi}, {}.", r.describe()), ToastKind::Warning),
+            R::Restaure(r) => (texte_restaure(nom, quoi, r, presse_papiers), ToastKind::Warning),
+            R::Perdu { original, raison } => {
+                let copie = crate::win::clipboard::set_text_private(original).is_ok();
+                let fin = if copie { " La fin d'origine est dans le presse-papiers (Ctrl+V)." } else { "" };
+                (format!("{nom} : réécriture interrompue ({}), vérifiez le texte.{fin}", raison.describe()), ToastKind::Warning)
+            }
+            R::Reecrit { .. } | R::Inchange => return,
+        };
+        let interrompu = matches!(res, R::Perdu { .. } | R::Restaure(_));
+        if interrompu || matches!(res, R::NonEcrit(_)) {
+            self.historique(app, format!("{} {quoi} : {}", self.label(), resultat_label(res)), false, latency_ms);
+        }
+        self.notify(text, kind);
+    }
+}
+
+/// Bulle d'une frappe interrompue puis défaite (original retapé). Le reste non tapé a pu être
+/// laissé au presse-papiers par l'injection : on le dit, la copie de l'utilisateur est perdue.
+fn texte_restaure(nom: &str, quoi: &str, raison: &NotTypedReason, presse_papiers: bool) -> String {
+    let pp = if presse_papiers {
+        " Le presse-papiers contient maintenant un morceau de la correction (votre copie précédente a été remplacée)."
+    } else {
+        ""
+    };
+    format!("{nom} : {quoi} ({}), texte d'origine rétabli.{pp}", raison.describe())
+}
+
+/// Bulle au changement d'état du mode « correction auto ».
+fn texte_correction_auto(on: bool, delai_s: u32) -> String {
+    if on {
+        let s = if delai_s == 1 { "1 seconde".to_string() } else { format!("{delai_s} secondes") };
+        format!("Correction automatique allumée : après {s} de silence, Sooavoice corrige ce qu'il vient de taper.")
+    } else {
+        "Correction automatique éteinte.".into()
+    }
+}
+
+/// Résumé court d'une réécriture pour le journal (sans texte).
+fn resultat_label(r: &reecriture::Resultat) -> String {
+    use reecriture::Resultat as R;
+    match r {
+        R::Reecrit { efface, apres, suivi, .. } => {
+            format!("{efface} Retour arrière, {} caractères tapés{}", apres.chars().count(), if *suivi { "" } else { " (saisie pendant)" })
+        }
+        R::Inchange => "inchangé".into(),
+        R::Refuse(f) => format!("refusé : {f:?}"),
+        R::NonEcrit(r) => format!("non écrit : {}", r.describe()),
+        R::Restaure(r) => format!("frappe interrompue, original retapé : {}", r.describe()),
+        R::Perdu { raison, .. } => format!("interrompu : {}", raison.describe()),
+    }
+}
+
 /// Boucle du thread `sv-output` : se termine quand le moteur ferme son canal.
+/// Entre deux phrases, la minuterie du mode « correction auto » est sondée (`AutoCorrection`).
 pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx) {
     let mut last: Option<LastInjection> = None;
-    for t in rx {
-        deliver(&t, &ctx, &mut last);
+    let mut auto = AutoCorrection::default();
+    loop {
+        let t = match auto.tic(&ctx) {
+            None => match rx.recv() {
+                Ok(t) => t,
+                Err(_) => break,
+            },
+            Some(d) => match rx.recv_timeout(d) {
+                Ok(t) => t,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            },
+        };
+        let envoye = deliver(&t, &ctx, &mut last);
+        auto.apres_phrase(&t, &envoye, &ctx);
     }
     debug!("sv-output terminé");
 }
@@ -294,13 +865,20 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         return String::new();
     }
     let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // « Amboary » a réécrit la fin du texte depuis la dernière phrase : la jonction suit.
+    if let Some(l) = ctx.clean.as_ref().and_then(|cc| cc.take_last()) {
+        *last = l;
+    }
     // Session verrouillée pendant la transcription : rien n'est tapé ni gardé.
     if crate::vad::is_discarded(t.segment_id) {
         debug!(segment = t.segment_id, "phrase annulée (session verrouillée)");
         return String::new();
     }
-    // Mode pilote (marqué au début de la parole) : un ordre, JAMAIS tapé.
+    // Mode pilote (marqué au début de la parole) : un ordre, JAMAIS tapé. Il abandonne une
+    // correction en cours : l'ordre (Ctrl+V, Ctrl+Z, Entrée…) changera le champ par des frappes
+    // injectées, que ni le contexte ni le tampon ne voient.
     if t.pilot {
+        annuler_corrections(ctx);
         match ctx.pilot.as_ref() {
             Some(p) => p.utterance(Utterance {
                 segment_id: t.segment_id,
@@ -321,6 +899,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         && p.is_control_word(&t.text)
     {
         info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
+        annuler_corrections(ctx);
         p.utterance(Utterance {
             segment_id: t.segment_id,
             text: t.text.clone(),
@@ -356,8 +935,15 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         });
         return String::new();
     }
-    // Les deux reconnaisseurs voient chaque segment (suivi des coupes forcées).
+    // Les reconnaisseurs voient chaque segment (suivi des coupes forcées), avant la sortie
+    // anticipée d'Apetaho et d'Alefa.
     let clean_cmd = ctx.clean.as_ref().and_then(|cc| cc.command(t));
+    let correct_cmd = ctx.correct.as_ref().and_then(|c| c.command(t));
+    // Toute autre phrase (dictée ou commande) abandonne une correction en cours : le texte va
+    // changer, rien ne doit être réécrit par-dessus (contrat §1 bis).
+    if correct_cmd.is_none() {
+        annuler_corrections(ctx);
+    }
     if let Some(pc) = ctx.paste.as_ref()
         && let Some(cmd) = pc.key_command(t)
     {
@@ -385,6 +971,10 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     }
     if let (Some(cc), Some(cmd)) = (ctx.clean.as_ref(), clean_cmd) {
         run_clean_command(t, ctx, cc, cmd, last);
+        return String::new();
+    }
+    if correct_cmd == Some(Command::Correct) {
+        correction_demandee(t, ctx);
         return String::new();
     }
     // Curseur Synergy sur une autre machine : JAMAIS de frappe ici (le 02/11/2026, 4 phrases
@@ -478,6 +1068,13 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         latency_ms,
     }));
     text
+}
+
+/// Abandonne les corrections en file ou en cours (rien ne sera réécrit par-dessus).
+fn annuler_corrections(ctx: &OutputCtx) {
+    if let Some(s) = ctx.correct.as_ref().and_then(|c| c.service.as_ref()) {
+        s.annuler_tout();
+    }
 }
 
 /// Destination d'une phrase selon l'écran Synergy actif.
@@ -1001,6 +1598,12 @@ struct App {
     clean_enabled: Arc<AtomicBool>,
     clean_all_enabled: Arc<AtomicBool>,
     clean_words: Arc<AtomicU32>,
+    /// « Amboary » (corriger), partagé avec le thread de sortie.
+    correct_enabled: Arc<AtomicBool>,
+    /// Service de correction (thread `sv-correct` et serveur du modèle).
+    correct_service: Option<CorrectService>,
+    /// Mode « correction auto », partagé avec le thread de sortie.
+    correction_auto: AutoPartage,
     /// Incrémenté à chaque mise en route de l'écoute : ce qui a été tapé avant n'est plus effaçable.
     listen_epoch: Arc<AtomicU64>,
     /// Mode réunion.
@@ -1121,6 +1724,16 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     let clean_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_enabled));
     let clean_all_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_all_enabled));
     let clean_words = Arc::new(AtomicU32::new(cfg.commands.clean_words));
+    let correct_enabled = Arc::new(AtomicBool::new(cfg.commands.correct_enabled));
+    let correction_auto = AutoPartage::new(&cfg.correcteur);
+    // Correcteur : thread `sv-correct` (serveur du modèle lancé à la première correction).
+    let correct_service = match CorrectService::spawn(cfg.correcteur.clone(), shared_vocab.clone(), sink.clone()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            error!("correcteur indisponible : {e:#}");
+            None
+        }
+    };
     let listen_epoch = Arc::new(AtomicU64::new(0));
     // Suivi du bord de sortie du curseur : nomme l'écran Synergy distant (relais, historique).
     synergy::start_tracker();
@@ -1208,6 +1821,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             clean_words.clone(),
             listen_epoch.clone(),
         ))),
+        correct: Some(Arc::new(CorrectCtx::new(
+            &cfg.commands,
+            correct_enabled.clone(),
+            correct_service.as_ref().map(CorrectService::handle),
+            correction_auto.clone(),
+        ))),
     };
     let output = std::thread::Builder::new()
         .name("sv-output".into())
@@ -1259,6 +1878,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         clean_enabled,
         clean_all_enabled,
         clean_words,
+        correct_enabled,
+        correct_service,
+        correction_auto,
         listen_epoch,
         meeting: MeetingState::default(),
     };
@@ -1530,7 +2152,13 @@ impl App {
         // Une tâche du pilote se voit (point ambre) même hors du mode pilote.
         let task = matches!(self.pilot_phase, PilotPhase::Task | PilotPhase::Confirm);
         let pilot = (self.mode == Mode::Pilote || self.ptt_held || task).then_some(self.pilot_phase);
-        UiStatus { listen, backend: self.backend.clone(), error: self.error.clone(), pilot }
+        UiStatus {
+            listen,
+            backend: self.backend.clone(),
+            error: self.error.clone(),
+            pilot,
+            correction_auto: self.cfg.correcteur.correction_auto,
+        }
     }
 
     fn menu_state(&self) -> MenuState {
@@ -1558,6 +2186,9 @@ impl App {
             clean_command: self.cfg.commands.clean_enabled,
             clean_all_command: self.cfg.commands.clean_all_enabled,
             enter_command: self.cfg.commands.enter_enabled,
+            correct_command: self.cfg.commands.correct_enabled,
+            correction_auto: self.cfg.correcteur.correction_auto,
+            delai_silence_s: self.cfg.correcteur.delai_silence_s,
             enter_accept_soit: self.cfg.commands.enter_accept_soit,
             legacy_sooa: self.cfg.commands.legacy_sooa,
             clean_words: self.cfg.commands.clean_words,
@@ -1572,6 +2203,9 @@ impl App {
     }
 
     fn refresh_ui(&mut self) {
+        // Jamais de correction auto en mode pilote ni pendant une réunion.
+        let bloque = self.mode == Mode::Pilote || self.meeting.live.is_some();
+        self.correction_auto.bloque.store(bloque, Ordering::Relaxed);
         let status = self.ui_status();
         let menu = self.menu_state();
         if let Some(t) = self.tray.as_mut() {
@@ -1581,6 +2215,21 @@ impl App {
         if let Some(f) = self.float.as_mut() {
             f.set_status(&status);
         }
+    }
+
+    /// Carré du bouton flottant ou case du menu : allume ou éteint le mode « correction auto ».
+    fn toggle_correction_auto(&mut self) {
+        let on = !self.cfg.correcteur.correction_auto;
+        self.cfg.correcteur.correction_auto = on;
+        self.correction_auto.actif.store(on, Ordering::Relaxed);
+        info!(actif = on, "mode correction auto");
+        self.save_config();
+        if on && let Some(s) = self.correct_service.as_ref() {
+            // Le modèle se charge pendant que l'utilisateur dicte sa première phrase.
+            s.handle().prechauffer();
+        }
+        toast::show(&texte_correction_auto(on, self.cfg.correcteur.delai_silence_s), ToastKind::Info);
+        self.refresh_ui();
     }
 
     fn save_config(&self) {
@@ -1634,6 +2283,7 @@ impl App {
             AppEvent::SessionLocked(locked) => self.on_session_lock(locked),
             AppEvent::Hotkey(HotkeyAction::AddSelectionToVocab) => self.capture_selection(),
             AppEvent::Menu(m) => self.on_menu(m),
+            AppEvent::Float(FloatEvent::ToggleCorrectionAuto) => self.toggle_correction_auto(),
             AppEvent::Float(FloatEvent::Moved { x, y }) => {
                 self.cfg.ui.float_pos = Some((x, y));
                 self.save_config();
@@ -1657,6 +2307,7 @@ impl App {
             }
             AppEvent::Housekeeping => self.housekeeping(),
             AppEvent::Notify { text, kind } => toast::show(&text, kind),
+            AppEvent::NotifyAction { text, kind, action } => toast::show_action(&text, kind, action),
             AppEvent::Relay(r) => self.on_relay(r),
         }
     }
@@ -2100,6 +2751,29 @@ impl App {
                 self.save_config();
                 userinput::restore_foreground_after_menu();
             }
+            MenuAction::ToggleCorrectCommand => {
+                let on = !self.cfg.commands.correct_enabled;
+                self.cfg.commands.correct_enabled = on;
+                self.correct_enabled.store(on, Ordering::Relaxed);
+                info!(actif = on, "commande vocale « Amboary » (corriger)");
+                self.save_config();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleCorrectionAuto => {
+                self.toggle_correction_auto();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::SetDelaiSilence(n) => {
+                let n = n.clamp(correction_auto::DELAI_MIN_S, correction_auto::DELAI_MAX_S);
+                self.cfg.correcteur.delai_silence_s = n;
+                self.correction_auto.delai_s.store(n, Ordering::Relaxed);
+                info!(secondes = n, "correction auto : silence réglé");
+                self.save_config();
+                if self.cfg.correcteur.correction_auto {
+                    toast::show(&texte_correction_auto(true, n), ToastKind::Info);
+                }
+                userinput::restore_foreground_after_menu();
+            }
             MenuAction::ToggleEnterSoit => {
                 let on = !self.cfg.commands.enter_accept_soit;
                 self.cfg.commands.enter_accept_soit = on;
@@ -2448,6 +3122,10 @@ impl App {
         }
         if let Some(o) = self.output.take() {
             let _ = o.join();
+        }
+        // Après la sortie : plus aucune correction ne peut être demandée ; le serveur est arrêté.
+        if let Some(c) = self.correct_service.take() {
+            c.shutdown();
         }
         info!("arrêt terminé");
     }
@@ -3135,7 +3813,8 @@ mod tests {
             return;
         }
         let (tx, _rx) = unbounded();
-        let status = UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None };
+        let status =
+            UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false };
         let f = create_float_shown(Some((40, 40)), 48, &status, EventSink::detached(tx)).unwrap();
         let hwnd = windows::Win32::Foundation::HWND(f.hwnd() as *mut core::ffi::c_void);
         let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool();
@@ -3235,6 +3914,130 @@ mod tests {
         let cc = CleanCtx::for_tests(&s);
         assert_eq!(cc.command(&transcript("Fafaille.", false)), Some(Command::Clean { words: 5 }));
         assert_eq!(cc.command(&transcript("Fafaille dolo.", false)), Some(Command::CleanAll));
+    }
+
+    /// « Amboary » : seulement prononcé seul, jamais après une coupe forcée, et si activé.
+    #[test]
+    fn amboary_reconnaissance_et_activation() {
+        let k = CorrectCtx::for_tests(&CommandSettings::default());
+        assert_eq!(k.command(&transcript("Amboary.", false)), Some(Command::Correct));
+        assert_eq!(k.command(&transcript("Amboarny.", false)), Some(Command::Correct));
+        assert_eq!(k.command(&transcript("Amboary le texte.", false)), None);
+        assert_eq!(k.command(&transcript("Une très longue phrase sans pause", true)), None);
+        assert_eq!(k.command(&transcript("Amboary.", false)), None, "suite d'un segment coupé de force");
+        assert_eq!(k.command(&transcript("Amboary.", false)), Some(Command::Correct));
+        k.enabled.store(false, Ordering::Relaxed);
+        assert_eq!(k.command(&transcript("Amboary.", false)), None, "désactivée dans le menu");
+        // Les autres reconnaisseurs ne la prennent pas pour eux.
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("Amboary.", false)), None);
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        assert_eq!(cc.command(&transcript("Amboary.", false)), None);
+        // Variantes apprises.
+        let s = CommandSettings { amboary_variants: vec!["En bois rit".into()], ..Default::default() };
+        assert_eq!(CorrectCtx::for_tests(&s).command(&transcript("En bois, rit !", false)), Some(Command::Correct));
+    }
+
+    /// Mode auto : seulement allumé, hors pilote et réunion, avec un service ; sinon la minuterie
+    /// ne s'arme pas et rien n'est sondé.
+    #[test]
+    fn correction_auto_conditions() {
+        let mut k = CorrectCtx::for_tests(&CommandSettings::default());
+        assert!(!k.auto_possible(), "éteint par défaut");
+        k.auto.actif.store(true, Ordering::Relaxed);
+        assert!(!k.auto_possible(), "sans service");
+        let auto = AutoPartage::new(&CorrectorSettings { correction_auto: true, delai_silence_s: 4, ..Default::default() });
+        assert!(auto.actif.load(Ordering::Relaxed) && !auto.bloque.load(Ordering::Relaxed));
+        assert_eq!(auto.delai_s.load(Ordering::Relaxed), 4);
+        k.auto = auto;
+        let (tx, _rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: None,
+            injection: InjectionSettings::default(),
+            history: None,
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(k)),
+        };
+        let mut a = AutoCorrection::default();
+        a.apres_phrase(&transcript("Bonjour.", false), "Bonjour.", &ctx);
+        assert!(!a.minuterie.armee(), "sans service, rien n'est armé");
+        assert_eq!(a.tic(&ctx), None);
+        assert_eq!(texte_correction_auto(false, 2), "Correction automatique éteinte.");
+        assert!(texte_correction_auto(true, 1).contains("après 1 seconde de silence"));
+        assert!(texte_correction_auto(true, 3).contains("après 3 secondes de silence"));
+    }
+
+    /// Un ordre du pilote abandonne la correction en cours (il changera le champ par des frappes
+    /// injectées que ni le contexte ni le tampon ne voient) ; une frappe interrompue qui a laissé
+    /// son reste au presse-papiers le dit.
+    #[test]
+    fn ordre_du_pilote_abandonne_la_correction() {
+        let service = CorrectHandle::detachee();
+        let k = CorrectCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)), Some(service.clone()), AutoPartage::default());
+        let (tx, _rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: None,
+            injection: InjectionSettings::default(),
+            history: None,
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(k)),
+        };
+        let a = service.corriger(" il viens demain".into(), false, None, |_| {});
+        assert!(!a.est_annulee());
+        let mut last = None;
+        let t = Transcript { segment_id: u64::MAX / 2 + 950, pilot: true, ..transcript("Colle.", false) };
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert!(a.est_annulee(), "l'ordre du pilote annule la correction");
+        // Bulle d'une frappe interrompue puis défaite.
+        let r = NotTypedReason::ModifiersHeld;
+        let sans = texte_restaure("Correction auto", "rien corrigé", &r, false);
+        assert!(sans.ends_with("texte d'origine rétabli."), "{sans}");
+        let avec = texte_restaure("Correction auto", "rien corrigé", &r, true);
+        assert!(avec.contains("presse-papiers") && avec.contains("remplacée"), "{avec}");
+    }
+
+    /// « Amboary » n'est jamais tapé ni mis dans l'historique (point d'entrée du correcteur).
+    #[test]
+    fn amboary_jamais_tape() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-amboary-{}", std::process::id()));
+        let history = Arc::new(History::open(&dir, 30).unwrap());
+        let (tx, rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: None,
+            injection: InjectionSettings::default(),
+            history: Some(history.clone()),
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            // Garde-fou du test : aucune fenêtre ne correspond, rien ne peut être tapé.
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(CorrectCtx::for_tests(&CommandSettings::default()))),
+        };
+        let mut last = None;
+        let t = Transcript { segment_id: u64::MAX / 2 + 900, ..transcript("Amboary.", false) };
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert!(rx.try_iter().next().is_none(), "aucune bulle");
+        assert!(history.recent(10).unwrap().is_empty(), "rien dans l'historique");
+        assert!(last.is_none());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// « Alefa » (et « Alpha ») : garde-fous complets de la touche Entrée.
@@ -3342,6 +4145,7 @@ mod tests {
             relays: Some(hub),
             remote_copy: Mutex::new(None),
             clean: None,
+            correct: None,
         };
         let mut last = None;
         deliver_remote(&transcript("Bonjour.", false), &ctx, "ubuntu-2823a28e", synergy::Source::DeskWindow, &mut last);
@@ -3386,6 +4190,7 @@ mod tests {
             relays: None,
             remote_copy: Mutex::new(None),
             clean: None,
+            correct: None,
         };
         // Identifiants hors de portée de `discard_all_pending` (appelé par d'autres tests en parallèle).
         let seg = |text: &str, id: u64, pilot: bool| Transcript { segment_id: u64::MAX / 2 + id, pilot, ..transcript(text, false) };
@@ -3614,6 +4419,7 @@ mod tests {
                 relays: None,
                 remote_copy: Mutex::new(None),
                 clean: None,
+                correct: None,
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {
@@ -3724,6 +4530,7 @@ mod tests {
                 relays: None,
                 remote_copy: Mutex::new(None),
                 clean: Some(Arc::new(CleanCtx::for_tests(&s))),
+                correct: None,
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {
@@ -3920,6 +4727,7 @@ mod tests {
                 relays: None,
                 remote_copy: Mutex::new(None),
                 clean: Some(Arc::new(CleanCtx::for_tests(&CommandSettings::default()))),
+                correct: None,
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {

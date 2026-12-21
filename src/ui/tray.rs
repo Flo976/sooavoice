@@ -39,6 +39,12 @@ pub const ID_CLEAN_CMD: &str = "clean_cmd";
 pub const ID_CLEAN_ALL_CMD: &str = "clean_all_cmd";
 pub const ID_ENTER_CMD: &str = "enter_cmd";
 pub const ID_ENTER_SOIT: &str = "enter_soit";
+pub const ID_CORRECT_CMD: &str = "correct_cmd";
+pub const ID_CORRECTION_AUTO: &str = "correction_auto";
+/// Préfixe du sous-menu « Correction automatique après » (`delai_silence:2`).
+pub const ID_DELAI_SILENCE_PREFIX: &str = "delai_silence:";
+/// Silences proposés dans le menu (config.toml accepte 1 à 10 s).
+pub const DELAI_SILENCE_CHOICES: [u32; 5] = [1, 2, 3, 5, 10];
 pub const ID_KEYWORDS: &str = "keywords";
 pub const ID_LEARN_CMDS: &str = "learn_commands";
 /// Préfixe du sous-menu « Fafao efface » (`clean_words:5`).
@@ -77,6 +83,8 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_CLEAN_ALL_CMD => MenuAction::ToggleCleanAllCommand,
         ID_ENTER_CMD => MenuAction::ToggleEnterCommand,
         ID_ENTER_SOIT => MenuAction::ToggleEnterSoit,
+        ID_CORRECT_CMD => MenuAction::ToggleCorrectCommand,
+        ID_CORRECTION_AUTO => MenuAction::ToggleCorrectionAuto,
         ID_LEARN_CMDS => MenuAction::LearnCommands,
         ID_MEETING => MenuAction::MeetingToggle,
         ID_MEETING_PAUSE => MenuAction::MeetingPause,
@@ -89,6 +97,13 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
                 return None;
             }
             MenuAction::SetCleanWords(n)
+        }
+        other if other.starts_with(ID_DELAI_SILENCE_PREFIX) => {
+            let n: u32 = other[ID_DELAI_SILENCE_PREFIX.len()..].parse().ok()?;
+            if !(1..=10).contains(&n) {
+                return None;
+            }
+            MenuAction::SetDelaiSilence(n)
         }
         other if other.starts_with(ID_VOIX_PREFIX) => {
             let nom = &other[ID_VOIX_PREFIX.len()..];
@@ -198,9 +213,19 @@ fn with_hotkey(base: &str, hk: &str) -> String {
 /// Ligne grisée des mots-clés actuels des commandes vocales.
 pub fn keywords_text(menu: &MenuState) -> String {
     format!(
-        "Mots-clés : Apetaho = coller, Fafao = effacer {} mots, Fafao daholo = tout effacer, Alefa = Entrée",
+        "Mots-clés : Apetaho = coller, Fafao = effacer {} mots, Fafao daholo = tout effacer, Alefa = Entrée, Amboary = corriger",
         menu.clean_words
     )
+}
+
+/// Case du mode « correction auto » (silence du menu).
+pub fn correction_auto_text(menu: &MenuState) -> String {
+    format!("Correction automatique (après {} s de silence)", menu.delai_silence_s)
+}
+
+/// Libellé d'un silence du sous-menu.
+pub fn delai_label(n: u32) -> String {
+    if n == 1 { "1 seconde".into() } else { format!("{n} secondes") }
 }
 
 /// Entrée de la commande « Fafao » (nombre de mots du menu).
@@ -251,6 +276,9 @@ struct Built {
     clean_all_cmd: CheckMenuItem,
     enter_cmd: CheckMenuItem,
     enter_soit: CheckMenuItem,
+    correct_cmd: CheckMenuItem,
+    correction_auto: CheckMenuItem,
+    delai_silence: Vec<(u32, CheckMenuItem)>,
     clean_words: Vec<(u32, CheckMenuItem)>,
     device_default: CheckMenuItem,
     devices: Vec<(DeviceId, CheckMenuItem)>,
@@ -377,6 +405,12 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.enter_cmd.set_checked(menu.enter_command);
     b.enter_soit.set_checked(menu.enter_accept_soit);
     b.enter_soit.set_enabled(menu.enter_command && menu.legacy_sooa);
+    b.correct_cmd.set_checked(menu.correct_command);
+    b.correction_auto.set_text(correction_auto_text(menu));
+    b.correction_auto.set_checked(menu.correction_auto);
+    for (n, item) in &b.delai_silence {
+        item.set_checked(menu.delai_silence_s == *n);
+    }
     for (n, item) in &b.clean_words {
         item.set_checked(menu.clean_words == *n);
     }
@@ -461,6 +495,23 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         menu.enter_accept_soit,
         None,
     );
+    let correct_cmd =
+        CheckMenuItem::with_id(ID_CORRECT_CMD, "Commande « Amboary » (corriger)", true, menu.correct_command, None);
+    let correction_auto =
+        CheckMenuItem::with_id(ID_CORRECTION_AUTO, correction_auto_text(menu), true, menu.correction_auto, None);
+    let delai_sub = Submenu::new("Correction automatique après", true);
+    let mut delai_silence = Vec::new();
+    for n in DELAI_SILENCE_CHOICES {
+        let item = CheckMenuItem::with_id(
+            format!("{ID_DELAI_SILENCE_PREFIX}{n}"),
+            delai_label(n),
+            true,
+            menu.delai_silence_s == n,
+            None,
+        );
+        delai_sub.append(&item)?;
+        delai_silence.push((n, item));
+    }
     let learn = MenuItem::with_id(ID_LEARN_CMDS, "Apprendre les commandes vocales…", true, None);
     let clean_sub = Submenu::new("« Fafao » efface", true);
     let mut clean_words = Vec::new();
@@ -490,7 +541,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     if menu.legacy_sooa {
         m.append(&enter_soit)?;
     }
-    m.append_items(&[&learn, &pair])?;
+    m.append_items(&[&correct_cmd, &correction_auto, &delai_sub, &learn, &pair])?;
     if retry_visible(menu) {
         m.append(&retry)?;
     }
@@ -520,6 +571,9 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         clean_all_cmd,
         enter_cmd,
         enter_soit,
+        correct_cmd,
+        correction_auto,
+        delai_silence,
         clean_words,
         device_default,
         devices,
@@ -558,6 +612,9 @@ mod tests {
             clean_command: true,
             clean_all_command: true,
             enter_command: true,
+            correct_command: true,
+            correction_auto: false,
+            delai_silence_s: 2,
             enter_accept_soit: true,
             legacy_sooa: false,
             clean_words: 5,
@@ -591,6 +648,10 @@ mod tests {
             (ID_CLEAN_ALL_CMD, MenuAction::ToggleCleanAllCommand),
             (ID_ENTER_CMD, MenuAction::ToggleEnterCommand),
             (ID_ENTER_SOIT, MenuAction::ToggleEnterSoit),
+            (ID_CORRECT_CMD, MenuAction::ToggleCorrectCommand),
+            (ID_CORRECTION_AUTO, MenuAction::ToggleCorrectionAuto),
+            ("delai_silence:1", MenuAction::SetDelaiSilence(1)),
+            ("delai_silence:10", MenuAction::SetDelaiSilence(10)),
             (ID_LEARN_CMDS, MenuAction::LearnCommands),
             ("clean_words:4", MenuAction::SetCleanWords(4)),
             ("clean_words:5", MenuAction::SetCleanWords(5)),
@@ -610,6 +671,9 @@ mod tests {
         assert_eq!(parse_menu_id("clean_words:0"), None);
         assert_eq!(parse_menu_id("clean_words:99"), None);
         assert_eq!(parse_menu_id("clean_words:x"), None);
+        assert_eq!(parse_menu_id("delai_silence:0"), None);
+        assert_eq!(parse_menu_id("delai_silence:11"), None);
+        assert_eq!(parse_menu_id("delai_silence:"), None);
         assert_eq!(parse_menu_id(&device_menu_id(None)), Some(MenuAction::SelectDevice(None)));
         let dev = DeviceId("{0.0.1.00000000}.{4f1c-é:x}".into());
         assert_eq!(parse_menu_id(&device_menu_id(Some(&dev))), Some(MenuAction::SelectDevice(Some(dev))));
@@ -631,6 +695,8 @@ mod tests {
         assert_eq!([voix_label("F1"), voix_label("M5"), voix_label("Windows")], ["F1 (femme)", "M5 (homme)", "Voix de Windows"]);
         assert_eq!(device_label("Casque R&D", false), "Casque R&&D");
         assert_eq!(device_label("Micro", true), "Micro (par défaut de Windows)");
+        assert_eq!(correction_auto_text(&s), "Correction automatique (après 2 s de silence)");
+        assert_eq!([delai_label(1), delai_label(5)], ["1 seconde", "5 secondes"]);
     }
 
     #[test]

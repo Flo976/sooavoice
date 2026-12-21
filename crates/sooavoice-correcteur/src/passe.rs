@@ -161,7 +161,7 @@ fn meilleure_forme<'v>(fen: &[Jeton], vocab: &'v Vocab) -> Option<&'v str> {
 
 use crate::garde::Forme;
 
-/// Retire euh, heu, hum, ben, bah (avec la virgule qui les accompagne).
+/// Retire euh, heu, hum (avec la virgule qui les accompagne) ; jamais « ben » ni « bah ».
 pub fn retirer_hesitations(texte: &str) -> String {
     let js = jetons::decouper(texte);
     let mut plages = Vec::new();
@@ -295,6 +295,9 @@ mod tests {
         assert_eq!(retirer_hesitations("Bon, euh, on fait le point."), "Bon, on fait le point.");
         assert_eq!(retirer_hesitations("Alors, euh, euh, la réunion"), "Alors, la réunion");
         assert_eq!(retirer_hesitations("j'ai vu Paul, euh, Marie"), "j'ai vu Paul, Marie");
+        // « ben », « bah » portent une nuance de ton : ils restent.
+        assert_eq!(retirer_hesitations("Bah oui, c'est prévu."), "Bah oui, c'est prévu.");
+        assert_eq!(retirer_hesitations("et ben je viens"), "et ben je viens");
         assert_eq!(retirer_hesitations("je viens, euh."), "je viens.");
         assert_eq!(retirer_hesitations("je viens euh"), "je viens");
         assert_eq!(retirer_hesitations("bon alors je viens"), "bon alors je viens");

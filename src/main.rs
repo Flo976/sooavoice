@@ -11,6 +11,8 @@ mod apprendre;
 mod audio;
 mod bench;
 mod config;
+mod correct;
+mod correction_auto;
 mod engine;
 mod erase;
 mod history;
@@ -18,6 +20,7 @@ mod logging;
 mod relay;
 mod meeting;
 mod pilot;
+mod reecriture;
 mod supervisor;
 mod types;
 mod ui;
@@ -55,7 +58,7 @@ enum Cmd {
     Bench(BenchArgs),
     /// Demande à l'instance en cours de s'arrêter proprement
     Quitter,
-    /// Apprentissage des commandes vocales (Apetaho, Fafao, Fafao daholo, Alefa) : 5 essais par
+    /// Apprentissage des commandes vocales (Apetaho, Fafao, Fafao daholo, Alefa, Amboary) : 5 essais par
     /// mot au micro, transcription comme en dictée, variantes proposées pour config.toml
     ApprendreCommandes {
         /// Lancé depuis le menu de l'application (qui est alors arrêtée sans confirmation)

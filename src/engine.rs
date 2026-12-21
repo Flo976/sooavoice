@@ -1041,6 +1041,31 @@ fn audio_ms(n_samples: usize) -> u32 {
 
 // ------------------------------------------------------------------ thread moteur
 
+/// Transcriptions de dictée en cours sur le thread moteur : le correcteur ne lance
+/// pas de phrase pendant ce temps quand il partage le calcul avec Whisper (`correct`).
+static TRANSCRIBING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Une transcription tourne-t-elle en ce moment ?
+pub fn transcription_en_cours() -> bool {
+    TRANSCRIBING.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Compte une transcription tant qu'il vit (rendu même sur une erreur ou une panique).
+struct Transcribing;
+
+impl Transcribing {
+    fn start() -> Self {
+        TRANSCRIBING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Transcribing {
+    fn drop(&mut self) {
+        TRANSCRIBING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Arrêt de l'appli demandé : une passe finale de réunion en cours s'interrompt au morceau suivant.
 static JOB_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1198,7 +1223,10 @@ fn engine_thread(
             return;
         }
         emit(EngineEvent::Busy { segment_id: seg.id });
-        match core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot) {
+        let busy = Transcribing::start();
+        let result = core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot);
+        drop(busy);
+        match result {
             Ok(o) => {
                 flush(core);
                 match o.text {

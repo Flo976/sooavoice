@@ -29,8 +29,13 @@ pub const VOCAB_FILE: &str = "vocabulaire.txt";
 pub const PROMPT_FILE: &str = "vocabulaire-prompt.txt";
 /// En tête du prompt de Whisper : la forme écrite des mots-clés malgaches des commandes vocales
 /// (Whisper est forcé en français : sans eux il écrit « À pétaou », « Fafaou », « Alpha »…).
-/// Court (60 caractères) : le reste du vocabulaire garde sa place.
-pub const COMMAND_PROMPT: &[&str] = &["Apetaho", "Fafao", "Fafao daholo", "Alefa", "Sooavoice", "Sooatek"];
+/// Court (64 caractères) : le reste du vocabulaire garde sa place.
+///
+/// « Amboary » y est, malgré la prudence appliquée à « Eny » (voir [`PILOT_PROMPT`]) : une
+/// recopie sur un bruit ne déclencherait qu'une correction de ce que Sooavoice vient de taper,
+/// jugée par le gardien (le sens ne change jamais) et annulable ; moins grave qu'un « Alefa »
+/// recopié (Entrée), déjà accepté ici. Sans le prompt, Whisper l'écrit « Amboarny ».
+pub const COMMAND_PROMPT: &[&str] = &["Apetaho", "Fafao", "Fafao daholo", "Alefa", "Amboary", "Sooavoice", "Sooatek"];
 /// Mots de contrôle du mode pilote, ajoutés en tête du prompt pour les seuls segments du pilote
 /// (banc TTS : « Ajanony » reconnu 3 fois plus souvent ; la dictée ne change pas). Jamais « Eny » :
 /// Whisper recopie volontiers un mot du prompt sur un bruit ou un quasi-silence, et une recopie
@@ -1208,7 +1213,7 @@ mod tests {
 
         let snap = s.snapshot(true, 600);
         // Mots-clés malgaches des commandes vocales d'abord, puis la liste courte personnelle.
-        assert!(snap.prompt.starts_with("Apetaho, Fafao, Fafao daholo, Alefa, Sooavoice, Sooatek, Tsingy, VeloNova, PHP2Shell"), "{}", snap.prompt);
+        assert!(snap.prompt.starts_with("Apetaho, Fafao, Fafao daholo, Alefa, Amboary, Sooavoice, Sooatek, Tsingy, VeloNova, PHP2Shell"), "{}", snap.prompt);
         assert_eq!(snap.prompt.matches("Sooatek").count(), 1, "pas de doublon");
         assert!(snap.prompt.chars().count() <= 600);
         assert!(snap.words.iter().any(|w| w == "Sooatek"));

@@ -221,8 +221,9 @@ pub(crate) fn backspace_inputs(n: usize, ctrl: bool) -> Vec<INPUT> {
 }
 
 /// Envoie `n` Retour arrière (ou Ctrl+Retour arrière) à `target_hwnd`, par paquets de
-/// `chunk_chars` ; entre deux paquets, s'arrête si Ctrl/Alt/Maj/Win est enfoncé ou si la fenêtre
-/// active a changé. Chaque paquet part d'un seul bloc (jamais entrelacé avec la frappe de
+/// `chunk_chars` ; avant chaque paquet (le premier compris), s'arrête si Ctrl/Alt/Maj/Win est
+/// enfoncé (Ctrl+Retour arrière effacerait des mots, Alt+Retour arrière vaut « Annuler ») ou si la
+/// fenêtre active a changé. Chaque paquet part d'un seul bloc (jamais entrelacé avec la frappe de
 /// l'utilisateur). Erreur : (Retour arrière certainement envoyés, raison).
 pub fn send_backspaces(
     n: usize,
@@ -237,7 +238,7 @@ pub fn send_backspaces(
         if fg != Some(target_hwnd) {
             return Err((done, NotTypedReason::SendInputRefused("la fenêtre active a changé pendant l'effacement".into())));
         }
-        if done > 0 && foreground::modifiers_down() {
+        if foreground::modifiers_down() {
             return Err((done, NotTypedReason::ModifiersHeld));
         }
         let k = chunk.min(n - done);

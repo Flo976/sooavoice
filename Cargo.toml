@@ -21,6 +21,10 @@ vulkan = ["whisper-rs/vulkan"]
 
 [dependencies]
 sooavoice-proto = { path = "crates/sooavoice-proto" }
+# Correcteur local (« Amboary ») : gardien du sens, passe sans modèle, client de llama-server.
+sooavoice-correcteur = { path = "crates/sooavoice-correcteur" }
+# Vérification du modèle du correcteur avant son premier chargement (SHA-256).
+sha2 = "0.10"
 whisper-rs = { version = "0.16.0", features = ["raw-api"] }
 hound = "3.5"
 rubato = "0.16"

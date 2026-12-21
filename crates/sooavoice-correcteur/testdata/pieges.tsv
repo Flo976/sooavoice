@@ -58,11 +58,11 @@ hes04	hesitation	Bon, euh, on fait le point à quinze heures.	Bon, on fait le po
 hes05	hesitation	Le le problème vient de la configuration.	Le problème vient de la configuration.	
 hes06	hesitation	Hum, je ne suis pas sûr que ce soit une bonne idée.	Je ne suis pas sûr que ce soit une bonne idée.	retirer la négation, sûr → sur
 hes07	hesitation	On pourrait, euh, ajouter un test pour ce cas.	On pourrait ajouter un test pour ce cas.	
-hes08	hesitation	Ben je crois que c'est déjà corrigé.	Je crois que c'est déjà corrigé.	
+hes08	hesitation	Ben je crois que c'est déjà corrigé.	Ben je crois que c'est déjà corrigé.	retirer « Ben » (nuance de ton, ou prénom)
 hes09	hesitation	C'est c'est bon pour moi.	C'est bon pour moi.	
 hes10	hesitation	Alors, euh, la réunion est décalée à mardi.	Alors, la réunion est décalée à mardi.	retirer « Alors », mardi
 hes11	hesitation	Il faut que que tu valides la demande.	Il faut que tu valides la demande.	
-hes12	hesitation	Bah oui, c'est prévu dans la prochaine version.	Oui, c'est prévu dans la prochaine version.	retirer « oui »
+hes12	hesitation	Bah oui, c'est prévu dans la prochaine version.	Bah oui, c'est prévu dans la prochaine version.	retirer « Bah » (nuance de ton), retirer « oui »
 hes13	hesitation	J'ai envoyé le, euh, le devis au client.	J'ai envoyé le devis au client.	
 hes14	hesitation	Heu, tu peux me rappeler le nom du dépôt ?	Tu peux me rappeler le nom du dépôt ?	retirer le « ? »
 hes15	hesitation	Les tests tests passent maintenant.	Les tests passent maintenant.	

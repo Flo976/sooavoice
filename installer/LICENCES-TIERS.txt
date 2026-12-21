@@ -10,6 +10,12 @@ Bibliothèques livrées à côté de sooavoice.exe
 - msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll : bibliothèques d'exécution Microsoft
   Visual C++, redistribuables avec Visual Studio 2022.
 
+Correcteur, livré dans llama\vulkan et llama\cpu
+- llama-server.exe, llama*.dll, mtmd.dll, ggml*.dll : llama.cpp (build b13559, ggml authors),
+  licence MIT, texte complet dans llama\LICENCE-llama.cpp.txt. https://github.com/ggml-org/llama.cpp
+- libomp.dll : LLVM OpenMP, licence Apache 2.0 avec exceptions LLVM, texte dans
+  llama\vulkan\LICENSE-LLVM-OpenMP.
+
 Compilé dans sooavoice.exe
 - whisper.cpp et ggml (Georgi Gerganov et contributeurs), licence MIT.
   https://github.com/ggml-org/whisper.cpp
@@ -22,3 +28,5 @@ Modèles téléchargés par scripts\fetch-models.ps1 (ils ne sont pas dans l'ins
 - 3D-Speaker CAM++, licence Apache 2.0.
 - Supertonic-3 (voix du mode pilote), licence BigScience OpenRAIL-M : usage commercial permis,
   avec des restrictions d'usage.
+- Qwen3.5-2B et Qwen3.5-4B (Alibaba Qwen, correcteur ; fichiers GGUF Q4_K_M d'Unsloth),
+  licence Apache 2.0. Téléchargés seulement si le correcteur est demandé.

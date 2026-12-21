@@ -2,7 +2,9 @@
 ;   ISCC /DAppVersion=0.1.0 /DStage=<dossier préparé> /O<sortie> installer\sooavoice.iss
 ; Par utilisateur, sans droits administrateur, dans %LOCALAPPDATA%\Programs\Sooavoice.
 ; Les modèles (1,9 Go) ne sont pas dans l'installateur : scripts\fetch-models.ps1 les télécharge
-; et vérifie leur SHA-256 à la fin de l'installation.
+; et vérifie leur SHA-256 à la fin de l'installation. Le correcteur (llama-server de llama.cpp, dans
+; llama\vulkan et llama\cpu) est livré ; son modèle (1,3 Go ou 2,7 Go selon la carte) ne l'est que
+; si la tâche « correcteur » est cochée (décochée par défaut), ou plus tard par le menu Démarrer.
 
 #ifndef AppVersion
   #error AppVersion manquant (lancer scripts\package.ps1)
@@ -45,6 +47,7 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
 [Tasks]
 Name: "modeles"; Description: "Télécharger les modèles de reconnaissance vocale (1,9 Go, vérifiés)"
+Name: "correcteur"; Description: "Correcteur automatique (télécharge environ 1,3 à 2,7 Go)"; Flags: unchecked
 Name: "demarrage"; Description: "Lancer Sooavoice au démarrage de Windows (écoute coupée)"
 Name: "bureau"; Description: "Créer une icône sur le Bureau"; Flags: unchecked
 
@@ -54,6 +57,8 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs crea
 [Icons]
 Name: "{userprograms}\Sooavoice"; Filename: "{app}\sooavoice.exe"
 Name: "{userprograms}\Sooavoice - télécharger les modèles"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -NoExit -File ""{app}\scripts\fetch-models.ps1"""; IconFilename: "{app}\sooavoice.exe"
+; Modèle du correcteur, choisi selon la carte (NVIDIA : 2,7 Go ; sinon 1,3 Go).
+Name: "{userprograms}\Sooavoice - télécharger le correcteur"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -NoExit -File ""{app}\scripts\fetch-models.ps1"" -Correcteur auto -CorrecteurSeul"; IconFilename: "{app}\sooavoice.exe"
 Name: "{userdesktop}\Sooavoice"; Filename: "{app}\sooavoice.exe"; Tasks: bureau
 
 [Registry]
@@ -71,8 +76,9 @@ var
   Code: Integer;
   Cmd: String;
 begin
+  // llama-server (correcteur) meurt avec Sooavoice (job Windows) ; il est compté par sûreté.
   Cmd := '$d=''' + Dir + '\''; ' +
-    '$p={ Get-Process sooavoice -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($d,[StringComparison]::OrdinalIgnoreCase) } }; ' +
+    '$p={ Get-Process sooavoice,llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($d,[StringComparison]::OrdinalIgnoreCase) } }; ' +
     'if(& $p){ Start-Process ($d+''sooavoice.exe'') quitter; Start-Sleep 3; & $p | Stop-Process -Force; Start-Sleep 1 }';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -ExecutionPolicy Bypass -Command "' + Cmd + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
@@ -96,20 +102,45 @@ begin
   Result := '';
 end;
 
+// Un seul appel de fetch-models.ps1 : modèles de la dictée, et celui du correcteur si demandé.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
+  Modeles, Correcteur: Boolean;
+  Params, Quoi, Raccourci: String;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('modeles') then
+  Modeles := WizardIsTaskSelected('modeles');
+  Correcteur := WizardIsTaskSelected('correcteur');
+  if (CurStep = ssPostInstall) and (Modeles or Correcteur) then
   begin
-    WizardForm.StatusLabel.Caption := 'Téléchargement des modèles (1,9 Go) : voir la fenêtre noire...';
-    if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-        '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}') + '\scripts\fetch-models.ps1"',
+    Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}') + '\scripts\fetch-models.ps1"';
+    if Correcteur then
+      Params := Params + ' -Correcteur auto';
+    if Modeles and Correcteur then
+      Quoi := 'des modèles (1,9 Go) et du correcteur (1,3 à 2,7 Go)'
+    else if Modeles then
+      Quoi := 'des modèles (1,9 Go)'
+    else
+    begin
+      Params := Params + ' -CorrecteurSeul';
+      Quoi := 'du correcteur (1,3 à 2,7 Go)';
+    end;
+    WizardForm.StatusLabel.Caption := 'Téléchargement ' + Quoi + ' : voir la fenêtre noire...';
+    if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params,
         '', SW_SHOW, ewWaitUntilTerminated, Code)) or (Code <> 0) then
+    begin
+      if Modeles then
+        Raccourci := '« Sooavoice - télécharger les modèles »'
+      else
+        Raccourci := '« Sooavoice - télécharger le correcteur »';
+      if Modeles and Correcteur then
+        Raccourci := Raccourci + ' puis « Sooavoice - télécharger le correcteur »';
       SuppressibleMsgBox('Les modèles ne sont pas tous téléchargés.' + #13#10 + #13#10 +
-        'Sooavoice est installé, mais ne transcrira pas sans eux. Vérifiez la connexion, puis lancez ' +
-        '« Sooavoice - télécharger les modèles » depuis le menu Démarrer : le téléchargement reprend où il s''est arrêté.',
+        'Sooavoice est installé, mais ne transcrira pas sans les modèles de reconnaissance (sans celui du ' +
+        'correcteur, seule la correction simple s''applique). Vérifiez la connexion, puis lancez ' + Raccourci +
+        ' depuis le menu Démarrer : le téléchargement reprend où il s''est arrêté.',
         mbError, MB_OK, IDOK);
+    end;
   end;
 end;
 

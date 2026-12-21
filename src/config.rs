@@ -43,6 +43,8 @@ pub struct Config {
     pub meeting: MeetingSettings,
     /// Mode pilote (ordres vocaux exécutés sur l'écran).
     pub pilot: PilotSettings,
+    /// Correcteur local (« Amboary »).
+    pub correcteur: CorrectorSettings,
     /// Relais appairés (machines Linux atteintes par Synergy). Dernier champ : tableaux `[[relays]]`.
     pub relays: Vec<RelaySettings>,
     /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
@@ -65,6 +67,7 @@ impl Default for Config {
             log: Default::default(),
             meeting: Default::default(),
             pilot: Default::default(),
+            correcteur: Default::default(),
             relays: Vec::new(),
             migrated: false,
         }
@@ -359,8 +362,15 @@ impl Config {
         c.fafao_daholo_variants =
             clean_variants(std::mem::take(&mut c.fafao_daholo_variants), "fafao_daholo_variants", 4, 28, &mut w);
         c.alefa_variants = clean_variants(std::mem::take(&mut c.alefa_variants), "alefa_variants", 3, 24, &mut w);
+        c.amboary_variants = clean_variants(std::mem::take(&mut c.amboary_variants), "amboary_variants", 3, 24, &mut w);
         clamp_u32(&mut c.clean_words, 1, 10, "commands.clean_words", &mut w);
         clamp_u32(&mut c.enter_min_pause_ms, 0, 10_000, "commands.enter_min_pause_ms", &mut w);
+        let k = &mut self.correcteur;
+        clamp_u32(&mut k.arret_minutes, 0, 1_440, "correcteur.arret_minutes", &mut w);
+        if k.delai_ms != 0 {
+            clamp_u32(&mut k.delai_ms, 500, 30_000, "correcteur.delai_ms", &mut w);
+        }
+        clamp_u32(&mut k.delai_silence_s, 1, 10, "correcteur.delai_silence_s", &mut w);
 
         // Mode pilote.
         let p = &mut self.pilot;
@@ -795,6 +805,7 @@ mod tests {
         let c = Config::default();
         assert!(!c.commands.legacy_sooa);
         assert!(c.commands.apetaho_variants.is_empty() && c.commands.alefa_variants.is_empty());
+        assert!(c.commands.correct_enabled && c.commands.amboary_variants.is_empty());
         // Config de Florent avant la migration : ses variantes « Sooa » sont gardées (inactives).
         let text = "[commands]\npaste_variants = [\"soit col\", \"so colle\"]\nclean_variants = [\"so clean\"]\n";
         let (c, w) = Config::from_toml_str(text).unwrap();
@@ -803,16 +814,17 @@ mod tests {
         assert_eq!(c.commands.paste_variants, vec!["soit col".to_string(), "so colle".to_string()]);
         let text = "[commands]\nlegacy_sooa = true\napetaho_variants = [\"Apetahou\", \"Apetahou\"]\n\
                     fafao_variants = [\"Fafaw\"]\nfafao_daholo_variants = [\"Fafa o da olo\", \"une phrase bien trop longue pour une commande\"]\n\
-                    alefa_variants = [\"Halefa\"]\n";
+                    alefa_variants = [\"Halefa\"]\namboary_variants = [\"Ambo ari\", \"Ambo ari\", \"une phrase bien trop longue pour une commande\"]\n";
         let (c, w) = Config::from_toml_str(text).unwrap();
         assert!(c.commands.legacy_sooa);
         assert_eq!(c.commands.apetaho_variants, vec!["Apetahou".to_string()]);
         assert_eq!(c.commands.fafao_variants, vec!["Fafaw".to_string()]);
         assert_eq!(c.commands.fafao_daholo_variants, vec!["Fafa o da olo".to_string()]);
         assert_eq!(c.commands.alefa_variants, vec!["Halefa".to_string()]);
-        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(c.commands.amboary_variants, vec!["Ambo ari".to_string()]);
+        assert_eq!(w.len(), 2, "{w:?}");
         let t = c.to_toml_string().unwrap();
-        assert!(t.contains("legacy_sooa = true") && t.contains("alefa_variants"), "{t}");
+        assert!(t.contains("legacy_sooa = true") && t.contains("alefa_variants") && t.contains("amboary_variants"), "{t}");
     }
 
     #[test]
@@ -834,6 +846,31 @@ mod tests {
     fn unknown_keys_are_ignored() {
         let (c, _) = Config::from_toml_str("[ui]\nfloat_size = 40\nancien_reglage = 3\n\n[inconnu]\nx = 1\n").unwrap();
         assert_eq!(c.ui.float_size, 40);
+    }
+
+    /// Mode « correction auto » : éteint et 2 s par défaut, délai borné de 1 à 10 s, gardé.
+    #[test]
+    fn correction_auto_reglages_et_persistance() {
+        let c = Config::default();
+        assert!(!c.correcteur.correction_auto);
+        assert_eq!(c.correcteur.delai_silence_s, 2);
+        let (c, w) = Config::from_toml_str("[correcteur]\ncorrection_auto = true\ndelai_silence_s = 0\n").unwrap();
+        assert!(c.correcteur.correction_auto);
+        assert_eq!(c.correcteur.delai_silence_s, 1);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (c, _) = Config::from_toml_str("[correcteur]\ndelai_silence_s = 60\n").unwrap();
+        assert_eq!(c.correcteur.delai_silence_s, 10);
+        let d = temp_dir("correction-auto");
+        let p = d.join("config.toml");
+        let mut c = Config::default();
+        c.correcteur.correction_auto = true;
+        c.correcteur.delai_silence_s = 7;
+        c.save(&p).unwrap();
+        let (back, w) = Config::load_or_default(&p);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(back.correcteur.correction_auto);
+        assert_eq!(back.correcteur.delai_silence_s, 7);
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

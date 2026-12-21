@@ -7,6 +7,8 @@
 //! - Déplacement manuel (capture souris), pas de `HTCAPTION` : en dessous de 4 px c'est un clic
 //!   (`FloatEvent::Clicked`), au-delà un glisser (`FloatEvent::Moved` au relâchement).
 //! - Clic droit → `FloatEvent::ContextMenu` (l'App affiche le menu du tray à cet endroit).
+//! - Clic (pas un glisser) commencé dans le coin bas-droit (`icons::dans_coin_correction`, zone du
+//!   carré « correction auto ») → `FloatEvent::ToggleCorrectionAuto` ; ailleurs `Clicked`.
 //! - DPI : taille = `size` × facteur DPI du moniteur, recalculée sur `WM_DPICHANGED`.
 
 use crate::types::{AppEvent, EventSink, FloatEvent, UiStatus};
@@ -61,6 +63,13 @@ struct Drag {
     cursor_start: (i32, i32),
     window_start: (i32, i32),
     moved: bool,
+    /// Appui dans le coin du carré « correction auto ».
+    coin: bool,
+}
+
+/// Événement d'un relâchement sans glisser, selon l'endroit de l'appui.
+pub fn click_event(coin: bool) -> FloatEvent {
+    if coin { FloatEvent::ToggleCorrectionAuto } else { FloatEvent::Clicked }
 }
 
 /// État partagé avec la procédure de fenêtre (thread principal uniquement).
@@ -311,7 +320,10 @@ unsafe extern "system" fn float_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_LBUTTONDOWN => {
-            st.drag.set(Some(Drag { cursor_start: cursor_pos(), window_start: window_pos(hwnd), moved: false }));
+            // Position de l'appui dans la fenêtre (coordonnées client signées, mot bas / mot haut).
+            let (x, y) = (get_low_word_signed(lparam.0), get_low_word_signed(lparam.0 >> 16));
+            let coin = icons::dans_coin_correction(x, y, st.px_size.get());
+            st.drag.set(Some(Drag { cursor_start: cursor_pos(), window_start: window_pos(hwnd), moved: false, coin }));
             st.pressed.set(true);
             unsafe { SetCapture(hwnd) };
             render(hwnd, st);
@@ -345,7 +357,7 @@ unsafe extern "system" fn float_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let (x, y) = window_pos(hwnd);
                     st.sink.send(AppEvent::Float(FloatEvent::Moved { x, y }));
                 } else {
-                    st.sink.send(AppEvent::Float(FloatEvent::Clicked));
+                    st.sink.send(AppEvent::Float(click_event(d.coin)));
                 }
             }
             LRESULT(0)
@@ -391,6 +403,17 @@ mod tests {
         assert!(classify_release((100, 100), (103, 97)));
         assert!(!classify_release((100, 100), (104, 100)));
         assert!(!classify_release((100, 100), (100, 90)));
+    }
+
+    #[test]
+    fn clic_du_coin() {
+        assert_eq!(click_event(true), FloatEvent::ToggleCorrectionAuto);
+        assert_eq!(click_event(false), FloatEvent::Clicked);
+        // Coordonnées d'un WM_LBUTTONDOWN : mot bas = x, mot haut = y.
+        let lp: isize = (40 << 16) | 44;
+        assert_eq!((get_low_word_signed(lp), get_low_word_signed(lp >> 16)), (44, 40));
+        assert!(icons::dans_coin_correction(44, 40, 48));
+        assert!(!icons::dans_coin_correction(24, 24, 48));
     }
 
     #[test]

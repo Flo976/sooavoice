@@ -10,9 +10,15 @@
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1 -Candidates
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1 -Correcteur auto
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\fetch-models.ps1 -Correcteur 4B -CorrecteurSeul
 #>
 param(
-    [switch]$Candidates  # télécharge aussi les variantes comparées lors des mesures
+    [switch]$Candidates,  # télécharge aussi les variantes comparées lors des mesures
+    # Modèle du correcteur (« Amboary », correction auto) : 2B (1,3 Go, processeur ou circuit
+    # intégré), 4B (2,7 Go, carte NVIDIA), auto (selon la carte, comme l'appli et install.ps1)
+    [ValidateSet('auto', '2B', '4B')][string]$Correcteur,
+    [switch]$CorrecteurSeul  # avec -Correcteur : rien d'autre (modèles de la dictée non vérifiés)
 )
 $ErrorActionPreference = 'Stop'
 $dest = Join-Path $env:LOCALAPPDATA 'Sooavoice\models'
@@ -23,6 +29,8 @@ $vad     = 'https://huggingface.co/ggml-org/whisper-vad/resolve/main'
 $seg     = 'https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main'
 $spk     = 'https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf'   # révision figée : le fichier CAM++ a changé sur main (décembre 2026)
 $ttsrel  = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models'
+$qwen2b  = 'https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main'
+$qwen4b  = 'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main'
 
 # Nom, URL de base, taille (octets), SHA-256 (valeurs de l'API Hugging Face, LFS)
 $models = @(
@@ -53,6 +61,26 @@ if ($Candidates) {
         @{ Name = 'wespeaker_en_voxceleb_resnet34_LM.onnx'; Base = $spk; Size = 26530550; Sha = 'e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012' }
         @{ Name = '3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx'; Base = $spk; Size = 39593761; Sha = '1a331345f04805badbb495c775a6ddffcdd1a732567d5ec8b3d5749e3c7a5e4b' }
     )
+}
+
+if ($CorrecteurSeul) {
+    if (-not $Correcteur) { throw '-CorrecteurSeul demande -Correcteur (auto, 2B ou 4B).' }
+    $models = @()
+    $archives = @()
+}
+
+# Correcteur : Qwen3.5 Q4_K_M (Apache-2.0), taille et SHA-256 de l'API Hugging Face (LFS).
+# auto : carte NVIDIA (dédiée) -> 4B sur la carte ; sinon (circuit intégré, processeur seul) -> 2B
+# sur le processeur. Même choix que le correcteur de l'appli (src/correct.rs, choisir_palier).
+if ($Correcteur -eq 'auto') {
+    $cartes = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    $Correcteur = if ($cartes -match 'NVIDIA') { '4B' } else { '2B' }
+    Write-Host "Carte graphique : $($cartes -join ', ') -> correcteur $Correcteur"
+}
+if ($Correcteur -eq '2B') {
+    $models += @{ Name = 'Qwen3.5-2B-Q4_K_M.gguf'; Base = $qwen2b; Size = 1280835840; Sha = 'aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223' }
+} elseif ($Correcteur -eq '4B') {
+    $models += @{ Name = 'Qwen3.5-4B-Q4_K_M.gguf'; Base = $qwen4b; Size = 2740937888; Sha = '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4' }
 }
 
 function Test-Model($path, $m) {

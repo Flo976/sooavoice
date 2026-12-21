@@ -125,6 +125,13 @@ pub struct Brut {
 impl Client {
     /// Lance `llama-server` sur un port libre de 127.0.0.1 et attend que `/health` réponde 200.
     pub fn lancer(cfg: &ConfigServeur) -> Result<Client> {
+        Self::lancer_avec(cfg, |_| {})
+    }
+
+    /// Comme [`Client::lancer`], avec `apres_lancement` appelé sur le processus dès sa création,
+    /// avant l'attente du chargement (l'appli le place dans un job Windows : il ne survit pas à
+    /// une fin brutale, même pendant le chargement du modèle).
+    pub fn lancer_avec(cfg: &ConfigServeur, apres_lancement: impl FnOnce(&Child)) -> Result<Client> {
         let port = port_libre()?;
         let mut cmd = Command::new(&cfg.exe);
         cmd.arg("-m")
@@ -159,6 +166,7 @@ impl Client {
         let enfant = cmd
             .spawn()
             .map_err(|e| Erreur::Processus(format!("lancement de {} : {e}", cfg.exe.display())))?;
+        apres_lancement(&enfant);
         let mut client = Client {
             hote: "127.0.0.1".into(),
             port,
@@ -189,7 +197,8 @@ impl Client {
     }
 
     /// Point d'accès existant, ex. `Client::distant("http://127.0.0.1:11434/v1", "qwen3.5:2b")` (Ollama).
-    /// Seul `http://` est géré.
+    /// Seul `http://` est géré, et seulement sur cette machine (127.0.0.1, localhost, [::1]) :
+    /// le texte dicté ne doit jamais partir sur le réseau.
     pub fn distant(url: &str, modele: &str) -> Result<Client> {
         let reste = url
             .strip_prefix("http://")
@@ -202,6 +211,9 @@ impl Client {
             Some((h, p)) => (h, p.parse().map_err(|_| Erreur::Reseau(format!("port invalide : {p}")))?),
             None => (hote_port, 80),
         };
+        if !matches!(hote, "127.0.0.1" | "localhost" | "[::1]") {
+            return Err(Erreur::Reseau(format!("adresse refusée (cette machine seulement) : {url}")));
+        }
         Ok(Client {
             hote: hote.to_string(),
             port,
@@ -442,7 +454,7 @@ pub const PROMPT_SYSTEME: &str = "\
 Tu corriges des phrases françaises tapées par une dictée vocale. Correction MINIMALE :
 - orthographe, accords (genre, nombre, participes, conjugaison), accents, majuscules et ponctuation ;
 - écriture exacte des noms du vocabulaire donné, quand la dictée les a mal transcrits ;
-- retire les hésitations (euh, heu, hum, ben, bah) et les mots répétés par erreur.
+- retire les hésitations (euh, heu, hum ; jamais ben, bah) et les mots répétés par erreur.
 Interdit : reformuler, remplacer un mot par un autre, ajouter ou retirer une information, changer un \
 nombre, une date, une heure, un nom, une négation, ajouter ou retirer un point d'interrogation.
 Si la phrase est déjà juste, recopie-la telle quelle.
@@ -563,7 +575,9 @@ pub fn corriger_texte(texte: &str, vocab: &Vocab, client: Option<&Client>) -> Co
     Correction { texte: sortie, phrases: details }
 }
 
-fn corriger_une(source: &str, vocab: &Vocab, client: Option<&Client>) -> DetailPhrase {
+/// Une phrase : passe sans modèle, puis modèle (délai : `client.delai`), puis gardien contre la
+/// phrase d'origine ; repli sur la sortie de la passe si refus, erreur ou délai.
+pub fn corriger_une(source: &str, vocab: &Vocab, client: Option<&Client>) -> DetailPhrase {
     let apres_passe = passe::corriger_phrase(source, vocab);
     let mut d = DetailPhrase {
         source: source.to_string(),
@@ -639,6 +653,9 @@ mod tests {
     fn adresse_distante() {
         let c = Client::distant("http://127.0.0.1:11434/v1", "qwen").unwrap();
         assert_eq!((c.hote.as_str(), c.port, c.base.as_str()), ("127.0.0.1", 11434, "/v1"));
+        assert!(Client::distant("http://exemple.com:11434/v1", "qwen").is_err());
+        assert!(Client::distant("http://192.168.1.5:11434/v1", "qwen").is_err());
+        assert!(Client::distant("http://localhost:11434/v1", "qwen").is_ok());
         assert!(Client::distant("https://exemple", "x").is_err());
     }
 

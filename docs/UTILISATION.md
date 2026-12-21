@@ -55,6 +55,16 @@ Les modèles vont dans `%LOCALAPPDATA%\Sooavoice\models` (taille et SHA-256 vér
 comparaison (q8_0, q5_0, base). Si le modèle de détection de voix manquait au lancement, il est
 rechargé à la prochaine activation de l'écoute : pas besoin de relancer l'appli.
 
+Correcteur (« Amboary », correction auto ; facultatif) : `-Correcteur auto` ajoute son modèle,
+choisi selon la carte (`Qwen3.5-4B-Q4_K_M.gguf`, 2,7 Go, avec une carte NVIDIA ;
+`Qwen3.5-2B-Q4_K_M.gguf`, 1,3 Go, sinon ; `2B` ou `4B` pour forcer), `-CorrecteurSeul`
+ne télécharge que lui. Modèles Qwen3.5 sous licence Apache 2.0. Son serveur, `llama-server`
+(llama.cpp b13559, licence MIT), est livré par l'installateur dans `llama\vulkan` et
+`llama\cpu` ; pour une copie compilée ici : `scripts\paquet-llama.ps1 -Stage
+"$env:LOCALAPPDATA\Programs\Sooavoice"` (archives officielles, vérifiées par SHA-256).
+L'installateur propose aussi la case **Correcteur automatique** (décochée), et le menu Démarrer
+**Sooavoice - télécharger le correcteur**.
+
 ## 2. Premier lancement
 
 Double-cliquez sur `%LOCALAPPDATA%\Programs\Sooavoice\sooavoice.exe` (ou créez-lui un raccourci).
@@ -125,10 +135,10 @@ Bon à savoir :
 - **Verrouillage de la session** (Win+L), déconnexion du Bureau à distance : l'écoute est coupée
   aussitôt, et ce qui était en cours de transcription est **jeté** (rien n'est tapé ni inscrit
   dans l'historique). Au retour, l'écoute reste coupée et une bulle le rappelle.
-- Quatre commandes vocales, des mots **malgaches** dits seuls entre deux pauses :
+- Cinq commandes vocales, des mots **malgaches** dits seuls entre deux pauses :
   **« Apetaho »** (colle le presse-papiers), **« Fafao »** (efface les 5 derniers mots dictés),
-  **« Fafao daholo »** (efface tout ce qui vient d'être dicté ici) et **« Alefa »** (touche
-  Entrée), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
+  **« Fafao daholo »** (efface tout ce qui vient d'être dicté ici), **« Alefa »** (touche
+  Entrée) et **« Amboary »** (corrige ce qui vient d'être dicté), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
 
 ### Quand le texte n'est pas tapé
 
@@ -184,9 +194,10 @@ d'équivalent français plausible (l'ancien préfixe « Sooa » était transcrit
 | **Fafao** | « fa-fa-ou » | « efface-le » | efface les 5 derniers mots dictés |
 | **Fafao daholo** | « fa-fa-ou da-ou-lou » | « efface tout » | efface tout ce que Sooavoice a tapé ici |
 | **Alefa** | « a-lé-f » (a final presque muet) | « envoie », « vas-y » | touche Entrée (après une pause) |
+| **Amboary** | « am-bou-ari » | « répare-le » | corrige ce que Sooavoice vient de taper |
 
 Le menu les rappelle : « Mots-clés : Apetaho = coller, Fafao = effacer 5 mots, Fafao daholo =
-tout effacer, Alefa = Entrée ».
+tout effacer, Alefa = Entrée, Amboary = corriger ».
 
 - **Seul, entre deux pauses** : le segment ne doit contenir **que** le mot-clé (1 à 3 mots
   transcrits, 4 pour « Fafao daholo »). « Apetaho le texte », « Alors fafao », « Alefa
@@ -199,21 +210,26 @@ tout effacer, Alefa = Entrée ».
   - Fafao : « Fafa o », « Fafaho », « Fafaou », « Fafaux », « Fafau »… ;
   - daholo : « daolo », « da olo », « dahoulou », « d'ahol », « daho lo », « daoulou »… ;
   - Alefa : « Aléfa », « Alépha », « Alef », « Aleph », « Alpha », « À l'effa », « Alif »… ;
+  - Amboary : « Amboarny », « Amboari », « Ambouari », « Ambo ari »… ;
   - et ce qui est **à une lettre** d'une de ces formes (si c'est assez long et commence par la
     même lettre).
 - **Jamais** une commande (exclus exprès) : « à pétaux », « fa fa », « le fafa », « da olo »
-  seul, « à l'effet », « la version alpha », « alphabet », « Alfa Romeo », « allez »…
+  seul, « à l'effet », « la version alpha », « alphabet », « Alfa Romeo », « allez », « Amboise »,
+  « Ambroise », « en bois rit »…
 - **« Alefa » (Entrée) a des garde-fous de pauses pour TOUTES ses formes**, parce qu'« Alpha »
   est un mot technique courant : au moins **1,2 s de silence avant** (mesuré par la détection de
   voix, début d'écoute compris), une **vraie pause après** (0,6 s), et refus si la phrase
   précédente est inachevée ou finit par un mot de liaison (voir « Alefa » plus bas). « Alpha »
   dit seul après une pause **envoie donc Entrée** ; dans une phrase (« la version alpha »), non.
-- **Le prompt de Whisper** commence par « Apetaho, Fafao, Fafao daholo, Alefa, Sooavoice,
-  Sooatek » : il écrit alors ces mots presque toujours correctement (mesure : 46 commandes
-  reconnues sur 48 avec ce prompt, 33 avec l'ancien, 22 sans prompt ; docs/MESURES.md).
+- **Le prompt de Whisper** commence par « Apetaho, Fafao, Fafao daholo, Alefa, Amboary,
+  Sooavoice, Sooatek » : il écrit alors ces mots presque toujours correctement (mesure, avant
+  l'ajout d'« Amboary » : 46 commandes reconnues sur 48 avec ce prompt, 33 avec l'ancien, 22 sans
+  prompt ; docs/MESURES.md). « Amboary » y est malgré le risque qu'il soit recopié sur un bruit :
+  le pire serait une correction non demandée, que le gardien du correcteur limite à l'orthographe
+  (le sens ne change jamais) et qu'on peut annuler. « Eny » (le oui du pilote) n'y est jamais.
 - **Si Whisper les écrit autrement chez vous** : lancez l'apprentissage (ci-dessous), ou ajoutez
   la transcription vue dans l'historique à `apetaho_variants`, `fafao_variants`,
-  `fafao_daholo_variants` ou `alefa_variants` (§ 8, relancer l'appli).
+  `fafao_daholo_variants`, `alefa_variants` ou `amboary_variants` (§ 8, relancer l'appli).
 
 #### Apprendre les commandes (votre voix)
 
@@ -236,7 +252,8 @@ Whisper écrit ces mots. Menu **Apprendre les commandes vocales…**, ou dans un
 4. Les formes non reconnues sont **proposées** comme variantes (Entrée = oui). Une forme faite
    uniquement de mots français courants (« Alpha », « à l'effet », « fa fa ») est signalée par un
    **ATTENTION** et n'est ajoutée que si vous tapez `o`. Une forme qui est déjà une **autre**
-   commande (« Fafao » pendant l'essai de « Fafao daholo ») n'est jamais ajoutée.
+   commande (« Fafao » pendant l'essai de « Fafao daholo »), ou un mot du pilote (« Ajanony »,
+   « Eny », « Tsia »), n'est jamais ajoutée.
 5. Les variantes acceptées sont écrites dans `config.toml` ; rapport :
    `%LOCALAPPDATA%\Sooavoice\banc\commandes-<date>.md` (transcriptions, statut, ajouts). **Aucun
    audio n'est conservé.**
@@ -399,6 +416,114 @@ premier mot effacé aussi : la phrase dictée ensuite se raccroche normalement.
 - **Désactiver** : menu **Commande « Fafao » (effacer 5 mots)** et **Commande « Fafao daholo » (tout effacer)**
   (cases à cocher), ou `clean_enabled` / `clean_all_enabled`.
 
+### Commande vocale « Amboary » (corriger)
+
+Dites **« Amboary »** (« répare-le », « am-bou-ari »), seul, entre deux pauses : Sooavoice
+corrige ce qu'il vient de taper dans le champ (noms du vocabulaire mal transcrits, accords,
+ponctuation, hésitations « euh », « heu », « hum », mots doublés), **sans jamais changer le sens**
+et sans rien envoyer sur Internet. « Ben » et « bah » restent (ils portent une nuance de ton).
+
+- **Portée** : ce que Sooavoice a tapé dans le champ depuis votre dernière frappe ou votre dernier
+  clic, et depuis la dernière correction (une phrase déjà corrigée ne l'est jamais deux fois), au
+  plus les 3 dernières phrases. Le mot lui-même n'est jamais tapé ; une bulle « correction… »
+  confirme tout de suite qu'il a été reconnu.
+- **Remplacement direct** : seule la fin qui change est effacée (Retour arrière) puis retapée, avec
+  la même règle que « Fafao » : même fenêtre, même champ, aucune frappe ni aucun clic de votre part
+  entre la demande et l'écriture, aucune phrase dictée entre-temps. Sinon rien n'est écrit et une
+  bulle le dit. Texte avec des emojis ou des accents décomposés : laissé tel quel (le nombre de
+  Retour arrière serait incertain).
+- **Bulle avec « Annuler »** : elle montre l'écart en court (« « cloud code » → « Claude Code » »,
+  « « euh » retiré »), ou « rien à corriger », 10 s. « Annuler » retape le texte d'origine par le
+  même mécanisme, tant que le curseur n'a pas bougé et que rien n'a été dicté depuis ; la bulle ne
+  prend pas le focus. Original et correction vont dans l'historique (« [Amboary] », « [Amboary
+  annulé] »), comme les autres commandes ; le journal ne garde que des comptes.
+- **Frappe interrompue** (fenêtre changée, touche tenue) : si l'effacement a eu lieu mais pas la
+  frappe, ce qui a été tapé est effacé et l'original retapé ; si même cela échoue, la fin d'origine
+  est mise dans le presse-papiers et une bulle demande de vérifier le texte.
+- **Modèle local** : sur une carte NVIDIA, Qwen3.5-4B sur la carte (abandon au-delà de 2 s) ;
+  sinon Qwen3.5-2B sur le processeur (abandon au-delà de 4 s ; sur un circuit intégré, le
+  processeur est deux fois plus rapide). Sans le modèle, seule la correction simple s'applique
+  (remplacements, vocabulaire, hésitations, mots doublés) et une bulle dit comment le télécharger :
+  menu Démarrer **Sooavoice - télécharger le correcteur** (choix selon la carte), ou
+  `scripts\fetch-models.ps1 -Correcteur 2B -CorrecteurSeul` (1,3 Go) ou `-Correcteur 4B`
+  (2,7 Go). Avant son premier chargement, le modèle est vérifié (taille et SHA-256, quelques
+  secondes, une seule fois : le résultat est noté dans `<modèle>.verifie`, refait si le fichier
+  change). Un modèle abîmé n'est pas chargé : une bulle le dit, et la même commande le remplace. Le
+  serveur du modèle (`llama-server`, dans `llama\vulkan` et `llama\cpu` à côté de
+  `sooavoice.exe`) démarre à la première correction, sans fenêtre, et s'arrête après 10 minutes
+  sans usage et à la fermeture de Sooavoice. S'il ne démarre pas, ou s'il dépasse le délai trois
+  phrases de suite, la correction simple prend le relais et le modèle est réessayé 10 minutes plus
+  tard. Quand le modèle partage le calcul avec Whisper (tout sauf une carte NVIDIA), il n'est pas
+  sollicité pendant qu'une phrase se transcrit : la dictée passe toujours d'abord. Une nouvelle
+  phrase dictée abandonne la correction en cours.
+- **Réglages** (`[correcteur]` de `config.toml`) : `materiel` = `"auto"` (défaut), `"gpu"`
+  (le modèle sur la carte, même un circuit intégré : Radeon 880M non mesurée), `"cpu"` ou
+  `"sans-modele"` ; `modele` (fichier .gguf du dossier des modèles, vide = selon le matériel) ;
+  `carte` (périphérique de llama-server, « Vulkan1 »…) ; `arret_minutes` (10 ; 0 = jamais) ;
+  `delai_ms` (0 = 2 s sur NVIDIA, 4 s sinon) ; `dossier_llama` (vide = à côté de l'exe).
+- **Reconnaissance** : voir les mots-clés malgaches ci-dessus (« Amboary », « Amboarny »,
+  « Ambouari »…), et `amboary_variants`. Jamais dans une phrase (« Amboary le texte » est tapé
+  tel quel), ni « Amboise », « Ambroise ».
+- **Désactiver** : menu **Commande « Amboary » (corriger)** (case à cocher), ou
+  `correct_enabled = false` dans `[commands]` : le mot est alors tapé comme du texte.
+
+#### Mode « correction auto »
+
+Sans rien dire : **après 2 secondes de silence** qui suivent une phrase tapée, Sooavoice corrige
+ce qu'il a tapé dans ce champ et qui n'a pas encore été corrigé (au plus les 3 dernières phrases),
+par le même mécanisme que « Amboary » : même gardien, même bulle « Annuler » quand le texte change.
+Éteint par défaut.
+
+- **Allumer / éteindre** : clic sur le **coin bas-droit du bouton flottant**, ou menu **Correction
+  automatique (après N s de silence)** (case à cocher). Une bulle confirme le changement. Allumé, un
+  **petit carré bleu cerné de blanc** est dessiné dans ce coin du bouton ; éteint, il n'y a pas de
+  carré (le coin reste cliquable). Le reste du bouton garde son clic (dictée) et le glisser.
+- **Silence** : sous-menu **Correction automatique après** (1, 2, 3, 5 ou 10 secondes), ou
+  `delai_silence_s` (1 à 10) dans `[correcteur]` de `config.toml` ; `correction_auto = true`
+  l'allume.
+- **Ce qui l'interrompt** : une nouvelle parole fait repartir l'attente ; une frappe ou un clic
+  l'arrête (rien n'est corrigé avant la phrase dictée suivante). Pendant le calcul, toute parole,
+  frappe ou clic abandonne la correction sans rien écrire.
+- **Discret** : rien n'est dit quand il n'y a rien à corriger, ni quand la correction est abandonnée
+  ou refusée ; seules les corrections faites vont dans l'historique (« [Correction auto] »).
+  Une phrase déjà corrigée (par le mode auto ou par « Amboary ») n'est jamais reprise.
+- **Jamais** en mode pilote ni pendant une réunion. Allumer le mode lance le modèle tout de suite
+  (il se charge pendant la première phrase).
+
+#### Ce que le correcteur garantit, et ce qu'il ne garantit pas
+
+Garanti (vérifié mot à mot par le gardien, après le modèle, pour chaque phrase) :
+
+- **Le sens ne change pas** : chaque écart doit être d'un type permis (majuscules, ponctuation,
+  accents, terminaisons d'accord, élision, trait d'union, hésitations « euh », « heu », « hum »,
+  mots doublés, noms du vocabulaire, « ne » de la négation, espace dans un nombre ou une heure), et
+  restent identiques les nombres, négations, noms propres, dates, heures, pronoms et questions. Au
+  moindre écart hors de cette liste, la phrase entière reste telle quelle (« refusée »).
+- **Pas de point final ajouté** : une phrase dictée sans point n'en reçoit pas (le gardien retire
+  un point ajouté par le modèle et juge le reste).
+- **Rien hors de la portée** : seulement ce que Sooavoice a tapé dans le champ, depuis votre
+  dernière frappe ou votre dernier clic, au plus les 3 dernières phrases, et jamais deux fois.
+- **Rien d'écrit si la situation a changé** : autre fenêtre, frappe, clic ou nouvelle phrase
+  entre la demande et l'écriture ; « Annuler » rend l'original.
+- **Délai borné** : une phrase non corrigée à temps (2 s sur NVIDIA, 4 s ailleurs) reste telle
+  quelle ; la dictée ne l'attend jamais.
+
+Pas garanti :
+
+- **Que tout soit corrigé** : un petit modèle laisse passer des fautes, et le gardien refuse
+  parfois une bonne correction par prudence (mesures : `docs/MESURES-correcteur.md`).
+- **Que la correction soit la bonne** quand deux graphies sont possibles (« a » ou « à »,
+  homophones) : le sens global est gardé, pas forcément l'intention ; relisez ce qui compte.
+- **Le compte exact des caractères** quand l'application modifie elle-même le texte (voir la
+  limite ci-dessous) : la correction s'abstient sur les emojis et accents décomposés, pas sur ces
+  cas-là.
+
+**Confidentialité** : tout reste sur ce PC. Le modèle tourne localement (`llama-server` écoute
+sur 127.0.0.1 seulement, sur un port libre, et s'arrête avec Sooavoice) ; aucun texte n'est envoyé
+sur Internet. Le seul téléchargement est celui du modèle, à votre demande. Le journal ne garde que
+des comptes et des durées, celui de `llama-server` (`correcteur-serveur.log`) ne contient pas
+le texte ; original et correction ne vont que dans l'historique, comme vos dictées.
+
 Limite : Sooavoice ne voit pas le texte de la fenêtre. Si l'application **modifie elle-même** ce
 qui vient d'être tapé (correction automatique de Word ou Outlook : « ... » → « … »,
 « oeuvre » → « œuvre », complétion automatique), le compte peut être faux d'autant de caractères :
@@ -423,11 +548,14 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
 - **Micro** : par défaut celui de Windows (suivi s'il change), ou un micro précis.
 - **Raccourcis…** : changer les deux raccourcis.
 - **Bouton flottant** : l'afficher ou le masquer.
+- **Correction automatique (après N s de silence)** et **Correction automatique après** : le mode
+  « correction auto » et son silence (voir « Amboary » ci-dessus).
 - **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
 - **Mots-clés : Apetaho = coller, Fafao = effacer 5 mots, Fafao daholo = tout effacer, Alefa =
-  Entrée** (ligne grisée) : les commandes vocales actuelles.
+  Entrée, Amboary = corriger** (ligne grisée) : les commandes vocales actuelles.
 - **Commande « Apetaho » (coller)**, **Commande « Fafao » (effacer 5 mots)**, **Commande « Fafao
-  daholo » (tout effacer)**, **Commande « Alefa » (Entrée, après une pause)** : activent /
+  daholo » (tout effacer)**, **Commande « Alefa » (Entrée, après une pause)**, **Commande
+  « Amboary » (corriger)** : activent /
   désactivent chaque commande ; **« Fafao » efface** : 3, 4, 5 (défaut) ou 6 mots.
 - **Apprendre les commandes vocales…** : 5 essais par mot-clé avec votre voix, variantes
   proposées (voir plus haut).
@@ -1580,6 +1708,10 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[commands]` | `alefa_variants` | `[]` | transcriptions supplémentaires de « Alefa » (3 mots ; mêmes garde-fous de pauses) |
 | `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Fafao », « Fafao daholo » (aussi dans le menu) |
 | `[commands]` | `enter_enabled` | true | commande vocale « Alefa » = touche Entrée (aussi dans le menu) |
+| `[commands]` | `correct_enabled` | true | commande vocale « Amboary » = corriger (aussi dans le menu) |
+| `[commands]` | `amboary_variants` | `[]` | transcriptions supplémentaires de « Amboary » (3 mots au plus ; remplies par l'apprentissage) |
+| `[correcteur]` | `correction_auto` | false | mode « correction auto » (carré du bouton flottant, case du menu) |
+| `[correcteur]` | `delai_silence_s` | 2 | silence (1 à 10 s) avant la correction auto |
 | `[commands]` | `enter_min_pause_ms` | 1200 | silence minimal avant « Alefa » (0 à 10 000 ms) ; voir ses garde-fous |
 | `[commands]` | `clean_words` | 5 | mots effacés par « Fafao » (1 à 10 ; menu : 3 à 6) |
 | `[commands]` | `clean_fallback_ctrl_backspace` | false | contexte perdu : Ctrl+Retour arrière × `clean_words` (efface aussi VOTRE texte) au lieu de ne rien faire |
@@ -1610,6 +1742,8 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Traces des tâches du pilote (Freefall, purgées comme l'historique) | `%LOCALAPPDATA%\Sooavoice\pilote\runs\` |
 | Textes de test personnels (`banc-perso.txt`) | `%LOCALAPPDATA%\Sooavoice\` |
 | Modèles | `%LOCALAPPDATA%\Sooavoice\models\` |
+| Modèle du correcteur et sa vérification (`Qwen3.5-…gguf`, `….gguf.verifie`) | `%LOCALAPPDATA%\Sooavoice\models\` |
+| Serveur du correcteur (`llama-server`, livré) | `llama\vulkan\` et `llama\cpu\` à côté de `sooavoice.exe` |
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |
 | Enregistrements du banc | `%LOCALAPPDATA%\Sooavoice\banc\` |
 | Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |
@@ -1658,6 +1792,9 @@ Rien de personnel n'est écrit dans le dépôt.
 | Pilote : « Ajanony », « Eny » ou « Tsia » mal compris | Les dire seuls, après une pause ; ajouter la transcription vue dans l'historique à `[pilot] …_variants`. |
 | Pilote : il ne parle pas | Menu **Réponses à voix haute** coché ? Réunion en cours ? Vérifier la sortie par défaut de Windows, puis `sooavoice.exe voix-essai "Bonjour."` : il affiche ce qui ne va pas. Réponses de Claude muettes ou mal formées après une mise à jour : fermer la fenêtre Claude. |
 | Une phrase dictée pendant que le pilote parlait a disparu | Le micro est sourd pendant la voix : maintenir la touche pour lui couper la parole. |
+| Correcteur : bulle « modèle … absent » | Menu Démarrer **Sooavoice - télécharger le correcteur**, ou `scripts\fetch-models.ps1 -Correcteur auto -CorrecteurSeul` ; pas besoin de relancer l'appli. |
+| Correcteur : bulle « modèle … abîmé ou incomplet » | Téléchargement interrompu ou fichier modifié : la même commande le remplace (taille et SHA-256 revérifiés). |
+| Correcteur : bulle « modèle indisponible (…) » | `llama\vulkan` ou `llama\cpu` absent ou incomplet : réinstaller. Sinon trop lent : voir `correcteur-serveur.log` dans les journaux ; `materiel = "cpu"` dans `[correcteur]` si la carte est trop occupée. |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 
 Lancé depuis WSL, l'exe tourne dans la session 0 de Windows (sans bureau) : ni icône, ni frappe,
