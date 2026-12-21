@@ -220,6 +220,77 @@ Remède dans les deux cas : le nom dans le vocabulaire personnel, ou une paire d
 
 Rapports ligne par ligne (hors dépôt) : `m5-pieges-passe.tsv`, `m5-pieges-passe-dico.tsv`.
 
+## Mesure 5 (21/12/2026) : voie prudente (troisième relecture)
+
+Changements de la crate et de l'appli (relecture de 30b1f64, constats A0 à A3) :
+- **Un mot inconnu n'est pas une preuve de faute** (A0) : un seul mot inconnu du dictionnaire
+  rouvrait le rapprochement de toute la fenêtre, or c'est le plus souvent un prénom (« Soa cette
+  semaine » → « Sooacette semaine », « claudia code » → « Claude Code », « malo gâche » →
+  « malgache »). Désormais, dans la passe et au gardien : plus aucun rapprochement approximatif,
+  vers aucune forme ; vers une forme de base, plus aucun collage de plusieurs mots, dictionnaire
+  ou non ; un mot seul aux mêmes lettres seulement s'il est inconnu du dictionnaire et n'a pas la
+  forme d'un nom propre possible (lettres seules avec une voyelle, en minuscules ou initiale seule
+  en capitale), ou si la forme est à casse mêlée (« GitHub »). Restent les paires exactes.
+- **Lettres seules françaises** (A1) : « à », « a », « y », « ô », « ù », « ç » comptent comme
+  françaises (« maths sup à base » ne devient plus « maths Supabase »).
+- **Formes de l'utilisateur** (A2) : plus « tout permis » ; collage de plusieurs mots aux mêmes
+  lettres seulement, avec un dictionnaire, si l'un des mots est inconnu et qu'aucun n'est un prénom
+  connu avec sa seule majuscule (« claude ») ; jamais depuis de vrais mots (« son net » reste même
+  avec « Sonnet » ajouté, « ma botte » même avec « Mayotte »).
+- **Mineurs** (A3) : « bah », « hum » après une conjonction sans virgule en fin de proposition
+  restent (« Il hésite entre oui et bah. ») ; le point d'une initiale ne finit plus la phrase dans
+  les jetons (« A. Bah, je crois. » reste) ; le vérificateur d'orthographe est borné (300 ms par
+  mot, 300 ms de réponses lentes sur 2 s ; au-delà, mis de côté 60 s : mode coupé), son ouverture
+  ratée est retentée après 5 min, et le premier mot est vérifié à l'ouverture (chargement).
+
+**Test de propriété** : 381 phrases ordinaires, plus 768 phrases aux noms (12 prénoms français,
+12 noms malgaches, en tête de phrase, au milieu, en minuscules et en suite de morceau, devant 8
+suites dont le collage approche une forme), croisées avec tout le vocabulaire de base, la table de
+base et un vocabulaire de l'utilisateur factice fait de mots français (« Sonnet », « Vitest »,
+« Malgache », « Mayotte », « Claude Code »…) ; dictionnaire factice fidèle à Windows (prénoms
+connus avec leur majuscule seulement, noms malgaches jamais). 0 faute, passe et gardien, dans les
+six configurations (75 952 à 79 060 candidats par test aux noms). Avec le code de 30b1f64 : 26 à 34
+fautes dans trois des quatre tests aux noms, et les 9 cas fixes des constats échouent. Contre le
+**dictionnaire réel du poste** (test `noms_contre_le_dictionnaire_du_poste`, ignoré par défaut,
+lancé une fois) : 262 344 candidats, 0 faute, dictionnaire resté disponible jusqu'au bout.
+
+**Banc, jeu piégé (195 cas), passe seule**, mêmes options que la mesure 4 :
+
+| Dictionnaire | Justes intactes | ≠ réf. | Précision | Rappel | Sens modifié (final) |
+|---|---|---|---|---|---|
+| Aucun (mode coupé) | 100 % (91/91) | 35,4 % | 100 % (36/36) | 33,3 % | 0/199 |
+| Mots du jeu connus de Windows | 100 % (91/91) | 36,4 % | 100 % (34/34) | 31,5 % | 0/199 |
+
+Sans dictionnaire, rien ne change par rapport à la mesure 4 (même rapport ligne à ligne). Avec le
+dictionnaire, un seul cas perdu : voc05 (« hugging face » → « Hugging Face », deux mots vers une
+forme de base).
+
+**Qwen3.5-4B non remesuré** : la RTX 5070 Ti n'avait que 4314 Mio libres (un llama-server d'un autre
+programme y tenait un modèle), sous les 4608 Mio que l'appli exige pour le 4B ; rien n'a été lancé.
+Les propositions du modèle passent par le même gardien.
+
+**Ce qui est perdu** (les 18 transcriptions de la mesure 4, passe seule, dictionnaire réel du
+poste) : tous les noms de plusieurs mots sans paire exacte restent tels quels, avec ou sans
+dictionnaire : « claude code », « cloude code », « google drive », « google meet », « vs code »,
+« google cloud », « hugging face », « cloud run », « nosy be », « mondial relay », « play right »,
+« lexik jwt ». Restent corrigés : « github actions » → « GitHub actions » (mot seul à casse mêlée),
+« php 8.3 » → « PHP 8.3 » (sigle sans voyelle), « next js » → « Next.js » (paire exacte), « github »
+→ « GitHub », « rgpd » → « RGPD ». « javascript » reste avec le dictionnaire (Windows le connaît).
+Aussi perdus : « cuda » → « CUDA », « yolo » → « YOLO » (forme d'un nom possible), les à-peu-près
+vers les formes de l'utilisateur (« cloude code », « lama cpp » → « llama.cpp »). Remède : une paire
+exacte dans `remplacements.tsv`. Limite gardée : une paire exacte de la table s'applique même
+après un prénom (« Soa tek » → « Sooatek »).
+
+Rapports ligne par ligne (hors dépôt) : `m6-pieges-passe.tsv`, `m6-pieges-passe-dico.tsv`.
+
+**Quatrième relecture** (casse du vocabulaire au gardien, mode coupé pour les formes de
+l'utilisateur, réponse manquante côté sûr, hésitation après une conjonction), mêmes options,
+rapports refaits sous les mêmes noms : sans dictionnaire, précision 100 % (35/35), rappel 32,4 %,
+justes intactes 91/91, 0/199 sens modifié ; un cas de plus perdu, voc07 (« Radéon » → « Radeon »,
+accent d'un mot seul vers une forme de l'utilisateur, refusé en mode coupé). Avec le
+dictionnaire : inchangé (34/34, rappel 31,5 %, 0/199). Test aux noms contre le dictionnaire réel
+du poste relancé une fois : 262 344 candidats, 0 faute.
+
 ## Ce qui est livré
 
 Les choix mesurés ci-dessus sont ceux de l'appli (`src/correct.rs`) : carte NVIDIA dédiée → Qwen3.5-4B Q4_K_M sur la carte (llama-server Vulkan, délai 2 s) ; circuit intégré ou processeur seul → Qwen3.5-2B Q4_K_M sur le processeur (llama-server CPU, délai 4 s ; l'iGPU Intel était deux fois plus lent que le processeur, la Radeon 880M n'est pas mesurée : `materiel = "gpu"` force la carte). llama-server vient des archives officielles de llama.cpp b13559 (`llama-b13559-bin-win-vulkan-x64.zip`, `llama-b13559-bin-win-cpu-x64.zip`), celles de ces mesures, dont `scripts/paquet-llama.ps1` vérifie le SHA-256. Les modèles sont téléchargés à la demande (`scripts/fetch-models.ps1 -Correcteur auto`) et vérifiés par l'appli avant leur premier chargement. Usage : [`docs/UTILISATION.md`](UTILISATION.md#commande-vocale--amboary--corriger).

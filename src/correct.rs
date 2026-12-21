@@ -1216,11 +1216,12 @@ impl Boucle {
         self.plan.as_ref().expect("plan calculé")
     }
 
-    /// Vocabulaire à jour (reconstruit seulement quand l'instantané de l'appli change).
+    /// Vocabulaire à jour (reconstruit quand l'instantané de l'appli change, ou quand le
+    /// dictionnaire du poste, absent à la construction, s'ouvre enfin).
     fn vocab(&mut self) -> Arc<Vocab> {
         let snap = self.vocab_src.lock().map(|v| v.clone()).unwrap_or_default();
         match &self.vocab {
-            Some((s, v)) if Arc::ptr_eq(s, &snap) => v.clone(),
+            Some((s, v)) if Arc::ptr_eq(s, &snap) && (v.a_un_dictionnaire() || crate::win::orthographe::francais().is_none()) => v.clone(),
             _ => {
                 let v = Arc::new(vocab_du_poste(&snap));
                 self.vocab = Some((snap, v.clone()));
@@ -1636,14 +1637,15 @@ mod tests {
         assert!(v.contient("Claude Code") && v.contient("Sooavoice"));
         assert_eq!(corr::passe("j'utilise soit voice tous les jours", &v), "j'utilise Sooavoice tous les jours");
         assert!(vocab_depuis(&VocabSnapshot::default()).est_vide());
-        // Contre-relecture : « Claude Code » de base ne se rapproche pas sans dictionnaire ; ajouté
-        // par l'utilisateur (en tête de la liste), si.
+        // Troisième relecture : plus aucun à-peu-près, ni vers « Claude Code » de base ni ajouté par
+        // l'utilisateur (en tête de la liste) ; seule une paire exacte le fait.
         assert_eq!(corr::passe("j'utilise cloude code", &v), "j'utilise cloude code");
         let perso = VocabSnapshot { personnels: 1, words: vec!["Claude Code".into(), "Sooavoice".into()], ..snap.clone() };
-        assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&perso)), "j'utilise Claude Code");
-        // Une paire ajoutée par l'utilisateur rend sa bonne forme à lui.
+        assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&perso)), "j'utilise cloude code");
+        // Une paire ajoutée par l'utilisateur rend sa bonne forme à lui, et s'applique exactement.
         let paire = VocabSnapshot { replacements: vec![Replacement { from: "klod code".into(), to: "Claude Code".into() }], ..snap.clone() };
-        assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&paire)), "j'utilise Claude Code");
+        assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&paire)), "j'utilise cloude code");
+        assert_eq!(corr::passe("j'utilise klod code", &vocab_depuis(&paire)), "j'utilise Claude Code");
         // Une paire de la table de base (copiée dans remplacements.tsv) reste de base, mais exacte.
         let base = VocabSnapshot { replacements: vec![Replacement { from: "clode code".into(), to: "Claude Code".into() }], ..snap.clone() };
         assert_eq!(corr::passe("j'utilise cloude code", &vocab_depuis(&base)), "j'utilise cloude code");

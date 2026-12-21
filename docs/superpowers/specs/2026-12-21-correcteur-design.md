@@ -36,6 +36,15 @@ jamais.** Tout tourne sur le PC, sans Internet ni Claude.
   machine : refus, vérifiés à la demande puis de nouveau sous `INPUT_LOCK`
   avant d'écrire ; une phrase que le modèle n'a pas jugée (délai, erreur, modèle absent) n'est
   jamais marquée « corrigé » ni annoncée « Corrigé » / « rien à corriger ».
+- Gestes des sous-commandes du pilote (`pilote-souris`, `pilote-ui`, `pilote-ordre`) : un préavis
+  par le canal (requête `geste`, vers l'application en service quel que soit son programme)
+  invalide le tampon jusqu'à la fin dite à la sortie, une fin par préavis accepté. Préavis refusé
+  (écriture en cours, canal pas encore ouvert, application d'avant le préavis) : rien ne part.
+  Limites : une sous-commande tuée sans dire sa fin laisse le tampon invalide 15 s (`DUREE_MAX_GESTE`) ;
+  un ordre long (tâche de Freefall, `--lire` de ChatGPT) renouvelle son préavis toutes les 5 s ;
+  pendant un geste en cours, l'application compte un renouvellement sans attendre le verrou des
+  saisies (il n'est pas refusé), le premier préavis seul l'attend ; une fin en erreur n'empêche
+  pas les suivantes ; les outils du navigateur de Claude ne préviennent pas.
 
 ## 2. La garantie du sens (exigence principale)
 
@@ -55,7 +64,7 @@ Le modèle propose, **un gardien écrit en Rust décide**. Le modèle n'est jama
 | Élision, trait d'union | « l'ami », « est-ce » | « peut être » ↔ « peut-être » |
 | Hésitation | retirer euh, heu, hum, ben, bah | retirer bon, bien, alors ; « Ben » prénom (« Ben arrive », « j'ai appelé ben ») ; hum, hm, ben, bah, beh qui sont des noms : après un titre (« M. Bah »), un déterminant (« un hum ») ou une préposition (« chez Ben »), avec une majuscule hors tête de phrase, « Bah » en tête devant un verbe (« Bah arrive ») ; plus généralement ces cinq-là hors tête de proposition (« un léger hum », « chaque hum », « il a dit bah ») ; une hésitation seule dans sa phrase (« Bah. », « Hum ! ») ; rien ajouter |
 | Doublon | retirer un mot-outil court répété à côté et suivi d'un mot (« le le serveur »), ou une suite répétée qui en contient un (« je vais je vais ») | tout autre mot répété (« son son. », « très très fort », « kif kif », « mora mora »), « nous nous », « vous vous », « est est », « elle elle », « elles elles », « lui lui » (« La zone Est est fermée », « Pour elle elle a tout fait ») ; trois copies et plus (« la la la ») ; une copie à majuscule hors tête de phrase (« La La Land ») |
-| Vocabulaire | vers une paire de `remplacements.tsv` (exacte ; une paire de base seulement si un mot de gauche est inconnu du dictionnaire et si elle ne change pas que la casse), ou depuis plusieurs mots proches d'une forme du vocabulaire ; vers une forme **de base** (listes livrées), seulement si l'un des mots dictés est inconnu du dictionnaire (§ 2.5) | depuis un mot déjà du vocabulaire ; à-peu-près depuis un mot seul (« conférence » → « Confluence ») ; de vrais mots français vers une forme de base, par rapprochement, collage ou casse (« mal caché » → « malgache », « son net » → « Sonnet », « qui vit est » → « Vitest », « Claude a codé » → « Claude Code »), en tête de phrase comme ailleurs |
+| Vocabulaire | vers une paire de `remplacements.tsv` (exacte ; une paire de base seulement si un mot de gauche est inconnu du dictionnaire et si elle ne change pas que la casse) ; sinon seulement les mêmes lettres (§ 2.5) : un mot seul inconnu du dictionnaire, sans forme de nom propre possible, vers une forme de base (« rgpd » → « RGPD », « github » → « GitHub ») ; vers une forme **de l'utilisateur**, un mot seul, ou plusieurs mots collés aux mêmes lettres accents compris dont l'un est inconnu du dictionnaire et aucun un prénom écrit en minuscules | tout à-peu-près, depuis un mot ou plusieurs, vers toute forme (« cloud code » → « Claude Code », « Soa cette » → « Sooacette », « malo gâche » → « malgache ») ; plusieurs mots vers une forme de base, dictionnaire ou non (« son net » → « Sonnet », « sup à base » → « Supabase », « hugging face » → « Hugging Face ») ; un mot qui peut être un nom propre vers une forme de base (« cuda » → « CUDA ») ; depuis un mot déjà du vocabulaire ; de vrais mots français vers une forme de l'utilisateur (« mal caché » → « Malgache », « ma botte » → « Mayotte »), en tête de phrase comme ailleurs |
 | Négation | ajouter « ne/n' » devant pas, jamais, rien, plus, aucun | retirer une négation |
 
 3. Invariants vérifiés en second filet, indépendamment de l'alignement : mêmes nombres (chiffres
@@ -74,8 +83,7 @@ Le modèle propose, **un gardien écrit en Rust décide**. Le modèle n'est jama
    français, et un mot que le dictionnaire ne sait pas juger aussi. La règle porte sur les mots
    dictés, jamais sur la forme visée (le dictionnaire connaît « Claude », « Malgache »). Sans
    dictionnaire, plusieurs mots ne vont jamais vers une forme de base ; un mot seul garde ses
-   règles (mêmes lettres accents compris, casse marquée). Les formes de l'utilisateur ne sont pas
-   concernées. Les paires de la table de base le sont : une paire de casse seule (« claude code » →
+   règles (mêmes lettres accents compris, casse marquée). Les formes de l'utilisateur suivent leurs propres règles (§ 2.6). Les paires de la table de base le sont : une paire de casse seule (« claude code » →
    « Claude Code ») suit les règles de la casse, une paire dont un mot de gauche est connu du
    dictionnaire n'est pas appliquée ; sans dictionnaire, la table livrée est tenue à cette règle
    par ses tests, et les paires de vrais mots (`assets/remplacements-base-vrais-mots.tsv` : « soit
@@ -89,6 +97,52 @@ Le modèle propose, **un gardien écrit en Rust décide**. Le modèle n'est jama
    de base proche, sans dictionnaire et avec un dictionnaire qui connaît tous leurs mots. Deux
    autres tests de classe : une hésitation qui peut être un nom et une répétition qui porte le
    sens ne sont jamais retirées.
+
+6. **Voie prudente** (troisième relecture du 21/12/2026). Un mot inconnu du dictionnaire n'est
+   jamais une preuve de faute : c'est le plus souvent un nom. Windows ne connaît pas les noms
+   malgaches (« Soa », « Hery », « Rakoto »), ni la plupart des prénoms écrits en minuscules
+   (« claudia », « malo »), que la dictée produit en mettant en minuscule le premier mot d'un
+   morceau qui continue une phrase. D'où, dans la passe et au gardien, pour le texte du modèle
+   aussi : (a) vers une forme de base, plus aucun rapprochement approximatif ni collage de
+   plusieurs mots, dictionnaire ou non ; restent les paires exactes de la table (hors vrais mots)
+   et un mot seul aux mêmes lettres, accents compris, inconnu du dictionnaire, qui n'a pas la
+   forme d'un nom propre possible ou dont la forme est à casse mêlée. **Forme d'un nom propre
+   possible** (dans le doute, oui) : lettres seules avec au moins une voyelle, tout en minuscules
+   ou la seule initiale en capitale, en tête de phrase comme ailleurs ; ne l'ont pas un mot à
+   chiffre ou à signe, un sigle sans voyelle (« rgpd »), un mot à plusieurs capitales
+   (« GITHUB »). **Casse mêlée** : une capitale après la première lettre d'un mot qui a aussi des
+   minuscules (« GitHub », « JavaScript ») ; aucun nom de personne ou de lieu de la base ne s'écrit
+   ainsi, alors qu'un sigle tout en capitales (« CUDA », « YOLO ») est trop proche de prénoms
+   (« Ada », « Eva »). (b) Vers une forme de l'utilisateur : collage de plusieurs mots seulement
+   aux mêmes lettres, accents compris, avec un dictionnaire, si l'un d'eux est inconnu et
+   qu'aucun n'est un prénom connu du dictionnaire avec sa seule majuscule (« claude ») ; jamais
+   sans dictionnaire ; aucun à-peu-près (le mot seul mal transcrit a sa voie sûre : la paire
+   exacte). (c) « à » et les lettres seules françaises (à, a, y, ô, ù, ç) comptent comme françaises.
+   (d) Le test de propriété est rejoué avec 24 prénoms et noms (français et malgaches), en tête de
+   phrase, au milieu, en minuscules et en suite de morceau, devant des suites dont le collage
+   approche une forme, avec un dictionnaire factice fidèle à Windows et un vocabulaire de
+   l'utilisateur fait de mots français (« Sonnet », « Malgache », « Mayotte »…) ; un test ignoré
+   par défaut le rejoue contre le dictionnaire réel du poste (`src/win/orthographe.rs`). Le
+   vérificateur d'orthographe est borné (300 ms par mot ; 300 ms de réponses lentes sur 2 s) :
+   au-delà, il est mis de côté 60 s et le correcteur travaille en mode coupé, comme sans
+   dictionnaire. **Perdu, assumé** : les noms de produits dictés en plusieurs mots (« hugging
+   face », « claude code », « google drive ») et les à-peu-près (« cloud code ») ne se corrigent
+   plus sans paire exacte dans `remplacements.tsv` ; un nom ajouté au vocabulaire personnel ne
+   se rapproche plus « toujours ».
+
+7. **Quatrième relecture** (même classe, même voie). Au gardien, une remise dans la casse d'une
+   forme du vocabulaire (« CUDA », « SEO », « Signal »), autre que la seule majuscule de tête d'un
+   mot en minuscules, suit les règles de la passe, en tête de phrase et sur un mot déjà capitalisé
+   aussi (« Cuda est une tante. » → « CUDA », « Mme Seo » → « Mme SEO » : refusés). Un mot tout en
+   capitales ne prend pas la casse d'une forme qui n'est pas à casse mêlée (« ATTENTION AU SIGNAL »
+   → « ATTENTION AU Signal » : refusé). En mode coupé (sans dictionnaire ou vérificateur en pause),
+   un mot seul vers une forme de l'utilisateur suit les règles d'un mot seul vers la base : mêmes
+   lettres accents compris, pas de forme de nom propre possible sauf casse mêlée (« Marché » →
+   « Marche », « nvidia » → « NVIDIA » : refusés). Une réponse manquante du dictionnaire sur la forme
+   capitalisée compte comme un prénom connu (côté sûr). Une hésitation qui suit une conjonction de
+   coordination en fin de proposition reste. **Limite écrite** : deux prénoms dictés sans virgule
+   dont le collage est un nom de l'utilisateur (« lova soa » → « Lovasoa ») sont collés si l'un est
+   inconnu du dictionnaire ; c'est la règle (b), et le cas est ambigu sans virgule.
 
 Conséquence assumée : le correcteur laissera passer des fautes plutôt que de risquer le sens.
 

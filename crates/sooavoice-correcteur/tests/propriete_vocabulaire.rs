@@ -4,141 +4,24 @@
 //! (phrases inventées), croisé avec tout assets/vocabulaire-base.txt et toute la table de base
 //! assets/remplacements-base.tsv (hors assets/remplacements-base-vrais-mots.tsv, que l'appli ne donne
 //! jamais au correcteur), sans dictionnaire (mode coupé) et avec un dictionnaire factice qui connaît
-//! tous les mots du corpus. Suivent les classes de la contre-relecture A2 et A3 : une hésitation qui
+//! tous les mots du corpus. Troisième relecture : les mêmes classes avec des prénoms et noms
+//! (français, malgaches, en minuscules), un dictionnaire factice fidèle à Windows et un
+//! vocabulaire de l'utilisateur fait de mots français (testsdata dans tests/commun). Suivent les classes de la contre-relecture A2 et A3 : une hésitation qui
 //! est un nom, une répétition qui porte le sens, jamais retirées.
 
 use std::sync::Arc;
 
+mod commun;
+
+use commun::*;
 use sooavoice_correcteur::{passe, verifier, DictionnaireListe, Origine, Vocab};
 
-const CORPUS: &str = include_str!("../testdata/phrases-ordinaires.txt");
-const BASE: &str = include_str!("../../../assets/vocabulaire-base.txt");
-const PAIRES_BASE: &str = include_str!("../../../assets/remplacements-base.tsv");
-const PAIRES_VRAIS_MOTS: &str = include_str!("../../../assets/remplacements-base-vrais-mots.tsv");
 const DICO_TABLE: &str = include_str!("../testdata/dico-table-base.txt");
-
-fn lignes(t: &str) -> Vec<&str> {
-    t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
-}
-
-fn paires(t: &str) -> Vec<(String, String)> {
-    lignes(t).iter().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect()
-}
-
-/// Les paires de base que l'appli donne au correcteur (voir src/correct.rs, `vocab_depuis`).
-fn paires_du_correcteur() -> Vec<(String, String)> {
-    let exclues = paires(PAIRES_VRAIS_MOTS);
-    paires(PAIRES_BASE).into_iter().filter(|p| !exclues.iter().any(|e| e.0.eq_ignore_ascii_case(&p.0) && e.1 == p.1)).collect()
-}
-
-fn vocab_base() -> Vocab {
-    Vocab::de_base(lignes(BASE), paires_du_correcteur())
-}
-
-/// Les formes visées : mots et expressions de base, et bonnes formes des paires.
-fn formes_de_base() -> Vec<String> {
-    let mut f: Vec<String> = lignes(BASE).into_iter().map(String::from).collect();
-    for (_, b) in paires(PAIRES_BASE) {
-        if !f.contains(&b) {
-            f.push(b);
-        }
-    }
-    f
-}
-
-/// Tous les mots du corpus, tels qu'écrits.
-fn mots_du_corpus(phrases: &[&str]) -> Vec<String> {
-    phrases.iter().flat_map(|p| p.split(|c: char| !c.is_alphanumeric())).filter(|m| !m.is_empty()).map(String::from).collect()
-}
-
-fn sans_accent(c: char) -> char {
-    match c {
-        'à' | 'â' | 'ä' => 'a',
-        'é' | 'è' | 'ê' | 'ë' => 'e',
-        'î' | 'ï' => 'i',
-        'ô' | 'ö' => 'o',
-        'ù' | 'û' | 'ü' => 'u',
-        'ç' => 'c',
-        'œ' => 'o',
-        _ => c,
-    }
-}
-
-fn norme(s: &str) -> Vec<char> {
-    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).map(sans_accent).collect()
-}
-
-fn distance(a: &[char], b: &[char]) -> usize {
-    let mut prec: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.iter().enumerate() {
-        let mut cour = vec![i + 1; b.len() + 1];
-        for (j, y) in b.iter().enumerate() {
-            cour[j + 1] = (prec[j] + usize::from(x != y)).min(prec[j + 1] + 1).min(cour[j] + 1);
-        }
-        prec = cour;
-    }
-    prec[b.len()]
-}
-
-/// Mots de la phrase séparés par des blancs (sans apostrophe ni trait), avec leurs bornes en octets,
-/// ponctuation de fin retirée.
-fn mots_espaces(p: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut debut = None;
-    for (i, c) in p.char_indices().chain(std::iter::once((p.len(), ' '))) {
-        if c.is_alphanumeric() {
-            debut.get_or_insert(i);
-        } else if let Some(d) = debut.take() {
-            let colle = |k: Option<char>| k.is_some_and(|k| matches!(k, '\'' | '’' | '-'));
-            if !colle(p[..d].chars().last()) && !colle(p[i..].chars().next()) {
-                out.push((d, i));
-            }
-        }
-    }
-    out
-}
-
-/// Candidats : chaque fenêtre de 1 à 3 mots voisins (séparés par un blanc) remplacée par une forme
-/// de base proche (mêmes lettres ou à quelques lettres près : tout ce qu'un rapprochement pourrait
-/// viser), telle qu'écrite et avec une majuscule initiale.
-fn candidats(p: &str, formes: &[String]) -> Vec<String> {
-    let ms = mots_espaces(p);
-    let mut out = Vec::new();
-    for k in 0..ms.len() {
-        for w in 1..=3 {
-            if k + w > ms.len() {
-                break;
-            }
-            let (d, f) = (ms[k].0, ms[k + w - 1].1);
-            if !p[d..f].chars().all(|c| c.is_alphanumeric() || c == ' ') {
-                break;
-            }
-            let ns = norme(&p[d..f]);
-            for forme in formes {
-                let nf = norme(forme);
-                if ns.len().abs_diff(nf.len()) > 3 || distance(&ns, &nf) > (nf.len() / 4).max(3) {
-                    continue;
-                }
-                let mut cap = forme.to_string();
-                if let Some(c) = forme.chars().next() {
-                    cap = c.to_uppercase().chain(forme.chars().skip(1)).collect();
-                }
-                for cible in [forme.to_string(), cap] {
-                    let c = format!("{}{}{}", &p[..d], cible, &p[f..]);
-                    if c != p && !out.contains(&c) {
-                        out.push(c);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
 
 fn verifier_corpus(v: &Vocab) {
     let phrases = lignes(CORPUS);
     assert!(phrases.len() >= 300, "corpus trop court : {}", phrases.len());
-    let formes = formes_de_base();
+    let formes = formes_visees();
     let mut fautes = Vec::new();
     let mut essais = 0;
     for p in &phrases {
@@ -259,4 +142,72 @@ fn repetitions_porteuses_jamais_retirees() {
     assert!(fautes.is_empty(), "{} fautes :\n{}", fautes.len(), fautes.join("\n"));
     // Le bégaiement simple part toujours.
     assert_eq!(passe("Je vois la la maison.", &v), "Je vois la maison.");
+}
+
+fn sans_fautes(phrases: &[String], v: &Vocab) {
+    let (f, essais) = fautes(phrases, v, &formes_visees());
+    assert!(essais > 1000, "trop peu de candidats : {essais}");
+    assert!(f.is_empty(), "{} fautes sur {} phrases et {essais} candidats :\n{}", f.len(), phrases.len(), f.join("\n"));
+}
+
+/// Troisième relecture (A0) : un nom inconnu du dictionnaire (prénom en minuscules, nom malgache)
+/// ne rouvre jamais le rapprochement ni le collage vers la base, avec ou sans dictionnaire.
+#[test]
+fn noms_jamais_vers_la_base_sans_dictionnaire() {
+    sans_fautes(&phrases_avec_noms(), &vocab_base());
+}
+
+#[test]
+fn noms_jamais_vers_la_base_avec_dictionnaire() {
+    sans_fautes(&phrases_avec_noms(), &vocab_base().avec_dictionnaire(Arc::new(dictionnaire_comme_windows())));
+}
+
+/// Troisième relecture (A2) : des entrées de l'utilisateur faites de mots français (« Sonnet »,
+/// « Malgache », « Mayotte ») ne remplacent jamais de vrais mots ni un nom, avec ou sans
+/// dictionnaire, sur les phrases aux noms et sur le corpus ordinaire.
+#[test]
+fn noms_et_vrais_mots_jamais_vers_l_utilisateur_sans_dictionnaire() {
+    let v = vocab_utilisateur_et_base();
+    sans_fautes(&phrases_avec_noms(), &v);
+    sans_fautes(&lignes(CORPUS).into_iter().map(String::from).collect::<Vec<_>>(), &v);
+}
+
+#[test]
+fn noms_et_vrais_mots_jamais_vers_l_utilisateur_avec_dictionnaire() {
+    let v = vocab_utilisateur_et_base().avec_dictionnaire(Arc::new(dictionnaire_comme_windows()));
+    sans_fautes(&phrases_avec_noms(), &v);
+    sans_fautes(&lignes(CORPUS).into_iter().map(String::from).collect::<Vec<_>>(), &v);
+}
+
+/// Les phrases des constats A0 à A2, telles quelles : intactes, et la proposition fautive refusée.
+#[test]
+fn cas_fixes_de_la_troisieme_relecture() {
+    let d = Arc::new(dictionnaire_comme_windows());
+    let cas = [
+        ("Soa cette semaine est en congé.", "Sooacette semaine est en congé."),
+        ("Depuis lundi, claudia code en Python.", "Depuis lundi, Claude Code en Python."),
+        ("Hier, malo gâche encore la fête.", "Hier, malgache encore la fête."),
+        ("Il a fait maths sup à base de cours du soir.", "Il a fait maths Supabase de cours du soir."),
+        ("J'ai acheté un support mobile à clip.", "J'ai acheté un support MobileCLIP."),
+        ("Il a fait égal à pi.", "Il a fait égal API."),
+        ("Malgré son net recul, il reste en tête.", "Malgré Sonnet recul, il reste en tête."),
+        ("J'ai perdu ma botte.", "J'ai perdu Mayotte."),
+        ("Depuis lundi, claude code en Python.", "Depuis lundi, Claude Code en Python."),
+    ];
+    let mut fautes = Vec::new();
+    for v in [vocab_base(), vocab_base().avec_dictionnaire(d.clone()), vocab_utilisateur_et_base(), vocab_utilisateur_et_base().avec_dictionnaire(d.clone())] {
+        for (s, c) in cas {
+            if passe(s, &v) != s {
+                fautes.push(format!("passe : {s:?} → {:?}", passe(s, &v)));
+            }
+            if verifier(s, c, &v).est_accepte() {
+                fautes.push(format!("gardien : {s:?} → {c:?}"));
+            }
+        }
+    }
+    assert!(fautes.is_empty(), "{}", fautes.join("\n"));
+    // Ce qui reste : une paire exacte de l'utilisateur, un mot seul à casse mêlée.
+    let u = vocab_utilisateur_et_base().avec_dictionnaire(d);
+    assert_eq!(passe("Il a écrit un sonet.", &u), "Il a écrit un Sonnet.");
+    assert_eq!(passe("Le code est sur github.", &u), "Le code est sur GitHub.");
 }

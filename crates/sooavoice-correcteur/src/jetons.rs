@@ -91,7 +91,7 @@ pub fn decouper(texte: &str) -> Vec<Jeton> {
         match genre {
             Genre::Mot => debut_phrase = false,
             // « M. Bah », « Dr. Martin » : le point d'un titre ne finit pas la phrase.
-            Genre::Ponct if c == '.' && j == i + 1 && titre_avant(&out) => {}
+            Genre::Ponct if c == '.' && j == i + 1 && (titre_avant(&out) || initiale_avant(&out)) => {}
             Genre::Ponct if matches!(c, '.' | '!' | '?' | '…') => debut_phrase = true,
             _ => {}
         }
@@ -107,6 +107,16 @@ const TITRES: &[&str] = &["M", "MM", "Mme", "Mmes", "Mlle", "Mlles", "Dr", "Pr",
 fn titre_avant(out: &[Jeton]) -> bool {
     let n = out.len();
     n >= 2 && out[n - 2].genre == Genre::Mot && out[n - 2].fin == out[n - 1].debut && TITRES.contains(&out[n - 2].texte.as_str())
+}
+
+/// Le point qui vient d'être ajouté suit-il, collé, une initiale (« A. Bah », « J. Martin ») ?
+/// Comme la découpe en phrases (phrases.rs), il ne finit pas la phrase.
+fn initiale_avant(out: &[Jeton]) -> bool {
+    let n = out.len();
+    n >= 2 && out[n - 2].genre == Genre::Mot && out[n - 2].fin == out[n - 1].debut && {
+        let mut cs = out[n - 2].texte.chars();
+        cs.next().is_some_and(|c| c.is_alphabetic() && c.is_uppercase()) && cs.next().is_none()
+    }
 }
 
 /// Le jeton k est-il un titre abrégé suivi de son point (« M. », « Dr. ») ?

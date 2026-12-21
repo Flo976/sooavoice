@@ -514,17 +514,68 @@ fn local_app_data() -> Result<PathBuf, String> {
     }
 }
 
-/// Note maintenant l'instant d'un geste dans la fenêtre `hwnd` (tout geste de `pilote-souris` et de
-/// `pilote-ui` : `cliquer`, `pointer`, `ecrire`), juste avant qu'il parte : les captures numérotées
-/// de la fenêtre faites avant sont consommées, et Sooavoice est prévenu (voir
-/// [`prevenir_l_application`]). `Err` : aucun geste ne doit partir (code 1).
+/// Juste avant qu'un geste parte (tout geste de `pilote-souris` et de `pilote-ui` : `cliquer`,
+/// `pointer`, `ecrire`) : Sooavoice est prévenu (voir [`prevenir_l_application`]), PUIS l'instant
+/// du geste est noté pour la fenêtre `hwnd`, ce qui consomme ses captures numérotées faites avant.
+/// Un préavis refusé ne consomme donc rien : la même commande, refaite, vaut encore. `Err` : aucun
+/// geste ne doit partir (code 1).
 pub fn noter_geste_maintenant(hwnd: isize) -> Result<(), String> {
-    dossier_des_empreintes().and_then(|d| noter_geste(&d, hwnd as i64, chrono::Utc::now().timestamp_millis()))?;
-    prevenir_l_application()
+    prevenir_l_application()?;
+    dossier_des_empreintes().and_then(|d| noter_geste(&d, hwnd as i64, chrono::Utc::now().timestamp_millis()))
 }
 
-/// Un préavis a été accepté par Sooavoice : la fin des gestes lui sera dite (voir [`fin_des_gestes`]).
-static GESTE_ANNONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Préavis acceptés par Sooavoice dans ce processus : autant de fins lui seront dites (voir
+/// [`fin_des_gestes`]). Un compte et non un drapeau : `pilote-souris defiler` peut annoncer deux
+/// fois (accessibilité refusée, puis molette), et Sooavoice compte chaque préavis.
+static GESTES_ANNONCES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Délai du client pour un préavis : plus long que l'attente de l'application (2,5 s, verrou des
+/// saisies) et l'ouverture du tube (1 s au plus) réunies, pour ne jamais abandonner un préavis que
+/// l'application accepte ensuite (il resterait sans fin).
+const DELAI_PREAVIS: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Un ordre de `pilote-ordre`, qui agit dans ce processus (frappes injectées dans ChatGPT,
+/// raccourcis, tâche de Freefall) : Sooavoice est prévenu comme d'un geste (voir
+/// [`prevenir_l_application`]) avant `agir`, le préavis est renouvelé toutes les
+/// [`RENOUVELLEMENT_ORDRE`] tant que l'ordre dure (une tâche de Freefall dure plus que l'échéance
+/// de l'application), puis les fins sont dites. `Err` : préavis refusé, rien n'est fait.
+pub fn pendant_un_ordre<T>(agir: impl FnOnce() -> T) -> Result<T, String> {
+    pendant_un_ordre_par(prevenir_l_application, fin_des_gestes, RENOUVELLEMENT_ORDRE, REESSAI_RENOUVELLEMENT, agir)
+}
+
+/// [`pendant_un_ordre`], le préavis, les fins et les délais donnés (tests).
+pub(crate) fn pendant_un_ordre_par<T>(
+    prevenir: impl Fn() -> Result<(), String> + Send + 'static,
+    finir: impl FnOnce(),
+    periode: std::time::Duration,
+    reessai: std::time::Duration,
+    agir: impl FnOnce() -> T,
+) -> Result<T, String> {
+    prevenir()?;
+    let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(0);
+    let renouvelle = std::thread::Builder::new().name("sv-preavis-ordre".into()).spawn(move || {
+        // Un renouvellement refusé est retenté vite. Sooavoice compte un renouvellement sans
+        // attendre le verrou des saisies tant que le geste est en cours (voir `Gestes::annoncer`) :
+        // l'échéance ne tombe pas pendant l'ordre, même pendant une longue phrase.
+        let mut attente = periode;
+        while let Err(crossbeam_channel::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(attente) {
+            attente = if prevenir().is_ok() { periode } else { reessai };
+        }
+    });
+    let r = agir();
+    drop(stop_tx);
+    if let Ok(t) = renouvelle {
+        let _ = t.join();
+    }
+    finir();
+    Ok(r)
+}
+
+/// Renouvellement du préavis d'un ordre qui dure : le tiers de l'échéance de l'application
+/// (`DUREE_MAX_GESTE`, 15 s), pour que deux essais manqués de suite ne la laissent pas tomber.
+const RENOUVELLEMENT_ORDRE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Nouvel essai d'un renouvellement refusé.
+const REESSAI_RENOUVELLEMENT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Prévient Sooavoice (canal du pilote, requête `geste`) qu'un geste injecté va partir : ce qui a
 /// été dicté avant, et jusqu'à la fin des gestes, n'est plus effaçable par « Fafao » ni corrigeable
@@ -536,14 +587,26 @@ fn prevenir_l_application() -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
     }
-    use crate::pilot::canal;
-    let r = canal::demander_a_l_application(&serde_json::json!({ "type": "geste" }), std::time::Duration::from_secs(3));
-    let lancee = || crate::win::instance::is_running();
+    // À l'application en service, quel que soit son programme (un build d'un autre dossier peut
+    // la prévenir) : un préavis ne donne aucun droit, il ne fait qu'invalider le tampon. Seul
+    // l'accord d'un geste verrouillé exige le même programme (`demander_a_l_application`).
+    prevenir_par(&crate::pilot::canal::demander, crate::win::instance::is_running, &GESTES_ANNONCES)
+}
+
+/// Requête au canal du pilote (`canal::demander`, ou un canal factice dans les tests).
+pub(crate) type Demande<'a> = &'a dyn Fn(&serde_json::Value, std::time::Duration) -> Result<serde_json::Value, String>;
+
+/// Un préavis par `demander` ; accepté, il est compté dans `compte` (une fin lui sera dite).
+pub(crate) fn prevenir_par(demander: Demande, lancee: impl Fn() -> bool, compte: &std::sync::atomic::AtomicUsize) -> Result<(), String> {
+    let r = demander(&serde_json::json!({ "type": "geste" }), DELAI_PREAVIS);
     if issue_du_preavis(r, lancee)? {
-        GESTE_ANNONCE.store(true, std::sync::atomic::Ordering::SeqCst);
+        compte.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     Ok(())
 }
+
+/// Attente conseillée avant de refaire un geste refusé pendant le démarrage de Sooavoice.
+pub const REESSAI_DEMARRAGE_S: u64 = 10;
 
 /// Issue d'un préavis : `Ok(true)` annoncé, `Ok(false)` Sooavoice absent (rien à prévenir), `Err` :
 /// aucun geste. Tube absent alors que Sooavoice tourne (`lancee` : sa fenêtre de messages existe ;
@@ -554,22 +617,40 @@ fn issue_du_preavis(r: Result<serde_json::Value, String>, lancee: impl Fn() -> b
     match r {
         Ok(v) => match v.get("erreur").and_then(serde_json::Value::as_str) {
             None => Ok(true),
+            Some(e) if e.contains("type de requête inconnu") => {
+                Err("le Sooavoice en service est d'une version qui ne connaît pas le préavis de geste : demande à l'utilisateur de le redémarrer".into())
+            }
             Some(e) => Err(format!("Sooavoice n'a pas pu être prévenu du geste ({e})")),
         },
         Err(e) if canal::absent(&e) && !lancee() => Ok(false),
-        Err(e) if canal::absent(&e) => Err("Sooavoice tourne mais son canal du pilote ne répond pas : il ne peut pas être prévenu du geste".into()),
+        Err(e) if canal::absent(&e) => Err(format!(
+            "Sooavoice tourne mais son canal du pilote n'est pas ouvert (démarrage en cours, ou pilote indisponible) : il ne peut pas être prévenu du geste ; refais le geste dans {REESSAI_DEMARRAGE_S} s, et si le refus dure, demande à l'utilisateur de redémarrer Sooavoice"
+        )),
         Err(e) => Err(format!("Sooavoice n'a pas pu être prévenu du geste ({e})")),
     }
 }
 
-/// À la sortie de `pilote-souris` et de `pilote-ui` : dit à Sooavoice que les gestes annoncés sont
-/// finis (sinon il les attend jusqu'à 30 s, sans rien rendre effaçable entre-temps). Sans réponse,
-/// rien de plus : l'attente expire d'elle-même.
+/// À la sortie de `pilote-souris`, de `pilote-ui` et de `pilote-ordre` : dit à Sooavoice que les
+/// gestes annoncés sont finis, une fin par préavis accepté (sinon il les attend jusqu'à 15 s, sans
+/// rien rendre effaçable entre-temps). Sans réponse, rien de plus : l'attente expire d'elle-même.
 pub fn fin_des_gestes() {
-    if cfg!(test) || !GESTE_ANNONCE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    if cfg!(test) {
         return;
     }
-    let _ = crate::pilot::canal::demander_a_l_application(&serde_json::json!({ "type": "geste", "fin": true }), std::time::Duration::from_secs(2));
+    fins_par(&crate::pilot::canal::demander, &GESTES_ANNONCES);
+}
+
+/// Une fin par préavis compté. Toutes sont tentées : une fin en erreur (délai du client dépassé,
+/// alors que l'application l'a peut-être traitée) n'arrête pas les suivantes ; seul un canal
+/// absent arrête (plus personne à prévenir).
+pub(crate) fn fins_par(demander: Demande, compte: &std::sync::atomic::AtomicUsize) {
+    for _ in 0..compte.swap(0, std::sync::atomic::Ordering::SeqCst) {
+        if let Err(e) = demander(&serde_json::json!({ "type": "geste", "fin": true }), std::time::Duration::from_secs(2)) {
+            if crate::pilot::canal::absent(&e) {
+                break;
+            }
+        }
+    }
 }
 
 /// Empreinte SHA-256 du contenu, en hexadécimal.
@@ -1011,6 +1092,98 @@ mod tests {
         assert_eq!(issue_du_preavis(Err(ABSENT.into()), || false), Ok(false));
         assert!(issue_du_preavis(Err(ABSENT.into()), || true).is_err());
         assert!(issue_du_preavis(Err("délai dépassé".into()), || false).is_err());
+        // Relecture souris (B4) : pendant le démarrage, le message dit quand refaire le geste ; une
+        // application d'avant le préavis est nommée comme telle.
+        let demarrage = issue_du_preavis(Err(ABSENT.into()), || true).unwrap_err();
+        assert!(demarrage.contains(&format!("refais le geste dans {REESSAI_DEMARRAGE_S} s")), "{demarrage}");
+        let ancienne = issue_du_preavis(Ok(serde_json::json!({"erreur": "type de requête inconnu"})), || true).unwrap_err();
+        assert!(ancienne.contains("redémarrer"), "{ancienne}");
+    }
+
+    /// Relecture souris : le préavis part avant la note du geste (un refus ne consomme pas les
+    /// captures), vers l'application en service quel que soit son programme (pas
+    /// `demander_a_l_application`, réservé aux accords), avec un délai plus long que l'attente de
+    /// l'application ; chaque préavis accepté est compté et autant de fins sont dites.
+    #[test]
+    fn preavis_avant_la_note_et_compte_juste() {
+        let source = include_str!("capture.rs");
+        let corps = |nom: &str| {
+            let d = source.find(&format!("fn {nom}(")).unwrap_or_else(|| panic!("{nom}"));
+            let f = source[d..].find("\n}\n").map_or(source.len(), |i| d + i);
+            source[d..f].to_string()
+        };
+        let n = corps("noter_geste_maintenant");
+        assert!(n.find("prevenir_l_application()").unwrap() < n.find("noter_geste(").unwrap());
+        let p = corps("prevenir_l_application");
+        assert!(p.contains("canal::demander,") && !p.contains("demander_a_l_application("));
+        assert!(DELAI_PREAVIS > std::time::Duration::from_millis(2500 + 1000));
+    }
+
+    /// Relecture souris (B3) : `pilote-ordre` (hors `--sans-action`) passe par le préavis, et
+    /// l'ordre n'est fait qu'une fois, ses fins dites ensuite ; le renouvellement reste sous
+    /// l'échéance de l'application (15 s).
+    #[test]
+    fn pilote_ordre_previent_sooavoice() {
+        let main = include_str!("../../../main.rs");
+        let d = main.find("Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) if !sans_action").expect("ordre sans préavis");
+        assert!(main[d..d + 400].contains("pendant_un_ordre(|| pilot::ordre("));
+        let mut fois = 0;
+        assert_eq!(pendant_un_ordre(|| { fois += 1; 7 }), Ok(7));
+        assert_eq!(fois, 1);
+        // Deux renouvellements manqués de suite (refus au bout de 2,5 s, nouvel essai 1 s plus
+        // tard) tiennent encore sous l'échéance de 15 s.
+        let manque = std::time::Duration::from_millis(2500) + REESSAI_RENOUVELLEMENT;
+        assert!(RENOUVELLEMENT_ORDRE + manque * 2 < std::time::Duration::from_secs(15));
+    }
+
+    /// Quatrième relecture (V2) : toutes les fins sont tentées, même après une fin en erreur ;
+    /// seul un canal absent arrête.
+    #[test]
+    fn toutes_les_fins_sont_tentees() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let essais = AtomicUsize::new(0);
+        let lente = |_: &serde_json::Value, _: std::time::Duration| -> Result<serde_json::Value, String> {
+            if essais.fetch_add(1, Ordering::SeqCst) == 0 { Err("délai dépassé".into()) } else { Ok(serde_json::json!({})) }
+        };
+        let compte = AtomicUsize::new(4);
+        fins_par(&lente, &compte);
+        assert_eq!((essais.load(Ordering::SeqCst), compte.load(Ordering::SeqCst)), (4, 0));
+        let absents = AtomicUsize::new(0);
+        let absent = |_: &serde_json::Value, _: std::time::Duration| -> Result<serde_json::Value, String> {
+            absents.fetch_add(1, Ordering::SeqCst);
+            Err(crate::pilot::canal::ABSENT.into())
+        };
+        let compte = AtomicUsize::new(3);
+        fins_par(&absent, &compte);
+        assert_eq!((absents.load(Ordering::SeqCst), compte.load(Ordering::SeqCst)), (1, 0));
+    }
+
+    /// Quatrième relecture (V4) : `pendant_un_ordre_par` renouvelle le préavis tant que l'ordre
+    /// dure, retente vite un renouvellement refusé, dit les fins une fois l'ordre fini ; un préavis
+    /// refusé d'abord : rien n'est fait.
+    #[test]
+    fn ordre_renouvelle_et_finit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let appels = Arc::new(AtomicUsize::new(0));
+        let a = appels.clone();
+        let fini = AtomicUsize::new(0);
+        let ms = std::time::Duration::from_millis;
+        let prevenir = move || if a.fetch_add(1, Ordering::SeqCst) == 2 { Err("occupé".to_string()) } else { Ok(()) };
+        let r = pendant_un_ordre_par(prevenir, || { fini.fetch_add(1, Ordering::SeqCst); }, ms(40), ms(5), || {
+            std::thread::sleep(ms(300));
+            appels.load(Ordering::SeqCst)
+        });
+        let pendant = r.unwrap();
+        assert!(pendant >= 4, "renouvellements : {pendant}");
+        assert_eq!(fini.load(Ordering::SeqCst), 1);
+        // Plus aucun renouvellement après l'ordre.
+        let apres = appels.load(Ordering::SeqCst);
+        std::thread::sleep(ms(120));
+        assert_eq!(appels.load(Ordering::SeqCst), apres);
+        let mut fait = false;
+        let r = pendant_un_ordre_par(|| Err("refusé".to_string()), || {}, ms(40), ms(5), || fait = true);
+        assert!(r.is_err() && !fait);
     }
     use crate::pilot::outils::ui::Noeud;
 

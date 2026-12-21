@@ -40,7 +40,7 @@ Vocabulaire (sinon, pour --jeu : vocab-pieges.txt et remplacements-pieges.tsv à
   --remplacements FICHIER  mal<TAB>bon (répétable)
   --base                   ajoute assets/remplacements-base.tsv (toujours vrai avec --prive)
   --dictionnaire FICHIER   mots français connus, un par ligne (sinon : pas de dictionnaire,
-                           aucun rapprochement de plusieurs mots vers le vocabulaire de base)
+                           plusieurs mots ne vont jamais vers une forme, même de l'utilisateur)
 Un terme de assets/vocabulaire-base.txt, ou bonne forme d'une paire de remplacements-base.tsv,
 compte comme vocabulaire de base ; les autres comme ajoutés par l'utilisateur.
 Moteur (sinon : passe seule) :
@@ -571,7 +571,7 @@ fn lancer() -> Result<(), String> {
     println!("moteur                         : {moteur}");
     println!("entrée                         : {} ({} cas, {n_phr} phrases)", if o.prive { "historique privé" } else { "jeu" }, cas.len());
     println!("vocabulaire                    : {nb_mots} termes, {nb_paires} remplacements");
-    println!("dictionnaire                   : {}", if vocab.a_un_dictionnaire() { "liste de mots (--dictionnaire)" } else { "aucun (plusieurs mots jamais vers la base)" });
+    println!("dictionnaire                   : {}", if vocab.a_un_dictionnaire() { "liste de mots (--dictionnaire)" } else { "aucun (mode coupé : plusieurs mots jamais vers une forme)" });
     if let Some(c) = &client {
         if o.modele.is_some() {
             println!("chargement du modèle           : {:.1} s", c.chargement.as_secs_f64());
