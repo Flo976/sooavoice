@@ -649,10 +649,17 @@ fusion (`coach-en-direct` réécrit `enum Cmd`, `apply` et `run_job` ; `souris-v
 - **Drapeau `Transcript::malagasy`** : vrai pour un segment transcrit par le modèle malgache. Les
   commandes vocales (`voicecmd::*::matches_in(texte, malagasy)`) prennent alors les mots français
   « Colle », « Efface », « Efface tout », « Envoie » et coupent Apetaho, Fafao, Alefa ; le pilote
-  ne reçoit rien de ces segments (Eny, Tsia, Ajanony sont du malgache ordinaire) ; la casse
-  « intelligente » française est coupée. **Toute nouvelle branche de `app::deliver` qui oriente
-  un segment vers le pilote doit tester `!t.malagasy`** (voir §8 du contrat : la branche
-  « accord vocal en attente » de `souris-voix` / `pilote-0.1.3` en a besoin à la fusion).
+  ne reçoit de ces segments que « Ajanony » dit seul pendant une tâche (forme exacte,
+  `PilotHandle::is_stop_word` : un arrêt, jamais un oui) ; Eny et Tsia sont du malgache
+  ordinaire et ne lui vont jamais. La casse « intelligente » française est coupée ; la jonction
+  d'une phrase coupée de force (pas de point, pas de majuscule à la suite) se fait dans
+  `malgache::postprocess`. **Toute nouvelle branche de `app::deliver` qui oriente un segment
+  vers le pilote doit tester `t.malagasy`** : l'exclure, ou n'y laisser passer que l'arrêt
+  exact, comme la branche « tâche en cours ».
+- **Réglage et arrêt brutal** : pendant un chargement du modèle malgache (menu ou démarrage),
+  `App::save_config` écrit `dictation_language = "fr"` ; "mg" n'est écrit qu'à la réponse
+  `DictationMode` réussie. Un arrêt du processus pendant le chargement ne se répète donc pas à
+  chaque relance.
 - **Sûreté de sherpa** : il termine le processus sur un modèle invalide ou une DLL d'une autre
   version. `Malagasy::load` vérifie taille et SHA-256 des fichiers, appelle `sherpa_status`,
   puis compare `sherpa_onnx::version()` à `malgache::SHERPA_VERSION` avant tout appel.

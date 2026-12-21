@@ -684,6 +684,18 @@ impl PilotHandle {
         self.words.matches(text).is_some()
     }
 
+    /// Vrai si la phrase entière est « Ajanony » (arrêt) : en dictée malgache, seul ce mot de
+    /// contrôle va au pilote pendant une tâche (« Eny », « Tsia » y sont des mots ordinaires, mais
+    /// un « Ajanony » dit seul pendant une tâche veut bien dire « arrête »).
+    ///
+    /// Forme exacte seulement (« Ajanony », casse et ponctuation libres) : les formes approchées
+    /// de `PilotWords` sont réglées pour les erreurs de Whisper en français, et plusieurs sont de
+    /// vrais mots malgaches (« Asanay » serait pris pour « asanoy »). Le modèle malgache, lui,
+    /// écrit le mot correctement.
+    pub fn is_stop_word(&self, text: &str) -> bool {
+        crate::voicecmd::compact_form(text) == "ajanony"
+    }
+
     /// Arrête la tâche en cours, s'il y en a une (sortie du mode pilote, verrouillage…).
     pub fn stop_task(&self, why: &'static str) {
         let _ = self.tx.send(Msg::Stop(why));

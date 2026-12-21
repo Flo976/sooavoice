@@ -631,6 +631,9 @@ struct Core {
     mg: Option<crate::malgache::Malagasy>,
     /// Dictée en malgache effective (mode demandé ET modèle chargé).
     mg_on: bool,
+    /// Le dernier segment transcrit était un segment malgache coupé de force : le suivant
+    /// continue sa phrase (pas de majuscule, `malgache::postprocess`).
+    mg_prev_cut: bool,
 }
 
 impl Core {
@@ -651,6 +654,7 @@ impl Core {
             job_beam: None,
             mg: None,
             mg_on: false,
+            mg_prev_cut: false,
         }
     }
 
@@ -677,12 +681,12 @@ impl Core {
     }
 
     /// Segment de dictée transcrit par le modèle malgache (CPU) et son post-traitement.
-    fn transcribe_malagasy(&mut self, samples: &[f32], vocab: &VocabSnapshot) -> Result<CoreOutput> {
+    fn transcribe_malagasy(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, after_cut: bool) -> Result<CoreOutput> {
         let m = self.mg.as_ref().context("modèle malgache non chargé")?;
         let t0 = Instant::now();
         let raw = m.transcribe(samples)?;
         let inference_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        let (text, discard_reason) = crate::malgache::postprocess(&raw, audio_ms(samples.len()), &vocab.replacements);
+        let (text, discard_reason) = crate::malgache::postprocess(&raw, audio_ms(samples.len()), &vocab.replacements, forced_cut, after_cut);
         if let Some(r) = &discard_reason {
             let motive = r.split(" (").next().unwrap_or(r).to_string();
             *self.discards.entry(motive).or_default() += 1;
@@ -923,8 +927,10 @@ impl Core {
     /// `voie` : Whisper, ou dictée (malgache si ce mode est actif).
     fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, pilot: bool, voie: Voie) -> Result<CoreOutput> {
         if voie == Voie::Dictee && self.mg_on {
-            return self.transcribe_malagasy(samples, vocab);
+            let after_cut = std::mem::replace(&mut self.mg_prev_cut, forced_cut);
+            return self.transcribe_malagasy(samples, vocab, forced_cut, after_cut);
         }
+        self.mg_prev_cut = false;
         let prompt = match (self.settings.use_prompt, pilot) {
             (false, _) => String::new(),
             (true, false) => vocab.prompt.clone(),
