@@ -495,12 +495,18 @@ remplacé par un nom du vocabulaire qui lui ressemble, ni mis en majuscule s'il 
 courant (« vite », « signal »), et un nom de plusieurs mots ne prend pas sa majuscule juste après
 un déterminant (« une passion web » reste). **De vrais mots français ne deviennent jamais un nom de
 la liste de base livrée** (« mal caché » ne devient pas « malgache », « ma botte » pas « Mayotte »,
-« son net » pas « Sonnet », « Claude a codé » pas « Claude Code ») : pour le savoir, Sooavoice
-demande au dictionnaire français de Windows (installé avec la langue française, rien n'est
-téléchargé) si chaque mot est connu ; s'il ne l'a pas, aucun nom de base n'est jamais rapproché
-ni mis en majuscule depuis plusieurs mots. Les noms que **vous** avez ajoutés (vocabulaire, ou
-une paire de `remplacements.tsv` à vous) se rapprochent toujours. Pour un nom que Whisper écrit
-mal ou en minuscules, ajoutez-le à votre vocabulaire ou une paire dans `remplacements.tsv`.
+« son net » pas « Sonnet », « Claude a codé » pas « Claude Code »), **et un prénom ne devient
+jamais un produit** (« Soa cette semaine » reste, « claudia code » ne devient pas « Claude
+Code ») : un mot que le dictionnaire français de Windows ne connaît pas n'est pas une preuve de
+faute, c'est le plus souvent un nom. Plusieurs mots ne deviennent donc jamais un nom de la liste de
+base, et aucun nom n'est rapproché « à peu près » ; seules les paires exactes de
+`remplacements.tsv` corrigent une transcription ratée. Un mot seul ne prend la casse d'un nom de
+base que s'il ne peut pas être un nom propre (« rgpd » → « RGPD », « github » → « GitHub »). Les
+noms que **vous** avez ajoutés au vocabulaire prennent leur casse d'un mot seul, et de plusieurs
+mots collés seulement aux mêmes lettres quand l'un d'eux est inconnu du dictionnaire (« sooa tek »
+→ « Sooatek »), jamais depuis de vrais mots (« son net » reste même si vous avez ajouté « Sonnet »).
+Pour un nom que Whisper écrit mal ou en minuscules, ajoutez une paire exacte dans
+`remplacements.tsv` (« hugging face » → « Hugging Face »).
 
 - **Portée** : ce que Sooavoice a tapé dans le champ depuis votre dernière frappe ou votre dernier
   clic, et depuis la dernière correction (une phrase déjà corrigée ne l'est jamais deux fois), au
@@ -668,16 +674,37 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
   quand ce sont de vrais bégaiements ; un mot répété trois fois ou plus (« le le le chat », « la la
   la ») ou dont une copie a une majuscule hors tête de phrase (« La La Land ») reste aussi ; « Ben
   c'est mon frère » (prénom sans virgule devant « c' ») perd encore « Ben ».
-- **Noms de la liste de base** (contre-relecture du 21/12/2026) : depuis plusieurs mots, ils ne se
-  rapprochent et ne prennent leur casse que si le dictionnaire de Windows ne connaît pas l'un des
-  mots (« claude code » → « Claude Code » : « claude » en minuscules y est inconnu). Ce qui est
-  perdu : un nom dont tous les mots sont français (« google drive » → « Google Drive », « cloud
-  code » → « Claude Code » : « google », « cloud » et « code » y sont connus) et, sans langue française
-  installée, tout rapprochement de plusieurs mots vers la liste de base (« cloude code » reste) :
-  ajoutez le nom à votre vocabulaire, ou une paire. Le dictionnaire de Windows connaît aussi
-  « Claude », « Google », « malgache » : la règle porte sur les mots dictés, jamais sur le nom visé.
-  Sans langue française installée, un mot seul ne change que de casse vers la liste de base, jamais
-  d'accent (« Haïku » reste).
+- **Noms de produits dictés en plusieurs mots** (troisième relecture du 21/12/2026, voie prudente) :
+  ils ne se corrigent plus sans paire exacte, que le nom soit de la liste de base ou ajouté par
+  vous : « hugging face », « claude code », « google drive », « vs code », « mondial relay »,
+  « play right » restent tels quels, comme les à-peu-près (« cloud code », « cloude code », « lama
+  cpp »). Raison : un mot inconnu du dictionnaire est le plus souvent un prénom (« Soa », « Hery »,
+  « claudia », « malo »), et la dictée met en minuscule le premier mot d'un morceau qui continue une
+  phrase. Remède : une paire exacte dans `remplacements.tsv` (« hugging face » → « Hugging Face »),
+  qui s'applique partout où ces mots apparaissent, y compris après un prénom. Un mot seul ne prend
+  la casse d'un nom de base que s'il ne peut pas être un nom propre : sigle sans voyelle (« rgpd »,
+  « pdf »), mot à plusieurs capitales (« GITHUB »), ou nom à casse mêlée (« github » → « GitHub »,
+  « javascript » → « JavaScript » si Windows ne connaît pas le mot) ; « cuda », « tana », « yolo »
+  restent (un prénom pourrait s'écrire ainsi). Les noms que vous avez ajoutés ne se rapprochent
+  plus « toujours » : d'un mot seul aux mêmes lettres (accents à part), de plusieurs mots collés aux
+  mêmes lettres seulement avec la langue française installée, si l'un des mots lui est inconnu et
+  qu'aucun n'est un prénom écrit en minuscules (« claude »). Une paire exacte de la table de base
+  s'applique même après un prénom (« Soa tek » → « Sooatek »). Si le dictionnaire de Windows tarde
+  (plus de 300 ms pour un mot), le correcteur travaille une minute comme sans langue française.
+- **Sans langue française, ou dictionnaire mis en pause** (quatrième relecture du 21/12/2026) : un
+  nom que vous avez ajouté ne se remet plus d'un mot seul aux accents près (« Radéon » reste, sinon
+  « Marché » deviendrait « Marche » si vous avez ajouté « Marche »), ni dans la casse d'un sigle si
+  le mot dicté peut être un prénom (« nvidia » reste, « Nvidia » aussi) ; seule une casse mêlée se
+  remet (« sooavoice » → « SooaVoice »). Avec le dictionnaire, ces corrections reviennent pour un
+  mot qu'il ne connaît pas. Un mot sans réponse du dictionnaire (délai) compte comme un prénom
+  possible. Un texte écrit en capitales ne prend jamais la casse d'un nom de base qui n'est pas à
+  casse mêlée (« ATTENTION AU SIGNAL » reste ; « GITHUB » → « GitHub » se fait).
+- **Deux prénoms dictés sans virgule** : si vous avez ajouté un nom qui est leur collage
+  (« Lovasoa »), « lova soa et moi » devient « Lovasoa et moi » quand Windows ne connaît pas l'un
+  des deux mots. C'est la règle des noms ajoutés (mêmes lettres, un mot inconnu) ; le cas est
+  ambigu sans virgule. Remède : dicter la virgule, ou retirer le nom du vocabulaire.
+- **Hésitation après « et », « ou », « mais »… en fin de proposition** (« entre oui et euh. ») : elle
+  reste, pour ne pas laisser la conjonction seule.
 - **Paires de la table de base** (`assets/remplacements-base.tsv`) : le correcteur n'applique pas
   celles dont le côté gauche n'est fait que de vrais mots français (« soit voix », « type script »,
   « java script », « git hub », « open AI », « API platform », « AI acte », « IA acte » : liste
@@ -697,9 +724,17 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
   de 2,5 s il est refusé (rien d'autre ne change) et Claude le refait. Du préavis à la sortie de la
   sous-commande, ce qui est dicté n'entre pas non plus dans ce qui est effaçable ou corrigeable, et
   « Fafao » ou « Amboary » dits pendant ce temps ne font rien (« rien à effacer ») ; une
-  sous-commande tuée avant de dire qu'elle a fini est attendue 30 s. Si Sooavoice tourne sans canal
-  du pilote (bulle « Canal du pilote indisponible »), les gestes de `pilote-souris` et `pilote-ui`
-  sont refusés. Seul Sooavoice absent les laisse partir sans préavis. Les outils du navigateur de Claude (claude-in-chrome) ne préviennent
+  sous-commande tuée avant de dire qu'elle a fini est attendue 15 s. Le préavis va au Sooavoice en
+  service même si la sous-commande vient d'un autre programme (build d'un autre dossier) ; seul
+  l'accord d'un geste verrouillé exige le même programme. `pilote-ordre` (ouverture, rangement,
+  ChatGPT, tâche de Freefall) prévient aussi, et renouvelle son préavis toutes les 5 s tant que
+  l'ordre dure (un renouvellement n'attend pas la fin d'une phrase en train de s'écrire : il ne
+  peut pas être refusé tant que le geste est en cours). Si Sooavoice tourne sans canal du pilote (démarrage en cours, pilote indisponible),
+  les gestes de `pilote-souris`, `pilote-ui` et les ordres de `pilote-ordre` sont refusés avec
+  « refais le geste dans 10 s » ; un Sooavoice en service d'avant le préavis les refuse aussi
+  (redémarrez-le). Un préavis refusé ne consomme pas la capture numérotée. Seul Sooavoice absent
+  les laisse partir sans préavis. La mise au premier plan d'une fenêtre par `pilote-souris` part
+  encore avant le préavis. Les outils du navigateur de Claude (claude-in-chrome) ne préviennent
   pas : après un clic de Claude dans une page web pendant que vous dictez dans la même page,
   « Fafao », et « Amboary » sur un champ qui ne se relit pas, peuvent écrire dans le champ où
   Claude a cliqué (là où le champ se relit, « Amboary » et le mode auto refusent).

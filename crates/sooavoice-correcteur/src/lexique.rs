@@ -82,6 +82,11 @@ pub const HESITATIONS_PRENOMS: &[&str] = &["ben"];
 /// titre, un déterminant ou une préposition, ni avec une majuscule hors tête de phrase.
 pub const HESITATIONS_NOMS: &[&str] = &["hum", "hmm", "hm", "ben", "bah", "beh"];
 
+/// Conjonctions de coordination : une hésitation qui les suit en fin de proposition (« entre oui et
+/// euh. », « rouge ou euh ? ») est le mot dit, ou le doute : elle reste, sinon la conjonction
+/// resterait orpheline.
+pub const CONJONCTIONS_COORDINATION: &[&str] = &["et", "ou", "ni", "mais", "puis", "car", "donc", "or"];
+
 /// Prépositions devant un nom (« chez Bah », « avec Ben », « sans hum ») ; pas « a » (« il a hum… »).
 pub const PREPOSITIONS_NOM: &[&str] =
     &["de", "d", "du", "des", "à", "au", "aux", "en", "sur", "dans", "pour", "avec", "par", "sans", "sous", "chez", "entre", "vers", "contre"];
@@ -95,6 +100,10 @@ pub const TITRES_LONGS: &[&str] = &["monsieur", "madame", "mademoiselle", "docte
 /// prénom), ni « écoute » (« Ben écoute la radio »).
 pub const APRES_BEN_HESITATION: &[&str] =
     &["je", "j", "tu", "on", "c", "ça", "oui", "non", "si", "voilà", "voila", "alors", "bon", "écoutez"];
+
+/// Lettres seules qui sont des mots français (« à », « a », « y », « ô », « où » mal coupé en
+/// « ù », « ç' ») : comptées françaises par le gardien, jamais comme une lettre épelée.
+pub const LETTRES_FRANCAISES: &[&str] = &["a", "à", "y", "ô", "ù", "ç"];
 
 /// Mots élidés (devant une apostrophe) : toujours des mots français.
 pub const ELIDES: &[&str] = &["l", "d", "j", "m", "t", "s", "n", "c", "qu", "jusqu", "lorsqu", "puisqu", "quoiqu", "presqu"];

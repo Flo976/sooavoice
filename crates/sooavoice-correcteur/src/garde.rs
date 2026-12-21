@@ -62,10 +62,10 @@ impl Verdict {
     }
 }
 
-/// D'où vient une forme du vocabulaire. Seules les entrées de l'utilisateur (vocabulaire.txt,
-/// remplacements.tsv ajoutés par lui) se rapprochent depuis de vrais mots français ; celles de base
-/// (listes livrées) seulement depuis une suite qui a au moins un mot hors du dictionnaire (voir
-/// [`Dictionnaire`]).
+/// D'où vient une forme du vocabulaire : listes livrées (base) ou entrées de l'utilisateur
+/// (vocabulaire.txt, remplacements.tsv ajoutés par lui). Les règles de chacune sont dans
+/// [`vers_forme_permis`] : aucun à-peu-près ni collage vers une forme de base, collage aux mêmes
+/// lettres seulement vers une forme de l'utilisateur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origine {
     Base,
@@ -77,6 +77,12 @@ pub enum Origine {
 /// français : dans le doute, on ne corrige rien).
 pub trait Dictionnaire: Send + Sync {
     fn est_francais(&self, mot: &str) -> Option<bool>;
+
+    /// Le dictionnaire répond-il à temps ? Faux (vérificateur lent ou bloqué) : le correcteur
+    /// travaille comme sans dictionnaire, en mode coupé.
+    fn disponible(&self) -> bool {
+        true
+    }
 }
 
 /// Dictionnaire fait d'une liste de mots (banc, tests) : un mot est français s'il y figure tel quel
@@ -220,8 +226,7 @@ impl Vocab {
         Self::default()
     }
 
-    /// Branche un dictionnaire du français : sans lui, aucun rapprochement ni aucune casse de
-    /// plusieurs mots vers une forme de base (voir [`vers_forme_permis`]).
+    /// Branche un dictionnaire du français (voir [`vers_forme_permis`] et [`paire_permise`]).
     pub fn avec_dictionnaire(mut self, d: Arc<dyn Dictionnaire>) -> Self {
         self.dico = DicoPartage(Some(d));
         self
@@ -242,8 +247,10 @@ impl Vocab {
             .collect()
     }
 
+    /// Le dictionnaire branché, s'il répond : un dictionnaire en panne (voir
+    /// [`Dictionnaire::disponible`]) compte comme absent (mode coupé, le côté sûr).
     pub(crate) fn dictionnaire(&self) -> Option<&dyn Dictionnaire> {
-        self.dico.0.as_deref()
+        self.dico.0.as_deref().filter(|d| d.disponible())
     }
 
     fn ajouter_forme(&mut self, t: &str, origine: Origine) {
@@ -1012,11 +1019,11 @@ fn espace_nombre_ok(source: &str, cj: &[Jeton]) -> bool {
     milliers || coupes
 }
 
-/// La proposition remplace l'origine par une forme du vocabulaire, depuis une transcription proche.
-/// Hors paires de remplacements.tsv : mêmes lettres avec une casse sûre (voir [`recasse_sure`]),
-/// ou rapprochement depuis plusieurs mots seulement, vers une forme d'au moins 7 lettres (un nom
-/// court est trop proche de mots ou de prénoms réels : « Claire » → « Claude », « rush » →
-/// « Rust »), jamais depuis un mot à majuscule hors tête de phrase (déjà un nom propre).
+/// La proposition remplace l'origine par une forme du vocabulaire. Hors paires exactes de
+/// remplacements.tsv : seulement les mêmes lettres, dans les cas permis par [`vers_forme_permis`],
+/// avec une casse sûre (voir [`recasse_sure`]). Aucun rapprochement approximatif : un mot inconnu
+/// n'est pas une preuve de faute, c'est le plus souvent un nom (« Soa cette » n'est pas
+/// « Sooacette », « claudia code » n'est pas « Claude Code »).
 fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result<(), String> {
     let vocab = ctx.vocab;
     let s_cle = cle(sj);
@@ -1088,29 +1095,11 @@ fn type_vocab(ctx: &Ctx, s: &Range<usize>, sj: &[Jeton], cj: &[Jeton]) -> Result
             Err("majuscule du vocabulaire sur un mot peut-être courant".into())
         };
     }
-    // Rapprochement approximatif : jamais depuis un mot seul. Sans dictionnaire, rien ne distingue
-    // une transcription ratée d'un vrai mot français (« conférence » → « Confluence », « matrice »
-    // → « Maurice ») ; un mot seul mal transcrit passe par une paire de remplacements.tsv.
-    if sj.iter().filter(|j| j.est_mot()).count() < 2 {
-        return Err("rapprochement d'un mot seul hors paire".into());
-    }
-    let (ls, lf) = (ns.chars().count(), nf.chars().count());
-    if lf < 7 || ls.abs_diff(lf) > 2 || ns.chars().next() != nf.chars().next() {
-        return Err("transcription trop éloignée".into());
-    }
-    let seuil = (lf / 5).max(1);
-    if distance_str(&ns, nf) > seuil {
-        return Err("transcription trop éloignée".into());
-    }
-    // Un écart limité à la fin du mot change souvent de personne ou de mot (« Martin » →
-    // « Martine », « christian » → « Christiane », « justice » → « Justine »).
-    if ns != *nf {
-        let commun = ns.chars().zip(nf.chars()).take_while(|(a, b)| a == b).count();
-        if commun + 2 >= ls.min(lf) {
-            return Err("seule la fin du mot change".into());
-        }
-    }
-    Ok(())
+    // Aucun rapprochement approximatif, depuis un mot ou plusieurs, vers aucune forme : une
+    // transcription ratée passe par une paire exacte de remplacements.tsv (voie prudente, troisième
+    // relecture : « Soa cette » → « Sooacette », « malo gâche » → « malgache », « ma botte » →
+    // « Mayotte »).
+    Err("rapprochement approximatif hors paire".into())
 }
 
 /// Le mot proposé ci (même mot que si, casse à part) prend-il la casse d'une forme du vocabulaire
@@ -1139,25 +1128,104 @@ fn casse_du_vocab(ctx: &Ctx, si: usize, ci: usize) -> bool {
     })
 }
 
-/// Le rapprochement, le collage ou la remise en casse des mots sj vers la forme f est-il permis ?
-/// Toujours vers une forme de l'utilisateur. Vers une forme de base (listes livrées), jamais
-/// depuis une suite de vrais mots français (« mal caché » → « malgache », « ma botte » →
-/// « Mayotte », « son net » → « Sonnet », « qui vit est » → « Vitest », « Google arrive » →
-/// « Google Drive ») : il faut qu'au moins un mot de sj soit inconnu du dictionnaire. Sans
-/// dictionnaire, rien ne les distingue d'une transcription ratée : plusieurs mots ne vont jamais
-/// vers une forme de base (seules les paires exactes le font) ; un mot seul garde ses règles
-/// (mêmes lettres, casse marquée : voir [`recasse_sure`]).
+/// La remise en casse ou le collage des mots sj vers la forme f est-il permis (hors paires exactes,
+/// voir [`paire_permise`]) ? Voie prudente (contrat §2.2) : jamais d'à-peu-près, il faut les
+/// mêmes lettres, accents compris (« Haïku » n'est pas « Haiku »). Un mot inconnu du dictionnaire
+/// n'est jamais une preuve de faute : c'est le plus souvent un nom (« Soa », « claudia », « malo »).
+///
+/// - Vers une forme de base (listes livrées) : jamais depuis plusieurs mots, dictionnaire ou non
+///   (« son net » → « Sonnet », « sup à base » → « Supabase », « claude code » → « Claude Code » :
+///   non) ; un mot seul seulement s'il n'a pas la forme d'un nom propre possible (voir
+///   [`nom_possible`]) ou que la forme est à casse mêlée (voir [`casse_melee`] : « github » →
+///   « GitHub »), et que le dictionnaire, s'il y en a un, ne le connaît pas (« rgpd » → « RGPD »,
+///   « GITHUB » → « GitHub » ; pas « cuda » → « CUDA » ni « tana » → « Tana » : peut-être un nom).
+/// - Vers une forme de l'utilisateur : un mot seul, aux mêmes lettres accents à part, s'il n'est pas
+///   un mot que le dictionnaire connaît (casse contrôlée par [`recasse_sure`]) ; en mode coupé (sans
+///   dictionnaire, ou vérificateur en pause), aux règles d'un mot seul vers la base, accents
+///   compris (on ne peut pas savoir s'il est inconnu : « Marché » → « Marche », non) ;
+///   plusieurs mots seulement avec un dictionnaire, si l'un d'eux au moins est inconnu et qu'aucun
+///   n'est un prénom connu écrit en minuscules (« claude », que la dictée met en minuscule en
+///   suite de morceau) : « mal caché » → « Malgache », « son net » → « Sonnet » ne se font jamais,
+///   même si l'utilisateur a ajouté ces noms. Sans dictionnaire, jamais depuis plusieurs mots.
 pub(crate) fn vers_forme_permis(vocab: &Vocab, sj: &[Jeton], f: &Forme) -> bool {
-    if f.origine == Origine::Utilisateur {
+    let mots: Vec<&Jeton> = sj.iter().filter(|j| j.est_mot()).collect();
+    if mots.is_empty() {
+        return false;
+    }
+    // Un mot seul vers une forme de l'utilisateur : mêmes lettres aux accents près (« Radéon » →
+    // « Radeon »), contrôlées par le gardien (aucun à-peu-près) ; un vrai mot français, jamais.
+    // En mode coupé (pas de dictionnaire, ou vérificateur en pause), on ne peut pas savoir si le mot
+    // est inconnu : il est tenu aux règles d'un mot seul vers la base, mêmes lettres accents
+    // compris (« Marché » ne devient pas « Marche », ni « Opéra » « Opera »).
+    let dico = vocab.dictionnaire();
+    if f.origine == Origine::Utilisateur && mots.len() == 1 {
+        if let Some(d) = dico {
+            return !mot_francais(d, &mots[0].texte);
+        }
+    }
+    if !memes_lettres_casse_pres(&mots, f) {
+        return false;
+    }
+    match f.origine {
+        Origine::Utilisateur if mots.len() == 1 => recasse_de_mot_seul_permise(&mots[0].texte, f),
+        Origine::Base => {
+            let w = &mots[0].texte;
+            mots.len() == 1 && recasse_de_mot_seul_permise(w, f) && dico.is_none_or(|d| !mot_francais(d, w) && !prenom_en_minuscules(d, w))
+        }
+        Origine::Utilisateur => dico.is_some_and(|d| {
+            mots.iter().any(|j| !mot_francais(d, &j.texte)) && !mots.iter().any(|j| prenom_en_minuscules(d, &j.texte))
+        }),
+    }
+}
+
+/// Un mot seul peut-il prendre la casse de la forme f, sans dictionnaire pour le dire inconnu ?
+/// Seulement s'il n'a pas la forme d'un nom propre possible (voir [`nom_possible`]) ou que la forme
+/// est à casse mêlée (voir [`casse_melee`]) ; et jamais depuis un mot tout en capitales vers une
+/// forme qui n'est pas à casse mêlée : un texte écrit en capitales est fait de mots courants
+/// (« ATTENTION AU SIGNAL » ne devient pas « ATTENTION AU Signal », ni « LE MALT » « LE Malt ») ;
+/// « GITHUB » → « GitHub » reste.
+fn recasse_de_mot_seul_permise(w: &str, f: &Forme) -> bool {
+    let capitales = w.chars().filter(|c| c.is_alphabetic()).count() >= 2 && !w.chars().any(char::is_lowercase);
+    if casse_melee(f) {
         return true;
     }
-    let mots: Vec<&Jeton> = sj.iter().filter(|j| j.est_mot()).collect();
-    match vocab.dictionnaire() {
-        // Un mot seul : la casse seule peut changer, jamais un accent (« Haïku » n'est pas
-        // « Haiku ») ; le reste est contrôlé par [`recasse_sure`].
-        None => mots.len() < 2 && memes_lettres_casse_pres(&mots, f),
-        Some(d) => mots.iter().any(|j| !mot_francais(d, &j.texte)),
-    }
+    !nom_possible(w) && !capitales
+}
+
+/// Le mot a-t-il la forme d'un nom propre possible (prénom, nom de famille, lieu) ? Définition
+/// prudente : dans le doute, oui. Un nom propre est fait de lettres seules (accents compris), en a
+/// au moins une voyelle, et s'écrit tout en minuscules (la dictée met en minuscule le premier mot
+/// d'un morceau qui continue une phrase : « claudia ») ou avec la seule initiale en capitale
+/// (« Soa », « Rakoto », « Kévin »), en tête de phrase comme ailleurs. Ne l'ont pas : un mot à
+/// chiffre ou à signe, un sigle sans voyelle (« rgpd », « pdf », « mcp »), un mot à plusieurs
+/// capitales (« GITHUB », « chatGPT »). Ce test ne regarde pas le dictionnaire : la plupart des
+/// prénoms en minuscules, et les noms malgaches sous toutes leurs formes, lui sont inconnus.
+pub(crate) fn nom_possible(mot: &str) -> bool {
+    let lettres = !mot.is_empty() && mot.chars().all(char::is_alphabetic);
+    let voyelle = mot.chars().map(|c| sans_accent(c).to_ascii_lowercase()).any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'æ' | 'œ'));
+    let capitales = mot.chars().skip(1).any(char::is_uppercase);
+    lettres && voyelle && !capitales
+}
+
+/// La forme est-elle à casse mêlée, une capitale après la première lettre d'un mot qui a aussi des
+/// minuscules (« GitHub », « JavaScript », « ChatGPT », « SQLite ») ? Aucun nom de personne ni de
+/// lieu de la liste de base ne s'écrit ainsi : un mot seul aux mêmes lettres est ce produit, pas un
+/// nom. Un sigle tout en capitales (« CUDA », « YOLO ») ne l'est pas : « Ada », « Eva » en sont
+/// trop proches.
+pub(crate) fn casse_melee(f: &Forme) -> bool {
+    f.texte.split_whitespace().any(|w| w.chars().skip(1).any(char::is_uppercase) && w.chars().any(char::is_lowercase))
+}
+
+/// Le mot, écrit en minuscules, est-il un prénom (ou un nom) que le dictionnaire connaît seulement
+/// avec sa majuscule (« claude », « claudia », « malo » : Windows connaît « Claude », « Malo ») ?
+/// Une réponse manquante (délai dépassé, vérificateur mis en pause pendant la vérification, erreur)
+/// compte du côté sûr : peut-être un prénom. Il faut que le dictionnaire dise le mot en minuscules
+/// inconnu ET sa forme capitalisée inconnue pour que ce ne soit pas un prénom connu.
+fn prenom_en_minuscules(d: &dyn Dictionnaire, mot: &str) -> bool {
+    mot == mot.to_lowercase()
+        && mot.chars().all(char::is_alphabetic)
+        && d.est_francais(mot) != Some(true)
+        && d.est_francais(&capitaliser(mot)) != Some(false)
 }
 
 /// Les mots ont-ils exactement les lettres de la forme, accents compris, à la casse près ?
@@ -1208,9 +1276,10 @@ fn mot_francais(d: &dyn Dictionnaire, mot: &str) -> bool {
     }
     // Il ne regarde pas non plus les mots tout en capitales (« JS », « GPT ») : on lui donne la
     // forme en minuscules.
-    // Une lettre seule hors des mots courants (« R G P D », « O V H ») est une lettre épelée.
+    // Une lettre seule : française dans la liste fermée [`LETTRES_FRANCAISES`] (« à », « y »,
+    // « ô »), sinon lettre épelée (« R G P D », « O V H »).
     if b.chars().count() == 1 {
-        return false;
+        return dans(LETTRES_FRANCAISES, &b);
     }
     let capitales = mot.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
     d.est_francais(if capitales { &b } else { mot }) != Some(false)
@@ -1266,6 +1335,13 @@ pub(crate) fn hesitation_retirable(js: &[Jeton], k: usize) -> bool {
     if seule_dans_sa_phrase(js, k) {
         return false;
     }
+    // Après une conjonction, en fin de proposition (« Il hésite entre oui et euh. », « Rouge ou
+    // euh. », « oui ou heu ? ») : le doute dit, ou le mot ; partie, elle laisserait la conjonction
+    // orpheline. « et euh je viens », « et euh, je viens » : elle part.
+    let apres_conjonction = k.checked_sub(1).map(|p| &js[p]).is_some_and(|p| p.est_mot() && dans(CONJONCTIONS_COORDINATION, &p.bas()));
+    if apres_conjonction && !js.get(k + 1).is_some_and(|n| n.est_mot() || n.texte == ",") {
+        return false;
+    }
     if dans(HESITATIONS_NOMS, &b) {
         // Un nom (« un hum dans l'enregistrement », « M. Bah », « chez Bah ») : après un titre, un
         // déterminant ou une préposition, ou avec une majuscule hors tête de phrase.
@@ -1280,6 +1356,12 @@ pub(crate) fn hesitation_retirable(js: &[Jeton], k: usize) -> bool {
         // léger hum »), un déterminant hors liste (« chaque hum », « trois hum »), un verbe (« il a
         // écrit hum », « il a dit bah »), un nom (« le mot hum »). Reste.
         if !hesitation_en_tete(js, k) {
+            return false;
+        }
+        // Après une conjonction sans virgule, en fin de proposition, c'est le mot dit (« Il hésite
+        // entre oui et bah. », « oui ou hum ? ») : il reste. « et bah je viens » : il part.
+        let conjonction = k.checked_sub(1).map(|p| &js[p]).is_some_and(|p| p.est_mot() && !dans(HESITATIONS, &p.bas()));
+        if conjonction && !js.get(k + 1).is_some_and(|n| n.est_mot() || n.texte == ",") {
             return false;
         }
         // En tête de phrase avec une majuscule, un nom sujet (« Bah arrive demain », « Hum est une
@@ -1963,6 +2045,15 @@ fn typer_paire(ctx: &Ctx, si: usize, ci: usize) -> Result<TypeEdition, String> {
         let sigle = dans(SIGLES, &lc) && c.texte == c.texte.to_uppercase();
         if c.texte != lc && c.texte != capitaliser(&lc) && !ctx.vocab.est_mot_affiche(&c.texte) && !sigle {
             return Err(format!("« {} » → « {} » : casse mal formée", s.texte, c.texte));
+        }
+        // Vers la casse d'une forme du vocabulaire (« CUDA », « SEO », « GitHub », « Signal »),
+        // autre que la seule majuscule de tête d'un mot en minuscules : aux règles de la passe
+        // (voir [`casse_du_vocab`]), en tête de phrase comme ailleurs, que le mot ait déjà une
+        // capitale ou non. « Cuda est une tante. » → « CUDA est une tante. », « Mme Seo » →
+        // « Mme SEO », « LE MALT » → « LE Malt » : refusés (un nom, des mots courants).
+        let tete_seule = c.debut_phrase && s.texte == ls && c.texte == capitaliser(&lc);
+        if c.texte != lc && !tete_seule && !sigle && ctx.vocab.est_mot_affiche(&c.texte) && !casse_du_vocab(ctx, si, ci) {
+            return Err(format!("« {} » → « {} » : casse du vocabulaire hors règles (peut-être un nom ou un mot courant)", s.texte, c.texte));
         }
         // Une majuscule mise hors tête de phrase, avec ou sans déterminant : un mot courant devient
         // un nom propre (« le mistral » → « le Mistral », « je reviens vite » → « Vite », « pas de
@@ -3070,11 +3161,13 @@ mod tests {
 
     #[test]
     fn vocabulaire() {
-        assert_eq!(accepte("j'utilise cloud code tous les jours", "j'utilise Claude Code tous les jours"), [Vocabulaire]);
+        // Aucun à-peu-près (voie prudente, troisième relecture) : seules les paires exactes.
+        refuse("j'utilise cloud code tous les jours", "j'utilise Claude Code tous les jours");
         // Un mot seul n'est jamais rapproché sans paire (relecture B2) : « Soavoice » reste.
         refuse("Soavoice marche bien.", "Sooavoice marche bien.");
         assert_eq!(accepte("il a dit amboarny hier", "il a dit Amboary hier"), [Vocabulaire]);
-        assert_eq!(accepte("j'utilise claude code", "j'utilise Claude Code"), [Casse, Casse]);
+        // Plusieurs mots vers une forme de l'utilisateur : jamais sans dictionnaire.
+        refuse("j'utilise claude code", "j'utilise Claude Code");
     }
 
     #[test]
@@ -3242,8 +3335,12 @@ mod tests {
         refuse_avec(&v, "La mélanine protège.", "La Mélanie protège.");
         refuse_avec(&v, "Le mistral souffle fort.", "Le Mistral souffle fort.");
         refuse_avec(&v, "Il mesure la magnitude du séisme.", "Il mesure la Magnitude du séisme.");
-        // Le même vocabulaire reste utilisable : casse sans déterminant, nombre identique.
-        assert!(verifier("j'ai installé windows 11 hier", "j'ai installé Windows 11 hier", &v).est_accepte());
+        // Le même vocabulaire reste utilisable avec un dictionnaire qui ne connaît pas « windows » :
+        // casse sans déterminant, nombre identique. Sans dictionnaire, plusieurs mots ne vont
+        // jamais vers une forme, même de l'utilisateur.
+        refuse_avec(&v, "j'ai installé windows 11 hier", "j'ai installé Windows 11 hier");
+        let d = v.clone().avec_dictionnaire(Arc::new(DictionnaireListe::new(["installé", "hier"])));
+        assert!(verifier("j'ai installé windows 11 hier", "j'ai installé Windows 11 hier", &d).est_accepte());
     }
 
     #[test]
@@ -3596,7 +3693,11 @@ mod tests {
         assert!(accepte("envoie un sms", "Envoie un SMS").contains(&Casse));
         assert!(accepte("envoie le pdf", "Envoie le PDF").contains(&Casse));
         let v = Vocab::mots(["NVIDIA", "Radeon", "GitHub"]);
-        assert!(verifier("j'ai une nvidia", "J'ai une NVIDIA", &v).est_accepte());
+        // Sans dictionnaire (mode coupé), « nvidia » peut être un nom : la casse d'un sigle n'est
+        // remise qu'avec un dictionnaire qui ne le connaît pas (quatrième relecture, V1 et V2).
+        refuse_avec(&v, "j'ai une nvidia", "J'ai une NVIDIA");
+        let d = v.clone().avec_dictionnaire(Arc::new(DictionnaireListe::new(["ai", "une", "sur"])));
+        assert!(verifier("j'ai une nvidia", "J'ai une NVIDIA", &d).est_accepte());
         assert!(verifier("sur github", "Sur GitHub", &v).est_accepte());
         // Hors liste, les capitales restent refusées ; « Radeon » après un déterminant aussi.
         refuse("je vois la mer", "Je vois la MER.");
@@ -3870,10 +3971,14 @@ mod tests {
     #[test]
     fn assouplir6_vocabulaire() {
         let v = Vocab::mots(["llama.cpp", "llama-server", "Radeon", "Claude"]);
-        let ok = |s: &str, c: &str| assert_eq!(verifier(s, c, &v).texte(), Some(c), "{s:?} → {c:?}");
-        ok("Il faut recompiler lama cpp avec Vulkan.", "Il faut recompiler llama.cpp avec Vulkan.");
-        ok("Le correcteur s'appuie sur lama server.", "Le correcteur s'appuie sur llama-server.");
-        ok("La carte Radéon n'est pas détectée.", "La carte Radeon n'est pas détectée.");
+        // Plus d'à-peu-près (troisième relecture) : « lama cpp » demande une paire exacte.
+        refuse_avec(&v, "Il faut recompiler lama cpp avec Vulkan.", "Il faut recompiler llama.cpp avec Vulkan.");
+        refuse_avec(&v, "Le correcteur s'appuie sur lama server.", "Le correcteur s'appuie sur llama-server.");
+        // Aux accents près : seulement avec un dictionnaire qui ne connaît pas le mot (mode coupé :
+        // « Marché » pourrait devenir « Marche », quatrième relecture V2).
+        refuse_avec(&v, "La carte Radéon n'est pas détectée.", "La carte Radeon n'est pas détectée.");
+        let d = v.clone().avec_dictionnaire(Arc::new(DictionnaireListe::new(["la", "carte", "pas", "détectée"])));
+        assert_eq!(verifier("La carte Radéon n'est pas détectée.", "La carte Radeon n'est pas détectée.", &d).texte(), Some("La carte Radeon n'est pas détectée."));
         refuse_avec(&v, "Le lama mange.", "Le llama mange.");
         refuse_avec(&v, "Le correcteur s'appuie sur lama pas server.", "Le correcteur s'appuie sur llama-server.");
         refuse_avec(&v, "Je vois Claudia.", "Je vois Claude.");
@@ -3901,10 +4006,11 @@ mod tests {
         refuse_avec(&v, "Ce film me fascine.", "Ce film me Fascene.");
         refuse_avec(&v, "Sous forme de matrice.", "Sous forme de Maurice.");
         refuse_avec(&v, "Sa nouvelle marotte.", "Sa nouvelle Mayotte.");
-        // Une paire explicite reste permise pour un mot seul ; plusieurs mots se rapprochent encore.
+        // Une paire explicite reste permise pour un mot seul ; plusieurs mots ne se rapprochent
+        // plus (troisième relecture), même vers une forme de l'utilisateur.
         let p = Vocab::new(["Sooavoice", "Claude Code"], [("soavoice", "Sooavoice")]);
         assert!(verifier("Soavoice marche bien.", "Sooavoice marche bien.", &p).est_accepte());
-        assert!(verifier("j'utilise cloude code", "j'utilise Claude Code", &p).est_accepte());
+        refuse_avec(&p, "j'utilise cloude code", "j'utilise Claude Code");
     }
 
     #[test]
@@ -3924,17 +4030,22 @@ mod tests {
         ] {
             refuse_avec(&v, s, c);
         }
-        // Une casse marquée sur un mot seul se remet encore ; plusieurs mots vers une forme de base,
-        // seulement avec un dictionnaire qui ne connaît pas l'un d'eux (contre-relecture, défaut 3).
+        // Une casse mêlée ou un sigle sans voyelle sur un mot seul se remet encore ; plusieurs mots
+        // ne vont plus jamais vers une forme de base, dictionnaire ou non (troisième relecture).
         assert!(verifier("Le code est sur github.", "Le code est sur GitHub.", &v).est_accepte());
         assert!(verifier("On passe à php 8.3 demain.", "On passe à PHP 8.3 demain.", &v).est_accepte());
         refuse_avec(&v, "j'ouvre google drive", "j'ouvre Google Drive");
         refuse_avec(&v, "j'utilise claude code", "j'utilise Claude Code");
         let d = base_avec(&["code", "utilise", "ouvre", "drive"]);
-        assert!(verifier("j'ouvre google drive", "j'ouvre Google Drive", &d).est_accepte());
-        assert!(verifier("j'utilise claude code", "j'utilise Claude Code", &d).est_accepte());
-        // L'entrée ajoutée par l'utilisateur, elle, se remet sans dictionnaire.
-        assert!(verifier("j'utilise claude code", "j'utilise Claude Code", &Vocab::mots(["Claude Code"])).est_accepte());
+        refuse_avec(&d, "j'ouvre google drive", "j'ouvre Google Drive");
+        refuse_avec(&d, "j'utilise claude code", "j'utilise Claude Code");
+        // L'entrée de l'utilisateur : jamais sans dictionnaire ; avec, pas depuis un prénom que la
+        // dictée a mis en minuscules (« claude », connu du dictionnaire avec sa majuscule).
+        refuse_avec(&Vocab::mots(["Claude Code"]), "j'utilise claude code", "j'utilise Claude Code");
+        let prenoms = Arc::new(DictionnaireListe::new(["code", "utilise", "Claude"]));
+        refuse_avec(&Vocab::mots(["Claude Code"]).avec_dictionnaire(prenoms), "j'utilise claude code", "j'utilise Claude Code");
+        let sans_prenom = Arc::new(DictionnaireListe::new(["code", "utilise"]));
+        assert!(verifier("j'utilise claude code", "j'utilise Claude Code", &Vocab::mots(["Claude Code"]).avec_dictionnaire(sans_prenom)).est_accepte());
         // Contre-relecture : après un déterminant, l'expression, pas le nom du produit.
         refuse_avec(&v, "J'ai une passion web depuis toujours.", "J'ai une Passion Web depuis toujours.");
         refuse_avec(&v, "Sa passion web l'occupe.", "Sa Passion Web l'occupe.");
@@ -4011,14 +4122,14 @@ mod tests {
                 refuse_avec(&v, s, c);
             }
         }
-        // Un mot inconnu du dictionnaire (transcription ratée) se rapproche encore ; l'entrée de
-        // l'utilisateur aussi, sans dictionnaire.
+        // Troisième relecture : un mot inconnu du dictionnaire n'est pas une preuve de faute, plus
+        // aucun à-peu-près, ni vers la base ni vers une forme de l'utilisateur.
         let d = base_avec(&["code", "utilise"]);
-        assert!(verifier("j'utilise cloude code", "j'utilise Claude Code", &d).est_accepte());
+        refuse_avec(&d, "j'utilise cloude code", "j'utilise Claude Code");
         refuse_avec(&vocab_base(), "j'utilise cloude code", "j'utilise Claude Code");
         let mut u = vocab_base();
         u.ajouter(["Claude Code"], Vec::<(String, String)>::new(), Origine::Utilisateur);
-        assert!(verifier("j'utilise cloude code", "j'utilise Claude Code", &u).est_accepte());
+        refuse_avec(&u, "j'utilise cloude code", "j'utilise Claude Code");
         // Une paire exacte reste permise, même depuis de vrais mots.
         let p = Vocab::de_base(Vec::<String>::new(), [("soit voix", "Sooavoice")]);
         assert!(verifier("Il a dit soit voix.", "Il a dit Sooavoice.", &p).est_accepte());
@@ -4060,5 +4171,176 @@ mod tests {
             refuse(s, c);
         }
         assert_eq!(accepte("je je viens", "je viens"), [Doublon]);
+    }
+
+    // --- Troisième relecture du 21/12/2026 : voie prudente. ---
+
+    /// Dictionnaire factice à la Windows : prénoms connus avec leur majuscule seulement, noms
+    /// malgaches jamais.
+    fn comme_windows(mots: &[&str]) -> Arc<DictionnaireListe> {
+        Arc::new(DictionnaireListe::new(mots.iter().copied().chain(["Claudia", "Malo", "Claude", "Paul"])))
+    }
+
+    #[test]
+    fn troisieme_a0_un_nom_inconnu_ne_rouvre_rien() {
+        let d = comme_windows(&["cette", "semaine", "est", "en", "congé", "depuis", "lundi", "code", "python", "hier", "gâche", "encore", "la", "fête"]);
+        for v in [vocab_base(), vocab_base().avec_dictionnaire(d)] {
+            refuse_avec(&v, "Soa cette semaine est en congé.", "Sooacette semaine est en congé.");
+            refuse_avec(&v, "Depuis lundi, claudia code en Python.", "Depuis lundi, Claude Code en Python.");
+            refuse_avec(&v, "Hier, malo gâche encore la fête.", "Hier, malgache encore la fête.");
+            refuse_avec(&v, "Hery cette fois est là.", "Sooacette fois est là.");
+        }
+        // Forme d'un nom propre possible : lettres seules avec une voyelle, minuscules ou initiale
+        // seule en capitale. Pas un sigle sans voyelle, ni un mot à plusieurs capitales.
+        for m in ["Soa", "soa", "claudia", "Rakoto", "Kévin", "léa", "github", "cuda"] {
+            assert!(nom_possible(m), "{m}");
+        }
+        for m in ["rgpd", "pdf", "GITHUB", "chatGPT", "w2v", "PHP", ""] {
+            assert!(!nom_possible(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn troisieme_a1_lettres_seules_francaises() {
+        let d = DictionnaireListe::new(["sup", "base", "mobile", "clip", "égal", "pi"]);
+        for l in ["à", "a", "y", "ô", "ù", "ç", "À"] {
+            assert!(mot_francais(&d, l), "{l}");
+        }
+        for l in ["r", "g", "P", "o"] {
+            assert!(!mot_francais(&d, l), "{l}");
+        }
+        let v = vocab_base().avec_dictionnaire(Arc::new(d));
+        refuse_avec(&v, "Il a fait maths sup à base de cours du soir.", "Il a fait maths Supabase de cours du soir.");
+        refuse_avec(&v, "J'ai acheté un support mobile à clip.", "J'ai acheté un support MobileCLIP.");
+        refuse_avec(&v, "Il a fait égal à pi.", "Il a fait égal API.");
+        // Une paire faite de vrais mots dont « à » n'est plus appliquée.
+        let p = Vocab::de_base(Vec::<String>::new(), [("sup à base", "Supabase")]).avec_dictionnaire(Arc::new(DictionnaireListe::new(["sup", "base"])));
+        assert_eq!(p.paires_de_vrais_mots().len(), 1);
+    }
+
+    #[test]
+    fn troisieme_a2_formes_de_l_utilisateur() {
+        let d = comme_windows(&["malgré", "son", "net", "recul", "il", "reste", "en", "tête", "j", "ai", "perdu", "ma", "botte", "sonnet", "mayotte", "utilise", "code"]);
+        let mut u = Vocab::vide();
+        u.ajouter(["Sonnet", "Mayotte", "Claude Code", "Sooatek"], [("sonet", "Sonnet")], Origine::Utilisateur);
+        for v in [u.clone(), u.clone().avec_dictionnaire(d.clone())] {
+            refuse_avec(&v, "Malgré son net recul, il reste en tête.", "Malgré Sonnet recul, il reste en tête.");
+            refuse_avec(&v, "J'ai perdu ma botte.", "J'ai perdu Mayotte.");
+            refuse_avec(&v, "Depuis lundi, claude code en Python.", "Depuis lundi, Claude Code en Python.");
+            refuse_avec(&v, "Depuis lundi, claudia code en Python.", "Depuis lundi, Claude Code en Python.");
+            // La paire exacte de l'utilisateur, elle, s'applique.
+            assert!(verifier("Il a écrit un sonet.", "Il a écrit un Sonnet.", &v).est_accepte());
+        }
+        // Collage aux mêmes lettres, accents compris, avec un mot inconnu : oui (« sooa tek »).
+        let v = u.avec_dictionnaire(d);
+        assert!(verifier("Je travaille chez sooa tek.", "Je travaille chez Sooatek.", &v).est_accepte());
+        refuse_avec(&v, "Je travaille chez soa tek.", "Je travaille chez Sooatek.");
+    }
+
+    #[test]
+    fn troisieme_a3_hesitation_apres_une_conjonction() {
+        refuse("Il hésite entre oui et bah.", "Il hésite entre oui et.");
+        refuse("Il répond oui ou hum ?", "Il répond oui ou ?");
+        assert_eq!(accepte("et bah je viens", "et je viens"), [Hesitation]);
+    }
+    // --- Défauts adverses de la quatrième relecture : gardien, mode coupé, réponse manquante. ---
+
+    /// V1 : le gardien ne met plus un nom dans la casse d'un sigle de base, en tête de phrase ou
+    /// avec une capitale déjà là ; un texte en capitales ne prend pas la casse d'un produit.
+    #[test]
+    fn quatrieme_v1_casse_du_vocabulaire_au_gardien() {
+        let v = vocab_base();
+        let d = base_avec(&["signal", "malt", "attention", "au", "le", "est", "prêt"]);
+        for vb in [&v, &d] {
+            for (s, c) in [
+                ("cuda est une tante.", "CUDA est une tante."),
+                ("Hier, Cuda est venue.", "Hier, CUDA est venue."),
+                ("Seo est arrivée hier.", "SEO est arrivée hier."),
+                ("J'ai vu Mme Seo ce matin.", "J'ai vu Mme SEO ce matin."),
+                ("Rag est mon chien.", "RAG est mon chien."),
+                ("yolo, dit-il.", "YOLO, dit-il."),
+                ("ATTENTION AU SIGNAL.", "ATTENTION AU Signal."),
+                ("LE MALT EST PRÊT.", "LE Malt EST PRÊT."),
+            ] {
+                refuse_avec(vb, s, c);
+                assert_eq!(crate::passe::passe(s, vb), s);
+            }
+        }
+        // Ce qui reste : la casse mêlée d'un produit, la majuscule de tête.
+        assert!(verifier("Le code est sur github.", "Le code est sur GitHub.", &v).est_accepte());
+        assert!(verifier("Le code est sur GITHUB.", "Le code est sur GitHub.", &v).est_accepte());
+        assert!(verifier("cuda est une tante.", "Cuda est une tante.", &v).est_accepte());
+    }
+
+    /// V2 : en mode coupé, un mot seul ne va plus vers une forme de l'utilisateur aux accents près
+    /// (on ne peut pas savoir s'il est inconnu).
+    #[test]
+    fn quatrieme_v2_mode_coupe_mot_seul_utilisateur() {
+        let u = Vocab::mots(["Marche", "Opera", "Medium", "Echo", "Meteo", "Cote"]);
+        for s in [
+            "Marché conclu.",
+            "Le marché est conclu. Marché conclu.",
+            "Opéra et ballet ce soir.",
+            "Médium, il voit l'avenir.",
+            "Écho lointain dans la vallée.",
+            "Météo du jour : pluie.",
+            "Côte sauvage ce week-end.",
+        ] {
+            assert_eq!(crate::passe::passe(s, &u), s);
+        }
+        refuse_avec(&u, "Opéra et ballet ce soir.", "Opera et ballet ce soir.");
+        // Le dictionnaire en pause (indisponible) vaut mode coupé.
+        struct EnPause;
+        impl Dictionnaire for EnPause {
+            fn est_francais(&self, _: &str) -> Option<bool> {
+                None
+            }
+            fn disponible(&self) -> bool {
+                false
+            }
+        }
+        let p = u.clone().avec_dictionnaire(Arc::new(EnPause));
+        assert_eq!(crate::passe::passe("Marché conclu.", &p), "Marché conclu.");
+        refuse_avec(&p, "Marché conclu.", "Marche conclu.");
+        // Un nom de l'utilisateur à casse mêlée se remet encore en mode coupé.
+        let s = Vocab::mots(["SooaVoice"]);
+        assert!(verifier("J'ouvre sooavoice.", "J'ouvre SooaVoice.", &s).est_accepte());
+    }
+
+    /// V3 : la forme capitalisée sans réponse (délai, pause, erreur) compte comme un prénom
+    /// possible : pas de collage ni de recasse vers une forme de l'utilisateur.
+    #[test]
+    fn quatrieme_v3_reponse_manquante_cote_sur() {
+        struct Lent;
+        impl Dictionnaire for Lent {
+            fn est_francais(&self, mot: &str) -> Option<bool> {
+                match mot {
+                    "claude" => Some(false),
+                    "Claude" => None,
+                    _ => Some(true),
+                }
+            }
+        }
+        let v = Vocab::mots(["Claude Code"]).avec_dictionnaire(Arc::new(Lent));
+        let s = "Depuis lundi, claude code en Python.";
+        assert_eq!(crate::passe::passe(s, &v), s);
+        refuse_avec(&v, s, "Depuis lundi, Claude Code en Python.");
+    }
+
+    /// V4 : « euh », « heu » après une conjonction en fin de proposition restent.
+    #[test]
+    fn quatrieme_v4_hesitation_apres_conjonction() {
+        let v = vocab_base();
+        for (s, c) in [
+            ("Il hésite entre oui et euh.", "Il hésite entre oui et."),
+            ("Il hésite entre oui et heu.", "Il hésite entre oui et."),
+            ("Il répond oui ou euh ?", "Il répond oui ou ?"),
+            ("Tu choisis quoi ? Rouge ou euh.", "Tu choisis quoi ? Rouge ou."),
+        ] {
+            refuse(s, c);
+            assert_eq!(crate::passe::passe(s, &v), s);
+        }
+        assert_eq!(accepte("et euh je viens", "et je viens"), [Hesitation]);
+        assert_eq!(crate::passe::passe("Il vient et euh je pars.", &v), "Il vient et je pars.");
     }
 }

@@ -1491,7 +1491,7 @@ fn noter_le_geste(hwnd: isize, out: &mut Sortie) -> Result<(), i32> {
     match capture::noter_geste_maintenant(hwnd) {
         Ok(()) => Ok(()),
         Err(e) => {
-            out.non_fait("instant du geste", [format!("échec : {e} ; rien n'a été fait")]);
+            out.non_fait("préavis ou instant du geste", [format!("échec : {e} ; rien n'a été fait")]);
             Err(CODE_ECHEC)
         }
     }
@@ -1690,14 +1690,20 @@ fn deja_au_bout_rien_a_faire(position: Option<f64>, crans: i32, out: &mut Sortie
 /// bougé : la molette est essayée à la place.
 fn defiler_par_motif(d: &Defilement, temoin: &Temoin, out: &mut Sortie) -> Option<i32> {
     let z = d.zone.as_ref()?;
-    let avant = d.vue_avant(temoin);
-    // Position relue juste avant le geste (elle a pu bouger pendant le calme).
-    let position_avant = d.position();
-    if deja_au_bout_rien_a_faire(position_avant, d.crans, out) {
+    // Lecture de garde : déjà au bout, rien n'est annoncé ni consommé (le préavis note le geste et
+    // consomme les captures de la fenêtre).
+    if deja_au_bout_rien_a_faire(d.position(), d.crans, out) {
         return Some(CODE_ECHEC);
     }
     if let Err(c) = avant_le_geste(d.w.hwnd, out) {
         return Some(c);
+    }
+    // Vue et position relues APRÈS le préavis (il peut attendre que Sooavoice finisse d'écrire),
+    // juste avant le geste : le constat ne compare pas à un « avant » périmé.
+    let avant = d.vue_avant(temoin);
+    let position_avant = d.position();
+    if deja_au_bout_rien_a_faire(position_avant, d.crans, out) {
+        return Some(CODE_ECHEC);
     }
     let t3 = Instant::now();
     let r = d.session.faire_defiler(z, d.crans);
@@ -1748,10 +1754,11 @@ fn defiler_a_la_molette(d: &Defilement, temoin: &Temoin, out: &mut Sortie) -> i3
         out.non_fait("valeur sous le point", [ligne_valeur_sous_le_point(v)]);
         return CODE_ECHEC;
     }
-    let avant = d.vue_avant(temoin);
     if let Err(c) = avant_le_geste(d.w.hwnd, out) {
         return c;
     }
+    // Vue relue après le préavis, comme le point et la position ci-dessous.
+    let avant = d.vue_avant(temoin);
     // Dernière lecture du point, juste avant le geste.
     match d.lire_le_point(suit_le_focus) {
         Ok(c) if defile::meme_chaine(&chaine, &c) => {}
@@ -2035,6 +2042,25 @@ mod tests {
         assert!(!designe_la_capture("active", &w, None));
         assert!(designe_la_capture("chrome", &w, Some(9999)));
         assert!(!designe_la_capture("outlook", &w, Some(4242)));
+    }
+
+    /// Relecture souris (B4) : la vue et la position comparées au constat sont lues après le
+    /// préavis (qui peut attendre que Sooavoice finisse d'écrire), pas avant.
+    #[test]
+    fn defiler_lit_l_avant_apres_le_preavis() {
+        let source = include_str!("mod.rs");
+        for nom in ["defiler_par_motif", "defiler_a_la_molette"] {
+            let d = source.find(&format!("\nfn {nom}(")).unwrap_or_else(|| panic!("{nom}"));
+            let c = &source[d + 1..];
+            let c = &c[..c[1..].find("\nfn ").map_or(c.len(), |i| i + 1)];
+            let preavis = c.find("avant_le_geste(d.w.hwnd").unwrap_or_else(|| panic!("{nom} : pas de préavis"));
+            assert!(preavis < c.find("d.vue_avant(temoin)").unwrap(), "{nom} : vue lue avant le préavis");
+        }
+        let d = source.find("\nfn defiler_par_motif(").unwrap();
+        let c = &source[d..];
+        assert!(c.find("avant_le_geste(").unwrap() < c.find("let position_avant = d.position()").unwrap());
+        // Quatrième relecture (V3) : « déjà au bout » est vu une première fois avant le préavis.
+        assert!(c.find("deja_au_bout_rien_a_faire(d.position(), d.crans, out)").unwrap() < c.find("avant_le_geste(").unwrap());
     }
 
     #[test]

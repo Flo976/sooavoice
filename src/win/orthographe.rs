@@ -5,21 +5,33 @@
 //! vocabulaire de base (« mal caché » ne devient pas « malgache »).
 //!
 //! L'objet COM vit sur son propre fil (`sv-orthographe`, appartement multithread) ; les mots y
-//! sont envoyés un par un et les réponses gardées en cache. Mot non vérifié à temps, ou erreur :
-//! `None` (le correcteur le compte alors comme français : dans le doute, rien n'est corrigé).
-//! Le journal ne contient jamais de mot.
+//! sont envoyés un par un et les réponses gardées en cache. Erreur : `None` (le correcteur le
+//! compte alors comme français : dans le doute, rien n'est corrigé). Le temps est borné : un mot
+//! sans réponse en [`DELAI_MOT`], ou plus de [`BUDGET_LENT`] de réponses lentes en
+//! [`FENETRE`], met le vérificateur de côté pendant [`PAUSE`] ; le correcteur travaille alors
+//! en mode coupé, comme sans dictionnaire (le côté sûr : voir `Dictionnaire::disponible`). Une
+//! ouverture ratée est retentée après [`REESSAI_OUVERTURE`]. Le journal ne contient jamais de mot.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, bounded, unbounded};
 use tracing::{info, warn};
 
-/// Délai d'une vérification (le premier appel charge le dictionnaire).
-const DELAI_MOT: Duration = Duration::from_millis(800);
+/// Délai d'une vérification (le dictionnaire est chargé à l'ouverture, par un premier mot).
+const DELAI_MOT: Duration = Duration::from_millis(300);
+/// Une réponse plus lente que ceci compte dans le budget des réponses lentes.
+const LENT: Duration = Duration::from_millis(30);
+/// Temps cumulé de réponses lentes permis sur une fenêtre (une phrase et son contrôle).
+const BUDGET_LENT: Duration = Duration::from_millis(300);
+const FENETRE: Duration = Duration::from_secs(2);
+/// Durée pendant laquelle un vérificateur trop lent est mis de côté (mode coupé).
+const PAUSE: Duration = Duration::from_secs(60);
 /// Délai de l'ouverture du vérificateur.
 const DELAI_OUVERTURE: Duration = Duration::from_secs(5);
+/// Après une ouverture ratée, délai avant le prochain essai.
+const REESSAI_OUVERTURE: Duration = Duration::from_secs(300);
 /// Mots gardés en cache ; au-delà, le cache repart de zéro.
 const CACHE_MAX: usize = 50_000;
 
@@ -28,6 +40,47 @@ type Requete = (String, Sender<Option<bool>>);
 pub struct Orthographe {
     tx: Mutex<Sender<Requete>>,
     cache: Mutex<HashMap<String, bool>>,
+    borne: Mutex<Borne>,
+}
+
+/// Le temps passé à attendre le vérificateur.
+struct Borne {
+    debut_fenetre: Instant,
+    lent: Duration,
+    pause_jusqua: Option<Instant>,
+}
+
+impl Orthographe {
+    fn en_pause(&self) -> bool {
+        let Ok(mut b) = self.borne.lock() else { return true };
+        match b.pause_jusqua {
+            Some(t) if Instant::now() < t => true,
+            Some(_) => {
+                b.pause_jusqua = None;
+                info!("correcteur : dictionnaire fr-FR repris");
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Compte une attente ; au-delà de la borne, met le vérificateur de côté.
+    fn compter(&self, attente: Duration, repondu: bool) {
+        let Ok(mut b) = self.borne.lock() else { return };
+        let maintenant = Instant::now();
+        if maintenant.duration_since(b.debut_fenetre) > FENETRE {
+            b.debut_fenetre = maintenant;
+            b.lent = Duration::ZERO;
+        }
+        if attente > LENT {
+            b.lent += attente;
+        }
+        if (!repondu || b.lent > BUDGET_LENT) && b.pause_jusqua.is_none() {
+            b.pause_jusqua = Some(maintenant + PAUSE);
+            b.lent = Duration::ZERO;
+            warn!(pause_s = PAUSE.as_secs(), "correcteur : dictionnaire fr-FR trop lent, mode coupé (sans dictionnaire) le temps de la pause");
+        }
+    }
 }
 
 impl sooavoice_correcteur::Dictionnaire for Orthographe {
@@ -35,9 +88,19 @@ impl sooavoice_correcteur::Dictionnaire for Orthographe {
         if let Some(&connu) = self.cache.lock().ok()?.get(mot) {
             return Some(connu);
         }
+        if self.en_pause() {
+            return None;
+        }
         let (rtx, rrx) = bounded(1);
-        self.tx.lock().ok()?.send((mot.to_string(), rtx)).ok()?;
-        let r = rrx.recv_timeout(DELAI_MOT).ok().flatten()?;
+        let t0 = Instant::now();
+        if self.tx.lock().ok()?.send((mot.to_string(), rtx)).is_err() {
+            // Le fil du vérificateur est mort : mode coupé.
+            self.compter(DELAI_MOT, false);
+            return None;
+        }
+        let reponse = rrx.recv_timeout(DELAI_MOT);
+        self.compter(t0.elapsed(), reponse.is_ok());
+        let r = reponse.ok().flatten()?;
         if let Ok(mut c) = self.cache.lock() {
             if c.len() >= CACHE_MAX {
                 c.clear();
@@ -46,23 +109,37 @@ impl sooavoice_correcteur::Dictionnaire for Orthographe {
         }
         Some(r)
     }
+
+    fn disponible(&self) -> bool {
+        !self.en_pause()
+    }
 }
 
-/// Le dictionnaire du poste, ouvert une fois (None : fr-FR absent ou vérificateur indisponible ;
-/// le correcteur travaille alors sans dictionnaire).
+/// Le dictionnaire du poste, ouvert au premier appel (None : fr-FR absent ou vérificateur
+/// indisponible ; le correcteur travaille alors sans dictionnaire). Une ouverture ratée est
+/// retentée après [`REESSAI_OUVERTURE`], au lieu de rester ratée jusqu'à la fin du processus.
 pub fn francais() -> Option<Arc<Orthographe>> {
-    static D: OnceLock<Option<Arc<Orthographe>>> = OnceLock::new();
-    D.get_or_init(|| match ouvrir() {
-        Ok(d) => {
+    static D: Mutex<(Option<Arc<Orthographe>>, Option<Instant>)> = Mutex::new((None, None));
+    let mut d = D.lock().ok()?;
+    if let Some(o) = &d.0 {
+        return Some(o.clone());
+    }
+    if d.1.is_some_and(|t| Instant::now() < t) {
+        return None;
+    }
+    match ouvrir() {
+        Ok(o) => {
             info!("correcteur : dictionnaire fr-FR de Windows ouvert");
-            Some(Arc::new(d))
+            let o = Arc::new(o);
+            d.0 = Some(o.clone());
+            Some(o)
         }
         Err(e) => {
-            warn!("correcteur : pas de dictionnaire fr-FR ({e}) : aucun rapprochement de plusieurs mots vers le vocabulaire de base");
+            warn!(reessai_s = REESSAI_OUVERTURE.as_secs(), "correcteur : pas de dictionnaire fr-FR ({e}) : mode coupé, nouvel essai plus tard");
+            d.1 = Some(Instant::now() + REESSAI_OUVERTURE);
             None
         }
-    })
-    .clone()
+    }
 }
 
 fn ouvrir() -> Result<Orthographe, String> {
@@ -73,6 +150,9 @@ fn ouvrir() -> Result<Orthographe, String> {
         .spawn(move || {
             let c = match verificateur() {
                 Ok(c) => {
+                    // Un premier mot charge le dictionnaire avant de dire l'ouverture faite : les
+                    // mots suivants répondent dans le délai court de DELAI_MOT.
+                    let _ = verifier(&c, "bonjour");
                     let _ = pret_tx.send(Ok(()));
                     c
                 }
@@ -87,7 +167,8 @@ fn ouvrir() -> Result<Orthographe, String> {
         })
         .map_err(|e| format!("fil impossible : {e}"))?;
     pret_rx.recv_timeout(DELAI_OUVERTURE).map_err(|_| "pas de réponse du vérificateur".to_string())??;
-    Ok(Orthographe { tx: Mutex::new(tx), cache: Mutex::default() })
+    let borne = Borne { debut_fenetre: Instant::now(), lent: Duration::ZERO, pause_jusqua: None };
+    Ok(Orthographe { tx: Mutex::new(tx), cache: Mutex::default(), borne: Mutex::new(borne) })
 }
 
 fn verificateur() -> Result<windows::Win32::Globalization::ISpellChecker, String> {
@@ -126,6 +207,62 @@ fn verifier(c: &windows::Win32::Globalization::ISpellChecker, mot: &str) -> Opti
 mod tests {
     use super::*;
     use sooavoice_correcteur::Dictionnaire;
+
+    /// Le corpus du test de propriété du correcteur (prénoms, noms malgaches, vocabulaire de
+    /// l'utilisateur factice), partagé avec crates/sooavoice-correcteur/tests/propriete_vocabulaire.rs.
+    #[allow(dead_code)]
+    mod corpus {
+        include!("../../crates/sooavoice-correcteur/tests/commun/mod.rs");
+    }
+
+    /// Vérificateur bloqué : le premier mot sans réponse met le dictionnaire de côté, les suivants
+    /// rendent `None` sans attendre, et le vocabulaire travaille en mode coupé (sans dictionnaire).
+    #[test]
+    fn verificateur_bloque_mode_coupe() {
+        let (tx, _muet) = unbounded::<Requete>();
+        let borne = Borne { debut_fenetre: Instant::now(), lent: Duration::ZERO, pause_jusqua: None };
+        let d = Arc::new(Orthographe { tx: Mutex::new(tx), cache: Mutex::default(), borne: Mutex::new(borne) });
+        assert!(d.disponible());
+        let t0 = Instant::now();
+        assert_eq!(d.est_francais("caché"), None);
+        assert!(!d.disponible());
+        for m in ["botte", "recul", "son", "net"] {
+            assert_eq!(d.est_francais(m), None);
+        }
+        assert!(t0.elapsed() < DELAI_MOT + Duration::from_millis(200), "{:?}", t0.elapsed());
+        let v = sooavoice_correcteur::Vocab::mots(["Sonnet"]).avec_dictionnaire(d);
+        assert!(v.a_un_dictionnaire());
+        // Mode coupé : plusieurs mots ne vont jamais vers une forme, même de l'utilisateur.
+        assert_eq!(sooavoice_correcteur::passe("Malgré son net recul.", &v), "Malgré son net recul.");
+    }
+
+    /// Troisième relecture (d) : le test de propriété aux noms, contre le vrai dictionnaire du poste
+    /// (Windows connaît « Claudia », pas « claudia » ni « Soa »), pour la base seule et pour la base
+    /// avec un vocabulaire de l'utilisateur fait de mots français, sur les phrases aux noms et sur
+    /// le corpus ordinaire. Le dictionnaire doit rester disponible jusqu'au bout (sinon le test
+    /// n'aurait vérifié que le mode coupé). Ignoré par défaut : dépend des langues installées.
+    #[test]
+    #[ignore]
+    fn noms_contre_le_dictionnaire_du_poste() {
+        let d = francais().expect("fr-FR");
+        for (m, connu) in [("Claudia", true), ("claudia", false), ("Soa", false), ("à", true), ("caché", true)] {
+            assert_eq!(d.est_francais(m), Some(connu), "{m}");
+        }
+        let formes = corpus::formes_visees();
+        let ordinaires: Vec<String> = corpus::lignes(corpus::CORPUS).into_iter().map(String::from).collect();
+        let mut toutes = Vec::new();
+        let mut essais = 0;
+        for v in [corpus::vocab_base().avec_dictionnaire(d.clone()), corpus::vocab_utilisateur_et_base().avec_dictionnaire(d.clone())] {
+            for phrases in [corpus::phrases_avec_noms(), ordinaires.clone()] {
+                let (f, n) = corpus::fautes(&phrases, &v, &formes);
+                toutes.extend(f);
+                essais += n;
+            }
+        }
+        println!("[essais] {essais}");
+        assert!(d.disponible(), "dictionnaire mis de côté pendant le test : seul le mode coupé a été vérifié");
+        assert!(toutes.is_empty(), "{} fautes :\n{}", toutes.len(), toutes.join("\n"));
+    }
 
     /// Sur un poste qui a fr-FR : les vrais mots sont connus, une transcription ratée ne l'est
     /// pas. Ignoré par défaut : dépend des langues installées.

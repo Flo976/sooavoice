@@ -78,13 +78,11 @@ fn minuscule(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
-/// Rapproche une transcription proche d'une forme du vocabulaire (« cloud code » →
-/// « Claude Code »). Prudent : jamais depuis un mot courant ni depuis un mot du vocabulaire,
-/// jamais d'à-peu-près depuis un mot seul (« conférence » n'est pas « Confluence » : sans
-/// dictionnaire, un vrai mot ne se distingue pas d'une transcription ratée), jamais depuis de
-/// vrais mots français vers une forme de base (voir [`vers_forme_permis`] : sans dictionnaire,
-/// plusieurs mots ne vont jamais vers une forme de base), première lettre identique, au plus une
-/// lettre sur cinq de différence, pas d'ex æquo. La casse du vocabulaire n'est remise que si elle
+/// Remet une suite de mots aux lettres d'une forme du vocabulaire (« GITHUB » → « GitHub », et,
+/// vers une forme de l'utilisateur, « sooa tek » → « Sooatek »). Voie prudente : jamais
+/// d'à-peu-près (« cloud code » n'est pas « Claude Code » sans paire exacte), jamais depuis un
+/// mot courant ni depuis un mot du vocabulaire, jamais de plusieurs mots vers une forme de base,
+/// pas d'ex æquo (voir [`vers_forme_permis`]). La casse du vocabulaire n'est remise que si elle
 /// est sûre (« vite » ne devient pas « Vite »).
 pub fn rapprocher(texte: &str, vocab: &Vocab) -> String {
     let js = jetons::decouper(texte);
@@ -139,41 +137,16 @@ fn meilleure_forme<'v>(fen: &[Jeton], apres_det: bool, vocab: &'v Vocab) -> Opti
     if fen.iter().all(|j| dans(COMMUNS, &j.bas())) {
         return None;
     }
+    // Aucun à-peu-près (voie prudente) : seulement une forme aux mêmes lettres, collée ou non,
+    // sans ex æquo ; [`vers_forme_permis`] dit ensuite si ce collage est permis.
     let ns = norme(&aff);
-    let ls = ns.chars().count();
-    let mut meilleur: Option<(usize, &Forme)> = None;
-    let mut ex_aequo = false;
-    for f in vocab.formes() {
-        let lf = f.norme.chars().count();
-        if lf < 4 || ls.abs_diff(lf) > 2 || ns.chars().next() != f.norme.chars().next() {
-            continue;
-        }
-        let seuil = if lf <= 5 { 1 } else { (lf / 5).max(1) };
-        let d = distance_str(&ns, &f.norme);
-        // Depuis un mot seul, seulement les mêmes lettres (accents et casse à part).
-        if d > seuil || (fen.len() == 1 && d > 0) {
-            continue;
-        }
-        match meilleur {
-            Some((dm, fm)) if d == dm && fm.cle != f.cle => ex_aequo = true,
-            Some((dm, _)) if d >= dm => {}
-            _ => {
-                meilleur = Some((d, f));
-                ex_aequo = false;
-            }
-        }
-    }
-    if ex_aequo {
+    let mut memes = vocab.formes().iter().filter(|f| f.norme == ns);
+    let f = memes.next()?;
+    if memes.any(|g| g.cle != f.cle) || !vers_forme_permis(vocab, fen, f) || !recasse_sure(fen, &f.texte, f, apres_det) {
         return None;
     }
-    match meilleur {
-        Some((_, f)) if !vers_forme_permis(vocab, fen, f) => None,
-        Some((0, f)) if !recasse_sure(fen, &f.texte, f, apres_det) => None,
-        m => m.map(|(_, f)| f.texte.as_str()),
-    }
+    Some(f.texte.as_str())
 }
-
-use crate::garde::Forme;
 
 /// Retire euh, heu, hum, ben, bah (avec la virgule qui les accompagne) ; « ben » seulement là où ce
 /// n'est pas un prénom (voir [`hesitation_retirable`]).
@@ -293,11 +266,16 @@ mod tests {
     #[test]
     fn rapprochement() {
         let v = vocab();
-        assert_eq!(rapprocher("j'utilise cloud code tous les jours", &v), "j'utilise Claude Code tous les jours");
-        // Jamais d'à-peu-près depuis un mot seul (relecture B2) : sans paire, « Soavoice » reste.
+        // Plus aucun à-peu-près (troisième relecture), ni depuis un mot seul (relecture B2) ni
+        // depuis plusieurs : sans paire, « cloud code », « cloude code », « Soavoice » restent.
+        assert_eq!(rapprocher("j'utilise cloud code tous les jours", &v), "j'utilise cloud code tous les jours");
         assert_eq!(rapprocher("Soavoice marche bien", &v), "Soavoice marche bien");
-        assert_eq!(rapprocher("j'utilise cloude code", &v), "j'utilise Claude Code");
-        assert_eq!(rapprocher("j'utilise claude code", &v), "j'utilise Claude Code");
+        assert_eq!(rapprocher("j'utilise cloude code", &v), "j'utilise cloude code");
+        // Plusieurs mots aux mêmes lettres vers une forme de l'utilisateur : seulement avec un
+        // dictionnaire qui ne connaît pas l'un d'eux ni ne le connaît comme prénom.
+        assert_eq!(rapprocher("j'utilise claude code", &v), "j'utilise claude code");
+        let d = v.clone().avec_dictionnaire(std::sync::Arc::new(crate::garde::DictionnaireListe::new(["utilise", "code"])));
+        assert_eq!(rapprocher("j'utilise claude code", &d), "j'utilise Claude Code");
         // Jamais depuis un mot courant ni depuis un mot du vocabulaire.
         assert_eq!(rapprocher("le code marche", &v), "le code marche");
         assert_eq!(rapprocher("Claude est là", &v), "Claude est là");
@@ -346,7 +324,7 @@ mod tests {
         let v = vocab();
         assert_eq!(passe("euh je je viens demain", &v), "je viens demain");
         assert_eq!(passe("j'utilise cloud code tous les jours. Soavoice marche bien.", &v),
-            "j'utilise Claude Code tous les jours. Soavoice marche bien.");
+            "j'utilise cloud code tous les jours. Soavoice marche bien.");
         assert_eq!(passe("Il a dit amboarny.", &v), "Il a dit Amboary.");
         assert_eq!(passe("Nous nous sommes vus.", &v), "Nous nous sommes vus.");
         assert_eq!(passe("  Euh, bonjour.\n\nje je pars ", &v), "  Bonjour.\n\nje pars ");
@@ -431,14 +409,13 @@ mod tests {
             "J'ai une passion web depuis toujours.",
             "Sa passion web l'occupe.",
         ]);
-        // Casse marquée sur un mot seul : remise. Plusieurs mots vers une forme de base : seulement
-        // avec un dictionnaire qui ne connaît pas l'un d'eux (contre-relecture, défaut 3).
+        // Casse mêlée ou sigle sans voyelle sur un mot seul : remise. Plusieurs mots vers une forme
+        // de base : jamais, dictionnaire ou non (troisième relecture).
         assert_eq!(passe("Le code est sur github.", &v), "Le code est sur GitHub.");
         assert_eq!(passe("On passe à php 8.3 demain.", &v), "On passe à PHP 8.3 demain.");
         intactes(&v, &["J'ouvre google drive.", "j'utilise claude code tous les jours"]);
         let d = v.clone().avec_dictionnaire(std::sync::Arc::new(crate::garde::DictionnaireListe::new(["ouvre", "drive", "utilise", "code", "jours"])));
-        assert_eq!(passe("J'ouvre google drive.", &d), "J'ouvre Google Drive.");
-        assert_eq!(passe("j'utilise claude code tous les jours", &d), "j'utilise Claude Code tous les jours");
+        intactes(&d, &["J'ouvre google drive.", "j'utilise claude code tous les jours"]);
     }
 
     #[test]
@@ -487,5 +464,21 @@ mod tests {
         assert_eq!(passe("Tu crois ? Bah oui.", &v), "Tu crois ? Oui.");
         assert_eq!(passe("Il faut, hum, revoir ça.", &v), "Il faut revoir ça.");
         assert_eq!(passe("Il faut relancer le le serveur.", &v), "Il faut relancer le serveur.");
+    }
+
+    #[test]
+    fn troisieme_relecture_passe_prudente() {
+        let d = std::sync::Arc::new(crate::garde::DictionnaireListe::new(["cette", "semaine", "est", "en", "congé", "Claudia", "Malo", "code", "gâche", "hier", "depuis", "lundi", "fête", "encore", "la"]));
+        for v in [vocab_base(), vocab_base().avec_dictionnaire(d)] {
+            intactes(&v, &[
+                "Soa cette semaine est en congé.",
+                "Depuis lundi, claudia code en Python.",
+                "Hier, malo gâche encore la fête.",
+                "Il a fait maths sup à base de cours du soir.",
+            ]);
+        }
+        // Hésitation dite après une conjonction, en fin de proposition : elle reste.
+        assert_eq!(passe("Il hésite entre oui et bah.", &Vocab::vide()), "Il hésite entre oui et bah.");
+        assert_eq!(passe("A. Bah, je crois.", &Vocab::vide()), "A. Bah, je crois.");
     }
 }

@@ -1273,18 +1273,20 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
     // de l'une à l'autre change seul.
     let temoin = instantane(w.hwnd, Some(&a), &cible);
     std::thread::sleep(ATTENTE_TEMOIN);
-    let Ok(relu) = s.arbre(w.hwnd, &limites(PROFONDEUR)) else {
-        dire!("échec : la fenêtre n'est plus lisible ; rien n'a été fait");
-        return CODE_ECHEC;
-    };
-    let avant = instantane(w.hwnd, Some(&relu), &cible);
-    drop(relu);
     if let Err(code) = super::oublier_les_onglets() {
         return code;
     }
     if let Err(code) = noter_le_geste(w.hwnd) {
         return code;
     }
+    // Seconde lecture APRÈS le préavis (il peut attendre que Sooavoice finisse d'écrire) : le
+    // constat compare à l'état juste avant le geste, pas à un « avant » périmé.
+    let Ok(relu) = s.arbre(w.hwnd, &limites(PROFONDEUR)) else {
+        dire!("échec : la fenêtre n'est plus lisible ; rien n'a été fait");
+        return CODE_ECHEC;
+    };
+    let avant = instantane(w.hwnd, Some(&relu), &cible);
+    drop(relu);
     let motif = match uia::actionner(&a.elements[i], ATTENTE_ACTION) {
         Ok(m) => m,
         Err(e) => {
@@ -1399,8 +1401,9 @@ fn pointer(sel: &str, champ: &str, n: Option<usize>) -> i32 {
     if let Err(code) = noter_le_geste(w.hwnd) {
         return code;
     }
+    // Relus après le préavis, juste avant le clic.
     let focus_avant = uia::a_le_focus(el);
-    let valeur_avant = cible.valeur.clone().unwrap_or_default();
+    let valeur_avant = uia::Champ::de(el).ok().and_then(|c| c.lire()).or_else(|| cible.valeur.clone()).unwrap_or_default();
     std::thread::sleep(Duration::from_millis(150));
     if vise(&s) != Some((x, y)) {
         dire!("échec : la page bouge encore à l'emplacement du champ ; rien n'a été cliqué. Relire la fenêtre puis recommencer.");
@@ -1578,6 +1581,9 @@ mod tests {
             let part = c.find(geste).unwrap_or_else(|| panic!("{f} : geste {geste} absent"));
             assert!(note < part, "{f} : instant noté après le geste");
         }
+        // Relecture souris (B4) : l'« avant » du constat de `cliquer` est lu après le préavis.
+        let c = corps(source, "cliquer");
+        assert!(c.find("noter_le_geste(w.hwnd)").unwrap() < c.find("let avant = instantane(").unwrap(), "avant lu avant le préavis");
     }
 
     fn n(repere: usize, profondeur: usize, role: Role, nom: &str) -> Noeud {
