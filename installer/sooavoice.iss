@@ -57,7 +57,8 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs crea
 [Icons]
 Name: "{userprograms}\Sooavoice"; Filename: "{app}\sooavoice.exe"
 Name: "{userprograms}\Sooavoice - télécharger les modèles"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -NoExit -File ""{app}\scripts\fetch-models.ps1"""; IconFilename: "{app}\sooavoice.exe"
-; Modèle du correcteur, choisi selon la carte (NVIDIA : 2,7 Go ; sinon 1,3 Go).
+; Modèle du correcteur, choisi selon le réglage [correcteur] puis la carte (NVIDIA : 2,7 Go ; sinon
+; 1,3 Go) ; l'appli prend aussi l'autre modèle livré s'il est seul présent.
 Name: "{userprograms}\Sooavoice - télécharger le correcteur"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -NoExit -File ""{app}\scripts\fetch-models.ps1"" -Correcteur auto -CorrecteurSeul"; IconFilename: "{app}\sooavoice.exe"
 Name: "{userdesktop}\Sooavoice"; Filename: "{app}\sooavoice.exe"; Tasks: bureau
 

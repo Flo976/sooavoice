@@ -31,5 +31,13 @@ corrigés (seules des phrases justes les contiennent).
 ## vocab-pieges.txt et remplacements-pieges.tsv
 
 Le vocabulaire (un mot ou une expression par ligne) et les remplacements (`mal<TAB>bon`)
-à fournir au correcteur pour ce jeu. « Radéon » et « rust » n'ont volontairement pas de
-remplacement : ils testent le rapprochement approximatif vers le vocabulaire.
+à fournir au correcteur pour ce jeu. « Radéon », « rust » et « whisper » n'ont volontairement pas
+de remplacement : « Radéon » → « Radeon » (accent seul) est permis, « rust » et « whisper » restent
+(un mot seul ne gagne pas la majuscule du vocabulaire sans paire). Confluence, Fascene, Maurice,
+Mayotte, Vite, Composer, Signal, Malt et Passion Web viennent du vocabulaire de base livré : jus35
+à jus44 et jus55 vérifient que de vrais mots français (« conférence », « matrice », « vite »,
+« signal », « une passion web »…) ne sont ni rapprochés ni mis en majuscule. jus51 à jus54 : « son
+son », « ton ton » (noms) et « ben » prénom restent.
+
+hes22, hes23 et jus33 à jus50 ont été ajoutés après la mesure 2 (relecture du 21/12/2026) : les
+170 premiers cas restent comparables aux mesures précédentes (`--limite 170`).

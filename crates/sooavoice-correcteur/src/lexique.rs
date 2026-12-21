@@ -69,9 +69,21 @@ pub fn capitaliser(s: &str) -> String {
 }
 
 /// Hésitations que l'on peut retirer (jamais « bon », « bien », « alors »). « ben », « bah » et
-/// « beh » n'en sont pas : ils portent une nuance de ton (« bah oui », « ben voyons ») et « Ben »
-/// est aussi un prénom. Décision de prudence.
-pub const HESITATIONS: &[&str] = &["euh", "euhh", "euuh", "heu", "heuu", "heuh", "hum", "hmm", "hm"];
+/// « beh » en sont (décision du 21/12/2026) ; « ben » est aussi un prénom : voir
+/// [`HESITATIONS_PRENOMS`].
+pub const HESITATIONS: &[&str] = &["euh", "euhh", "euuh", "heu", "heuu", "heuh", "hum", "hmm", "hm", "ben", "bah", "beh"];
+
+/// Hésitations qui sont aussi des prénoms (« Ben arrive demain », « j'ai appelé ben ce matin ») :
+/// retirées seulement en tête de proposition, et avec une majuscule seulement en tête de phrase
+/// devant un mot qui ne peut pas suivre un sujet nommé (« Ben je crois », « Ben oui »).
+pub const HESITATIONS_PRENOMS: &[&str] = &["ben"];
+
+/// Mots qui suivent « ben » hésitation (« Ben je crois », « et ben oui ») et jamais « Ben » prénom
+/// sujet (« Ben a terminé », « Ben arrive ») : pronoms sujets, oui, non, si, voilà. Ni « nous »,
+/// « vous » (« Ben vous appelle demain », « Ben nous rejoint » : pronoms compléments après le
+/// prénom), ni « écoute » (« Ben écoute la radio »).
+pub const APRES_BEN_HESITATION: &[&str] =
+    &["je", "j", "tu", "on", "c", "ça", "oui", "non", "si", "voilà", "voila", "alors", "bon", "écoutez"];
 
 /// Mots de négation (hors « ne », compté à part).
 pub const NEGATIONS: &[&str] = &[
@@ -120,6 +132,18 @@ pub const MARQUEURS_TETE: &[&str] = &[
 pub const LOCUTIONS_SANS_VIRGULE: &[&str] = &[
     "de plus en plus", "de moins en moins", "de mieux en mieux", "de pire en pire", "de temps en temps", "peu à peu",
     "petit à petit", "pas à pas", "au fur et à mesure", "tout à fait", "tout de suite", "en plus de",
+];
+
+/// Mots-outils courts dont la répétition juste à côté est un bégaiement (« je je viens », « le le
+/// serveur », « que que tu »). Liste fermée : un autre mot répété porte souvent le sens (« très
+/// très fort », « Oh là là », « kif kif », redoublements malgaches). Ni « son » ni « ton », qui
+/// sont aussi des noms (« son son de guitare », « Baisse ton ton de voix », « Le son son est
+/// parfait »). Même pour ceux de la liste, le doublon n'est retiré que si un mot suit.
+pub const BEGAIEMENTS: &[&str] = &[
+    "je", "j", "tu", "il", "ils", "elle", "elles", "on", "le", "la", "les", "l", "des", "du", "de", "d", "au", "aux",
+    "ce", "c", "cet", "cette", "ces", "est", "mon", "ma", "mes", "ta", "tes", "sa", "ses", "notre", "nos",
+    "votre", "vos", "leur", "leurs", "que", "qu", "qui", "et", "mais", "donc", "à", "en", "y", "dans", "sur", "pour",
+    "par", "avec", "ne", "n", "se", "s", "me", "m", "te", "t", "lui",
 ];
 
 /// Mots répétés qui ne sont pas des doublons.

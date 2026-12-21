@@ -7,13 +7,23 @@
 //! qui change est effacée (Retour arrière, un par caractère : les caractères composés, dont le
 //! nombre de Retour arrière est incertain, font refuser la réécriture) puis retapée.
 //!
+//! Relecture du champ (UI Automation, quand l'application la permet) : avant d'effacer, le texte
+//! qui précède le curseur doit finir par le tampon, sans sélection (une complétion en ligne
+//! sélectionnée, une mise en forme automatique qui a changé le texte tapé font refuser : le nombre
+//! de Retour arrière serait faux). Après la frappe, le champ est relu : s'il ne montre pas le texte
+//! attendu, l'appelant prévient (jamais « Corrigé »). Champ illisible : refusé en mode auto
+//! ([`Demande::relecture_exigee`]) ; pour « Amboary », écrit, mais la bulle dit « non relu ».
+//! Les écarts d'un caractère pour un que font les applications (apostrophe typographique,
+//! majuscule de début de phrase) ne comptent pas. Le contexte est revu juste avant d'effacer (la
+//! lecture prend du temps), et après la frappe le champ n'est relu que si personne n'a tapé.
+//!
 //! Échec à mi-chemin : si l'effacement a réussi mais pas la frappe, ce qui a été tapé est effacé et
 //! l'original retapé (seulement si l'on sait combien de caractères sont arrivés, touches de
 //! modification relâchées) ; sinon, ou si même cela échoue, le champ est dans un état incertain :
 //! l'appelant met l'original au presse-papiers et prévient.
 
 use crate::erase::{TypedBuffer, TypingContext, clusters, composed_risk, is_extender};
-use crate::types::NotTypedReason;
+use crate::types::{ActiveScreen, NotTypedReason};
 
 /// Ce qu'il faut effacer et retaper pour passer de `avant` à `apres` (la fin seulement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +66,79 @@ pub trait Clavier {
     fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)>;
     /// Tape `texte` ; erreur : (caractères tapés, raison).
     fn taper(&mut self, texte: &str) -> Result<(), (usize, NotTypedReason)>;
+    /// Le champ qui a le focus, lu par UI Automation ; None : illisible. `n` : nombre de
+    /// caractères cherchés à gauche du curseur (la lecture peut s'y borner).
+    fn lire_champ(&mut self, n: usize) -> Option<Champ>;
+    /// Relecture après la frappe : l'appli réel laisse à l'application le temps de la traiter.
+    fn relire(&mut self, attendu: &str) -> Relecture {
+        relecture(self.lire_champ(attendu.chars().count() + 2).as_ref(), attendu)
+    }
+}
+
+/// Le champ vu par UI Automation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Champ {
+    /// TextPattern : le texte qui précède le curseur (borné), et une sélection non vide.
+    AvantCurseur { texte: String, selection: bool },
+    /// ValuePattern seul : toute la valeur (position du curseur inconnue).
+    Valeur(String),
+}
+
+/// Ce que dit la relecture du champ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relecture {
+    /// Le texte qui précède le curseur finit par le texte attendu, sans sélection.
+    Conforme,
+    /// Il n'y finit pas, ou une sélection est posée : le champ n'est pas ce que croit le tampon.
+    Different,
+    /// Champ illisible, ou valeur qui contient le texte sans qu'on sache où est le curseur.
+    Illisible,
+}
+
+/// Caractère ramené à une forme commune pour la relecture : espace insécable lue comme une espace
+/// (les éditeurs HTML en mettent une à la place d'une espace finale), apostrophe et guillemets
+/// typographiques comme les droits, casse ignorée (majuscule de début de phrase mise par
+/// l'application). Toujours un caractère pour un : le nombre de Retour arrière reste juste. Un
+/// changement qui en change le nombre (« ... » → « … », « 1/2 » → « ½ », guillemets français avec
+/// espaces) reste un écart.
+fn commun(c: char) -> char {
+    match c {
+        '\u{A0}' | '\u{202F}' => ' ',
+        '\u{2019}' | '\u{2018}' | '\u{02BC}' => '\'',
+        '\u{201C}' | '\u{201D}' => '"',
+        c => {
+            let mut b = c.to_lowercase();
+            match (b.next(), b.next()) {
+                (Some(x), None) => x,
+                _ => c,
+            }
+        }
+    }
+}
+
+fn normal(s: &str) -> String {
+    s.chars().map(commun).collect()
+}
+
+/// `texte` finit par `attendu`, aux écarts près de [`commun`].
+fn finit_par(texte: &str, attendu: &str) -> bool {
+    normal(texte).ends_with(&normal(attendu))
+}
+
+/// Le champ lu finit-il par `attendu` à gauche du curseur ?
+pub fn relecture(champ: Option<&Champ>, attendu: &str) -> Relecture {
+    match champ {
+        None => Relecture::Illisible,
+        // Complétion en ligne sélectionnée à droite du curseur : le premier Retour arrière
+        // n'effacerait qu'elle.
+        Some(Champ::AvantCurseur { selection: true, .. }) => Relecture::Different,
+        Some(Champ::AvantCurseur { texte, .. }) if finit_par(texte, attendu) => Relecture::Conforme,
+        Some(Champ::AvantCurseur { .. }) => Relecture::Different,
+        Some(Champ::Valeur(v)) if finit_par(v, attendu) => Relecture::Conforme,
+        // Dictée au milieu d'un texte : le curseur n'est pas à la fin, on ne sait pas.
+        Some(Champ::Valeur(v)) if normal(v).contains(&normal(attendu)) => Relecture::Illisible,
+        Some(Champ::Valeur(_)) => Relecture::Different,
+    }
 }
 
 /// Une réécriture à faire : dans `ctx`, le tampon doit valoir `attendu`, dont la fin `source`
@@ -67,12 +150,27 @@ pub struct Demande {
     pub debut: usize,
     pub source: String,
     pub nouveau: String,
+    /// Début (octets dans `source`, puis dans `nouveau`) de la première phrase que le modèle n'a
+    /// pas jugée (délai dépassé, erreur, modèle absent) : la marque « corrigé jusqu'ici » s'arrête
+    /// là, la phrase sera reprise. None : tout a été jugé.
+    pub non_jugee: Option<(usize, usize)>,
+    /// Mode auto : un champ qui ne se relit pas n'est pas réécrit (personne n'a rien demandé).
+    pub relecture_exigee: bool,
 }
 
 impl Demande {
     /// Texte complet après la réécriture.
     pub fn resultat(&self) -> String {
         format!("{}{}", &self.attendu[..self.debut], self.nouveau)
+    }
+
+    /// Fin (octets dans le tampon) de ce qui a été jugé : tout, ou jusqu'à la première phrase non
+    /// jugée. `reecrit` : le tampon vaut le résultat (`nouveau`), sinon toujours l'original.
+    fn fin_jugee(&self, reecrit: bool) -> usize {
+        match self.non_jugee {
+            None => usize::MAX,
+            Some((s, n)) => self.debut + if reecrit { n } else { s },
+        }
     }
 }
 
@@ -91,15 +189,32 @@ pub enum Refus {
     Annulee,
     /// Tâche du pilote en cours : Freefall prendrait ces frappes pour l'utilisateur.
     TachePilote,
+    /// Curseur Synergy sur une autre machine : les frappes partiraient dans la fenêtre Windows
+    /// restée au premier plan, hors de la vue de l'utilisateur (la correction n'existe pas pour le
+    /// relais).
+    EcranDistant(String),
+    /// Champ de mot de passe : texte masqué, que l'utilisateur ne peut pas relire.
+    MotDePasse,
+    /// Le champ relu ne finit pas par le texte du tampon, ou une sélection y est posée
+    /// (complétion en ligne, mise en forme automatique, texte changé par l'application) : le
+    /// tampon est vidé, il ne décrit plus le champ.
+    ChampDifferent,
+    /// Mode auto, champ illisible par UI Automation : rien n'est réécrit sans relecture.
+    ChampIllisible,
+    /// UI Automation n'a pas pu dire si le champ est un mot de passe (application qui ne répond
+    /// pas, processus élevé) : rien n'est réécrit, rien n'est marqué.
+    NatureInconnue,
 }
 
 /// Refus d'écrire vu une fois le clavier obtenu (sous `INPUT_LOCK`) : la correction a été annulée
-/// pendant l'attente, ou une tâche du pilote tourne.
-pub fn bloque(annulee: bool, tache_pilote: bool) -> Option<Refus> {
+/// pendant l'attente, une tâche du pilote tourne, ou le curseur Synergy est sur une autre machine.
+pub fn bloque(annulee: bool, tache_pilote: bool, ecran: &ActiveScreen) -> Option<Refus> {
     if annulee {
         Some(Refus::Annulee)
     } else if tache_pilote {
         Some(Refus::TachePilote)
+    } else if let ActiveScreen::Remote(nom) = ecran {
+        Some(Refus::EcranDistant(nom.clone()))
     } else {
         None
     }
@@ -115,8 +230,9 @@ pub fn frappe_certaine(raison: &NotTypedReason) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resultat {
     /// Réécrit. `suivi` : le tampon suit toujours le champ (sinon, frappe de l'utilisateur
-    /// pendant la frappe : plus d'annulation possible).
-    Reecrit { garde: usize, avant: String, apres: String, efface: usize, suivi: bool },
+    /// pendant la frappe : plus d'annulation possible). `relu` : le champ relu avant et après
+    /// montre le texte attendu (sinon il était illisible : la bulle ne dit pas « Corrigé » seul).
+    Reecrit { garde: usize, avant: String, apres: String, efface: usize, suivi: bool, relu: bool },
     /// Rien ne change.
     Inchange,
     /// Rien n'a été écrit, le champ est intact.
@@ -127,11 +243,15 @@ pub enum Resultat {
     Restaure(NotTypedReason),
     /// Champ dans un état incertain : `original` (la fin d'origine) est à remettre à la main.
     Perdu { original: String, raison: NotTypedReason },
+    /// Effacé et tapé, mais le champ relu ne montre pas le texte attendu (l'application l'a
+    /// transformé) : à vérifier, `original` (la fin d'origine) à remettre si besoin. Tampon vidé.
+    Different { original: String },
 }
 
 /// Fait la réécriture `d` (à appeler sous `INPUT_LOCK` et le verrou du tampon). Le tampon suit :
 /// réécrit, rendu tel quel, ou vidé si le champ est incertain. La marque « corrigé jusqu'ici » est
-/// posée à la fin quand le texte a été jugé (réécrit, inchangé, restauré, composé).
+/// posée quand le texte a été jugé (réécrit, inchangé, restauré, composé) : à la fin, ou au début de
+/// la première phrase que le modèle n'a pas jugée (`Demande::non_jugee`).
 pub fn reecrire(cl: &mut impl Clavier, buf: &mut TypedBuffer, d: &Demande) -> Resultat {
     if cl.contexte() != d.ctx {
         return Resultat::Refuse(Refus::ContexteChange);
@@ -145,19 +265,39 @@ pub fn reecrire(cl: &mut impl Clavier, buf: &mut TypedBuffer, d: &Demande) -> Re
     let apres = d.resultat();
     let e = ecart(&d.attendu, &apres);
     if e.a_effacer.is_empty() && e.a_taper.is_empty() {
-        buf.marquer_corrige(usize::MAX, &d.ctx);
+        buf.marquer_corrige(d.fin_jugee(false), &d.ctx);
         return Resultat::Inchange;
     }
     if composed_risk(e.a_effacer) || composed_risk(e.a_taper) {
-        buf.marquer_corrige(usize::MAX, &d.ctx);
+        buf.marquer_corrige(d.fin_jugee(false), &d.ctx);
         return Resultat::Refuse(Refus::Composes);
     }
     let perdu = |buf: &mut TypedBuffer, raison| {
         buf.clear();
         Resultat::Perdu { original: e.a_effacer.to_string(), raison }
     };
+    // Le champ, relu avant d'effacer : il doit finir par le tampon, curseur au bout, rien de
+    // sélectionné.
+    let avant_conforme = match relecture(cl.lire_champ(d.attendu.chars().count() + 2).as_ref(), &d.attendu) {
+        Relecture::Conforme => true,
+        Relecture::Different => {
+            buf.clear();
+            return Resultat::Refuse(Refus::ChampDifferent);
+        }
+        Relecture::Illisible if d.relecture_exigee => {
+            buf.marquer_corrige(d.fin_jugee(false), &d.ctx);
+            return Resultat::Refuse(Refus::ChampIllisible);
+        }
+        Relecture::Illisible => false,
+    };
     if !cl.modificateurs_relaches() {
         return Resultat::NonEcrit(NotTypedReason::ModifiersHeld);
+    }
+    // La lecture du champ et l'attente des touches prennent du temps (jusqu'à plusieurs secondes
+    // pour une application lente) : un clic dans le même champ pendant ce temps déplace le curseur
+    // sans changer de fenêtre. Revu juste avant le premier Retour arrière.
+    if cl.contexte() != d.ctx {
+        return Resultat::Refuse(Refus::ContexteChange);
     }
     match cl.effacer(e.efface) {
         Ok(()) => {}
@@ -170,10 +310,29 @@ pub fn reecrire(cl: &mut impl Clavier, buf: &mut TypedBuffer, d: &Demande) -> Re
     }
     match cl.taper(e.a_taper) {
         Ok(()) => {
-            let suivi = cl.contexte() == d.ctx;
+            // Relu après la frappe : le champ montre-t-il le texte attendu ? Seulement si personne
+            // n'a tapé ni cliqué depuis (sinon le champ ne finit plus par la correction, qui est
+            // pourtant tapée), et revu après la relecture, qui prend du temps. Relu même quand la
+            // lecture d'avant était illisible (valeur qui contient le texte sans finir par lui :
+            // une complétion en ligne ajoutée après lui fausse le compte des Retour arrière).
+            let mut suivi = cl.contexte() == d.ctx;
+            let mut relu = false;
+            if suivi {
+                let r = cl.relire(&apres);
+                suivi = cl.contexte() == d.ctx;
+                match r {
+                    _ if !suivi => {}
+                    Relecture::Conforme => relu = avant_conforme,
+                    Relecture::Illisible => {}
+                    Relecture::Different => {
+                        buf.clear();
+                        return Resultat::Different { original: e.a_effacer.to_string() };
+                    }
+                }
+            }
             if suivi {
                 buf.reecrire(e.garde, e.a_taper, d.ctx);
-                buf.marquer_corrige(usize::MAX, &d.ctx);
+                buf.marquer_corrige(d.fin_jugee(true), &d.ctx);
             } else {
                 buf.clear();
             }
@@ -183,6 +342,7 @@ pub fn reecrire(cl: &mut impl Clavier, buf: &mut TypedBuffer, d: &Demande) -> Re
                 apres: e.a_taper.to_string(),
                 efface: e.efface,
                 suivi,
+                relu,
             }
         }
         Err((tapes, r)) => {
@@ -197,16 +357,24 @@ pub fn reecrire(cl: &mut impl Clavier, buf: &mut TypedBuffer, d: &Demande) -> Re
                 return perdu(buf, r);
             }
             buf.reecrire(e.garde, e.a_effacer, d.ctx);
-            buf.marquer_corrige(usize::MAX, &d.ctx);
+            buf.marquer_corrige(d.fin_jugee(false), &d.ctx);
             Resultat::Restaure(r)
         }
     }
 }
 
 /// Demande d'annulation d'une réécriture réussie (retaper l'original), valable tant que le contexte
-/// et le tampon n'ont pas changé.
+/// et le tampon n'ont pas changé. L'utilisateur a refusé la correction : tout est marqué jugé.
 pub fn annulation(d: &Demande, garde: usize, avant: &str, apres: &str) -> Demande {
-    Demande { ctx: d.ctx, attendu: d.resultat(), debut: garde, source: apres.to_string(), nouveau: avant.to_string() }
+    Demande {
+        ctx: d.ctx,
+        attendu: d.resultat(),
+        debut: garde,
+        source: apres.to_string(),
+        nouveau: avant.to_string(),
+        non_jugee: None,
+        relecture_exigee: false,
+    }
 }
 
 /// Écart en court pour la bulle : les mots qui changent, « « avant » → « après » » (début et fin
@@ -258,6 +426,20 @@ mod tests {
         raison_casse: Option<NotTypedReason>,
         attentes: usize,
         appels: Vec<String>,
+        /// UI Automation ne lit pas le champ.
+        illisible: bool,
+        /// Une sélection est posée (complétion en ligne).
+        selection: bool,
+        /// L'application transforme ce qui est tapé (mise en forme automatique) : (de, vers).
+        deforme: Option<(&'static str, &'static str)>,
+        /// Clic ou frappe de l'utilisateur pendant la N-ième lecture du champ (0 = celle d'avant).
+        saisie_a_la_lecture: Option<usize>,
+        lectures: usize,
+        /// L'utilisateur tape ce texte pendant la frappe de la correction.
+        saisie_pendant_frappe: Option<&'static str>,
+        /// ValuePattern seul, avec une complétion en ligne sélectionnée après le texte : le premier
+        /// Retour arrière n'efface qu'elle.
+        suggestion: Option<&'static str>,
     }
 
     impl Clavier for Faux {
@@ -271,7 +453,11 @@ mod tests {
         fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)> {
             self.appels.push(format!("effacer {n}"));
             let k = self.effacer_casse.take().map_or(n, |c| c.min(n));
-            for _ in 0..k {
+            let mut k_champ = k;
+            if k > 0 && self.suggestion.take().is_some() {
+                k_champ -= 1;
+            }
+            for _ in 0..k_champ {
                 self.champ.pop();
             }
             if self.frappe_pendant_effacement {
@@ -291,9 +477,29 @@ mod tests {
                 }
                 None => {
                     self.champ.push_str(texte);
+                    if let Some((de, vers)) = self.deforme {
+                        self.champ = self.champ.replace(de, vers);
+                    }
+                    if let Some(s) = self.saisie_pendant_frappe {
+                        self.champ.push_str(s);
+                        self.seq += 1;
+                    }
                     Ok(())
                 }
             }
+        }
+        fn lire_champ(&mut self, _n: usize) -> Option<Champ> {
+            if self.saisie_a_la_lecture == Some(self.lectures) {
+                self.seq += 1;
+            }
+            self.lectures += 1;
+            if self.illisible {
+                return None;
+            }
+            Some(match self.suggestion {
+                Some(s) => Champ::Valeur(format!("{}{s}", self.champ)),
+                None => Champ::AvantCurseur { texte: self.champ.clone(), selection: self.selection },
+            })
         }
     }
 
@@ -305,7 +511,15 @@ mod tests {
     }
 
     fn demande(attendu: &str, debut: usize, nouveau: &str) -> Demande {
-        Demande { ctx: ctx(0), attendu: attendu.into(), debut, source: attendu[debut..].into(), nouveau: nouveau.into() }
+        Demande {
+            ctx: ctx(0),
+            attendu: attendu.into(),
+            debut,
+            source: attendu[debut..].into(),
+            nouveau: nouveau.into(),
+            non_jugee: None,
+            relecture_exigee: false,
+        }
     }
 
     #[test]
@@ -383,7 +597,7 @@ mod tests {
         let (mut k, mut b) = monter(" ok 👍 cloud");
         let d = demande(" ok 👍 cloud", 0, " ok 👍 Claude");
         assert_eq!(reecrire(&mut k, &mut b, &d), Resultat::Reecrit {
-            garde: " ok 👍 ".len(), avant: "cloud".into(), apres: "Claude".into(), efface: 5, suivi: true
+            garde: " ok 👍 ".len(), avant: "cloud".into(), apres: "Claude".into(), efface: 5, suivi: true, relu: true
         }, "l'emoji est dans le début gardé : rien à craindre");
         let (mut k, mut b) = monter(" ok cloud 👍");
         let d = demande(" ok cloud 👍", 0, " ok Claude 👍");
@@ -473,11 +687,36 @@ mod tests {
     }
 
     #[test]
-    fn bloque_annulee_ou_tache_du_pilote() {
-        assert_eq!(bloque(false, false), None);
-        assert_eq!(bloque(true, false), Some(Refus::Annulee));
-        assert_eq!(bloque(false, true), Some(Refus::TachePilote));
-        assert_eq!(bloque(true, true), Some(Refus::Annulee));
+    fn bloque_annulee_tache_du_pilote_ou_ecran_distant() {
+        let ici = ActiveScreen::Local;
+        let portable = ActiveScreen::Remote("portable".into());
+        assert_eq!(bloque(false, false, &ici), None);
+        assert_eq!(bloque(true, false, &ici), Some(Refus::Annulee));
+        assert_eq!(bloque(false, true, &ici), Some(Refus::TachePilote));
+        assert_eq!(bloque(true, true, &ici), Some(Refus::Annulee));
+        // Curseur Synergy sur une autre machine : rien n'est réécrit ici.
+        assert_eq!(bloque(false, false, &portable), Some(Refus::EcranDistant("portable".into())));
+        assert_eq!(bloque(false, true, &portable), Some(Refus::TachePilote));
+    }
+
+    /// Phrase que le modèle n'a pas jugée (délai, erreur, modèle absent) : la marque « corrigé
+    /// jusqu'ici » s'arrête à son début, réécrit ou non ; elle sera reprise.
+    #[test]
+    fn marque_arretee_a_la_phrase_non_jugee() {
+        // Rien ne change, la deuxième phrase n'a pas été vue : elle reste à corriger.
+        let (mut k, mut b) = monter(" Bonjour. Il viens.");
+        let d = Demande { non_jugee: Some((9, 9)), ..demande(" Bonjour. Il viens.", 0, " Bonjour. Il viens.") };
+        assert_eq!(reecrire(&mut k, &mut b, &d), Resultat::Inchange);
+        assert_eq!(b.a_corriger(&ctx(0)), Some((9, " Il viens.")));
+        // Réécrite (la première phrase change de longueur) : la marque suit le nouveau texte.
+        let (mut k, mut b) = monter(" Bonjour bonjour. Il viens.");
+        let d = Demande { non_jugee: Some((17, 9)), ..demande(" Bonjour bonjour. Il viens.", 0, " Bonjour. Il viens.") };
+        assert!(matches!(reecrire(&mut k, &mut b, &d), Resultat::Reecrit { suivi: true, .. }));
+        assert_eq!(b.a_corriger(&ctx(0)), Some((9, " Il viens.")));
+        // Tout jugé : plus rien à corriger.
+        let (mut k, mut b) = monter(" Il viens.");
+        assert_eq!(reecrire(&mut k, &mut b, &demande(" Il viens.", 0, " Il viens.")), Resultat::Inchange);
+        assert_eq!(b.a_corriger(&ctx(0)), None);
     }
 
     #[test]
@@ -503,6 +742,109 @@ mod tests {
         let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
         assert!(matches!(r, Resultat::Perdu { .. }));
         assert_eq!(k.appels, ["effacer 1"]);
+    }
+
+    /// Le champ est relu par UI Automation avant d'effacer et après la frappe.
+    #[test]
+    fn champ_relu_avant_et_apres() {
+        // Complétion en ligne sélectionnée : rien n'est effacé, le tampon est vidé.
+        let (mut k, mut b) = monter(" il viens");
+        k.selection = true;
+        assert_eq!(reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient")), Resultat::Refuse(Refus::ChampDifferent));
+        assert!(k.appels.is_empty());
+        assert_eq!(b.text_in(&ctx(0)), None, "le tampon ne décrit plus le champ");
+        // L'application a déjà transformé ce qui a été tapé (« ... » → « … ») : refus.
+        let (mut k, mut b) = monter(" il viens...");
+        k.champ = "Avant. il viens…".into();
+        assert_eq!(reecrire(&mut k, &mut b, &demande(" il viens...", 0, " il vient...")), Resultat::Refuse(Refus::ChampDifferent));
+        assert!(k.appels.is_empty());
+        assert_eq!(k.champ, "Avant. il viens…");
+        // Illisible, mode auto : rien n'est écrit, jugé (pas repris à chaque pause).
+        let (mut k, mut b) = monter(" il viens");
+        k.illisible = true;
+        let d = Demande { relecture_exigee: true, ..demande(" il viens", 0, " il vient") };
+        assert_eq!(reecrire(&mut k, &mut b, &d), Resultat::Refuse(Refus::ChampIllisible));
+        assert!(k.appels.is_empty());
+        assert_eq!(b.a_corriger(&ctx(0)), None);
+        // Illisible, « Amboary » : écrit, mais « non relu ».
+        let (mut k, mut b) = monter(" il viens");
+        k.illisible = true;
+        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
+        assert!(matches!(r, Resultat::Reecrit { relu: false, suivi: true, .. }), "{r:?}");
+        assert_eq!(k.champ, "Avant. il vient");
+        // Relu, conforme avant et après.
+        let (mut k, mut b) = monter(" il viens");
+        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
+        assert!(matches!(r, Resultat::Reecrit { relu: true, .. }), "{r:?}");
+        // Transformé par l'application pendant la frappe : jamais « Corrigé », tampon vidé.
+        let (mut k, mut b) = monter(" il viens");
+        k.deforme = Some(("vient", "vient!"));
+        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
+        assert_eq!(r, Resultat::Different { original: "s".into() });
+        assert_eq!(b.text_in(&ctx(0)), None);
+        // Valeur seule (ValuePattern) : à la fin, conforme ; au milieu, on ne sait pas ; absente, différent.
+        assert_eq!(relecture(Some(&Champ::Valeur("Avant. il viens".into())), " il viens"), Relecture::Conforme);
+        assert_eq!(relecture(Some(&Champ::Valeur("Avant. il viens, après".into())), " il viens"), Relecture::Illisible);
+        assert_eq!(relecture(Some(&Champ::Valeur("autre".into())), " il viens"), Relecture::Different);
+        // Espace insécable de l'éditeur à la place d'une espace finale.
+        assert_eq!(relecture(Some(&Champ::AvantCurseur { texte: "Bonjour\u{A0}".into(), selection: false }), "Bonjour "), Relecture::Conforme);
+        assert_eq!(relecture(None, "x"), Relecture::Illisible);
+    }
+
+    /// Contre-relecture : clic pendant la lecture du champ (application lente) : rien n'est effacé.
+    #[test]
+    fn clic_pendant_la_relecture_rien_n_est_efface() {
+        let (mut k, mut b) = monter(" il viens");
+        k.saisie_a_la_lecture = Some(0);
+        assert_eq!(reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient")), Resultat::Refuse(Refus::ContexteChange));
+        assert!(k.appels.is_empty(), "aucun Retour arrière : {:?}", k.appels);
+        assert_eq!(k.champ, "Avant. il viens");
+    }
+
+    /// Contre-relecture : l'utilisateur tape pendant la frappe ou pendant la relecture d'après : la
+    /// correction est tapée, ce n'est pas un champ « différent » (ni avertissement ni presse-papiers).
+    #[test]
+    fn saisie_apres_la_frappe_pas_un_champ_different() {
+        let (mut k, mut b) = monter(" il viens");
+        k.saisie_pendant_frappe = Some(",");
+        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
+        assert!(matches!(r, Resultat::Reecrit { suivi: false, relu: false, .. }), "{r:?}");
+        assert_eq!(k.champ, "Avant. il vient,");
+        assert_eq!(k.lectures, 1, "pas de relecture après une saisie");
+        assert_eq!(b.text_in(&ctx(0)), None);
+        // Saisie pendant la relecture d'après.
+        let (mut k, mut b) = monter(" il viens");
+        k.saisie_a_la_lecture = Some(1);
+        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
+        assert!(matches!(r, Resultat::Reecrit { suivi: false, relu: false, .. }), "{r:?}");
+        assert_eq!(b.text_in(&ctx(0)), None);
+    }
+
+    /// Contre-relecture : apostrophe ou guillemets typographiques, majuscule mise par l'application
+    /// (même nombre de caractères) : le champ est conforme ; « ... » → « … » reste un écart.
+    #[test]
+    fn typographie_de_l_application_conforme() {
+        let (mut k, mut b) = monter(" je l'ai vu hier, il viens");
+        k.champ = "Avant. Je l\u{2019}ai vu hier, il viens".into();
+        let r = reecrire(&mut k, &mut b, &demande(" je l'ai vu hier, il viens", 0, " je l'ai vu hier, il vient"));
+        assert!(matches!(r, Resultat::Reecrit { relu: true, suivi: true, efface: 1, .. }), "{r:?}");
+        assert_eq!(k.champ, "Avant. Je l\u{2019}ai vu hier, il vient");
+        let t = |s: &str| Champ::AvantCurseur { texte: s.into(), selection: false };
+        assert_eq!(relecture(Some(&t("Il a dit \u{201C}oui\u{201D}")), "il a dit \"oui\""), Relecture::Conforme);
+        assert_eq!(relecture(Some(&t("Il viens\u{2026}")), "il viens..."), Relecture::Different);
+        assert_eq!(relecture(Some(&Champ::Valeur("Je l\u{2019}ai vu, après".into())), "je l'ai vu"), Relecture::Illisible);
+    }
+
+    /// Contre-relecture : lecture d'avant illisible (ValuePattern, valeur qui contient le texte
+    /// sans finir par lui) : le champ est quand même relu après, et un écart est vu.
+    #[test]
+    fn illisible_avant_relu_apres() {
+        let (mut k, mut b) = monter(" il viens");
+        k.suggestion = Some("t-on");
+        let r = reecrire(&mut k, &mut b, &demande(" il viens", 0, " il vient"));
+        assert_eq!(r, Resultat::Different { original: "s".into() });
+        assert_eq!(k.champ, "Avant. il vienst");
+        assert_eq!(b.text_in(&ctx(0)), None);
     }
 
     #[test]

@@ -16,7 +16,8 @@
 param(
     [switch]$Candidates,  # télécharge aussi les variantes comparées lors des mesures
     # Modèle du correcteur (« Amboary », correction auto) : 2B (1,3 Go, processeur ou circuit
-    # intégré), 4B (2,7 Go, carte NVIDIA), auto (selon la carte, comme l'appli et install.ps1)
+    # intégré), 4B (2,7 Go, carte NVIDIA), auto (réglage [correcteur] de config.toml, puis la carte,
+    # comme l'appli)
     [ValidateSet('auto', '2B', '4B')][string]$Correcteur,
     [switch]$CorrecteurSeul  # avec -Correcteur : rien d'autre (modèles de la dictée non vérifiés)
 )
@@ -70,12 +71,34 @@ if ($CorrecteurSeul) {
 }
 
 # Correcteur : Qwen3.5 Q4_K_M (Apache-2.0), taille et SHA-256 de l'API Hugging Face (LFS).
-# auto : carte NVIDIA (dédiée) -> 4B sur la carte ; sinon (circuit intégré, processeur seul) -> 2B
-# sur le processeur. Même choix que le correcteur de l'appli (src/correct.rs, choisir_palier).
+# auto : d'abord le réglage [correcteur] de %APPDATA%\Sooavoice\config.toml, comme l'appli
+# (src/correct.rs, choisir_palier) : modele = l'un des deux fichiers -> celui-là ; autre fichier ->
+# rien ; materiel = "sans-modele" -> rien ; "cpu" -> 2B. Puis la carte : NVIDIA -> 4B, sinon 2B.
+# Le nom WMI ne dit pas tout (circuit intégré, sonde de l'appli sans résultat) : l'appli prend
+# alors l'autre modèle livré s'il est seul présent (plan_autre_modele), jamais rien de plus.
 if ($Correcteur -eq 'auto') {
+    $materiel = 'auto'
+    $modele = ''
+    $cfg = Join-Path $env:APPDATA 'Sooavoice\config.toml'
+    if (Test-Path $cfg) {
+        $section = ''
+        foreach ($l in (Get-Content -Encoding UTF8 $cfg)) {
+            if ($l -match '^\s*\[([^\]]+)\]') { $section = $Matches[1].Trim(); continue }
+            if ($section -ne 'correcteur') { continue }
+            if ($l -match '^\s*materiel\s*=\s*"([^"]*)"') { $materiel = $Matches[1].Trim().ToLower() }
+            if ($l -match '^\s*modele\s*=\s*"([^"]*)"') { $modele = $Matches[1].Trim() }
+        }
+    }
     $cartes = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-    $Correcteur = if ($cartes -match 'NVIDIA') { '4B' } else { '2B' }
-    Write-Host "Carte graphique : $($cartes -join ', ') -> correcteur $Correcteur"
+    $nomModele = if ($modele) { Split-Path -Leaf $modele } else { '' }
+    if ($nomModele -eq 'Qwen3.5-2B-Q4_K_M.gguf') { $Correcteur = '2B' }
+    elseif ($nomModele -eq 'Qwen3.5-4B-Q4_K_M.gguf') { $Correcteur = '4B' }
+    elseif ($nomModele) { $Correcteur = '' ; Write-Host "Réglage modele : fichier choisi à la main ($nomModele), rien à télécharger pour le correcteur." }
+    elseif (@('sans-modele', 'sans-modèle', 'sans_modele', 'aucun') -contains $materiel) { $Correcteur = '' ; Write-Host "Réglage materiel = $materiel : rien à télécharger pour le correcteur." }
+    elseif (@('cpu', 'processeur') -contains $materiel) { $Correcteur = '2B' }
+    elseif ($cartes -match 'NVIDIA') { $Correcteur = '4B' }
+    else { $Correcteur = '2B' }
+    if ($Correcteur) { Write-Host "Réglage materiel = $materiel ; carte graphique : $($cartes -join ', ') -> correcteur $Correcteur" }
 }
 if ($Correcteur -eq '2B') {
     $models += @{ Name = 'Qwen3.5-2B-Q4_K_M.gguf'; Base = $qwen2b; Size = 1280835840; Sha = 'aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223' }

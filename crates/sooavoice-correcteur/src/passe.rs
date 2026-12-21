@@ -2,7 +2,7 @@
 //! vocabulaire, hésitations et doublons. Elle se fait phrase par phrase et chaque étape n'est
 //! gardée que si le gardien l'accepte : sa sortie passe toujours le gardien.
 
-use crate::garde::{verifier, Vocab};
+use crate::garde::{apres_determinant, hesitation_retirable, recasse_sure, verifier, Vocab};
 use crate::jetons::{self, joindre, Genre, Jeton};
 use crate::lexique::*;
 use crate::phrases;
@@ -78,7 +78,10 @@ fn minuscule(c: char) -> char {
 
 /// Rapproche une transcription proche d'une forme du vocabulaire (« cloud code » →
 /// « Claude Code »). Prudent : jamais depuis un mot courant ni depuis un mot du vocabulaire,
-/// première lettre identique, au plus une lettre sur cinq de différence, pas d'ex æquo.
+/// jamais d'à-peu-près depuis un mot seul (« conférence » n'est pas « Confluence » : sans
+/// dictionnaire, un vrai mot ne se distingue pas d'une transcription ratée), première lettre
+/// identique, au plus une lettre sur cinq de différence, pas d'ex æquo. La casse du vocabulaire
+/// n'est remise que si elle est sûre (« vite » ne devient pas « Vite »).
 pub fn rapprocher(texte: &str, vocab: &Vocab) -> String {
     let js = jetons::decouper(texte);
     let colle = |j: Option<&Jeton>| j.is_some_and(|j| matches!(j.genre, Genre::Apos | Genre::Trait));
@@ -99,7 +102,7 @@ pub fn rapprocher(texte: &str, vocab: &Vocab) -> String {
                 if !fen.iter().all(Jeton::est_mot) || !espaces || colle(js.get(k + w)) {
                     continue;
                 }
-                if let Some(forme) = meilleure_forme(fen, vocab) {
+                if let Some(forme) = meilleure_forme(fen, apres_determinant(&js, k), vocab) {
                     out.push_str(&texte[curseur..fen[0].debut]);
                     out.push_str(forme);
                     curseur = fen[w - 1].fin;
@@ -117,12 +120,14 @@ pub fn rapprocher(texte: &str, vocab: &Vocab) -> String {
     out
 }
 
-fn meilleure_forme<'v>(fen: &[Jeton], vocab: &'v Vocab) -> Option<&'v str> {
+/// `apres_det` : la fenêtre suit un déterminant (voir [`recasse_sure`]).
+fn meilleure_forme<'v>(fen: &[Jeton], apres_det: bool, vocab: &'v Vocab) -> Option<&'v str> {
     let aff = joindre(fen);
     let cle = aff.to_lowercase();
     if let Some(f) = vocab.formes().iter().find(|f| f.cle == cle) {
-        // Déjà du vocabulaire : on ne fait que remettre la casse.
-        return (f.affichage != aff && capitaliser(&f.affichage) != aff).then_some(f.texte.as_str());
+        // Déjà du vocabulaire : on ne fait que remettre la casse, si elle est sûre.
+        let change = f.affichage != aff && capitaliser(&f.affichage) != aff;
+        return (change && recasse_sure(fen, &f.texte, f, apres_det)).then_some(f.texte.as_str());
     }
     if fen.len() == 1 && vocab.est_mot(&fen[0].texte) {
         return None;
@@ -141,7 +146,8 @@ fn meilleure_forme<'v>(fen: &[Jeton], vocab: &'v Vocab) -> Option<&'v str> {
         }
         let seuil = if lf <= 5 { 1 } else { (lf / 5).max(1) };
         let d = distance_str(&ns, &f.norme);
-        if d > seuil {
+        // Depuis un mot seul, seulement les mêmes lettres (accents et casse à part).
+        if d > seuil || (fen.len() == 1 && d > 0) {
             continue;
         }
         match meilleur {
@@ -156,19 +162,23 @@ fn meilleure_forme<'v>(fen: &[Jeton], vocab: &'v Vocab) -> Option<&'v str> {
     if ex_aequo {
         return None;
     }
-    meilleur.map(|(_, f)| f.texte.as_str())
+    match meilleur {
+        Some((0, f)) if !recasse_sure(fen, &f.texte, f, apres_det) => None,
+        m => m.map(|(_, f)| f.texte.as_str()),
+    }
 }
 
 use crate::garde::Forme;
 
-/// Retire euh, heu, hum (avec la virgule qui les accompagne) ; jamais « ben » ni « bah ».
+/// Retire euh, heu, hum, ben, bah (avec la virgule qui les accompagne) ; « ben » seulement là où ce
+/// n'est pas un prénom (voir [`hesitation_retirable`]).
 pub fn retirer_hesitations(texte: &str) -> String {
     let js = jetons::decouper(texte);
     let mut plages = Vec::new();
     let mut majuscules = Vec::new();
     for k in 0..js.len() {
         let j = &js[k];
-        if !j.est_mot() || !dans(HESITATIONS, &j.bas()) {
+        if !j.est_mot() || !dans(HESITATIONS, &j.bas()) || !hesitation_retirable(&js, k) {
             continue;
         }
         let prec = k.checked_sub(1).map(|p| &js[p]);
@@ -209,7 +219,9 @@ pub fn retirer_hesitations(texte: &str) -> String {
     retirer(texte, &plages, &majuscules)
 }
 
-/// Retire un mot répété juste à côté (« je je »), sauf « nous nous », « vous vous » et les nombres.
+/// Retire un mot-outil répété juste à côté et suivi d'un mot (« je je viens », « le le serveur ») :
+/// liste fermée [`BEGAIEMENTS`]. Tout autre mot répété reste (« son son de guitare », « très très fort »,
+/// « kif kif », « mora mora »).
 pub fn retirer_doublons(texte: &str) -> String {
     let js = jetons::decouper(texte);
     let colle = |j: Option<&Jeton>| j.is_some_and(|j| matches!(j.genre, Genre::Apos | Genre::Trait));
@@ -224,6 +236,8 @@ pub fn retirer_doublons(texte: &str) -> String {
             && blanc.chars().all(char::is_whitespace)
             && !blanc.contains('\n')
             && ba == b.bas()
+            && dans(BEGAIEMENTS, &ba)
+            && js.get(k + 2).is_some_and(Jeton::est_mot)
             && !dans(DOUBLONS_PERMIS, &ba)
             && !ba.chars().any(|c| c.is_ascii_digit())
             && valeur_nombre(&ba).is_none()
@@ -274,7 +288,9 @@ mod tests {
     fn rapprochement() {
         let v = vocab();
         assert_eq!(rapprocher("j'utilise cloud code tous les jours", &v), "j'utilise Claude Code tous les jours");
-        assert_eq!(rapprocher("Soavoice marche bien", &v), "Sooavoice marche bien");
+        // Jamais d'à-peu-près depuis un mot seul (relecture B2) : sans paire, « Soavoice » reste.
+        assert_eq!(rapprocher("Soavoice marche bien", &v), "Soavoice marche bien");
+        assert_eq!(rapprocher("j'utilise cloude code", &v), "j'utilise Claude Code");
         assert_eq!(rapprocher("j'utilise claude code", &v), "j'utilise Claude Code");
         // Jamais depuis un mot courant ni depuis un mot du vocabulaire.
         assert_eq!(rapprocher("le code marche", &v), "le code marche");
@@ -295,9 +311,20 @@ mod tests {
         assert_eq!(retirer_hesitations("Bon, euh, on fait le point."), "Bon, on fait le point.");
         assert_eq!(retirer_hesitations("Alors, euh, euh, la réunion"), "Alors, la réunion");
         assert_eq!(retirer_hesitations("j'ai vu Paul, euh, Marie"), "j'ai vu Paul, Marie");
-        // « ben », « bah » portent une nuance de ton : ils restent.
-        assert_eq!(retirer_hesitations("Bah oui, c'est prévu."), "Bah oui, c'est prévu.");
-        assert_eq!(retirer_hesitations("et ben je viens"), "et ben je viens");
+        // « ben », « bah » sont des hésitations (décision du 21/12/2026), « Ben » prénom reste.
+        assert_eq!(retirer_hesitations("Bah oui, c'est prévu."), "Oui, c'est prévu.");
+        assert_eq!(retirer_hesitations("et ben je viens"), "et je viens");
+        assert_eq!(retirer_hesitations("Ben je crois que c'est corrigé."), "Je crois que c'est corrigé.");
+        assert_eq!(retirer_hesitations("Ben arrive demain."), "Ben arrive demain.");
+        assert_eq!(retirer_hesitations("Ben a terminé la migration."), "Ben a terminé la migration.");
+        assert_eq!(retirer_hesitations("Ben, tu viens ?"), "Ben, tu viens ?");
+        assert_eq!(retirer_hesitations("j'ai appelé ben ce matin"), "j'ai appelé ben ce matin");
+        // Contre-relecture : « ben » sujet en minuscules, ou prénom devant un pronom complément.
+        for p in ["Oui, ben est là.", "Alors ben arrive quand ?", "ben arrive demain.", "Ben vous appelle demain.",
+            "Ben nous rejoint ce soir.", "Ben nous a envoyé le devis.", "Ben écoute la radio."] {
+            assert_eq!(retirer_hesitations(p), p);
+        }
+        assert_eq!(retirer_hesitations("Alors ben je crois que oui."), "Alors je crois que oui.");
         assert_eq!(retirer_hesitations("je viens, euh."), "je viens.");
         assert_eq!(retirer_hesitations("je viens euh"), "je viens");
         assert_eq!(retirer_hesitations("bon alors je viens"), "bon alors je viens");
@@ -312,7 +339,7 @@ mod tests {
         let v = vocab();
         assert_eq!(passe("euh je je viens demain", &v), "je viens demain");
         assert_eq!(passe("j'utilise cloud code tous les jours. Soavoice marche bien.", &v),
-            "j'utilise Claude Code tous les jours. Sooavoice marche bien.");
+            "j'utilise Claude Code tous les jours. Soavoice marche bien.");
         assert_eq!(passe("Il a dit amboarny.", &v), "Il a dit Amboary.");
         assert_eq!(passe("Nous nous sommes vus.", &v), "Nous nous sommes vus.");
         assert_eq!(passe("  Euh, bonjour.\n\nje je pars ", &v), "  Bonjour.\n\nje pars ");
@@ -345,5 +372,85 @@ mod tests {
                 assert!(verdict.est_accepte(), "{:?} → {sortie:?} : {verdict:?}", p.texte);
             }
         }
+    }
+
+    // --- Relecture du 21/12/2026 : vocabulaire de base livré, casse, doublons. ---
+
+    fn vocab_base() -> Vocab {
+        let base = include_str!("../../../assets/vocabulaire-base.txt");
+        Vocab::mots(base.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')))
+    }
+
+    /// Chaque phrase sort de la passe telle quelle.
+    fn intactes(v: &Vocab, phrases: &[&str]) {
+        for p in phrases {
+            assert_eq!(passe(p, v), *p, "{p:?} modifiée");
+        }
+    }
+
+    #[test]
+    fn relecture_b2_vrais_mots_jamais_rapproches() {
+        intactes(&vocab_base(), &[
+            "Je suis en conférence jusqu'à midi.",
+            "Il me l'a dit en confidence.",
+            "Ce film me fascine.",
+            "Il est tout à fait fasciné.",
+            "Sous forme de matrice.",
+            "C'est devenu sa marotte.",
+            "Sa nouvelle marotte l'occupe.",
+            "Il parle par conférence.",
+        ]);
+    }
+
+    #[test]
+    fn relecture_i1_casse_du_vocabulaire_seulement_sure() {
+        let v = vocab_base();
+        intactes(&v, &[
+            "Je reviens vite.",
+            "On va vite.",
+            "C'est vite fait.",
+            "Je dois composer un message.",
+            "Il faut composer avec ça.",
+            "Pas de signal ici.",
+            "Je trouve que Claude code bien.",
+            "Il boit un whisky pur malt.",
+            "C'est un vrai sonnet.",
+            "Le vent mistral souffle.",
+            "Le magnum opus de sa vie.",
+            "Nous avons un grand capacitor.",
+            "Par doctrine, il refuse.",
+            "Son origine apache.",
+            // Contre-relecture : nom de produit fait de mots français, après un déterminant.
+            "J'ai une passion web depuis toujours.",
+            "Sa passion web l'occupe.",
+        ]);
+        // Casse marquée (capitale interne, chiffre, point) ou plusieurs mots en minuscules : remise.
+        assert_eq!(passe("Le code est sur github.", &v), "Le code est sur GitHub.");
+        assert_eq!(passe("On passe à php 8.3 demain.", &v), "On passe à PHP 8.3 demain.");
+        assert_eq!(passe("j'utilise claude code tous les jours", &v), "j'utilise Claude Code tous les jours");
+    }
+
+    #[test]
+    fn relecture_i2_doublons_seulement_begaiements() {
+        intactes(&vocab_base(), &[
+            "J'aime bien son son.",
+            "Baisse ton ton.",
+            "J'ai codé ça en C plus plus.",
+            "Oh là là, c'est cher.",
+            "C'est kif kif.",
+            "Il parle très très fort.",
+            "Mandehana mora mora.",
+            "Tsara tsara ny andro.",
+            "Tu viens ? Oui oui.",
+            // Contre-relecture : « son », « ton » noms, au milieu de la phrase.
+            "J'aime bien son son de guitare.",
+            "Baisse ton ton de voix.",
+            "Le son son est parfait.",
+            "Son son est trop fort.",
+            "Ton ton me vexe.",
+        ]);
+        let v = vocab_base();
+        assert_eq!(passe("Il faut relancer le le serveur.", &v), "Il faut relancer le serveur.");
+        assert_eq!(passe("Je je pense que que c'est bon.", &v), "Je pense que c'est bon.");
     }
 }

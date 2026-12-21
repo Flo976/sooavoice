@@ -284,14 +284,23 @@ impl CleanCtx {
     }
 
     /// Après une phrase : le texte envoyé entre dans le tampon s'il a été entièrement tapé ou collé
-    /// et si l'utilisateur n'a rien tapé ni cliqué pendant ; sinon le tampon est vidé.
-    fn after_delivery(&self, sent: &str, delivered: bool, before: TypingContext, prev: Option<&LastInjection>) {
+    /// et si l'utilisateur n'a rien tapé ni cliqué pendant ; sinon le tampon est vidé. `malgache` :
+    /// phrase dictée en malgache, que le correcteur (français) ne reprendra jamais.
+    fn after_delivery(&self, sent: &str, delivered: bool, before: TypingContext, prev: Option<&LastInjection>, malgache: bool) {
         let mut b = self.buffer();
         if !delivered || userinput::strict_seq() != before.input_seq {
             b.clear();
             return;
         }
-        b.record(before, sent, prev.filter(|p| p.hwnd == before.hwnd));
+        b.record_langue(before, sent, prev.filter(|p| p.hwnd == before.hwnd), malgache);
+    }
+
+    /// Le champ va changer par des frappes ou des clics injectés (ordre du pilote, tâche de
+    /// Freefall), que `userinput` ne compte pas : plus rien de ce qui a été tapé n'est effaçable
+    /// ni corrigeable (comme après un collage ou une Entrée).
+    pub fn invalider(&self) {
+        self.reset();
+        self.epoch.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -400,6 +409,13 @@ fn lancer_correction(ctx: &OutputCtx, segment: u64, backend: BackendKind, auto: 
             ctx.events.send(AppEvent::Notify { text: text.into(), kind });
         }
     };
+    // Curseur Synergy sur une autre machine : la correction n'existe pas pour le relais, et les
+    // frappes partiraient dans la fenêtre Windows restée au premier plan (comme « Fafao » : refus).
+    if let Some(reecriture::Refus::EcranDistant(ecran)) = reecriture::bloque(false, false, &synergy::active_screen().screen) {
+        info!(segment, ecran = %ecran, "{nom} : curseur sur un autre écran, rien corrigé");
+        notify(&format!("« Amboary » : curseur sur l'écran {ecran}, rien corrigé."), ToastKind::Info);
+        return None;
+    }
     // Sans suivi des frappes, impossible de savoir si le curseur a bougé : rien.
     let capture = if userinput::active() {
         let b = cc.buffer();
@@ -418,6 +434,25 @@ fn lancer_correction(ctx: &OutputCtx, segment: u64, backend: BackendKind, auto: 
         notify("« Amboary » : rien de nouveau à corriger ici.", ToastKind::Info);
         return None;
     };
+    // Champ de mot de passe : texte masqué, jamais réécrit ni montré dans une bulle. Il ne sera
+    // plus repris. Nature illisible : rien non plus, mais rien de marqué.
+    match champ_mot_de_passe(focus) {
+        NatureChamp::Ordinaire => {}
+        NatureChamp::MotDePasse => {
+            cc.buffer().marquer_corrige(usize::MAX, &tctx);
+            info!(segment, "{nom} : champ de mot de passe, rien corrigé");
+            notify("« Amboary » : champ de mot de passe, rien corrigé.", ToastKind::Info);
+            return None;
+        }
+        NatureChamp::Inconnue => {
+            info!(segment, "{nom} : nature du champ illisible (UI Automation), rien corrigé");
+            notify(
+                "« Amboary » : le champ ne se laisse pas lire (application qui ne répond pas, ou lancée en administrateur), rien corrigé.",
+                ToastKind::Info,
+            );
+            return None;
+        }
+    }
     // Emojis, accents décomposés : le nombre de Retour arrière serait incertain.
     if erase::composed_risk(&texte) {
         cc.buffer().marquer_corrige(usize::MAX, &tctx);
@@ -534,6 +569,76 @@ impl AutoCorrection {
     }
 }
 
+/// Nature du champ qui a le focus, pour la correction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NatureChamp {
+    Ordinaire,
+    /// Texte masqué : jamais corrigé, plus jamais repris.
+    MotDePasse,
+    /// UI Automation n'a pas pu dire si c'est un mot de passe (application qui ne répond pas,
+    /// fenêtre d'un processus élevé) : rien n'est corrigé, mais rien n'est marqué (ce n'est pas un
+    /// mot de passe connu, une correction plus tard reste possible).
+    Inconnue,
+}
+
+/// `masquee` : contrôle d'édition Win32 au style `ES_PASSWORD` ; `uia` : `IsPassword` selon UI
+/// Automation (None : lecture impossible).
+fn nature_champ(masquee: bool, uia: Option<bool>) -> NatureChamp {
+    match (masquee, uia) {
+        (true, _) | (_, Some(true)) => NatureChamp::MotDePasse,
+        (false, Some(false)) => NatureChamp::Ordinaire,
+        (false, None) => NatureChamp::Inconnue,
+    }
+}
+
+/// Champ de mot de passe : le contrôle qui a le focus est un contrôle d'édition Win32 au style
+/// `ES_PASSWORD`, ou UI Automation dit de l'élément qui a le focus qu'il est un mot de passe
+/// (navigateurs, applications modernes). Lecture impossible : nature inconnue, pas corrigé non
+/// plus (comme le pilote, `pilot/outils/ui.rs`), mais annoncé comme tel.
+fn champ_mot_de_passe(focus: isize) -> NatureChamp {
+    if edition_masquee(focus) {
+        return NatureChamp::MotDePasse;
+    }
+    nature_champ(false, focus_uia_mot_de_passe())
+}
+
+/// Contrôle d'édition Win32 (Edit, RichEdit, leurs dérivés) au style `ES_PASSWORD` ; ce bit n'a
+/// ce sens que pour ces classes.
+fn edition_masquee(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
+    const ES_PASSWORD: isize = 0x20;
+    if hwnd == 0 || !foreground::class_name(hwnd).to_ascii_lowercase().contains("edit") {
+        return false;
+    }
+    // SAFETY : lecture du style d'une fenêtre (0 si elle n'existe plus).
+    let style = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut core::ffi::c_void), GWL_STYLE) };
+    style & ES_PASSWORD != 0
+}
+
+/// `IsPassword` de l'élément qui a le focus selon UI Automation (lu en direct, délais bornés : une
+/// application qui ne répond pas ne retient pas la dictée). None : lecture impossible.
+fn focus_uia_mot_de_passe() -> Option<bool> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2};
+    use windows::core::Interface;
+    // Déclaré d'abord : libéré après les interfaces COM.
+    let _com = crate::pilot::arrange::tabs::Com::init();
+    // SAFETY : objets COM du système, lectures sur un élément valide.
+    unsafe {
+        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
+            Ok(a) => a,
+            Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?,
+        };
+        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+            let _ = a2.SetTransactionTimeout(800);
+            let _ = a2.SetConnectionTimeout(800);
+        }
+        let el = auto.GetFocusedElement().ok()?;
+        el.CurrentIsPassword().ok().map(|b| b.as_bool())
+    }
+}
+
 /// Le clavier réel de la réécriture : la fenêtre relevée au moment d'écrire.
 struct ClavierReel<'a> {
     cc: &'a CleanCtx,
@@ -573,6 +678,74 @@ impl reecriture::Clavier for ClavierReel<'_> {
             }
             _ => Err((0, NotTypedReason::NoWindow)),
         }
+    }
+
+    fn lire_champ(&mut self, n: usize) -> Option<reecriture::Champ> {
+        champ_uia(n)
+    }
+
+    /// L'application traite les frappes à son rythme : relu jusqu'à ce que le champ soit conforme,
+    /// pendant 1 s au plus (une application lente n'est pas prise pour une application qui a
+    /// changé le texte). Arrêté dès que l'utilisateur tape ou clique.
+    fn relire(&mut self, attendu: &str) -> reecriture::Relecture {
+        let n = attendu.chars().count() + 2;
+        let debut = Instant::now();
+        let avant = reecriture::Clavier::contexte(self);
+        let mut r = reecriture::relecture(champ_uia(n).as_ref(), attendu);
+        while r != reecriture::Relecture::Conforme
+            && debut.elapsed() < Duration::from_millis(1000)
+            && reecriture::Clavier::contexte(self) == avant
+        {
+            std::thread::sleep(Duration::from_millis(80));
+            r = reecriture::relecture(champ_uia(n).as_ref(), attendu);
+        }
+        r
+    }
+}
+
+/// Le champ qui a le focus selon UI Automation (délais bornés) : par TextPattern, les `n`
+/// caractères qui précèdent le curseur et s'il y a une sélection ; sinon (ou sans curseur lisible)
+/// la valeur entière par ValuePattern, comme `pilot/chatgpt.rs`. None : illisible.
+fn champ_uia(n: usize) -> Option<reecriture::Champ> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern, IUIAutomationValuePattern,
+        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
+    };
+    use windows::core::Interface;
+    // Déclaré d'abord : libéré après les interfaces COM.
+    let _com = crate::pilot::arrange::tabs::Com::init();
+    // SAFETY : objets COM du système, lectures sur un élément valide.
+    unsafe {
+        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
+            Ok(a) => a,
+            Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?,
+        };
+        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+            let _ = a2.SetTransactionTimeout(800);
+            let _ = a2.SetConnectionTimeout(800);
+        }
+        let el = auto.GetFocusedElement().ok()?;
+        let avant_curseur = || -> Option<reecriture::Champ> {
+            let tp: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let sel = tp.GetSelection().ok()?;
+            // Aucune ou plusieurs sélections : position du curseur inconnue.
+            if sel.Length().ok()? != 1 {
+                return None;
+            }
+            let r = sel.GetElement(0).ok()?;
+            let selection = r.CompareEndpoints(TextPatternRangeEndpoint_Start, &r, TextPatternRangeEndpoint_End).ok()? != 0;
+            let avant = r.Clone().ok()?;
+            avant.MoveEndpointByRange(TextPatternRangeEndpoint_End, &r, TextPatternRangeEndpoint_Start).ok()?;
+            avant.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(n.min(i32::MAX as usize) as i32)).ok()?;
+            let texte = avant.GetText(-1).ok()?.to_string();
+            Some(reecriture::Champ::AvantCurseur { texte, selection })
+        };
+        if let Some(c) = avant_curseur() {
+            return Some(c);
+        }
+        let vp: IUIAutomationValuePattern = el.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+        vp.CurrentValue().ok().map(|b| reecriture::Champ::Valeur(b.to_string()))
     }
 }
 
@@ -633,7 +806,9 @@ impl Ecrivain {
     /// été remplacé ».
     fn appliquer(&self, d: &Demande, ecrit: bool, annulee: &dyn Fn() -> bool) -> (reecriture::Resultat, String, bool) {
         let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(refus) = reecriture::bloque(annulee(), self.pilot.as_ref().is_some_and(PilotHandle::task_active)) {
+        // L'écran Synergy a pu changer pendant le calcul : relu ici.
+        let ecran = synergy::active_screen().screen;
+        if let Some(refus) = reecriture::bloque(annulee(), self.pilot.as_ref().is_some_and(PilotHandle::task_active), &ecran) {
             return (reecriture::Resultat::Refuse(refus), String::new(), false);
         }
         let fg = foreground::foreground_window();
@@ -645,6 +820,20 @@ impl Ecrivain {
         }
         if ecrit && let Err(r) = inject::erase_guards(fg.as_ref(), details.as_ref(), &self.injection) {
             return (reecriture::Resultat::NonEcrit(r), app, false);
+        }
+        // Champ de mot de passe (le focus a pu changer de champ dans la même fenêtre) : jamais
+        // réécrit, plus jamais repris.
+        if ecrit {
+            match champ_mot_de_passe(details.as_ref().map_or(0, |x| x.focus)) {
+                NatureChamp::Ordinaire => {}
+                NatureChamp::MotDePasse => {
+                    self.clean.buffer().marquer_corrige(usize::MAX, &d.ctx);
+                    return (reecriture::Resultat::Refuse(reecriture::Refus::MotDePasse), app, false);
+                }
+                NatureChamp::Inconnue => {
+                    return (reecriture::Resultat::Refuse(reecriture::Refus::NatureInconnue), app, false);
+                }
+            }
         }
         let mut clavier = ClavierReel {
             cc: &self.clean,
@@ -659,7 +848,9 @@ impl Ecrivain {
             reecriture::Resultat::Reecrit { suivi: true, .. } | reecriture::Resultat::Restaure(_) => {
                 self.clean.set_last(buf.last_injection(d.ctx, Instant::now(), userinput::seq()));
             }
-            reecriture::Resultat::Reecrit { suivi: false, .. } | reecriture::Resultat::Perdu { .. } => self.clean.set_last(None),
+            reecriture::Resultat::Reecrit { suivi: false, .. } | reecriture::Resultat::Perdu { .. } | reecriture::Resultat::Different { .. } => {
+                self.clean.set_last(None)
+            }
             _ => {}
         }
         (res, app, clavier.presse_papiers)
@@ -678,7 +869,18 @@ impl Ecrivain {
             return;
         }
         let Some(ctx) = r.contexte else { return };
-        let d = Demande { ctx, attendu, debut: debut + r.debut, source: r.source.clone(), nouveau: r.texte.clone() };
+        // Phrases que le modèle n'a pas jugées (délai, erreur, modèle absent) : jamais marquées
+        // « corrigé », et la bulle le dit.
+        let (non_jugees, non_jugee) = non_jugees(&r);
+        let d = Demande {
+            ctx,
+            attendu,
+            debut: debut + r.debut,
+            source: r.source.clone(),
+            nouveau: r.texte.clone(),
+            non_jugee,
+            relecture_exigee: self.auto,
+        };
         let (res, app, presse_papiers) = self.appliquer(&d, r.change(), annulee);
         let editions: usize = r.phrases.iter().map(|p| p.editions.len()).sum();
         info!(
@@ -686,18 +888,16 @@ impl Ecrivain {
             requete = r.id,
             editions,
             refusees = r.refus(),
+            non_jugees,
             ms = latency_ms,
             resultat = %resultat_label(&res),
             auto = self.auto,
             "commande « Amboary » (corriger)"
         );
-        let sans_modele = match &r.moteur {
-            Moteur::PasseSeule(raison) => format!(" (sans modèle : {raison})"),
-            Moteur::Modele(_) => String::new(),
-        };
+        let sans_modele = sans_modele(&r.moteur, non_jugees, r.phrases.iter().filter(|p| !p.source.trim().is_empty()).count());
         use reecriture::Resultat as R;
         match res {
-            R::Reecrit { garde, avant, apres, suivi, .. } => {
+            R::Reecrit { garde, avant, apres, suivi, relu, .. } => {
                 let ecart = reecriture::resume(&r.source, &r.texte, ECART_MAX_CHARS);
                 self.historique(
                     app,
@@ -705,7 +905,14 @@ impl Ecrivain {
                     true,
                     latency_ms,
                 );
-                let text = format!("Corrigé : {ecart}{sans_modele}");
+                // « Corrigé » seulement si le modèle a tout jugé et que le champ relu montre le
+                // texte attendu ; sinon la bulle le dit.
+                let text = match (&sans_modele, relu) {
+                    (None, true) => format!("Corrigé : {ecart}"),
+                    (None, false) => format!("Corrigé, champ non relu (vérifiez) : {ecart}"),
+                    (Some(pourquoi), true) => format!("Correction simple seulement ({pourquoi}) : {ecart}"),
+                    (Some(pourquoi), false) => format!("Correction simple seulement ({pourquoi}), champ non relu (vérifiez) : {ecart}"),
+                };
                 if suivi {
                     let annul = reecriture::annulation(&d, garde, &avant, &apres);
                     let moi = self.clone();
@@ -733,13 +940,23 @@ impl Ecrivain {
             // ligne).
             R::Inchange if self.auto => {}
             R::Inchange => {
-                self.historique(app, format!("{CORRECT_COMMAND_LABEL} rien à corriger"), true, latency_ms);
                 let refus = match r.refus() {
                     0 => String::new(),
                     1 => " (une proposition refusée par le gardien)".into(),
                     n => format!(" ({n} propositions refusées par le gardien)"),
                 };
-                self.notify(format!("« Amboary » : rien à corriger{refus}{sans_modele}."), ToastKind::Info);
+                match &sans_modele {
+                    None => {
+                        self.historique(app, format!("{CORRECT_COMMAND_LABEL} rien à corriger"), true, latency_ms);
+                        self.notify(format!("« Amboary » : rien à corriger{refus}."), ToastKind::Info);
+                    }
+                    // Pas un « rien à corriger » : le modèle n'a pas vu ces phrases, elles restent
+                    // à corriger (marque non posée).
+                    Some(pourquoi) => {
+                        self.historique(app, format!("{CORRECT_COMMAND_LABEL} non vérifié ({pourquoi})"), true, latency_ms);
+                        self.notify(format!("« Amboary » : rien de vérifié, {pourquoi}{refus}."), ToastKind::Info);
+                    }
+                }
             }
             res => self.echec(&res, app, latency_ms, "rien corrigé", false, presse_papiers),
         }
@@ -781,6 +998,22 @@ impl Ecrivain {
             R::Refuse(Refus::TexteChange | Refus::Incoherente | Refus::Annulee) => (format!("{nom} : {quoi}, le texte a changé entre-temps."), ToastKind::Info),
             R::Refuse(Refus::TachePilote) => (format!("{nom} : {quoi}, tâche du pilote en cours."), ToastKind::Info),
             R::Refuse(Refus::Composes) => (format!("{nom} : {quoi}, emojis ou caractères composés."), ToastKind::Info),
+            R::Refuse(Refus::EcranDistant(ecran)) => (format!("{nom} : {quoi}, curseur sur l'écran {ecran}."), ToastKind::Info),
+            R::Refuse(Refus::MotDePasse) => (format!("{nom} : {quoi}, champ de mot de passe."), ToastKind::Info),
+            R::Refuse(Refus::NatureInconnue) => (
+                format!("{nom} : {quoi}, le champ ne se laisse pas lire (application qui ne répond pas, ou lancée en administrateur)."),
+                ToastKind::Info,
+            ),
+            R::Refuse(Refus::ChampDifferent) => (
+                format!("{nom} : {quoi}, le champ ne finit pas par ce que Sooavoice a tapé (complétion, sélection ou mise en forme de l'application)."),
+                ToastKind::Info,
+            ),
+            R::Refuse(Refus::ChampIllisible) => (format!("{nom} : {quoi}, le champ ne se relit pas."), ToastKind::Info),
+            R::Different { original } => {
+                let copie = crate::win::clipboard::set_text_private(original).is_ok();
+                let fin = if copie { " La fin d'origine est dans le presse-papiers (Ctrl+V), à la place de votre copie." } else { "" };
+                (format!("{nom} : correction tapée, mais le champ ne montre pas le texte attendu (l'application l'a modifié ?) : vérifiez le texte.{fin}"), ToastKind::Warning)
+            }
             R::NonEcrit(r) => (format!("{nom} : {quoi}, {}.", r.describe()), ToastKind::Warning),
             R::Restaure(r) => (texte_restaure(nom, quoi, r, presse_papiers), ToastKind::Warning),
             R::Perdu { original, raison } => {
@@ -790,11 +1023,39 @@ impl Ecrivain {
             }
             R::Reecrit { .. } | R::Inchange => return,
         };
-        let interrompu = matches!(res, R::Perdu { .. } | R::Restaure(_));
+        let interrompu = matches!(res, R::Perdu { .. } | R::Restaure(_) | R::Different { .. });
         if interrompu || matches!(res, R::NonEcrit(_)) {
             self.historique(app, format!("{} {quoi} : {}", self.label(), resultat_label(res)), false, latency_ms);
         }
         self.notify(text, kind);
+    }
+}
+
+/// Phrases que le modèle n'a pas jugées (délai dépassé, erreur, modèle absent ; phrases vides
+/// exclues) : leur nombre, et le début de la première (octets dans `source`, puis dans `texte`).
+fn non_jugees(r: &Reponse) -> (usize, Option<(usize, usize)>) {
+    use sooavoice_correcteur::Issue;
+    let (mut s, mut n, mut nombre, mut premiere) = (0, 0, 0, None);
+    for p in &r.phrases {
+        if !p.source.trim().is_empty() && matches!(p.issue, Issue::Erreur(_) | Issue::SansModele) {
+            nombre += 1;
+            premiere.get_or_insert((s, n));
+        }
+        s += p.source.len() + p.separateur.len();
+        n += p.finale.len() + p.separateur.len();
+    }
+    (nombre, premiere)
+}
+
+/// Pourquoi le modèle n'a pas tout jugé (bulles), ou None s'il a tout jugé. `non_jugees` sur
+/// `phrases` (non vides).
+fn sans_modele(moteur: &Moteur, non_jugees: usize, phrases: usize) -> Option<String> {
+    match moteur {
+        Moteur::PasseSeule(raison) => Some(format!("sans modèle : {raison}")),
+        Moteur::Modele(_) if non_jugees == 0 => None,
+        Moteur::Modele(_) if non_jugees >= phrases => Some("le modèle n'a pas répondu à temps".into()),
+        Moteur::Modele(_) if non_jugees == 1 => Some(format!("le modèle n'a pas répondu à temps pour 1 phrase sur {phrases}")),
+        Moteur::Modele(_) => Some(format!("le modèle n'a pas répondu à temps pour {non_jugees} phrases sur {phrases}")),
     }
 }
 
@@ -831,6 +1092,7 @@ fn resultat_label(r: &reecriture::Resultat) -> String {
         R::NonEcrit(r) => format!("non écrit : {}", r.describe()),
         R::Restaure(r) => format!("frappe interrompue, original retapé : {}", r.describe()),
         R::Perdu { raison, .. } => format!("interrompu : {}", raison.describe()),
+        R::Different { .. } => "tapé, champ relu différent".into(),
     }
 }
 
@@ -881,10 +1143,10 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         return String::new();
     }
     // Mode pilote (marqué au début de la parole) : un ordre, JAMAIS tapé. Il abandonne une
-    // correction en cours : l'ordre (Ctrl+V, Ctrl+Z, Entrée…) changera le champ par des frappes
-    // injectées, que ni le contexte ni le tampon ne voient.
+    // correction en cours et invalide le tampon : l'ordre (Ctrl+V, Ctrl+Z, Entrée…) changera le
+    // champ par des frappes injectées, que ni le contexte ni le tampon ne voient.
     if t.pilot {
-        annuler_corrections(ctx);
+        ordre_du_pilote(ctx);
         match ctx.pilot.as_ref() {
             Some(p) => p.utterance(Utterance {
                 segment_id: t.segment_id,
@@ -915,7 +1177,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         && p.mot_d_accord(&t.text)
     {
         info!(segment = t.segment_id, "réponse transmise au pilote (accord en attente)");
-        annuler_corrections(ctx);
+        ordre_du_pilote(ctx);
         p.utterance(Utterance {
             segment_id: t.segment_id,
             text: t.text.clone(),
@@ -941,7 +1203,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         && p.is_control_word(&t.text)
     {
         info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
-        annuler_corrections(ctx);
+        ordre_du_pilote(ctx);
         p.utterance(Utterance {
             segment_id: t.segment_id,
             text: t.text.clone(),
@@ -1070,7 +1332,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     let latency_ms = ms_between(t.detected_at, done);
     let delivered = outcome.delivered();
     if let (Some(cc), Some(before)) = (ctx.clean.as_ref(), typing_ctx) {
-        cc.after_delivery(&text, delivered, before, prev_owned.as_ref());
+        cc.after_delivery(&text, delivered, before, prev_owned.as_ref(), t.malagasy);
     }
     *last = delivered.then(|| LastInjection {
         hwnd,
@@ -1123,6 +1385,16 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
 fn annuler_corrections(ctx: &OutputCtx) {
     if let Some(s) = ctx.correct.as_ref().and_then(|c| c.service.as_ref()) {
         s.annuler_tout();
+    }
+}
+
+/// Phrase confiée au pilote : correction en cours abandonnée, tampon invalidé (le pilote agira
+/// par des saisies injectées). L'App invalide encore à la fin de l'action (`PilotEvent::Handled`,
+/// `TaskEnded`) : ce qui est dicté entre la phrase et l'action ne reste pas effaçable.
+fn ordre_du_pilote(ctx: &OutputCtx) {
+    annuler_corrections(ctx);
+    if let Some(cc) = ctx.clean.as_ref() {
+        cc.invalider();
     }
 }
 
@@ -2556,6 +2828,9 @@ impl App {
             return;
         }
         if down {
+            // Touche du pilote (Ctrl droit par défaut, touche de modification que `userinput` ne
+            // compte pas) : un ordre va suivre, ce qui a été tapé n'est plus effaçable.
+            self.listen_epoch.fetch_add(1, Ordering::Relaxed);
             if !self.mode.listening() && !self.ptt_mic {
                 if !self.start_listening() {
                     return;
@@ -2716,7 +2991,13 @@ impl App {
             PilotEvent::Dire(t) => self.dire(&t),
             PilotEvent::Lire(t) => self.prononcer(&t, true),
             PilotEvent::Taire => crate::voix::poignee().couper(),
-            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
+            // Ordre exécuté, tâche finie : le pilote a pu changer le champ par des saisies
+            // injectées, que `userinput` ne compte pas. Ce qui a été tapé n'est plus effaçable ni
+            // corrigeable (« Fafao », « Amboary », correction auto).
+            PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } => {
+                self.listen_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            PilotEvent::Progress(_) | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
         }
     }
 
@@ -4406,6 +4687,17 @@ mod tests {
         let t = Transcript { segment_id: u64::MAX / 2 + 950, pilot: true, ..transcript("Colle.", false) };
         assert_eq!(deliver(&t, &ctx, &mut last), "");
         assert!(a.est_annulee(), "l'ordre du pilote annule la correction");
+        // … et invalide le tampon : le Ctrl+V injecté n'est vu ni par le contexte ni par le
+        // tampon, rien de ce qui précède n'est plus effaçable ni corrigeable.
+        let cc = Arc::new(CleanCtx::for_tests(&CommandSettings::default()));
+        let ctx = OutputCtx { clean: Some(cc.clone()), ..ctx };
+        let avant = cc.context(5, 6);
+        cc.after_delivery(" il viens demain", true, avant, None, false);
+        assert!(cc.buffer().a_corriger(&cc.context(5, 6)).is_some());
+        let t = Transcript { segment_id: u64::MAX / 2 + 952, ..t };
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert_eq!(cc.buffer().a_corriger(&cc.context(5, 6)), None, "tampon invalidé par l'ordre du pilote");
+        assert_eq!(cc.buffer().a_corriger(&avant), None, "même dans l'ancien contexte");
         // Bulle d'une frappe interrompue puis défaite.
         let r = NotTypedReason::ModifiersHeld;
         let sans = texte_restaure("Correction auto", "rien corrigé", &r, false);
@@ -4461,6 +4753,104 @@ mod tests {
         pilot.marquer_accord_pour_essai(None);
         pilot.shutdown();
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Le modèle n'a pas répondu (délai, erreur) ou est absent : jamais « Corrigé » ni « rien à
+    /// corriger », et la marque « corrigé jusqu'ici » s'arrête à la première phrase non jugée.
+    #[test]
+    fn reponse_sans_modele_jamais_annoncee_corrigee() {
+        use crate::correct::{Palier, PhraseCorrigee};
+        use sooavoice_correcteur::Issue;
+        let ph = |source: &str, finale: &str, sep: &str, issue| PhraseCorrigee {
+            source: source.into(),
+            finale: finale.into(),
+            separateur: sep.into(),
+            editions: Vec::new(),
+            issue,
+        };
+        let reponse = |phrases: Vec<PhraseCorrigee>, moteur| Reponse {
+            id: 1,
+            contexte: None,
+            debut: 0,
+            source: phrases.iter().map(|p| format!("{}{}", p.source, p.separateur)).collect(),
+            texte: phrases.iter().map(|p| format!("{}{}", p.finale, p.separateur)).collect(),
+            phrases,
+            moteur,
+            duree: Duration::ZERO,
+            annulee: false,
+        };
+        // Première phrase jugée (et raccourcie), seconde hors délai : la marque s'arrête à son début.
+        let r = reponse(
+            vec![
+                ph("", "", " ", Issue::SansModele),
+                ph("Bonjour bonjour.", "Bonjour.", " ", Issue::Accepte),
+                ph("Il viens.", "Il viens.", "", Issue::Erreur("délai dépassé".into())),
+            ],
+            Moteur::Modele(Palier::Processeur),
+        );
+        assert_eq!(non_jugees(&r), (1, Some((18, 10))));
+        assert_eq!(&r.source[18..], "Il viens.");
+        assert_eq!(&r.texte[10..], "Il viens.");
+        let pourquoi = sans_modele(&r.moteur, 1, 2).expect("pas tout jugé");
+        assert!(pourquoi.contains("pas répondu") && pourquoi.contains("1 phrase sur 2"), "{pourquoi}");
+        // Tout hors délai, ou sans modèle : rien n'est annoncé vérifié.
+        assert_eq!(sans_modele(&r.moteur, 2, 2).as_deref(), Some("le modèle n'a pas répondu à temps"));
+        let r = reponse(vec![ph("Il viens.", "Il viens.", "", Issue::SansModele)], Moteur::PasseSeule("modèle absent".into()));
+        assert_eq!(non_jugees(&r), (1, Some((0, 0))));
+        assert_eq!(sans_modele(&r.moteur, 1, 1).as_deref(), Some("sans modèle : modèle absent"));
+        // Tout jugé : « Corrigé » permis, marque jusqu'au bout.
+        let r = reponse(vec![ph("Il viens.", "Il vient.", "", Issue::Accepte)], Moteur::Modele(Palier::Nvidia));
+        assert_eq!(non_jugees(&r), (0, None));
+        assert_eq!(sans_modele(&r.moteur, 0, 1), None);
+    }
+
+    /// Une phrase dictée en malgache entre dans le tampon (« Fafao » peut l'effacer) mais le
+    /// correcteur, français, ne la reprend jamais : seule la phrase française qui suit est corrigée.
+    #[test]
+    fn correction_ne_prend_pas_le_malgache() {
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        let ctx = cc.context(5, 6);
+        cc.after_delivery("Tsara tsara ny andro.", true, ctx, None, true);
+        assert_eq!(cc.buffer().a_corriger(&ctx), None);
+        cc.after_delivery(" Il viens demain.", true, ctx, None, false);
+        assert_eq!(cc.buffer().a_corriger(&ctx), Some((21, " Il viens demain.")));
+        assert_eq!(cc.buffer().text_in(&ctx), Some("Tsara tsara ny andro. Il viens demain."), "toujours effaçable");
+    }
+
+    /// Contre-relecture : un champ dont UI Automation ne dit pas s'il est un mot de passe n'est pas
+    /// annoncé « mot de passe » (et n'est donc pas marqué jugé).
+    #[test]
+    fn nature_du_champ() {
+        assert_eq!(nature_champ(true, None), NatureChamp::MotDePasse);
+        assert_eq!(nature_champ(true, Some(false)), NatureChamp::MotDePasse);
+        assert_eq!(nature_champ(false, Some(true)), NatureChamp::MotDePasse);
+        assert_eq!(nature_champ(false, Some(false)), NatureChamp::Ordinaire);
+        assert_eq!(nature_champ(false, None), NatureChamp::Inconnue);
+    }
+
+    /// Champ de mot de passe Win32 (style `ES_PASSWORD`) reconnu ; un champ ordinaire, non. Fenêtres
+    /// cachées créées par le test, jamais affichées.
+    #[test]
+    fn champ_mot_de_passe_win32() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE};
+        use windows::core::w;
+        const ES_PASSWORD: u32 = 0x20;
+        let creer = |style: u32| {
+            // SAFETY : fenêtre d'édition cachée (sans WS_VISIBLE), détruite plus bas.
+            unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WINDOW_STYLE(style), 0, 0, 10, 10, None, None, None, None) }
+        };
+        let (Ok(masque), Ok(clair)) = (creer(ES_PASSWORD), creer(0)) else {
+            eprintln!("création des champs impossible : test ignoré");
+            return;
+        };
+        assert!(edition_masquee(masque.0 as isize));
+        assert!(!edition_masquee(clair.0 as isize));
+        assert!(!edition_masquee(0));
+        // SAFETY : fenêtres créées ci-dessus par ce fil.
+        unsafe {
+            let _ = DestroyWindow(masque);
+            let _ = DestroyWindow(clair);
+        }
     }
 
     /// « Amboary » n'est jamais tapé ni mis dans l'historique (point d'entrée du correcteur).
@@ -5091,15 +5481,15 @@ mod tests {
     fn sooaclean_tampon_apres_livraison() {
         let cc = CleanCtx::for_tests(&CommandSettings::default());
         let ctx = cc.context(5, 6);
-        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.after_delivery("Bonjour.", true, ctx, None, false);
         assert_eq!(cc.buffer().text_in(&ctx), Some("Bonjour."));
-        cc.after_delivery(" Encore.", false, ctx, None);
+        cc.after_delivery(" Encore.", false, ctx, None, false);
         assert_eq!(cc.buffer().text_in(&ctx), None, "phrase non tapée : position incertaine");
-        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.after_delivery("Bonjour.", true, ctx, None, false);
         cc.reset();
         assert_eq!(cc.buffer().text_in(&ctx), None);
         // Nouvelle mise en route de l'écoute : plus rien d'effaçable.
-        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.after_delivery("Bonjour.", true, ctx, None, false);
         cc.epoch.fetch_add(1, Ordering::Relaxed);
         assert_eq!(cc.buffer().text_in(&cc.context(5, 6)), None);
     }

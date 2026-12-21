@@ -13,10 +13,19 @@
   côté de l'exe (Windows a un autre onnxruntime.dll dans System32, incompatible). Sans elles, la
   dictée marche et la réunion est refusée avec un message.
   Refuse de copier si Sooavoice tourne depuis ce dossier (le quitter d'abord : menu > Quitter).
+  Correcteur (« Amboary », correction auto) : pose aussi scripts\fetch-models.ps1 (la bulle
+  « modèle absent » le cite) et llama-server dans llama\vulkan et llama\cpu, par
+  scripts\paquet-llama.ps1 (archives officielles de llama.cpp, taille et SHA-256 figés ; environ
+  59 Mo téléchargés si elles ne sont pas déjà dans target\llama-b13559). -SansLlama : ne pas les
+  poser (seule la correction simple s'appliquera).
 
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -SansLlama
 #>
+param(
+    [switch]$SansLlama  # ne pas poser llama-server (correcteur sans modèle)
+)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $src = Join-Path $repo 'target\release'
@@ -39,9 +48,25 @@ foreach ($f in @('sooavoice.exe', 'cublas64_13.dll', 'cublasLt64_13.dll', 'sherp
     Copy-Item -Force $from $to
     Write-Host "Copié : $f"
 }
-if (-not (Test-Path (Join-Path $dest 'llama\cpu\llama-server.exe'))) {
-    Write-Host "Correcteur : llama-server absent (seule la correction simple s'appliquera). Pour l'ajouter :"
-    Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\paquet-llama.ps1 -Stage `"$dest`""
+# Correcteur : le script de téléchargement du modèle, cité par la bulle « modèle absent ».
+$scripts = Join-Path $dest 'scripts'
+New-Item -ItemType Directory -Force -Path $scripts | Out-Null
+Copy-Item -Force (Join-Path $PSScriptRoot 'fetch-models.ps1') (Join-Path $scripts 'fetch-models.ps1')
+Write-Host "Copié : scripts\fetch-models.ps1"
+# Correcteur : llama-server (variantes Vulkan et processeur), vérifié par paquet-llama.ps1.
+$llamaOk = (Test-Path (Join-Path $dest 'llama\cpu\llama-server.exe')) -and (Test-Path (Join-Path $dest 'llama\vulkan\llama-server.exe'))
+if ($llamaOk) {
+    Write-Host "À jour : llama\vulkan, llama\cpu (pour les remplacer : scripts\paquet-llama.ps1 -Stage `"$dest`")"
+} elseif ($SansLlama) {
+    Write-Host "Correcteur : llama-server non posé (-SansLlama) : seule la correction simple s'appliquera."
+} else {
+    try {
+        & (Join-Path $PSScriptRoot 'paquet-llama.ps1') -Stage $dest
+        Write-Host "Posé : llama\vulkan, llama\cpu"
+    } catch {
+        Write-Warning "Correcteur : llama-server non posé ($_) : seule la correction simple s'appliquera. Pour réessayer :"
+        Write-Warning "  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\paquet-llama.ps1 -Stage `"$dest`""
+    }
 }
 Write-Host ""
 Write-Host "Installé dans $dest"
