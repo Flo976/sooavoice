@@ -138,6 +138,15 @@ impl Uia {
         }
     }
 
+    /// L'onglet est-il sélectionné MAINTENANT (propriété relue, pas celle de la liste) ? `None` :
+    /// illisible.
+    pub fn is_selected(&self, t: &LiveTab) -> Option<bool> {
+        // SAFETY : appels COM sur un élément valide.
+        unsafe { t.el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).and_then(|p| p.CurrentIsSelected()) }
+            .ok()
+            .map(|b| b.as_bool())
+    }
+
     /// Menus ouverts du processus `pid` (fenêtres de premier niveau, peu profond).
     fn menus(&self, pid: u32) -> Vec<IUIAutomationElement> {
         let mut out = Vec::new();

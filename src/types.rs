@@ -146,6 +146,9 @@ pub struct Transcript {
     pub pilot: bool,
     /// Voir `SpeechSegment::ptt`.
     pub ptt: bool,
+    /// Segment de dictée transcrit par le modèle malgache : commandes vocales françaises du mode
+    /// malgache (`malgache::is_colle`…), jamais de mot de contrôle du pilote (Eny, Tsia, Ajanony).
+    pub malagasy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +161,9 @@ pub enum EngineEvent {
     /// Segment jeté (vide, hallucination, trop court) — pour le banc et les logs.
     Discarded { segment_id: u64, reason: String },
     Error(String),
+    /// Langue effective de la dictée après `EngineHandle::set_dictation_mode` (ou au démarrage) ;
+    /// `error` : le modèle malgache n'a pas pu être chargé, la dictée reste en français.
+    DictationMode { malagasy: bool, error: Option<String> },
 }
 
 /// Vocabulaire compilé, partagé en lecture par le moteur.
@@ -504,11 +510,24 @@ pub enum PilotEvent {
     Question(Option<String>),
     /// Confirmation accordée d'office (journal ; pas de bulle pendant une tâche).
     AutoConfirmed(String),
+    /// Résultat réel d'un ordre direct (ouverture, rangement, délégation) : fait ou non, effet
+    /// constaté ou non, détail (motif de l'échec, ce qui reste non vérifiable). Lu par
+    /// `pilote-ordre` ; les essais du canal le reçoivent du pilote lui-même (`canal::Obs::Resultat`).
+    Resultat { segment_id: u64, ok: bool, verifie: bool, note: String },
     /// À dire à voix haute : réponse de Claude, échec ou refus (texte entier, l'App en garde ce
     /// qui se dit).
     Dire(String),
+    /// À lire à voix haute en entier : texte déjà préparé pour la voix (`parole::lecture`), par
+    /// exemple la réponse de ChatGPT.
+    Lire(String),
     /// Faire taire la voix (« Ajanony »).
     Taire,
+    /// Question d'un accord vocal : affichée jusqu'à la réponse et dite MOT POUR MOT (jamais
+    /// abrégée : le oui porte sur ce texte entier), suivie de `consigne` (comment répondre). La voix
+    /// est d'abord coupée et plus rien d'autre n'est dit jusqu'à `Question(None)`. L'App répond par
+    /// `PilotHandle::question_confiee` (numéros des deux textes confiés à la voix) ou, si elle ne
+    /// peut pas la dire, par `PilotHandle::question_muette`.
+    QuestionAccord { id: u64, texte: String, consigne: String },
 }
 
 /// État affiché par l'icône et le bouton flottant.
@@ -573,6 +592,9 @@ pub struct MenuState {
     pub clean_words: u32,
     /// Mode réunion.
     pub meeting: MeetingMenu,
+    /// Dictée en malgache demandée (`[engine] dictation_language = "mg"`) : case du menu, et mots
+    /// des commandes vocales affichés (Colle, Efface… au lieu d'Apetaho, Fafao…).
+    pub dictation_malagasy: bool,
 }
 
 /// Partie « réunion » du menu.
@@ -652,6 +674,8 @@ pub enum MenuAction {
     Voiceprints,
     /// Ouvrir le dossier des transcriptions de réunion.
     OpenMeetingsDir,
+    /// « Dictée en malgache » : bascule de la langue de la dictée (`malgache::MenuSwitch`).
+    ToggleDictationMalagasy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -834,6 +858,9 @@ pub struct EngineSettings {
     pub flash_attn: bool,         // true
     pub use_prompt: bool,         // true
     pub max_prompt_chars: u32,    // 600
+    /// Langue de la DICTÉE seule : "fr" (Whisper) ou "mg" (modèle malgache, voir malgache.rs).
+    /// Réunions et pilote restent en français ; `language` (Whisper) reste "fr".
+    pub dictation_language: String, // "fr"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -930,6 +957,13 @@ pub struct CommandSettings {
     pub correct_enabled: bool,        // true
     /// Transcriptions supplémentaires de « Amboary », 3 mots au plus.
     pub amboary_variants: Vec<String>, // []
+    /// Mode malgache : transcriptions supplémentaires (par le modèle malgache) des commandes
+    /// françaises « Colle », « Efface », « Efface tout » et « Envoie », qui y remplacent Apetaho,
+    /// Fafao, Fafao daholo et Alefa. Remplies par le mode apprentissage en mode malgache.
+    pub colle_variants: Vec<String>,  // []
+    pub efface_variants: Vec<String>, // []
+    pub efface_tout_variants: Vec<String>, // []
+    pub envoie_variants: Vec<String>, // []
 }
 
 /// Relais appairé (`[[relays]]` de config.toml) : machine qui tape le texte dicté quand le curseur
@@ -1471,6 +1505,7 @@ impl Default for EngineSettings {
             flash_attn: true,
             use_prompt: true,
             max_prompt_chars: 600,
+            dictation_language: "fr".into(),
         }
     }
 }
@@ -1526,6 +1561,10 @@ impl Default for CommandSettings {
             enter_accept_soit: true,
             correct_enabled: true,
             amboary_variants: Vec::new(),
+            colle_variants: Vec::new(),
+            efface_variants: Vec::new(),
+            efface_tout_variants: Vec::new(),
+            envoie_variants: Vec::new(),
         }
     }
 }

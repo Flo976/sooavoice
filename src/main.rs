@@ -17,6 +17,7 @@ mod engine;
 mod erase;
 mod history;
 mod logging;
+mod malgache;
 mod relay;
 mod meeting;
 mod pilot;
@@ -67,9 +68,11 @@ enum Cmd {
     },
     /// Liste les micros vus par Windows
     Micros,
-    /// Mode pilote sans micro : la phrase suit le même chemin qu'en mode pilote (mots de
-    /// contrôle, ordre simple, ou tâche Freefall). Les lignes tapées ensuite sont dites aussi
-    /// (« Eny », « Tsia », « Ajanony »).
+    /// Mode pilote sans micro : la phrase est injectée dans le pilote de l'application en cours
+    /// et suit la voie réelle (voix, historique, journal, conversation Claude) ; les événements et
+    /// les durées sont affichés. Codes : 0 traité ou répondu, 1 refus ou échec, 3 délai sans
+    /// réponse, 4 application absente. Avec --faux, --sans-action ou --local : pilote propre à
+    /// cette commande, et les lignes tapées ensuite sont dites aussi (« Eny », « Tsia », « Ajanony »).
     PiloteEssai {
         phrase: String,
         /// Faux Freefall (testdata\faux-freefall.ps1), sans vérification du modèle : rien
@@ -79,6 +82,15 @@ enum Cmd {
         /// Décrit les ordres simples (et Échap Échap) sans les exécuter
         #[arg(long)]
         sans_action: bool,
+        /// Phrase dite touche du pilote maintenue (adressée au pilote dans tous les états)
+        #[arg(long)]
+        touche: bool,
+        /// Attente de la réponse de Claude, en secondes (essai dans l'application)
+        #[arg(long, default_value_t = 180)]
+        attendre: u32,
+        /// Pilote propre à cette commande, même si l'application tourne (ni voix ni historique)
+        #[arg(long)]
+        local: bool,
     },
     /// Ordre simple exécuté par Sooavoice (fenêtres, applications, sites, ChatGPT), pour Claude
     /// Code : rien n'est jamais renvoyé à Claude. Code 2 : ordre non reconnu
@@ -90,6 +102,34 @@ enum Cmd {
         /// Décrit l'ordre sans l'exécuter
         #[arg(long)]
         sans_action: bool,
+        /// Avec « ChatGPT, <demande> » : attend la réponse et l'imprime entre « --- réponse de
+        /// ChatGPT » et « --- fin ». Code 1 si elle n'a pas pu être lue
+        #[arg(long)]
+        lire: bool,
+    },
+    /// Ce que montre le bureau, pour Claude Code : fenêtres, écrans et session en texte, puis une
+    /// capture PNG dans %TEMP%\sooavoice-pilote-ecran (supprimée après 10 minutes)
+    PiloteEcran(pilot::outils::EcranArgs),
+    /// UI Automation sur une fenêtre, pour Claude Code, sans souris ni clavier simulés et sans
+    /// prendre le premier plan. Codes : 0 fait et constaté, 1 échec ou effet non constaté,
+    /// 2 ambigu ou introuvable (élément, ou plusieurs fenêtres à égalité pour cliquer ou écrire),
+    /// 3 rien n'a été fait : accord vocal non donné ou impossible à demander (envoi, paiement,
+    /// suppression définitive), ou mot de passe à saisir
+    PiloteUi {
+        #[command(subcommand)]
+        action: pilot::outils::UiAction,
+    },
+    /// Vrai geste de souris (clic, double, droit, survol) sur un élément nommé d'une fenêtre, ou
+    /// désigné par son numéro sur une capture pilote-ecran --reperes, pour Claude Code : la fenêtre passe au premier plan, le curseur revient (sauf survol). L'élément
+    /// sous le point est jugé par le verrou des gestes. defiler : une zone, la page ou le centre de
+    /// la fenêtre, par l'accessibilité sinon par la molette. Codes : 0 fait et constaté, 1 non fait ou effet non
+    /// constaté, 2 ambigu ou introuvable, 3 refusé (accord non donné, mot de passe…)
+    PiloteSouris(pilot::outils::SourisArgs),
+    /// Fichiers de l'utilisateur, pour Claude Code : recherche par le nom (lecture seule),
+    /// ouverture constatée. Codes : 0 fait, 1 échec, 2 introuvable, 3 refusé (exécutable, script)
+    PiloteFichier {
+        #[command(subcommand)]
+        action: pilot::outils::FichierAction,
     },
     /// Écrit dans la console de la conversation Claude du pilote (texte sur l'entrée standard)
     #[command(hide = true)]
@@ -97,6 +137,13 @@ enum Cmd {
     /// Hook « Stop » de cette conversation : dépose la réponse pour la bulle
     #[command(hide = true)]
     ClaudeReponse { dossier: PathBuf },
+    /// Hooks « PreToolUse » et « PostToolUse » de cette conversation : le verrou (entrée du hook
+    /// sur l'entrée standard, décision sur la sortie standard)
+    #[command(hide = true)]
+    ClaudeVerrou,
+    /// Écrit la fenêtre qui affiche la console d'un processus (rangement : « le terminal »)
+    #[command(hide = true)]
+    ConsoleFenetre { pid: u32 },
     /// Base de connaissance du mode pilote : scan complet maintenant (applications, sites
     /// fréquents, profils Chrome, dossiers), puis %LOCALAPPDATA%\Sooavoice\connaissance\PC.md
     Connaissance,
@@ -148,6 +195,10 @@ enum Cmd {
         /// N'afficher que le résumé
         #[arg(long)]
         quiet: bool,
+        /// Moteur : whisper (défaut), malgache (modèle w2v-bert ; --threads pris en compte) ou
+        /// whisper-mg (Whisper forcé en malgache, pour comparer)
+        #[arg(long, default_value = "whisper", value_parser = ["whisper", "malgache", "whisper-mg"])]
+        moteur: String,
     },
     /// Liste les périphériques de calcul vus par ggml (CPU, GPU CUDA, VRAM libre)
     Devices,
@@ -339,6 +390,10 @@ struct BenchArgs {
     /// Attente (secondes) entre le chargement du modèle et le rejeu : latence après inactivité
     #[arg(long)]
     attente: Option<u64>,
+    /// Moteur de la dictée : whisper (défaut) ou malgache (modèle w2v-bert ; textes à donner par
+    /// --textes ou --replay, ceux du banc intégré sont en français)
+    #[arg(long, default_value = "whisper", value_parser = ["whisper", "malgache"])]
+    moteur: String,
 }
 
 impl BenchArgs {
@@ -354,6 +409,7 @@ impl BenchArgs {
             model: self.model.clone(),
             limite: self.limite,
             attente_s: self.attente,
+            malgache: self.moteur == "malgache",
         }
     }
 }
@@ -380,6 +436,11 @@ fn setup_console(interactive: bool) -> bool {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Verrou : lancé avant CHAQUE outil de la conversation Claude. Au plus court, sans console ni
+    // analyse des arguments.
+    if args.len() == 1 && args[0] == "claude-verrou" {
+        return std::process::ExitCode::from(pilot::verrou_hook::executer() as u8);
+    }
     let app_mode = args.is_empty()
         || args.iter().all(|a| a == "--autostart" || a.starts_with("--apres-plantage"))
         || args.first().map(String::as_str) == Some("run");
@@ -455,10 +516,18 @@ fn real_main() -> Result<i32> {
             }
         }
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
-        Some(Cmd::PiloteEssai { phrase, faux, sans_action }) => return pilot::essai(&phrase, faux, sans_action),
-        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action }) => return pilot::ordre(&ordre, freefall, sans_action),
+        Some(Cmd::PiloteEssai { phrase, faux, sans_action, touche, attendre, local }) => {
+            return pilot::essai(&phrase, faux, sans_action, touche, attendre, local);
+        }
+        Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) => return pilot::ordre(&ordre, freefall, sans_action, lire),
+        Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
+        Some(Cmd::PiloteUi { action }) => return Ok(pilot::outils::ui::executer(&action)),
+        Some(Cmd::PiloteSouris(a)) => return Ok(pilot::outils::souris::executer(&a)),
+        Some(Cmd::PiloteFichier { action }) => return Ok(pilot::outils::fichier::executer(&action)),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
+        Some(Cmd::ClaudeVerrou) => return Ok(pilot::verrou_hook::executer()),
+        Some(Cmd::ConsoleFenetre { pid }) => pilot::arrange::win::console_window_command(pid).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::Connaissance) => return pilot::connaissance(),
         Some(Cmd::VoixEssai { texte, voix, vitesse, wav }) => voix::essai(&texte, &voix, vitesse, wav.as_deref())?,
         Some(Cmd::ApprendreCommandes { depuis_menu }) => apprendre::run(depuis_menu)?,
@@ -567,12 +636,20 @@ fn real_main() -> Result<i32> {
             engine,
             repeat,
             quiet,
-        }) => bench_files(&refs, &engine, repeat, quiet)?,
+            moteur,
+        }) if moteur == "malgache" => bench::bench_files_malagasy(&refs, engine.threads, repeat, quiet)?,
+        Some(Cmd::BenchFichiers {
+            refs,
+            engine,
+            repeat,
+            quiet,
+            moteur,
+        }) => bench_files(&refs, &engine, repeat, quiet, if moteur == "whisper-mg" { "mg" } else { "fr" })?,
     }
     Ok(0)
 }
 
-fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) -> Result<()> {
+fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool, language: &str) -> Result<()> {
     let content = std::fs::read_to_string(refs)
         .with_context(|| format!("lecture de {}", refs.display()))?;
     let base = refs.parent().map(PathBuf::from).unwrap_or_default();
@@ -596,7 +673,7 @@ fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) ->
     let (eng, opts) = args.load()?;
     // Échauffement (premier appel CUDA plus lent : allocation, compilation des noyaux)
     let t0 = Instant::now();
-    eng.transcribe(&items[0].2, &opts)?;
+    eng.transcribe_raw_lang(&items[0].2, &opts, language)?;
     eprintln!("Échauffement : {} ms", t0.elapsed().as_millis());
 
     let mut latencies: Vec<Duration> = Vec::new();
@@ -605,7 +682,7 @@ fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) ->
     for pass in 0..repeat {
         for (file, reference, samples) in &items {
             let t = Instant::now();
-            let hyp = eng.transcribe(samples, &opts)?;
+            let hyp = eng.transcribe_raw_lang(samples, &opts, language)?.0;
             let dt = t.elapsed();
             latencies.push(dt);
             if pass == 0 {

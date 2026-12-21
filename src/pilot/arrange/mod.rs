@@ -9,18 +9,25 @@
 //!   seules les fenêtres nommées sont placées (colonnes égales), les autres utiles sont réduites ;
 //!   X est un programme, un titre ou un onglet de Chrome / Edge (un onglet est d'abord DÉTACHÉ dans
 //!   sa propre fenêtre par le menu de l'onglet : jamais fermé puis rouvert) ;
+//!   X pas encore ouvert mais connu comme programme (table des ordres simples, base) est lancé
+//!   d'abord ; « le terminal », « la console », « PowerShell » désignent une fenêtre de terminal,
+//!   de préférence une autre que celle de la conversation Claude du pilote ;
 //! - « va sur l'onglet X » : l'onglet est sélectionné (UI Automation) et sa fenêtre affichée ;
 //! - « annule le rangement », « remets comme avant » : position, taille et état de chaque fenêtre
-//!   touchée par le dernier rangement (un seul niveau).
+//!   touchée par le dernier rangement (un seul niveau), relus après coup.
+//!
+//! Après un rangement appliqué, les fenêtres sont RELUES : chaque fenêtre nommée doit être
+//! visible, à sa place, sur le bon écran et non recouverte ; sinon l'ordre rend une erreur qui dit
+//! laquelle n'y est pas (jamais « fait » sur la foi du plan).
 //!
 //! Ce fichier est PUR (analyse des phrases, filtre des fenêtres utiles, rectangles, choix des
-//! fenêtres et des onglets, plan) : testé sans fenêtre. `win` (Win32) et `tabs` (UI Automation)
+//! fenêtres et des onglets, plan, constat) : testé sans fenêtre. `win` (Win32) et `tabs` (UI Automation)
 //! agissent ; `execute` les enchaîne.
 
 pub mod tabs;
 pub mod win;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::kb::{self, Index, Kind};
 use crate::voicecmd::normalize;
@@ -61,7 +68,27 @@ pub enum ArrangeOrder {
 }
 
 impl ArrangeOrder {
-    /// Description pour le journal et l'historique (noms dits, jamais de titre de fenêtre).
+    /// Type de l'ordre, pour le journal (jamais les noms dits).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ArrangeOrder::Tile => "mosaïque",
+            ArrangeOrder::Named { layout: Layout::Columns, .. } => "colonnes",
+            ArrangeOrder::Named { layout: Layout::LeftRight, .. } => "gauche et droite",
+            ArrangeOrder::GoTab { .. } => "onglet",
+            ArrangeOrder::Undo => "annulation",
+        }
+    }
+
+    /// Nombre de fenêtres ou d'onglets nommés.
+    pub fn target_count(&self) -> usize {
+        match self {
+            ArrangeOrder::Named { targets, .. } => targets.len(),
+            ArrangeOrder::GoTab { .. } => 1,
+            _ => 0,
+        }
+    }
+
+    /// Description pour l'historique et l'essai (noms dits, jamais de titre de fenêtre).
     pub fn describe(&self) -> String {
         match self {
             ArrangeOrder::Tile => "mosaïque des fenêtres".into(),
@@ -137,14 +164,25 @@ const TAB_PREFIXES: &[&str] = &[
 ];
 
 /// Verbes en tête d'une disposition nommée (facultatifs : « Word et Excel côte à côte »).
-const NAMED_VERBS: &[&str] = &["mets", "met", "mettre", "place", "places", "placer", "dispose", "affiche", "range", "organise"];
+const NAMED_VERBS: &[&str] = &[
+    "mets", "met", "mettre", "mettez", "place", "places", "placer", "placez", "dispose", "disposer", "affiche", "afficher", "range", "ranger",
+    "organise", "organiser",
+];
 
 /// Verbes exigés pour « X à gauche et Y à droite ».
-const PLACE_VERBS: &[&str] = &["mets", "met", "mettre", "place", "places", "placer", "dispose"];
+const PLACE_VERBS: &[&str] = &["mets", "met", "mettre", "mettez", "place", "places", "placer", "placez", "dispose", "disposer"];
 
-/// Fins d'une disposition en colonnes.
+/// Marques d'une disposition en colonnes, en fin de phrase ou juste après le verbe. Les plus
+/// longues d'abord (« en côte à côte » avant « côte à côte »).
 const COLUMN_ENDS: &[&str] = &[
+    "l un a cote de l autre",
+    "l une a cote de l autre",
+    "en cote a cote",
+    "en cotes a cotes",
     "cote a cote",
+    "cotes a cotes",
+    "cote a cotes",
+    "cotes a cote",
     "cote cote",
     "en colonnes",
     "en colonne",
@@ -158,6 +196,39 @@ const COLUMN_ENDS: &[&str] = &[
 
 /// Articles retirés en tête d'un nom.
 const NAME_FILLERS: &[&str] = &["le", "la", "les", "l", "mon", "ma", "mes", "ce", "cet", "cette", "un", "une"];
+
+/// Dernier mot impossible pour un nom : mot de liaison ou article (« mets Word et côte à côte »,
+/// phrase coupée). Dans le doute, la phrase n'est pas un ordre de rangement (elle part à Claude).
+const NAME_ENDS_REFUSED: &[&str] = &[
+    "et", "ou", "de", "du", "des", "d", "a", "au", "aux", "en", "sur", "dans", "avec", "pour", "par", "puis", "ensuite", "que", "qui",
+    "sans", "chez", "vers", "le", "la", "les", "l", "un", "une", "mon", "ma", "mes", "ce", "cet", "cette", "est", "sont",
+];
+
+/// Mots qui enchaînent une autre demande : jamais dans un nom.
+const NAME_CHAIN_WORDS: &[&str] = &["puis", "ensuite"];
+
+/// Noms qui désignent une fenêtre de terminal (normalisés), quel que soit le programme : Windows
+/// Terminal, console classique, PowerShell… (« terminale » : transcription fréquente).
+const TERMINAL_NAMES: &[&str] = &[
+    "terminal",
+    "terminale",
+    "terminal windows",
+    "terminal de windows",
+    "windows terminal",
+    "console",
+    "invite de commandes",
+    "invite de commande",
+    "ligne de commande",
+    "lignes de commande",
+    "powershell",
+    "power shell",
+    "cmd",
+];
+
+/// Vrai si le nom dit (normalisé) désigne un terminal.
+pub fn is_terminal_name(q: &str) -> bool {
+    TERMINAL_NAMES.contains(&q)
+}
 
 /// Noms refusés pour un onglet (ordres Ctrl+Tab de la table des ordres simples).
 const TAB_REFUSED: &[&str] = &["suivant", "precedent", "d avant", "d apres", "actif", "courant"];
@@ -210,16 +281,24 @@ fn target_of(words: &[&str], tab: bool) -> Option<Target> {
     if w.is_empty() || w.len() > MAX_NAME_WORDS {
         return None;
     }
+    if w.last().is_some_and(|l| NAME_ENDS_REFUSED.contains(l)) || w.iter().any(|x| NAME_CHAIN_WORDS.contains(x)) {
+        return None;
+    }
     let name = w.join(" ");
     Some(Target { spoken: capitalize(&name), name, tab })
 }
 
-/// Analyse une phrase : ordre de rangement ou `None` (autres ordres, Freefall).
+/// Analyse une phrase : ordre de rangement ou `None` (autres ordres, Claude ou Freefall). Les
+/// politesses en tête et en fin (« peux-tu », « s'il te plaît », « merci ») sont retirées.
 pub fn parse(text: &str) -> Option<ArrangeOrder> {
-    let norm = normalize(text);
-    if norm.is_empty() {
+    let kept = norm_keep_commas(text);
+    let all: Vec<&str> = kept.split(' ').filter(|w| !w.is_empty()).collect();
+    if all.is_empty() {
         return None;
     }
+    let (a, b) = super::quick::sans_politesse(&all);
+    let words = &all[a..b];
+    let norm = words.iter().copied().filter(|w| *w != ",").collect::<Vec<_>>().join(" ");
     let n = norm.as_str();
     if TILE_PHRASES.contains(&n) {
         return Some(ArrangeOrder::Tile);
@@ -230,7 +309,7 @@ pub fn parse(text: &str) -> Option<ArrangeOrder> {
     if let Some(t) = parse_go_tab(n) {
         return Some(t);
     }
-    parse_named(&norm_keep_commas(text))
+    parse_named(words)
 }
 
 /// « va sur l'onglet X ».
@@ -282,32 +361,80 @@ fn strip_verb<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
     w
 }
 
-/// « mets X et Y côte à côte », « X, Y et Z en colonnes », « mets X à gauche et Y à droite ».
-fn parse_named(n: &str) -> Option<ArrangeOrder> {
-    let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
-    // Colonnes.
+/// Liste de noms d'une disposition en colonnes (virgules perdues aux deux bouts retirées).
+fn columns_of(body: &[&str]) -> Option<ArrangeOrder> {
+    let mut body = body;
+    while body.last() == Some(&",") {
+        body = &body[..body.len() - 1];
+    }
+    while body.first() == Some(&",") {
+        body = &body[1..];
+    }
+    let targets = list_names(body)?;
+    (2..=MAX_COLUMNS).contains(&targets.len()).then_some(ArrangeOrder::Named { targets, layout: Layout::Columns })
+}
+
+/// « X à côté de Y », « X à côté du Y » (après le verbe) : deux colonnes, X à gauche.
+fn beside(body: &[&str]) -> Option<ArrangeOrder> {
+    let at = |w: &[&str]| w[0] == "a" && w[1] == "cote" && matches!(w[2], "de" | "du" | "d" | "des");
+    let p = body.windows(3).position(at)?;
+    let (left, right) = (&body[..p], &body[p + 3..]);
+    let listed = |s: &[&str]| s.iter().any(|w| matches!(*w, "," | "et"));
+    if left.is_empty() || right.is_empty() || listed(left) || listed(right) || right.windows(2).any(|w| w[0] == "a" && w[1] == "cote") {
+        return None;
+    }
+    Some(ArrangeOrder::Named { targets: vec![target_of(left, false)?, target_of(right, false)?], layout: Layout::Columns })
+}
+
+/// Mots au plus de « X à côté de Y » dit sans verbe.
+const BESIDE_MAX_WORDS: usize = 8;
+
+/// « X à côté de Y » sans verbe (« Chrome à côté du terminal ») : seulement si la phrase est courte
+/// et que X, le PREMIER nom, est un programme ou un site de la table intégrée, ou un terminal.
+/// « Regarde à côté de la porte », « c'est à côté de la gare », « clique à côté de Chrome » ne sont
+/// pas des rangements : dans le doute, `None` (la phrase part à Claude).
+fn beside_without_verb(words: &[&str]) -> Option<ArrangeOrder> {
+    if words.len() > BESIDE_MAX_WORDS {
+        return None;
+    }
+    let order = beside(words)?;
+    let ArrangeOrder::Named { targets, .. } = &order else { return None };
+    let known = |t: &Target| !t.tab && (is_terminal_name(&t.name) || super::quick::nom_integre(&t.name));
+    targets.first().is_some_and(known).then_some(order)
+}
+
+/// « mets X et Y côte à côte », « mets côte à côte X et Y », « mets X à côté de Y », « X, Y et Z en
+/// colonnes », « mets X à gauche et Y à droite ». `words` : mots normalisés, virgules gardées.
+fn parse_named(words: &[&str]) -> Option<ArrangeOrder> {
+    let words: Vec<&str> = words.iter().copied().filter(|w| !w.is_empty()).collect();
+    // Colonnes, marque en fin de phrase.
     for end in COLUMN_ENDS {
         let ew: Vec<&str> = end.split(' ').collect();
-        if words.len() > ew.len() && words[words.len() - ew.len()..] == ew[..] {
-            let body = strip_verb(&words[..words.len() - ew.len()]);
-            let mut body = body.to_vec();
-            // « mets X et Y , côte à côte ».
-            while body.last().is_some_and(|w| *w == ",") {
-                body.pop();
-            }
-            let targets = list_names(&body)?;
-            if !(2..=MAX_COLUMNS).contains(&targets.len()) {
-                return None;
-            }
-            return Some(ArrangeOrder::Named { targets, layout: Layout::Columns });
+        if words.len() > ew.len() && words.ends_with(&ew) {
+            return columns_of(strip_verb(&words[..words.len() - ew.len()]));
         }
+    }
+    let after_verb = strip_verb(&words);
+    if after_verb.len() < words.len() {
+        // Marque juste après le verbe : « mets côte à côte X et Y ».
+        for end in COLUMN_ENDS {
+            let ew: Vec<&str> = end.split(' ').collect();
+            if after_verb.len() > ew.len() && after_verb.starts_with(&ew) {
+                return columns_of(&after_verb[ew.len()..]);
+            }
+        }
+        if let Some(o) = beside(after_verb) {
+            return Some(o);
+        }
+    } else if let Some(o) = beside_without_verb(&words) {
+        return Some(o);
     }
     // Gauche / droite : verbe de placement obligatoire (« clique à gauche et tape X à droite » est
     // une tâche pour Freefall).
     if !words.first().is_some_and(|w| PLACE_VERBS.contains(w)) {
         return None;
     }
-    let body = strip_verb(&words);
+    let body = after_verb;
     let pos = |side: &str| body.windows(2).position(|p| p[0] == "a" && p[1] == side);
     let (g, d) = (pos("gauche")?, pos("droite")?);
     let (first_side, second_side, left_first) = if g < d { (g, d, true) } else { (d, g, false) };
@@ -392,6 +519,9 @@ pub struct WinInfo {
     pub normal: Rect,
     /// Écran (HMONITOR) de la fenêtre.
     pub monitor: isize,
+    /// Fenêtre qui héberge (peut-être) la conversation Claude du pilote (`pilot_session_windows`) :
+    /// « le terminal » en désigne une autre s'il y en a une.
+    pub pilot_session: bool,
 }
 
 impl WinInfo {
@@ -649,7 +779,7 @@ fn compact(s: &str) -> String {
 }
 
 /// `needle` (normalisé) présent en mots entiers dans `hay` (normalisé).
-fn has_words(hay: &str, needle: &str) -> bool {
+pub(crate) fn has_words(hay: &str, needle: &str) -> bool {
     !needle.is_empty() && format!(" {hay} ").contains(&format!(" {needle} "))
 }
 
@@ -694,6 +824,11 @@ pub fn window_score(q: &str, kb_names: &[String], w: &WinInfo, browser_titles: b
     if qc.chars().count() < 2 {
         return 0.0;
     }
+    // « le terminal », « la console », « PowerShell » : une fenêtre de terminal, par son programme
+    // ou sa classe, et rien d'autre (jamais un document dont le titre contient « terminal »).
+    if is_terminal_name(q) {
+        return if crate::win::foreground::is_terminal(&w.exe, &w.class) { 1.0 } else { 0.0 };
+    }
     let stem = exe_stem(&w.exe);
     let ec = compact(&stem);
     let mut best: f64 = 0.0;
@@ -722,12 +857,13 @@ pub fn window_score(q: &str, kb_names: &[String], w: &WinInfo, browser_titles: b
 }
 
 /// Fenêtre désignée par `q` parmi `wins` (dans l'ordre Z) : meilleur score au-dessus du seuil ;
-/// à égalité, la plus haute (la plus récente). `taken` : fenêtres déjà choisies.
+/// à égalité, une fenêtre qui n'héberge pas la conversation Claude du pilote, puis la plus haute
+/// (la plus récente). `taken` : fenêtres déjà choisies.
 pub fn find_window<'a>(q: &str, kb_names: &[String], wins: &'a [WinInfo], browser_titles: bool, threshold: f64, taken: &[isize]) -> Option<&'a WinInfo> {
     let mut best: Option<(f64, &WinInfo)> = None;
     for w in wins.iter().filter(|w| !taken.contains(&w.hwnd)) {
         let s = window_score(q, kb_names, w, browser_titles);
-        if s >= threshold && best.is_none_or(|(b, _)| s > b) {
+        if s >= threshold && best.is_none_or(|(b, bw)| s > b || (s == b && bw.pilot_session && !w.pilot_session)) {
             best = Some((s, w));
         }
     }
@@ -866,7 +1002,7 @@ pub fn kb_names(spoken: &str, kb: Option<&Index>, threshold: f64) -> Vec<String>
 
 /// Nom de fichier sans extension d'une cible (`C:\…\Code.lnk` → « code ») ; vide pour une appli
 /// du Store (`shell:AppsFolder\…`) ou une adresse.
-fn file_stem(target: &str) -> String {
+pub(crate) fn file_stem(target: &str) -> String {
     if target.contains(':') && !target.get(1..2).is_some_and(|c| c == ":") {
         return String::new();
     }
@@ -904,6 +1040,293 @@ pub fn pick_new_window_item(items: &[String]) -> Option<usize> {
     items.iter().map(|s| normalize(s)).position(|s| s == "nouvelle fenetre" || s == "new window")
 }
 
+// ------------------------------------------------------------------ constat (pur)
+
+/// Écart admis entre la place prévue et la place constatée d'une fenêtre (pixels, chaque bord).
+pub const PLACE_TOLERANCE: i32 = 8;
+/// Part de sa place qu'une autre fenêtre doit couvrir pour qu'une fenêtre soit dite recouverte.
+const COVER_SHARE: f64 = 0.2;
+
+/// État constaté d'une fenêtre placée, à la relecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    /// Visible, à sa place, sur le bon écran, non recouverte.
+    Ok,
+    /// À sa place (coin haut gauche), mais plus grande : sa taille minimale dépasse sa colonne.
+    Larger,
+    /// Disparue ou cachée.
+    Gone,
+    Minimized,
+    /// Même rectangle qu'avant.
+    Unmoved,
+    /// Déplacée, mais pas où il fallait.
+    Misplaced,
+    OtherMonitor,
+    /// Une autre fenêtre utile est par-dessus.
+    Covered,
+}
+
+impl SlotState {
+    pub fn placed(self) -> bool {
+        matches!(self, SlotState::Ok | SlotState::Larger)
+    }
+
+    /// « Chrome est placé », « Terminal n'a pas bougé ».
+    fn sentence(self, name: &str) -> String {
+        match self {
+            SlotState::Ok => format!("{name} est placé"),
+            SlotState::Larger => format!("{name} est placé (plus large que sa colonne : taille minimale)"),
+            SlotState::Gone => format!("{name} a disparu"),
+            SlotState::Minimized => format!("{name} est resté réduit"),
+            SlotState::Unmoved => format!("{name} n'a pas bougé"),
+            SlotState::Misplaced => format!("{name} n'est pas à sa place"),
+            SlotState::OtherMonitor => format!("{name} est sur un autre écran"),
+            SlotState::Covered => format!("{name} est recouvert par une autre fenêtre"),
+        }
+    }
+
+    /// « 1 n'a pas bougé », « 2 sont recouvertes » (mosaïque : comptes par état).
+    fn count_sentence(self, n: usize) -> String {
+        let (one, many) = match self {
+            SlotState::Ok | SlotState::Larger => ("est en place", "sont en place"),
+            SlotState::Gone => ("a disparu", "ont disparu"),
+            SlotState::Minimized => ("est restée réduite", "sont restées réduites"),
+            SlotState::Unmoved => ("n'a pas bougé", "n'ont pas bougé"),
+            SlotState::Misplaced => ("n'est pas à sa place", "ne sont pas à leur place"),
+            SlotState::OtherMonitor => ("est sur un autre écran", "sont sur un autre écran"),
+            SlotState::Covered => ("est recouverte", "sont recouvertes"),
+        };
+        format!("{n} {}", if n > 1 { many } else { one })
+    }
+}
+
+fn intersection(a: &Rect, b: &Rect) -> Rect {
+    Rect::new(a.left.max(b.left), a.top.max(b.top), a.right.min(b.right), a.bottom.min(b.bottom))
+}
+
+fn area(r: &Rect) -> i64 {
+    if r.is_empty() { 0 } else { r.width() as i64 * r.height() as i64 }
+}
+
+/// État de la fenêtre `hwnd` qui devait occuper `target`, d'après la liste relue `after` (ordre Z,
+/// de la plus haute à la plus basse). `before` : sa partie visible avant le rangement ; `slots` :
+/// les fenêtres placées par le même plan (elles ne se recouvrent pas entre elles).
+pub fn slot_state(hwnd: isize, target: Rect, before: Option<Rect>, monitor: isize, after: &[WinInfo], own_pid: u32, slots: &[isize]) -> SlotState {
+    let Some(i) = after.iter().position(|w| w.hwnd == hwnd) else { return SlotState::Gone };
+    let w = &after[i];
+    if !w.visible || w.cloaked {
+        return SlotState::Gone;
+    }
+    if w.minimized {
+        return SlotState::Minimized;
+    }
+    let r = w.visible_rect();
+    let tol = PLACE_TOLERANCE;
+    let exact = r.near(&target, tol);
+    let larger = !exact
+        && (r.left - target.left).abs() <= tol
+        && (r.top - target.top).abs() <= tol
+        && r.right >= target.right - tol
+        && r.bottom >= target.bottom - tol;
+    if !exact && !larger {
+        return if before == Some(r) { SlotState::Unmoved } else { SlotState::Misplaced };
+    }
+    if w.monitor != monitor {
+        return SlotState::OtherMonitor;
+    }
+    let need = (area(&target) as f64 * COVER_SHARE) as i64;
+    let covered = after[..i]
+        .iter()
+        .any(|o| !slots.contains(&o.hwnd) && useful(o, own_pid, false) && area(&intersection(&o.visible_rect(), &target)) > need.max(0));
+    if covered {
+        return SlotState::Covered;
+    }
+    if larger { SlotState::Larger } else { SlotState::Ok }
+}
+
+/// Effet constaté d'un plan appliqué.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Effect {
+    /// État de chaque fenêtre à placer ou à agrandir, dans l'ordre du plan.
+    pub states: Vec<(isize, SlotState)>,
+    /// Fenêtres à réduire qui le sont (ou ont disparu).
+    pub minimized: usize,
+    /// Fenêtres à réduire restées affichées.
+    pub not_minimized: usize,
+}
+
+impl Effect {
+    pub fn placed(&self) -> usize {
+        self.states.iter().filter(|(_, s)| s.placed()).count()
+    }
+
+    pub fn all_placed(&self) -> bool {
+        self.states.iter().all(|(_, s)| s.placed())
+    }
+
+    pub fn state_of(&self, hwnd: isize) -> Option<SlotState> {
+        self.states.iter().find(|(h, _)| *h == hwnd).map(|(_, s)| *s)
+    }
+}
+
+/// Compare le plan aux fenêtres relues : `before`, la liste d'avant le rangement ; `after`, celle
+/// d'après (ordre Z).
+pub fn plan_effect(plan: &Plan, before: &[WinInfo], after: &[WinInfo], monitor: isize, own_pid: u32) -> Effect {
+    let slots: Vec<isize> = plan.steps.iter().filter(|s| !matches!(s.action, Action::Minimize)).map(|s| s.hwnd).collect();
+    let mut e = Effect::default();
+    for s in &plan.steps {
+        let now = after.iter().find(|w| w.hwnd == s.hwnd);
+        match s.action {
+            Action::Place(r) => {
+                let was = before.iter().find(|w| w.hwnd == s.hwnd).filter(|w| !w.minimized).map(|w| w.visible_rect());
+                e.states.push((s.hwnd, slot_state(s.hwnd, r, was, monitor, after, own_pid, &slots)));
+            }
+            Action::Maximize => {
+                let st = match now {
+                    None => SlotState::Gone,
+                    Some(w) if w.minimized => SlotState::Minimized,
+                    Some(w) if w.maximized => SlotState::Ok,
+                    Some(_) => SlotState::Misplaced,
+                };
+                e.states.push((s.hwnd, st));
+            }
+            Action::Minimize => {
+                if now.is_none_or(|w| w.minimized || !w.visible) {
+                    e.minimized += 1;
+                } else {
+                    e.not_minimized += 1;
+                }
+            }
+        }
+    }
+    e
+}
+
+fn plural(n: usize) -> &'static str {
+    if n > 1 { "s" } else { "" }
+}
+
+/// Fin de la bulle : ce qui a été réduit, ce qui ne l'a pas été, les fenêtres administrateur
+/// laissées. Des comptes CONSTATÉS, pas ceux du plan.
+fn effect_suffix(effect: &Effect, skipped_admin: usize) -> String {
+    let mut m = String::new();
+    if effect.minimized > 0 {
+        m.push_str(&format!(", {} réduite{}", effect.minimized, plural(effect.minimized)));
+    }
+    if effect.not_minimized > 0 {
+        let n = effect.not_minimized;
+        m.push_str(&format!(" ({n} fenêtre{} non réduite{})", plural(n), plural(n)));
+    }
+    if skipped_admin > 0 {
+        m.push_str(&format!(" ({skipped_admin} fenêtre{} administrateur ignorée{})", plural(skipped_admin), plural(skipped_admin)));
+    }
+    m
+}
+
+/// Bulle d'une disposition nommée d'après l'effet constaté : Ok si chaque fenêtre nommée est à sa
+/// place, sinon l'erreur qui dit laquelle n'y est pas (« Chrome est placé, Terminal n'a pas bougé »).
+/// `names` et `hwnds` : noms dits et fenêtres, dans l'ordre dit.
+pub fn named_message(names: &[&str], hwnds: &[isize], effect: &Effect, skipped_admin: usize) -> Result<String, String> {
+    let states: Vec<SlotState> = hwnds.iter().map(|h| effect.state_of(*h).unwrap_or(SlotState::Gone)).collect();
+    if states.len() == names.len() && states.iter().all(|s| s.placed()) {
+        let mut m = format!("Disposition : {}", names.join(" | "));
+        m.push_str(&effect_suffix(effect, skipped_admin));
+        for (n, s) in names.iter().zip(&states) {
+            if *s == SlotState::Larger {
+                m.push_str(&format!(" ; {n} garde sa taille minimale, plus large que sa colonne"));
+            }
+        }
+        return Ok(m);
+    }
+    Err(names.iter().zip(&states).map(|(n, s)| s.sentence(n)).collect::<Vec<_>>().join(", "))
+}
+
+/// Bulle de la mosaïque d'après l'effet constaté : Ok si toutes les fenêtres du plan sont à leur
+/// place, sinon l'erreur avec les comptes par état.
+pub fn tile_message(effect: &Effect, skipped_admin: usize) -> Result<String, String> {
+    let (n, total) = (effect.placed(), effect.states.len());
+    if n == total {
+        let larger = effect.states.iter().filter(|(_, s)| *s == SlotState::Larger).count();
+        let mut m = format!("Écran rangé : {n} fenêtre{}", plural(n));
+        m.push_str(&effect_suffix(effect, skipped_admin));
+        if larger > 0 {
+            m.push_str(&format!(" ; {larger} à sa taille minimale, plus grande que sa case"));
+        }
+        return Ok(m);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for st in [SlotState::Unmoved, SlotState::Misplaced, SlotState::Covered, SlotState::Minimized, SlotState::Gone, SlotState::OtherMonitor] {
+        let k = effect.states.iter().filter(|(_, s)| *s == st).count();
+        if k > 0 {
+            parts.push(st.count_sentence(k));
+        }
+    }
+    Err(format!("{n} fenêtre{} en place sur {total} : {}", plural(n), parts.join(", ")))
+}
+
+/// Bulle de l'annulation d'après ce qui est relu : `total` fenêtres encore ouvertes à remettre,
+/// `back` revenues à leur état d'avant. Toutes : Ok ; sinon l'erreur qui donne les comptes.
+/// `ajouts` : ce que le rangement avait ouvert (onglet détaché, programme lancé) ; l'annulation
+/// ne le défait pas, et le message le dit au lieu de laisser croire que tout est comme avant.
+pub fn undo_message(total: usize, back: usize, ajouts: win::Ajouts) -> Result<String, String> {
+    if total == 0 {
+        return Err("les fenêtres du dernier rangement sont fermées : rien à remettre".into());
+    }
+    let mut reste = String::new();
+    for (k, quoi, fait, defait) in [(ajouts.onglets, "onglet", "détaché", "rattaché"), (ajouts.programmes, "programme", "lancé", "refermé")] {
+        if k > 0 {
+            let (p, verbe) = (plural(k), if k > 1 { "ne sont" } else { "n'est" });
+            reste.push_str(&format!(" ; {k} {quoi}{p} {fait}{p} par le rangement {verbe} pas {defait}{p}"));
+        }
+    }
+    if back >= total {
+        return Ok(format!("Rangement annulé : {total} fenêtre{} remise{} comme avant{reste}", plural(total), plural(total)));
+    }
+    Err(format!("annulation incomplète : {back} fenêtre{} sur {total} remise{} comme avant{reste}", plural(back), plural(back)))
+}
+
+/// Fenêtres qui hébergent (peut-être) la conversation Claude du pilote, dont le processus
+/// `claude.exe` est `claude_pid` : terminaux dont le processus est un ancêtre de celui-ci. Windows
+/// Terminal tient toutes ses fenêtres dans UN processus : s'il en a plusieurs, celles dont le titre
+/// est celui de Claude Code ; aucune ne l'a : toutes (critère incertain : aucune n'est alors
+/// préférée aux autres fenêtres de ce processus).
+pub fn pilot_session_windows(wins: &[WinInfo], procs: &[super::delegate::Proc], claude_pid: u32) -> Vec<isize> {
+    let mut chain = vec![claude_pid];
+    let mut cur = claude_pid;
+    for _ in 0..64 {
+        let Some(p) = procs.iter().find(|p| p.pid == cur) else { break };
+        if p.parent == 0 || chain.contains(&p.parent) {
+            break;
+        }
+        chain.push(p.parent);
+        cur = p.parent;
+    }
+    let cands: Vec<&WinInfo> =
+        wins.iter().filter(|w| chain.contains(&w.pid) && crate::win::foreground::is_terminal(&w.exe, &w.class)).collect();
+    let titled: Vec<isize> = cands.iter().filter(|w| super::delegate::claude_title(&w.title)).map(|w| w.hwnd).collect();
+    if cands.len() <= 1 || titled.is_empty() { cands.iter().map(|w| w.hwnd).collect() } else { titled }
+}
+
+/// Fenêtres marquées « conversation du pilote ». `console` : fenêtre de premier niveau qui affiche
+/// la console de son `claude.exe`, lue par le processus auxiliaire (`win::console_window`) : si
+/// elle est dans la liste, c'est elle et elle seule (critère sûr, même quand Windows Terminal tient
+/// plusieurs fenêtres dans un processus, avec ou sans titre de Claude Code). Sinon, le critère
+/// incertain de `pilot_session_windows`.
+pub fn session_marks(wins: &[WinInfo], console: Option<isize>, procs: &[super::delegate::Proc], claude_pid: u32) -> Vec<isize> {
+    if let Some(h) = console.filter(|h| wins.iter().any(|w| w.hwnd == *h)) {
+        return vec![h];
+    }
+    pilot_session_windows(wins, procs, claude_pid)
+}
+
+/// Fenêtre d'une application qu'on vient de lancer pour `q` : la fenêtre utile NOUVELLE (absente de
+/// `before`) qui lui ressemble le plus, au-dessus du seuil.
+pub fn launched_window<'a>(q: &str, kb_names: &[String], before: &[isize], wins: &'a [WinInfo], threshold: f64, own_pid: u32) -> Option<&'a WinInfo> {
+    let fresh: Vec<WinInfo> = wins.iter().filter(|w| !before.contains(&w.hwnd) && useful(w, own_pid, true)).cloned().collect();
+    let h = find_window(q, kb_names, &fresh, true, threshold, &[])?.hwnd;
+    wins.iter().find(|w| w.hwnd == h)
+}
+
 // ------------------------------------------------------------------ exécution
 
 /// Poignée Win32 d'une fenêtre lue par `win::list`.
@@ -929,7 +1352,34 @@ pub enum Run {
 pub struct Outcome {
     pub message: String,
     pub lines: Vec<String>,
+    /// L'effet a été relu et constaté (fenêtres à leur place, onglet sélectionné). Faux : essai sans
+    /// action, ou effet non vérifiable (la bulle le dit).
+    pub verified: bool,
 }
+
+/// Durées des étapes d'un rangement (journal).
+#[derive(Debug, Clone, Copy, Default)]
+struct Timing {
+    liste_ms: u64,
+    onglets_ms: u64,
+    application_ms: u64,
+    verification_ms: u64,
+}
+
+fn ms(t: Instant) -> u64 {
+    t.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// Attente au plus de la fenêtre d'une application lancée pour un rangement.
+const LAUNCH_WAIT: Duration = Duration::from_secs(8);
+const LAUNCH_POLL: Duration = Duration::from_millis(150);
+/// Fenêtre tout juste apparue : elle finit de se dessiner et de prendre sa taille.
+const LAUNCH_SETTLE: Duration = Duration::from_millis(400);
+/// Relecture des fenêtres après un plan appliqué : jusqu'à ce que tout soit en place, ou ce délai.
+const VERIFY_WAIT: Duration = Duration::from_millis(800);
+const VERIFY_POLL: Duration = Duration::from_millis(100);
+/// Relecture de l'onglet sélectionné.
+const TAB_SELECT_WAIT: Duration = Duration::from_secs(1);
 
 /// Exécute l'ordre sur CE PC (ou décrit le plan). Une panique est rattrapée (Err) : le fil du
 /// pilote continue.
@@ -943,28 +1393,29 @@ pub fn execute(order: &ArrangeOrder, ctx: &Ctx, run: Run) -> Result<Outcome, Str
     }
 }
 
-/// Bulle d'un rangement appliqué.
-fn report_message(head: &str, plan: &Plan, report: &win::Report) -> String {
-    let mut m = head.to_string();
-    if plan.minimized() > 0 {
-        m.push_str(&format!(", {} réduite{}", plan.minimized(), if plan.minimized() > 1 { "s" } else { "" }));
-    }
-    let admin = plan.skipped_admin.len() + report.denied;
-    if admin > 0 {
-        m.push_str(&format!(" ({admin} fenêtre{} administrateur ignorée{})", plural(admin), plural(admin)));
-    }
-    if report.failed > 0 {
-        m.push_str(&format!(" ({} fenêtre{} non déplacée{})", report.failed, plural(report.failed), plural(report.failed)));
-    }
-    m
-}
-
-fn plural(n: usize) -> &'static str {
-    if n > 1 { "s" } else { "" }
-}
-
+/// Exécute, puis écrit la ligne de journal du rangement — aussi pour un refus précoce (écran
+/// verrouillé, fenêtre introuvable). Jamais de nom dit ni de titre : type d'ordre, comptes, durées.
 fn execute_inner(order: &ArrangeOrder, ctx: &Ctx, run: Run) -> Result<Outcome, String> {
     let started = Instant::now();
+    let mut tm = Timing::default();
+    let r = run_order(order, ctx, run, &mut tm);
+    tracing::info!(
+        ordre = order.kind(),
+        cibles = order.target_count(),
+        essai = run == Run::Dry,
+        ms = ms(started),
+        liste_ms = tm.liste_ms,
+        onglets_ms = tm.onglets_ms,
+        application_ms = tm.application_ms,
+        verification_ms = tm.verification_ms,
+        ok = r.is_ok(),
+        verifie = r.as_ref().is_ok_and(|o| o.verified),
+        "pilote : rangement"
+    );
+    r
+}
+
+fn run_order(order: &ArrangeOrder, ctx: &Ctx, run: Run, tm: &mut Timing) -> Result<Outcome, String> {
     if run == Run::Apply && !crate::win::foreground::input_desktop_is_default() {
         return Err("écran verrouillé ou fenêtre de sécurité (UAC)".into());
     }
@@ -973,19 +1424,30 @@ fn execute_inner(order: &ArrangeOrder, ctx: &Ctx, run: Run) -> Result<Outcome, S
     let _dpi = win::DpiGuard::per_monitor();
     let own_pid = std::process::id();
     let self_elevated = crate::win::foreground::current_process_elevated();
-    let r = match order {
+    win::oublier_ajouts();
+    match order {
         ArrangeOrder::Undo => match run {
             Run::Dry => {
                 let n = win::saved_count();
                 Ok(Outcome {
                     message: format!("{n} fenêtre(s) seraient remises comme avant"),
                     lines: vec![format!("annulation : {n} fenêtre(s) mémorisée(s) (non exécutée : --sans-action)")],
+                    verified: false,
                 })
             }
-            Run::Apply => win::undo().map(|n| Outcome { message: format!("Rangement annulé : {n} fenêtre{} remise{} comme avant", plural(n), plural(n)), lines: Vec::new() }),
+            // `win::undo` relit chaque fenêtre remise (état et rectangle d'avant).
+            Run::Apply => {
+                let t = Instant::now();
+                let r = win::undo();
+                tm.verification_ms += ms(t);
+                let (total, back, ajouts) = r?;
+                undo_message(total, back, ajouts).map(|message| Outcome { message, lines: Vec::new(), verified: true })
+            }
         },
         ArrangeOrder::Tile => {
+            let t = Instant::now();
             let wins = win::list();
+            tm.liste_ms += ms(t);
             let fg = win::foreground_hwnd();
             let monitor = win::monitor_of(fg);
             let work = win::work_area(monitor).ok_or("zone de travail de l'écran illisible")?;
@@ -993,79 +1455,156 @@ fn execute_inner(order: &ArrangeOrder, ctx: &Ctx, run: Run) -> Result<Outcome, S
             if plan.steps.is_empty() {
                 return Err(if plan.skipped_admin.is_empty() { "aucune fenêtre à ranger".into() } else { "seules des fenêtres administrateur sont ouvertes : rien rangé".into() });
             }
-            apply_plan(&plan, &wins, run, &format!("Écran rangé : {} fenêtre{}", plan.placed(), plural(plan.placed())))
+            if run == Run::Dry {
+                let n = plan.placed();
+                return Ok(Outcome { message: format!("Écran rangé : {n} fenêtre{} (non exécuté : --sans-action)", plural(n)), lines: plan.lines(), verified: false });
+            }
+            let effect = apply_and_check(&plan, &wins, monitor, own_pid, tm);
+            tile_message(&effect, plan.skipped_admin.len()).map(|message| Outcome { message, lines: plan.lines(), verified: true })
         }
-        ArrangeOrder::Named { targets, .. } => named(targets, ctx, run, own_pid, self_elevated),
-        ArrangeOrder::GoTab { target } => go_tab(target, ctx, run, own_pid),
-    };
-    tracing::info!(ordre = %order.describe(), ms = started.elapsed().as_millis() as u64, ok = r.is_ok(), "pilote : rangement");
-    r
+        ArrangeOrder::Named { targets, .. } => named(targets, ctx, run, own_pid, self_elevated, tm),
+        ArrangeOrder::GoTab { target } => go_tab(target, ctx, run, own_pid, tm),
+    }
 }
 
-/// Applique (ou décrit) un plan, après avoir mémorisé l'état des fenêtres touchées (annulation).
-fn apply_plan(plan: &Plan, wins: &[WinInfo], run: Run, head: &str) -> Result<Outcome, String> {
-    let lines = plan.lines();
-    if run == Run::Dry {
-        return Ok(Outcome { message: format!("{head} (non exécuté : --sans-action)"), lines });
-    }
+/// Applique un plan (état des fenêtres touchées mémorisé d'abord, pour l'annulation), puis RELIT
+/// les fenêtres jusqu'à ce que tout soit en place ou que `VERIFY_WAIT` soit passé. Une fenêtre
+/// recouverte est remontée une fois en haut de la pile, puis relue. Rend l'effet constaté.
+fn apply_and_check(plan: &Plan, wins: &[WinInfo], monitor: isize, own_pid: u32, tm: &mut Timing) -> Effect {
     let fg = win::foreground_hwnd();
     let mut touched: Vec<isize> = plan.steps.iter().map(|s| s.hwnd).collect();
     touched.extend(fg);
     win::save(&touched, fg);
     let report = win::apply(plan, wins);
-    tracing::info!(placees = plan.placed(), reduites = plan.minimized(), refusees = report.denied, echecs = report.failed, "pilote : plan appliqué");
-    Ok(Outcome { message: report_message(head, plan, &report), lines })
+    let t = Instant::now();
+    let mut effect;
+    loop {
+        effect = plan_effect(plan, wins, &win::list(), monitor, own_pid);
+        if (effect.all_placed() && effect.not_minimized == 0) || t.elapsed() >= VERIFY_WAIT {
+            break;
+        }
+        std::thread::sleep(VERIFY_POLL);
+    }
+    let covered: Vec<isize> = effect.states.iter().filter(|(_, s)| *s == SlotState::Covered).map(|(h, _)| *h).collect();
+    if !covered.is_empty() {
+        for h in covered.iter().rev() {
+            win::raise(*h);
+        }
+        if let Some(m) = plan.activate {
+            win::activate(m);
+        }
+        std::thread::sleep(VERIFY_POLL);
+        effect = plan_effect(plan, wins, &win::list(), monitor, own_pid);
+    }
+    tm.verification_ms += ms(t);
+    tracing::info!(
+        prevues = plan.placed(),
+        placees = effect.placed(),
+        a_reduire = plan.minimized(),
+        reduites = effect.minimized,
+        refusees = report.denied,
+        echecs = report.failed,
+        approchees = report.inexact,
+        remontees = covered.len(),
+        "pilote : plan appliqué"
+    );
+    effect
 }
 
-/// Disposition nommée : chaque nom trouvé (programme, titre, onglet), onglets détachés, puis
-/// colonnes. Un nom introuvable : rien n'est placé.
-fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: bool) -> Result<Outcome, String> {
-    let wins = win::list();
+/// Ce qui est trouvé pour un nom, avant les lancements et les détachements.
+enum Found {
+    Window(isize),
+    Tab(usize),
+    /// Programme connu, pas encore ouvert : à lancer.
+    Launch(super::quick::QuickCommand),
+}
+
+/// Lance l'application de `target` et attend sa fenêtre (`LAUNCH_WAIT` au plus).
+fn launch_and_wait(target: &Target, cmd: &super::quick::QuickCommand, names: &[String], ctx: &Ctx, own_pid: u32) -> Result<isize, String> {
+    let before: Vec<isize> = win::list().iter().map(|w| w.hwnd).collect();
+    super::quick::launch(cmd).map_err(|e| format!("{} n'est pas ouvert et n'a pas pu être lancé ({e}) ; rien n'est placé", target.spoken))?;
+    let deadline = Instant::now() + LAUNCH_WAIT;
+    loop {
+        std::thread::sleep(LAUNCH_POLL);
+        let wins = win::list();
+        if let Some(w) = launched_window(&target.name, names, &before, &wins, ctx.threshold, own_pid) {
+            std::thread::sleep(LAUNCH_SETTLE);
+            win::noter_programme_lance();
+            return Ok(w.hwnd);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("{} a été lancé, mais sa fenêtre n'est pas apparue en {} s ; rien n'est placé", target.spoken, LAUNCH_WAIT.as_secs()));
+        }
+    }
+}
+
+fn admin_error(spoken: &str) -> String {
+    format!("{spoken} est une fenêtre administrateur : je ne peux pas la déplacer ; rien n'est placé")
+}
+
+/// Disposition nommée : chaque nom trouvé (programme, titre, onglet), programmes connus pas encore
+/// ouverts lancés, onglets détachés, colonnes, puis relecture. Un nom introuvable ou une fenêtre
+/// administrateur : rien n'est placé (ni lancé, ni détaché, ni réduit).
+fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: bool, tm: &mut Timing) -> Result<Outcome, String> {
+    let t = Instant::now();
+    let mut wins = win::list();
+    win::mark_pilot_session(&mut wins);
+    tm.liste_ms += ms(t);
     let cands: Vec<WinInfo> = wins.iter().filter(|w| useful(w, own_pid, true)).cloned().collect();
+    let resolver = super::quick::Resolver { kb: ctx.kb, threshold: ctx.threshold, start_menu_fallback: false, search_unknown: false };
     let mut tab_reader: Option<Result<(tabs::Uia, Vec<tabs::LiveTab>), String>> = None;
-    let mut slots: Vec<Pick> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
+    let mut all_names: Vec<Vec<String>> = Vec::new();
     let mut taken: Vec<isize> = Vec::new();
     let mut taken_tabs: Vec<usize> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
     for t in targets {
         let names = kb_names(&t.name, ctx.kb, ctx.threshold);
+        all_names.push(names.clone());
         if !t.tab
             && let Some(w) = find_window(&t.name, &names, &cands, false, ctx.threshold, &taken)
         {
             taken.push(w.hwnd);
-            slots.push(Pick::Window(w.hwnd));
+            found.push(Found::Window(w.hwnd));
             continue;
         }
+        let program = if t.tab { None } else { super::quick::programme_connu(&t.name, &resolver) };
+        // Programme de la table ou terminal : jamais un onglet de navigateur du même nom.
+        if let Some(p) = program.as_ref().filter(|p| p.jamais_onglet) {
+            found.push(Found::Launch(p.cmd.clone()));
+            continue;
+        }
+        let first_read = tab_reader.is_none();
+        let t_tabs = Instant::now();
         let reader = tab_reader.get_or_insert_with(|| tabs::Uia::open().map(|u| {
             let live = u.tabs(&cands);
             (u, live)
         }));
-        match reader {
+        if first_read {
+            tm.onglets_ms += ms(t_tabs);
+        }
+        let pick = match reader {
             Ok((_, live)) if !live.is_empty() => {
-                let infos: Vec<TabInfo> = live.iter().map(|l| l.info.clone()).collect();
-                let free: Vec<TabInfo> = infos
+                let free: Vec<TabInfo> = live
                     .iter()
                     .enumerate()
-                    .map(|(i, x)| if taken_tabs.contains(&i) { TabInfo::default() } else { x.clone() })
+                    .map(|(i, x)| if taken_tabs.contains(&i) { TabInfo::default() } else { x.info.clone() })
                     .collect();
-                match find_tab(&t.name, &names, &free, ctx.threshold) {
-                    Some(i) => {
-                        taken_tabs.push(i);
-                        slots.push(Pick::Tab(i));
-                    }
-                    None => missing.push(t.spoken.clone()),
-                }
+                find_tab(&t.name, &names, &free, ctx.threshold).map(|i| {
+                    taken_tabs.push(i);
+                    Found::Tab(i)
+                })
             }
-            _ => {
-                // Onglets illisibles : titre de la fenêtre du navigateur (onglet actif), fenêtre entière.
-                match find_window(&t.name, &names, &cands, true, ctx.threshold, &taken) {
-                    Some(w) => {
-                        taken.push(w.hwnd);
-                        slots.push(Pick::Window(w.hwnd));
-                    }
-                    None => missing.push(t.spoken.clone()),
-                }
-            }
+            // Onglets illisibles : titre de la fenêtre du navigateur (onglet actif), fenêtre entière.
+            _ => find_window(&t.name, &names, &cands, true, ctx.threshold, &taken).map(|w| w.hwnd).map(|h| {
+                taken.push(h);
+                Found::Window(h)
+            }),
+        };
+        match (pick, program) {
+            (Some(f), _) => found.push(f),
+            (None, Some(p)) => found.push(Found::Launch(p.cmd)),
+            (None, None) => missing.push(t.spoken.clone()),
         }
     }
     if !missing.is_empty() {
@@ -1076,17 +1615,62 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
         _ => &[],
     };
     let infos: Vec<TabInfo> = live.iter().map(|l| l.info.clone()).collect();
-    let resolved = resolve_tabs(&slots, &infos).map_err(|k| format!("{} : même fenêtre qu'un autre nom, rien n'est placé", targets[k].spoken))?;
+    let by_hwnd = |h: isize, list: &[WinInfo]| list.iter().find(|w| w.hwnd == h).cloned();
+    // Fenêtre administrateur nommée : refus AVANT tout lancement, détachement ou réduction.
+    for (k, f) in found.iter().enumerate() {
+        let h = match f {
+            Found::Window(h) => Some(*h),
+            Found::Tab(i) => infos.get(*i).map(|t| t.window),
+            Found::Launch(_) => None,
+        };
+        if h.and_then(|h| by_hwnd(h, &wins)).is_some_and(|w| blocked_by_uipi(&w, self_elevated)) {
+            return Err(admin_error(&targets[k].spoken));
+        }
+    }
     let fg = win::foreground_hwnd();
     let monitor = win::monitor_of(fg);
     let work = win::work_area(monitor).ok_or("zone de travail de l'écran illisible")?;
-    let by_hwnd = |h: isize, list: &[WinInfo]| list.iter().find(|w| w.hwnd == h).cloned();
+    let same_window = |k: usize| format!("{} : même fenêtre qu'un autre nom, rien n'est placé", targets[k].spoken);
+    // Deux noms pour une même fenêtre : refus AVANT tout lancement (la fenêtre d'un programme
+    // lancé est toujours nouvelle : elle ne change rien à ce contrôle).
+    let prelim: Vec<Pick> = found
+        .iter()
+        .enumerate()
+        .map(|(k, f)| match f {
+            Found::Window(h) => Pick::Window(*h),
+            Found::Tab(i) => Pick::Tab(*i),
+            Found::Launch(_) => Pick::Window(isize::MIN + k as isize),
+        })
+        .collect();
+    resolve_tabs(&prelim, &infos).map_err(same_window)?;
+    // Programmes pas encore ouverts : lancés, fenêtre attendue.
+    let mut picks: Vec<Pick> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut fakes: Vec<WinInfo> = Vec::new();
+    for (k, f) in found.iter().enumerate() {
+        match f {
+            Found::Window(h) => picks.push(Pick::Window(*h)),
+            Found::Tab(i) => picks.push(Pick::Tab(*i)),
+            Found::Launch(cmd) if run == Run::Dry => {
+                let h = -1000 - k as isize;
+                lines.push(format!("{} : pas ouvert, serait lancé ({}), sa fenêtre attendue puis placée", targets[k].spoken, cmd.describe()));
+                fakes.push(WinInfo { hwnd: h, exe: "(application lancée)".into(), title: targets[k].spoken.clone(), ..Default::default() });
+                picks.push(Pick::Window(h));
+            }
+            Found::Launch(cmd) => {
+                let t_app = Instant::now();
+                let r = launch_and_wait(&targets[k], cmd, &all_names[k], ctx, own_pid);
+                tm.application_ms += ms(t_app);
+                picks.push(Pick::Window(r?));
+            }
+        }
+    }
+    let resolved = resolve_tabs(&picks, &infos).map_err(same_window)?;
     if run == Run::Dry {
-        let mut lines = Vec::new();
         let mut fake: Vec<WinInfo> = Vec::new();
         for (k, s) in resolved.iter().enumerate() {
             match s {
-                Placing::Window(h) => fake.extend(by_hwnd(*h, &wins)),
+                Placing::Window(h) => fake.extend(by_hwnd(*h, &wins).or_else(|| by_hwnd(*h, &fakes))),
                 Placing::Detach(i) => {
                     let parent = by_hwnd(infos[*i].window, &wins).map(|w| w.label()).unwrap_or_default();
                     lines.push(format!("onglet « {} » de {parent} : détaché dans une nouvelle fenêtre (menu de l'onglet)", infos[*i].title));
@@ -1101,7 +1685,7 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
         }
         let plan = named_plan(&fake, &wins, monitor, work, own_pid, self_elevated);
         lines.extend(plan.lines());
-        return Ok(Outcome { message: format!("Disposition : {} fenêtres (non exécutée : --sans-action)", fake.len()), lines });
+        return Ok(Outcome { message: format!("Disposition : {} fenêtres (non exécutée : --sans-action)", fake.len()), lines, verified: false });
     }
     // Détachements d'abord (jamais de fermeture : « Déplacer l'onglet vers une nouvelle fenêtre »).
     let mut hwnds: Vec<isize> = Vec::new();
@@ -1112,35 +1696,63 @@ fn named(targets: &[Target], ctx: &Ctx, run: Run, own_pid: u32, self_elevated: b
                 let Some(Ok((uia, _))) = &tab_reader else { return Err("onglets illisibles".into()) };
                 let tab = &live[*i];
                 let spoken = targets.get(k).map(|t| t.spoken.as_str()).unwrap_or("?");
-                let h = uia.detach(tab).map_err(|e| detach_error(spoken, &e))?;
-                hwnds.push(h);
+                let t_tabs = Instant::now();
+                let r = uia.detach(tab);
+                tm.onglets_ms += ms(t_tabs);
+                hwnds.push(r.map_err(|e| detach_error(spoken, &e))?);
+                win::noter_onglet_detache();
             }
         }
     }
+    let t = Instant::now();
     let wins = win::list();
+    tm.liste_ms += ms(t);
     let mut slot_wins: Vec<WinInfo> = Vec::new();
-    for h in &hwnds {
-        slot_wins.push(by_hwnd(*h, &wins).ok_or("une fenêtre a disparu pendant le rangement")?);
+    for (k, h) in hwnds.iter().enumerate() {
+        let w = by_hwnd(*h, &wins).ok_or("une fenêtre a disparu pendant le rangement")?;
+        // Fenêtre lancée ou détachée entre-temps : même règle.
+        if blocked_by_uipi(&w, self_elevated) {
+            return Err(admin_error(targets.get(k).map(|t| t.spoken.as_str()).unwrap_or("?")));
+        }
+        slot_wins.push(w);
     }
     let plan = named_plan(&slot_wins, &wins, monitor, work, own_pid, self_elevated);
+    let effect = apply_and_check(&plan, &wins, monitor, own_pid, tm);
     let names: Vec<&str> = targets.iter().map(|t| t.spoken.as_str()).collect();
-    apply_plan(&plan, &wins, run, &format!("Disposition : {}", names.join(" | ")))
+    named_message(&names, &hwnds, &effect, plan.skipped_admin.len()).map(|message| Outcome { message, lines: plan.lines(), verified: true })
 }
 
 /// Erreur d'un onglet non détaché : le nom DIT, jamais le titre de l'onglet (lu par UI
 /// Automation, il peut être privé : objet d'un courriel, navigation privée), car l'erreur part
-/// dans le journal et l'historique du pilote.
+/// dans l'historique du pilote et à Claude.
 fn detach_error(spoken: &str, e: &str) -> String {
     format!("onglet {spoken} non détaché : {e} ; rien n'est placé")
 }
 
-/// « Va sur l'onglet X » : UI Automation ; sinon la recherche d'onglets de Chrome.
-fn go_tab(target: &Target, ctx: &Ctx, run: Run, own_pid: u32) -> Result<Outcome, String> {
+/// Bulle (ou erreur) de « va sur l'onglet X » d'après ce qui est relu : l'onglet est-il sélectionné
+/// (`None` : illisible), sa fenêtre est-elle au premier plan. Rend (bulle, vérifié).
+pub fn tab_message(spoken: &str, selected: Option<bool>, front: bool) -> Result<(String, bool), String> {
+    match (selected, front) {
+        (Some(false), _) => Err(format!("l'onglet {spoken} n'a pas été sélectionné")),
+        (Some(true), false) => Err(format!("l'onglet {spoken} est sélectionné, mais sa fenêtre n'a pas pu passer au premier plan")),
+        (None, false) => Err(format!("onglet {spoken} : sélection non vérifiée, et sa fenêtre n'a pas pu passer au premier plan")),
+        (Some(true), true) => Ok((format!("Onglet affiché : {spoken}"), true)),
+        (None, true) => Ok((format!("Onglet {spoken} demandé : sélection non vérifiée"), false)),
+    }
+}
+
+/// « Va sur l'onglet X » : UI Automation, sélection relue ; sinon la recherche d'onglets de Chrome
+/// (frappes : non vérifié).
+fn go_tab(target: &Target, ctx: &Ctx, run: Run, own_pid: u32, tm: &mut Timing) -> Result<Outcome, String> {
+    let t = Instant::now();
     let wins = win::list();
+    tm.liste_ms += ms(t);
     let cands: Vec<WinInfo> = wins.iter().filter(|w| useful(w, own_pid, true)).cloned().collect();
     let names = kb_names(&target.name, ctx.kb, ctx.threshold);
+    let t = Instant::now();
     let uia = tabs::Uia::open();
     let live = uia.as_ref().map(|u| u.tabs(&cands)).unwrap_or_default();
+    tm.onglets_ms += ms(t);
     if !live.is_empty() {
         let infos: Vec<TabInfo> = live.iter().map(|l| l.info.clone()).collect();
         let i = find_tab(&target.name, &names, &infos, ctx.threshold).ok_or_else(|| format!("Onglet {} introuvable", target.spoken))?;
@@ -1150,12 +1762,23 @@ fn go_tab(target: &Target, ctx: &Ctx, run: Run, own_pid: u32) -> Result<Outcome,
             return Ok(Outcome {
                 message: format!("Onglet {} (non affiché : --sans-action)", target.spoken),
                 lines: vec![format!("onglet « {} » sélectionné dans {parent}, fenêtre mise au premier plan", tab.info.title)],
+                verified: false,
             });
         }
         let Ok(u) = &uia else { return Err("UI Automation indisponible".into()) };
         u.select(tab)?;
-        win::activate(tab.info.window);
-        return Ok(Outcome { message: format!("Onglet affiché : {}", target.spoken), lines: Vec::new() });
+        // Relu : l'onglet est-il vraiment sélectionné ?
+        let t = Instant::now();
+        let selected = loop {
+            match u.is_selected(tab) {
+                Some(true) => break Some(true),
+                s if t.elapsed() >= TAB_SELECT_WAIT => break s,
+                _ => std::thread::sleep(VERIFY_POLL),
+            }
+        };
+        let front = win::activate(tab.info.window);
+        tm.verification_ms += ms(t);
+        return tab_message(&target.spoken, selected, front).map(|(message, verified)| Outcome { message, lines: Vec::new(), verified });
     }
     // Onglets illisibles : recherche d'onglets de Chrome (Ctrl+Maj+A, nom, Entrée).
     let chrome = cands.iter().find(|w| w.exe.eq_ignore_ascii_case("chrome.exe")).ok_or_else(|| format!("Onglet {} introuvable (aucune fenêtre de Chrome)", target.spoken))?;
@@ -1163,10 +1786,12 @@ fn go_tab(target: &Target, ctx: &Ctx, run: Run, own_pid: u32) -> Result<Outcome,
         return Ok(Outcome {
             message: format!("Onglet {} : recherche d'onglets de Chrome (non exécutée : --sans-action)", target.spoken),
             lines: vec![format!("onglets illisibles : {} au premier plan, Ctrl+Maj+A, « {} », Entrée", chrome.label(), target.name)],
+            verified: false,
         });
     }
     tabs::tab_search(chrome, &target.name)?;
-    Ok(Outcome { message: format!("Onglet cherché : {}", target.spoken), lines: Vec::new() })
+    // Frappes envoyées à Chrome : rien ne dit que l'onglet existe ni qu'il est affiché.
+    Ok(Outcome { message: format!("Onglet {} cherché dans Chrome par frappes : non vérifié", target.spoken), lines: Vec::new(), verified: false })
 }
 
 // ------------------------------------------------------------------ tests

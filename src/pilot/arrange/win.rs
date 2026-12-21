@@ -2,8 +2,9 @@
 //! travail, placement exact (bordures DWM), activation, mémoire de l'état pour l'annulation.
 //!
 //! Tout est en pixels physiques : le fil travaille « per-monitor DPI aware » (`DpiGuard`).
-//! Aucune frappe ni clic : uniquement ShowWindow, SetWindowPos, SetWindowPlacement et
-//! SetForegroundWindow.
+//! Aucun clic, et une seule frappe (touche sans affectation, dernier recours d'`activate`) :
+//! sinon ShowWindow, SetWindowPos, SetWindowPlacement et SetForegroundWindow. Une fenêtre placée est aussi remontée en haut de la pile (sans être
+//! activée) : une colonne ne reste pas sous une autre fenêtre.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -13,9 +14,10 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, 
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPlacement,
+    SetWindowPos, ShowWindow, WINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::BOOL;
 
@@ -163,6 +165,7 @@ pub fn list() -> Vec<WinInfo> {
                 frame,
                 normal,
                 monitor: MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize,
+                pilot_session: false,
             });
         }
     }
@@ -205,14 +208,18 @@ pub struct Report {
     pub denied: usize,
     /// Autres échecs (fenêtre disparue…).
     pub failed: usize,
+    /// Fenêtres placées « au mieux » : pas exactement dans leur rectangle après `PLACE_TRIES`
+    /// essais (taille minimale de l'application…). Le constat (`plan_effect`) tranche.
+    pub inexact: usize,
 }
 
 /// Essais de placement au plus (une fenêtre qui change d'écran change de DPI et de bordures).
 const PLACE_TRIES: usize = 3;
 
-/// Partie visible de la fenêtre placée exactement dans `target` (restaurée d'abord si agrandie ou
-/// réduite). Err(vrai) : refusé par Windows (fenêtre administrateur).
-fn place(hwnd: HWND, target: Rect, main: bool) -> Result<(), bool> {
+/// Partie visible de la fenêtre placée dans `target` (restaurée d'abord si agrandie ou réduite),
+/// en haut de la pile sans être activée. Ok(vrai) : exactement dans `target` ; Ok(faux) : écart
+/// restant après `PLACE_TRIES` essais ; Err(vrai) : refusé par Windows (fenêtre administrateur).
+fn place(hwnd: HWND, target: Rect, main: bool) -> Result<bool, bool> {
     // SAFETY : appels sur une fenêtre d'un autre processus ; échec sans effet si elle a disparu.
     unsafe {
         if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
@@ -222,17 +229,33 @@ fn place(hwnd: HWND, target: Rect, main: bool) -> Result<(), bool> {
         for _ in 0..PLACE_TRIES {
             let (rect, frame) = rects(hwnd);
             let o = outer_rect(target, rect, frame);
-            if let Err(e) = SetWindowPos(hwnd, None, o.left, o.top, o.width(), o.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) {
+            if let Err(e) = SetWindowPos(hwnd, Some(HWND_TOP), o.left, o.top, o.width(), o.height(), SWP_NOACTIVATE | SWP_NOOWNERZORDER) {
                 return Err(e.code() == E_ACCESSDENIED);
             }
             let (_, f) = rects(hwnd);
             if f.is_empty() || f.near(&target, 1) {
-                return Ok(());
+                return Ok(true);
             }
         }
     }
-    // Taille minimale de l'application, par exemple : placée au mieux.
-    Ok(())
+    // Taille minimale de l'application, par exemple : placée au mieux, et signalé.
+    Ok(false)
+}
+
+/// Remonte la fenêtre en haut de la pile sans l'activer, quand SetWindowPos(HWND_TOP) n'a pas
+/// suffi (Windows le refuse parfois à un processus qui n'est pas au premier plan) : « toujours
+/// visible » un instant, puis de nouveau ordinaire. Une fenêtre déjà « toujours visible » le reste.
+pub fn raise(hwnd_i: isize) {
+    let hwnd = h(hwnd_i);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // SAFETY : appels sur une fenêtre d'un autre processus ; échec sans effet si elle a disparu.
+    unsafe {
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+            return;
+        }
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+    }
 }
 
 /// Applique le plan (fenêtres touchées une à une), puis active la fenêtre principale.
@@ -256,7 +279,8 @@ pub fn apply(plan: &Plan, wins: &[WinInfo]) -> Report {
                 let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
             }
             Action::Place(r) => match place(hwnd, r, main) {
-                Ok(()) => {}
+                Ok(true) => {}
+                Ok(false) => rep.inexact += 1,
                 Err(true) => rep.denied += 1,
                 Err(false) => {
                     let exe = wins.iter().find(|w| w.hwnd == s.hwnd).map(|w| w.exe.as_str()).unwrap_or("");
@@ -294,7 +318,177 @@ pub fn activate(hwnd_i: isize) -> bool {
         if attached {
             let _ = AttachThreadInput(me, fg_tid, false);
         }
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        // Dernier recours (aperçu de la barre des tâches, menu Démarrer : pas de fil auquel
+        // s'attacher) : Windows laisse prendre le premier plan au processus qui vient d'émettre
+        // une frappe. Touche sans affectation (0xE8) : aucune application n'y réagit.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY};
+        let touche = |flags: KEYBD_EVENT_FLAGS| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        };
+        let _ = SendInput(&[touche(KEYBD_EVENT_FLAGS(0)), touche(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        std::thread::sleep(std::time::Duration::from_millis(50));
         GetForegroundWindow() == hwnd
+    }
+}
+
+// ------------------------------------------------------------------ conversation du pilote
+
+/// Marque (`WinInfo::pilot_session`) la fenêtre qui héberge la conversation Claude du pilote :
+/// « le terminal » en désigne une autre s'il y en a une. Rien n'est marqué sans conversation
+/// ouverte, ni avec un seul terminal (rien à départager : aucun processus auxiliaire lancé).
+///
+/// Critère sûr : la fenêtre qui affiche la console de son `claude.exe`, lue par un processus
+/// auxiliaire (`sooavoice console-fenetre <pid>`, comme `claude-ecrire` : le rattachement à une
+/// console est global au processus). S'il échoue : le critère incertain (processus et titre).
+pub fn mark_pilot_session(wins: &mut [WinInfo]) {
+    if wins.iter().filter(|w| crate::win::foreground::is_terminal(&w.exe, &w.class)).count() < 2 {
+        return;
+    }
+    let Some(pid) = pilot_claude_pid() else { return };
+    let console = console_window_by_helper(pid);
+    let marked = super::session_marks(wins, console, &crate::pilot::delegate::processes(), pid);
+    tracing::info!(
+        console_lue = console.is_some(),
+        critere_sur = console.is_some_and(|c| marked == [c]),
+        marquees = marked.len(),
+        "pilote : fenêtre de la conversation Claude"
+    );
+    for w in wins.iter_mut() {
+        w.pilot_session = marked.contains(&w.hwnd);
+    }
+}
+
+/// Fenêtre de premier niveau qui affiche la console du processus `pid`. À appeler dans un
+/// processus AUXILIAIRE : il quitte sa propre console pour se rattacher à celle de `pid`.
+/// Console classique : la fenêtre de la console elle-même. Windows Terminal : la console est une
+/// fenêtre cachée dont le propriétaire est la fenêtre du terminal qui l'affiche (`GA_ROOTOWNER`).
+pub fn console_window(pid: u32) -> Result<isize, String> {
+    use windows::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetAncestor};
+    // SAFETY : appels sans pointeur ; au pire ils échouent.
+    unsafe {
+        let _ = FreeConsole();
+        AttachConsole(pid).map_err(|e| format!("console inaccessible : {e}"))?;
+        let console = GetConsoleWindow();
+        let _ = FreeConsole();
+        if console.is_invalid() {
+            return Err("ce processus n'a pas de fenêtre de console".into());
+        }
+        let root = GetAncestor(console, GA_ROOTOWNER);
+        Ok(if root.is_invalid() { console } else { root }.0 as isize)
+    }
+}
+
+/// `sooavoice console-fenetre <pid>` : écrit sur la sortie standard la fenêtre (entier décimal) qui
+/// affiche la console de ce processus. La sortie est relevée AVANT le rattachement.
+pub fn console_window_command(pid: u32) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    let out = std::io::stdout().as_raw_handle();
+    if out.is_null() {
+        return Err("sortie standard absente".into());
+    }
+    let hwnd = console_window(pid)?;
+    // SAFETY : poignée de la sortie standard du processus, valide jusqu'à sa fin ; jamais fermée
+    // ici (ManuallyDrop).
+    let mut f = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(out) });
+    f.write_all(format!("{hwnd}\n").as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Attente au plus du processus auxiliaire.
+const HELPER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Fenêtre de la console de `pid`, lue par le processus auxiliaire ; `None` : illisible.
+fn console_window_by_helper(pid: u32) -> Option<isize> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::current_exe().ok()?;
+    let mut child = std::process::Command::new(exe)
+        .args(["console-fenetre", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let t = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if t.elapsed() < HELPER_WAIT => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    if !status.success() {
+        return None;
+    }
+    parse_hwnd(&text)
+}
+
+/// Fenêtre écrite par `console_window_command` (entier décimal non nul).
+pub(super) fn parse_hwnd(text: &str) -> Option<isize> {
+    text.trim().parse::<isize>().ok().filter(|h| *h != 0)
+}
+
+/// `claude.exe` de la conversation du pilote : celui dont la ligne de commande porte l'identifiant
+/// de session écrit par `claude::Session` (`pilote\claude\session.id`).
+fn pilot_claude_pid() -> Option<u32> {
+    let file = crate::config::local_data_dir().ok()?.join("pilote").join("claude").join("session.id");
+    let uuid = std::fs::read_to_string(file).ok()?.trim().to_string();
+    if uuid.len() != 36 {
+        return None;
+    }
+    crate::pilot::delegate::processes()
+        .into_iter()
+        .filter(|p| p.exe.eq_ignore_ascii_case("claude.exe"))
+        .find(|p| command_line(p.pid).is_some_and(|c| c.contains(&uuid)))
+        .map(|p| p.pid)
+}
+
+/// Ligne de commande d'un processus (None : terminé ou inaccessible). Même lecture que
+/// `claude::command_line` (privée à ce module).
+fn command_line(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, UNICODE_STRING};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+    }
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    // Mots de 8 octets : le tampon commence par une UNICODE_STRING (alignement).
+    let mut buf = vec![0u64; 8 * 1024 + 4];
+    // SAFETY : tampon local de la taille déclarée ; la chaîne rendue pointe dans ce tampon et sa
+    // longueur est vérifiée ; poignée fermée avant de sortir.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let size = size_of_val(buf.as_slice());
+        let status = NtQueryInformationProcess(handle, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr().cast(), size as u32, std::ptr::null_mut());
+        let _ = CloseHandle(handle);
+        if status < 0 {
+            return None;
+        }
+        let s = &*buf.as_ptr().cast::<UNICODE_STRING>();
+        if s.Buffer.is_null() || s.Length as usize + size_of::<UNICODE_STRING>() > size {
+            return None;
+        }
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(s.Buffer.0, s.Length as usize / 2)))
     }
 }
 
@@ -311,6 +505,36 @@ struct Saved {
 struct Snapshot {
     windows: Vec<Saved>,
     foreground: Option<isize>,
+    /// Ce que le rangement a ouvert et que l'annulation ne défait pas.
+    ajouts: Ajouts,
+}
+
+/// Ce qu'un rangement a ouvert avant de placer les fenêtres : l'annulation remet les fenêtres à
+/// leur place, mais ne rattache pas un onglet et ne referme pas un programme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ajouts {
+    /// Onglets détachés dans une nouvelle fenêtre.
+    pub onglets: usize,
+    /// Programmes lancés parce qu'ils n'étaient pas ouverts.
+    pub programmes: usize,
+}
+
+/// Ajouts du rangement en cours, pris par [`save`] dans l'instantané.
+static AJOUTS: Mutex<Ajouts> = Mutex::new(Ajouts { onglets: 0, programmes: 0 });
+
+/// Début d'un rangement : les ajouts d'un rangement interrompu ne passent pas au suivant.
+pub fn oublier_ajouts() {
+    *AJOUTS.lock().unwrap_or_else(|e| e.into_inner()) = Ajouts::default();
+}
+
+/// Le rangement en cours vient de détacher un onglet.
+pub fn noter_onglet_detache() {
+    AJOUTS.lock().unwrap_or_else(|e| e.into_inner()).onglets += 1;
+}
+
+/// Le rangement en cours vient de lancer un programme.
+pub fn noter_programme_lance() {
+    AJOUTS.lock().unwrap_or_else(|e| e.into_inner()).programmes += 1;
 }
 
 // SAFETY : seulement des entiers (poignées de fenêtres en isize, structures Win32 sans pointeur).
@@ -319,7 +543,8 @@ unsafe impl Send for Snapshot {}
 /// Dernier rangement (un seul niveau).
 static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
 
-/// Mémorise l'état (position, taille, agrandie / réduite / normale) des fenêtres `hwnds`.
+/// Mémorise l'état (position, taille, agrandie / réduite / normale) des fenêtres `hwnds`, avec
+/// les ajouts notés depuis le début du rangement.
 pub fn save(hwnds: &[isize], foreground: Option<isize>) {
     let mut windows = Vec::new();
     for &hw in hwnds {
@@ -330,7 +555,8 @@ pub fn save(hwnds: &[isize], foreground: Option<isize>) {
             windows.push(Saved { hwnd: hw, placement: p, rect: rects(h(hw)).0 });
         }
     }
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot { windows, foreground });
+    let ajouts = std::mem::take(&mut *AJOUTS.lock().unwrap_or_else(|e| e.into_inner()));
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(Snapshot { windows, foreground, ajouts });
 }
 
 /// Fenêtres mémorisées pour l'annulation.
@@ -339,10 +565,13 @@ pub fn saved_count() -> usize {
 }
 
 /// Remet chaque fenêtre du dernier rangement comme avant, puis la fenêtre active d'alors au
-/// premier plan. Rend le nombre de fenêtres remises.
-pub fn undo() -> Result<usize, String> {
+/// premier plan. Rend (fenêtres encore ouvertes à remettre, fenêtres RELUES à leur état d'avant :
+/// réduite, agrandie, ou à son rectangle à `PLACE_TOLERANCE` près, ce que le rangement avait
+/// ouvert et qui n'est pas défait).
+pub fn undo() -> Result<(usize, usize, Ajouts), String> {
     let snap = LAST.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("aucun rangement à annuler")?;
     let mut n = 0;
+    let mut total = 0;
     for s in &snap.windows {
         let hwnd = h(s.hwnd);
         // SAFETY : fenêtre peut-être disparue (IsWindow) ; structures locales.
@@ -350,6 +579,7 @@ pub fn undo() -> Result<usize, String> {
             if !IsWindow(Some(hwnd)).as_bool() {
                 continue;
             }
+            total += 1;
             let mut p = s.placement;
             let cmd = p.showCmd;
             let minimized = cmd == SW_SHOWMINIMIZED.0 as u32 || cmd == SW_SHOWMINNOACTIVE.0 as u32 || cmd == 6 /* SW_MINIMIZE */;
@@ -368,11 +598,21 @@ pub fn undo() -> Result<usize, String> {
                 let r = s.rect;
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
             }
-            n += 1;
+            // Relu : l'état d'avant est-il revenu ?
+            let back = if minimized {
+                IsIconic(hwnd).as_bool()
+            } else if maximized {
+                IsZoomed(hwnd).as_bool()
+            } else {
+                !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() && rects(hwnd).0.near(&s.rect, super::PLACE_TOLERANCE)
+            };
+            if back {
+                n += 1;
+            }
         }
     }
     if let Some(f) = snap.foreground {
         activate(f);
     }
-    Ok(n)
+    Ok((total, n, snap.ajouts))
 }

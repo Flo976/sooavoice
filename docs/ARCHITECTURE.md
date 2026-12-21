@@ -469,7 +469,195 @@ ne relaie pas les frappes simulées. Correctifs :
   arrêtée. Limite : pas d'objet Job, un plantage de Sooavoice laisse Freefall finir seul sa tâche
   (bornée par `--max-turns`).
 
-### 2.17 Correcteur « Amboary » et correction auto (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-correcteur-design.md`)
+### 2.17 Mode pilote : cerveau Claude, constats et verrous (état du 18/12/2026)
+
+Le § 2.16 décrit le premier pilote (Freefall seul). Depuis, `[pilot] cerveau = "claude"` est le
+défaut, et cinq lots ont été fusionnés (canal, verrou, lecture, fenêtres, outils). Le code fait foi.
+
+**Règle de conception : la confiance.** Rien n'est annoncé « fait » sur la foi d'un appel sans
+erreur. Chaque action rend trois degrés : fait et constaté ; fait, non vérifié ; échec. Les types
+portent ce degré (`quick::Effet { verifie, note }`, `arrange::Outcome { verified }`,
+`PilotEvent::Resultat { ok, verifie, note }`), et il descend jusqu'au code de sortie des
+sous-commandes et jusqu'à la consigne de Claude.
+
+- **Aiguillage** (`pilot/mod.rs`, `classify_with` puis `to_claude`) : mot de contrôle ; ordre
+  simple, rangement ou délégation à ChatGPT, exécutés par l'exe ; tout le reste, dont « ouvre
+  <nom inconnu> » et les tournures de question, va à la conversation Claude. « Freefall, … » reste
+  une tâche Freefall, sauf pour envoyer, payer ou supprimer.
+- **Conversation Claude** (`pilot/claude.rs`) : une session Claude Code permanente dans Windows
+  Terminal, dossier `%USERPROFILE%\ClaudePilote`, lancée avec `--dangerously-skip-permissions`,
+  `--disallowedTools AskUserQuestion`, la consigne `pilot/consigne_claude.md` (jetons `{exe}` et
+  `{pc_md}`) et un fichier de réglages (`reglages.json`) dans `%LOCALAPPDATA%\Sooavoice\pilote\claude`.
+  Les demandes sont écrites dans sa console par un processus auxiliaire (`claude-ecrire`) ; un hook
+  `Stop` (`claude-reponse`) dépose chaque réponse pour la bulle et la voix. Une conversation ouverte
+  avant une mise à jour garde son ancienne consigne (`Session::perimee`, bulle). Le `CLAUDE.md` du
+  dossier (`delegate::claude_md`) reprend l'essentiel de la consigne, qui l'emporte sur lui ; sa
+  première ligne est un marqueur (version, empreinte FNV-1a du reste). `ensure_default_dir` le
+  remplace tant qu'il est resté tel que Sooavoice l'a écrit (`md_a_remplacer` : marqueur dont
+  l'empreinte est celle du texte et dont la version ne dépasse pas `MD_VERSION`, ou copie exacte d'un ancien texte généré, `MD_ANCIENNES_REGLES`) ;
+  un fichier modifié par l'utilisateur n'est jamais réécrit. Les onglets « Claude, … » partent
+  avec `reglages-verrou.json` (`delegate::wt_args`, `--settings`) : même hook `claude-verrou`,
+  sans la consigne ni le hook `Stop` ; le `CLAUDE.md` n'y est qu'un rappel, et seulement dans le
+  dossier par défaut.
+- **Ouvertures constatées** (`pilot/quick.rs`) : après le lancement, `constate` compare les
+  fenêtres d'avant et d'après (`Attendu::Programme` ou `Navigateur`), 5 s au plus. Fenêtre venue
+  devant sans être reconnue : `Ok` non vérifié avec une note (`WINDOW_UNRECOGNISED`). Fenêtre
+  reconnue par son titre seul et non par son exécutable : une preuve seulement si elle est
+  nouvelle ou venue devant après l'ordre ; déjà ouverte et restée à sa place (titre changé ou
+  non), `Ok` non vérifié après `UNRECOGNISED_WAIT`, sans activation (`note_non_reconnue` :
+  `WINDOW_ALREADY_NAMED` devant, `WINDOW_BEHIND_NAMED` derrière). Le profil Chrome d'une fenêtre ne se
+  lit pas (`PROFILE_UNVERIFIABLE`). « Ouvre X et … » : X est ouvert d'abord, puis Claude reçoit la
+  phrase précédée d'une note entre crochets (`note_prefixe`, `note_prefixe_echec`).
+- **Rangement constaté** (`pilot/arrange/`) : `plan_effect` relit chaque fenêtre après le placement
+  (`SlotState`, tolérance `PLACE_TOLERANCE` = 8 px) ; l'annulation est relue aussi, et son message
+  dit ce qu'elle ne défait pas (`win::Ajouts` : onglets détachés, programmes lancés). La fenêtre de
+  la conversation du pilote est marquée (`mark_pilot_session`, sous-commande cachée
+  `console-fenetre`) pour départager « le terminal ».
+- **ChatGPT** (`pilot/chatgpt.rs`, `pilot/delegate.rs`) : écriture dans l'application par UI
+  Automation, envoi prouvé deux fois (zone vidée, puis demande visible ou réponse commencée),
+  lecture de la réponse (`read_reply_until`, 120 s au plus, fil `sv-lecture`) ; une fenêtre lue en
+  partie (`MAX_NOEUDS`, `MAX_PROFONDEUR`) donne l'erreur `TROP_LONGUE`, jamais un texte ; le
+  journal en garde la cause (champ `coupe` : nombre ou profondeur). Nouvelle
+  conversation : le vide après Ctrl+Maj+O n'est une preuve que si des messages étaient reconnus
+  avant (`messages_visibles`, `new_conversation`) ; sinon la demande part et la bulle porte la
+  réserve (`delegate::reserve_chatgpt`). « … et lis-moi la
+  réponse » (`delegate::read_aloud`) la fait lire en entier ; `pilote-ordre --lire` l'imprime pour
+  Claude.
+- **Voix** (`voix.rs`, `pilot/parole.rs`) : première ligne de la réponse (300 caractères) et
+  question finale ; bloc `[lire]` … `[/lire]` dit en entier (`parole::dits`, `LECTURE_MAX` = 4000),
+  comme la réponse de ChatGPT (`PilotEvent::Lire`). `parole::lecture` dit en dernière phrase que
+  du code (lignes, ou morceau entre accents graves qui ne se prononce pas), un tableau ou une
+  adresse web, avec ou sans protocole, a été retiré (`PARTIE_A_L_ECRAN`).
+- **Outils pour Claude** (`pilot/outils/`) : `pilote-ecran` (état en texte, capture PNG),
+  `pilote-ui` (UI Automation : lire, cliquer, écrire, attendre ; ni souris ni clavier simulés),
+  `pilote-fichier` (recherche par le nom, ouverture constatée, terminaux écartés de la preuve).
+  `pilote-ui cliquer` : témoin de 1,5 s avant le geste (`ATTENTE_TEMOIN`), et `constat` ne compte
+  le contenu changé de la fenêtre que pour appuyer une autre preuve ; `cliquer` et `ecrire`
+  refusent une fenêtre désignée à égalité (`Choisie::rivales`, code 2). Codes communs : 0 fait et
+  constaté, 1 échec ou effet non constaté, 2 ambigu ou introuvable, 3 refusé. `pilote-ordre` : 0 parti (ligne
+  « vérifié : oui|non »), 1 échec, 2 non reconnu ou nom inconnu ; le code vient de
+  `PilotEvent::Resultat`, jamais du texte d'une bulle.
+- **Canal local** (`pilot/canal.rs`) : tube nommé `\\.\pipe\sooavoice-pilote-<SID>-<session Windows>` servi par
+  l'application (utilisateur courant seul, clients distants refusés, une ligne JSON par message).
+  Requêtes : `essai` (phrase injectée dans le vrai pilote, événements renvoyés), `accord`, `connu`,
+  `memoire_ecrire` / `memoire_lire`, `outil`, `reponse`. `pilote-essai` s'en sert pour passer par la
+  voie réelle (codes 0, 1, 3 délai, 4 application absente) ; `--local`, `--faux` et `--sans-action`
+  gardent un pilote propre à la commande (`Origine::Local`).
+- **Accord vocal** (`Worker::accord_demande`, `accord_tick`, `accord_phrase`) : la voix est tue, la
+  question est dite mot pour mot (`PilotEvent::QuestionAccord`), et un oui ne
+  compte que venu du micro, touche maintenue ou phrase entière du mode pilote, parole commencée
+  après le début réel de la question. Refus sans question possible (`muet` : réunion, session
+  verrouillée, voix coupée, aucune touche), pilote pris (`occupe`), sans réponse (`delai`), autre
+  phrase dite. Un oui d'`Origine::Essai` ne vaut jamais accord.
+- **Verrous** (`pilot/verrou.rs`) : `classer(outil, entrée, contexte)` rend `Libre`, `Accord`
+  (paiement, suppression définitive, envoi à un destinataire non confirmé) ou `Refus { motif }` ;
+  `noter` suit les onglets du navigateur d'un appel à l'autre. Fonctions pures, sans effet.
+  Elles sont appelées par la sous-commande `claude-verrou` (`pilot/verrou_hook.rs`), hook
+  `PreToolUse` de tous les outils (et `PostToolUse` / `PostToolUseFailure` des outils du
+  navigateur) posé par `claude::settings_json` pour la conversation permanente et par
+  `claude::reglages_du_verrou` pour les onglets « Claude, … ». Libre : sortie 0 sans rien écrire
+  (une dizaine de millisecondes). Accord : demandé à l'application par le canal ; seul un oui
+  réel laisse passer. Refus, erreur interne, entrée illisible, application absente quand un
+  accord est requis : l'appel est refusé, motif précédé de « Verrou Sooavoice : ». Le hook lit
+  le disque (scripts lancés, fichiers vidés, liens) et relève le programme au premier plan ; le
+  client du canal vérifie que le tube est servi par le même exe. Le test
+  `lancement_de_la_session` lie la consigne aux réglages.
+  Les limites du classement (analyse lexicale, listes de formes connues, Freefall non vu) sont en
+  tête de `verrou.rs`. `pilote-ui cliquer` a son propre verrou (`outils::geste_verrouille_dans`),
+  qui demande l'accord par le même canal (`outils::demander_accord`).
+- **Mesure des délais** : une ligne `pilote : phrase traitée` par phrase (`Worker::traitee`) :
+  décision, origine, `detection_ms`, `transcription_ms`, `attente_ms`, `action_ms`, `total_ms`.
+  Jamais le texte des demandes, des questions ni des réponses dans le journal.
+
+Non vérifié sur un vrai bureau à la date de ce texte : la capture et le parcours UI Automation des
+outils, la lecture de la fenêtre de ChatGPT, le processus `console-fenetre`, la détection du début
+et de la fin de la question d'un accord sur la vraie voix. Les rapports des lots le détaillent.
+
+### 2.18 Ce que l'application mobile exigera
+
+- Un canal d'accord à distance : le oui d'un verrou ne peut plus venir du micro du PC.
+- Les questions et les réponses hors de la voix locale (texte, ou voix du téléphone).
+- La reprise d'une demande sans écran : état et résultat lisibles sans voir le bureau.
+- L'état « session verrouillée » : ce qui reste possible, ce qui est refusé, et le dire.
+- Un journal consultable de ce qui a été fait et de ce qui a été vérifié.
+
+### 2.19 Mode pilote : la souris de Claude (état du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-pilote-souris-voix-design.md`)
+
+`pilote-souris` donne à Claude un vrai geste de souris (clic, double clic, clic droit, survol,
+défilement) sous le même verrou que `pilote-ui cliquer`. Le contrat, ses lots et leurs écarts font
+foi ; ce paragraphe en donne la carte. Phase 2 (ordres vocaux directs, moteur sans impression,
+trait `Bureau`) : pas commencée.
+
+- **Gestes** (`src/win/souris.rs`) : `geste(x, y, Geste, remettre_curseur) -> Result<Envoye, String>`,
+  un seul `SendInput` par geste (déplacement absolu sur le bureau virtuel, appui, relâchement ;
+  double clic en un lot ; bouton secondaire selon `SM_SWAPBUTTON`), `Molette(n)` bornée à −15..=15.
+  `Envoye` remet le curseur à sa destruction (même sur une erreur ou un panic) ou par
+  `remettre()` après le constat ; relâchement renvoyé si le lot part en partie. Mutex
+  `Local\sooavoice-souris` (`MUTEX_SOURIS`, `Verrou`) pris par `geste` et par la commande.
+  `pilote-ui pointer` passe par `geste_sans_verrou` (comportement inchangé).
+- **Commande** (`src/pilot/outils/souris/`) : `mod.rs` (arguments `SourisArgs`, contrôles dans
+  l'ordre du contrat, sortie `Sortie` imprimée à la fin : fenêtre, cible, ligne `geste :`, détails,
+  `ligne_durees`), `cherche.rs` (correspondance par nom, visibilité, ordre de lecture,
+  `contexte_plat`, `texte_voisin`, pur), `surete.rs` (refus propres à la souris, verrou des
+  gestes, `question_sans_nom`, calme, constat limité, pur), `lecture.rs` (lecture à plat en vue
+  brute avec surgissantes, chaîne sous le point par `RawViewWalker`, voisinage), `defile.rs`
+  (choix de la zone, constat du défilement, pur), `capture.rs` (fiche, conversion image → écran,
+  validité dans le temps, grille d'empreintes, réduction à deux bornes, pur).
+- **Captures numérotées** (`src/pilot/outils/reperes.rs`, `pilote-ecran --reperes --fenetre`) :
+  lecture à plat, points qui touchent vraiment chaque élément (`Session::touche`), dessin pur des
+  cadres, numéros et règle, fiche `ecran-<horodatage>.json` à côté du PNG dans
+  `%TEMP%\sooavoice-pilote-ecran`, empreinte SHA-256 de la fiche et instant du dernier geste par
+  fenêtre dans `%LOCALAPPDATA%\Sooavoice\pilote\captures` (protégé par le verrou).
+- **Verrou** (`verrou.rs`, `verrou_hook.rs`) : `pilote-souris` écrit en clair passe libre (le
+  jugement est dans l'outil) ; `verrou_hook::oublier_les_onglets` vide l'état des onglets de Chrome
+  de toutes les conversations avant et après tout geste de `pilote-souris`, `pilote-ui cliquer`,
+  `pointer` et `ecrire` (et, en secours, le hook l'oublie pour toute commande qui les contient) ;
+  `ACTIVATIONS_DU_PILOTE` refuse un geste aveugle enchaîné dans le même appel ; fiches `.json`
+  réservées ; `MOTIF_AVEUGLE` renvoie vers `pilote-souris`.
+- **Accord** : `outils::question` reçoit le verbe, `demander_accord` son `resume` ; élément sans
+  nom en contexte sensible : `surete::question_sans_nom(programme, texte_voisin)`, construite par
+  Sooavoice seul. Même chemin que `pilote-ui` (canal, un accord à la fois).
+- **Freefall** : l'application pose `freefall.temoin` (`freefall::Temoin`) dans
+  `%LOCALAPPDATA%\Sooavoice\pilote` pendant une tâche ; `pilote-souris` refuse tant qu'il est vivant.
+- **Mesure** : dernière ligne de chaque sortie (`ligne_durees` : lecture, premier plan, geste,
+  constat, total, en ms) ; `scripts\mesure-souris.ps1` en tire médiane et 95e centile
+  (`docs/MESURES.md`). Rien au journal.
+
+Non vérifié sur un vrai bureau à la date de ce texte : tout geste réel (clic, double clic, clic
+droit, survol, molette), une question d'accord réelle, `pilote-ecran --reperes`, la précision du
+pointage de Claude sur une capture (essai 4 du contrat). Seules des lectures à blanc
+(`--sans-action`) ont tourné.
+
+### 2.20 Mode malgache (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-mode-malgache-design.md`)
+
+Case « Dictée en malgache » du menu : la DICTÉE (et elle seule) passe par le modèle w2v-BERT
+malgache (`src/malgache.rs`, sherpa-onnx 2.0.4, CPU), sans relancer. Points à respecter lors d'une
+fusion (`coach-en-direct` réécrit `enum Cmd`, `apply` et `run_job` ; `souris-voix` et
+`pilote-0.1.3` touchent `app.rs`) :
+
+- **Choix explicite du moteur par l'appelant** : chaque appel à `Core::transcribe` passe une
+  `engine::Voie`. Seule la dictée prend `Voie::Dictee` (malgache si le mode est actif) ; les
+  segments de réunion et du pilote (`seg.meeting || seg.pilot`), la passe finale des réunions,
+  `OfflineEngine` et le banc passent `Voie::Whisper`. Un nouvel appel à `transcribe` doit
+  choisir sa voie ; en cas de doute, `Voie::Whisper`.
+- **Emplacement à part** : `Core::mg` (`Option<malgache::Malagasy>`), distinct de `cpu` (le
+  repli du Whisper français). Chargé au premier passage en malgache, gardé en mémoire ensuite.
+- **Bascule** : `Cmd::SetDictationMode(bool)` (sur le modèle de `SetSlowMs`), réponse
+  `EngineEvent::DictationMode { malagasy, error }` ; un échec de chargement ramène
+  `[engine] dictation_language` à "fr" (`malgache::MenuSwitch`). Au démarrage, le moteur charge
+  le malgache tout seul si le réglage vaut "mg".
+- **Drapeau `Transcript::malagasy`** : vrai pour un segment transcrit par le modèle malgache. Les
+  commandes vocales (`voicecmd::*::matches_in(texte, malagasy)`) prennent alors les mots français
+  « Colle », « Efface », « Efface tout », « Envoie » et coupent Apetaho, Fafao, Alefa ; le pilote
+  ne reçoit rien de ces segments (Eny, Tsia, Ajanony sont du malgache ordinaire) ; la casse
+  « intelligente » française est coupée. **Toute nouvelle branche de `app::deliver` qui oriente
+  un segment vers le pilote doit tester `!t.malagasy`** (voir §8 du contrat : la branche
+  « accord vocal en attente » de `souris-voix` / `pilote-0.1.3` en a besoin à la fusion).
+- **Sûreté de sherpa** : il termine le processus sur un modèle invalide ou une DLL d'une autre
+  version. `Malagasy::load` vérifie taille et SHA-256 des fichiers, appelle `sherpa_status`,
+  puis compare `sherpa_onnx::version()` à `malgache::SHERPA_VERSION` avant tout appel.
+
+### 2.21 Correcteur « Amboary » et correction auto (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-correcteur-design.md`)
 
 - **Crate `crates/sooavoice-correcteur`** (pur, sauf `llama`) : `garde` (le gardien du sens :
   alignement mot à mot, liste blanche des éditions, invariants nombres / négations / noms / dates /
@@ -539,8 +727,22 @@ src/pilot/mod.rs           mode pilote — fil du pilote, classement des phrases
 src/pilot/quick.rs         mode pilote — ordres simples (touches, molette, « ouvre X »)
 src/pilot/freefall.rs      mode pilote — processus Freefall et lecture de sa sortie
 src/pilot/claude.rs        mode pilote — conversation Claude permanente, reprise des tâches de Freefall
-src/pilot/parole.rs        mode pilote — ce qui est dit à voix haute d'une réponse de Claude
+src/pilot/parole.rs        mode pilote — ce qui est dit à voix haute d'une réponse de Claude, bloc [lire]
+src/pilot/consigne_claude.md  mode pilote — consigne de la conversation Claude (jetons {exe}, {pc_md})
+src/pilot/delegate.rs      mode pilote — « Claude, … » / « ChatGPT, … », CLAUDE.md du dossier ClaudePilote
+src/pilot/chatgpt.rs       mode pilote — application ChatGPT : envoi prouvé, lecture de la réponse
+src/pilot/arrange/         mode pilote — rangement des fenêtres et onglets, effet relu
+src/pilot/kb/              mode pilote — base de connaissance du PC, PC.md
+src/pilot/confirm.rs       mode pilote — politique des confirmations de Freefall
+src/pilot/canal.rs         mode pilote — tube nommé local : essai par la voie réelle, accord vocal
+src/pilot/verrou.rs        mode pilote — classement pur des appels d'outil de Claude (verrous)
+src/pilot/outils/          mode pilote — pilote-ecran, pilote-ui, pilote-fichier, pilote-souris (outils de Claude)
+src/pilot/outils/reperes.rs  mode pilote — pilote-ecran --reperes : capture numérotée et sa fiche
+src/pilot/outils/souris/   mode pilote — pilote-souris : visée, sûreté, lecture sous le point, défilement, captures
+src/win/souris.rs          mode pilote — gestes de souris par SendInput, retour du curseur, mutex
+scripts/mesure-souris.ps1  mode pilote — médiane et 95e centile des durées de pilote-souris
 src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
+src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), empreintes, rejet du bruit, commandes françaises, case du menu
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/ui/mod.rs              agent 4
 src/ui/msgloop.rs          agent 4
@@ -1503,7 +1705,8 @@ a été suivie ; ce qui a été réellement fait :
   morceau ; faisceau propre, pas de bascule « GPU trop occupé » pendant la tâche, annulation à
   l'arrêt. Diarisation sherpa-onnx (CPU) lancée en premier, en parallèle du VAD et de la
   transcription micro ; morceaux d'un seul intervenant ≤ 25 s.
-- **sherpa-onnx** : crate officiel `sherpa-onnx 2.0.1`, variante DLL (l'archive statique est en
+- **sherpa-onnx** : crate officiel `sherpa-onnx 2.0.4` (2.0.1 jusqu'au mode malgache, qui a besoin de
+  `OfflineW2vBertCtcModelConfig` ; mêmes DLL livrées, onnxruntime 1.28.2), variante DLL (l'archive statique est en
   /MT, incompatible avec whisper.cpp en /MD), `/DELAYLOAD`, onnxruntime chargé par chemin complet
   avant sherpa (`diarize::sherpa_status`).
 - **Empreintes** (`meeting/voiceprint.rs`) : DPAPI utilisateur + entropie applicative, un fichier

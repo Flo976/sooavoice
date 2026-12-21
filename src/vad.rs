@@ -120,6 +120,30 @@ pub fn user_speaking() -> bool {
         || LAST_SPEECH.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < SPEECH_STALE)
 }
 
+/// Silence exigé avant une lecture à voix haute hors du mode pilote : une dictée fait des pauses
+/// plus longues qu'une respiration, et la lecture rendrait le micro sourd pendant toute sa durée.
+pub const SILENCE_AVANT_LECTURE: Duration = Duration::from_secs(3);
+
+/// Une parole (dictée ou pilote, hors réunion) a été entendue depuis moins de `d`.
+pub fn parole_depuis(d: Duration) -> bool {
+    parole_recente(*LAST_SPEECH.lock().unwrap_or_else(|e| e.into_inner()), Instant::now(), d)
+}
+
+fn parole_recente(derniere: Option<Instant>, maintenant: Instant, d: Duration) -> bool {
+    derniere.is_some_and(|t| maintenant.saturating_duration_since(t) < d)
+}
+
+/// Une lecture à voix haute doit attendre : l'utilisateur parle, ou (hors du mode pilote) il a
+/// dicté il y a moins de [`SILENCE_AVANT_LECTURE`] et peut reprendre.
+pub fn lecture_doit_attendre() -> bool {
+    user_speaking() || dictee_recente(PILOT_CAPTURE.load(Ordering::SeqCst), parole_depuis(SILENCE_AVANT_LECTURE))
+}
+
+/// En mode pilote, ce qui est dit est un ordre, pas une dictée : la lecture part dès le silence.
+fn dictee_recente(pilote: bool, parole_recente: bool) -> bool {
+    !pilote && parole_recente
+}
+
 /// Pause courte recherchée pour une coupe forcée (au moins 160 ms sous le seuil bas).
 const FORCED_CUT_MIN_PAUSE_MS: u32 = 160;
 
@@ -973,6 +997,60 @@ pub(crate) mod tests {
         let mut s = new(&parts);
         s.set_meeting(true);
         assert_eq!(feed(&mut s, 0, 100, t0).len(), 1);
+    }
+
+    /// Usage quotidien : tant que la voix du pilote ne parle pas, la dictée est découpée
+    /// exactement comme sans elle (même phrase, mêmes trames) ; et une fois la voix coupée, la
+    /// phrase suivante est entendue en entier.
+    #[test]
+    fn dictee_ordinaire_inchangee_sans_voix() {
+        static VOICE: AtomicBool = AtomicBool::new(false);
+        let parts = [(20, 0.0), (40, 0.9), (30, 0.0)];
+        let t0 = Instant::now();
+        let decoupe = |avec_source: bool| {
+            let (p, _) = Scripted::new(script(&parts));
+            let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+            if avec_source {
+                s.set_voice_source(|| VOICE.load(Ordering::SeqCst));
+            } else {
+                s.set_voice_source(|| false);
+            }
+            let segs = feed(&mut s, 0, 90, t0);
+            segs.iter().map(|g| (frame_ids(g), g.ptt, g.pilot, g.forced_cut)).collect::<Vec<_>>()
+        };
+        let reference = decoupe(false);
+        assert_eq!(reference.len(), 1);
+        assert_eq!(decoupe(true), reference, "voix silencieuse : rien ne change");
+        // La voix parlait puis est coupée (changement d'état, touche) avant la phrase : entendue.
+        VOICE.store(true, Ordering::SeqCst);
+        let (p, _) = Scripted::new(script(&parts));
+        let mut s = Segmenter::new(cfg(), Box::new(p), AudioOrigin::Microphone);
+        s.set_voice_source(|| VOICE.load(Ordering::SeqCst));
+        assert!(feed(&mut s, 0, 10, t0).is_empty());
+        VOICE.store(false, Ordering::SeqCst);
+        let segs = feed(&mut s, 10, 80, t0);
+        assert_eq!(segs.iter().map(|g| (frame_ids(g), g.ptt, g.pilot, g.forced_cut)).collect::<Vec<_>>(), reference);
+    }
+
+    /// Lecture à voix haute hors pilote : elle attend le vrai silence de la dictée ; sans dictée
+    /// récente (usage quotidien, micro au repos) et en mode pilote, rien ne la retarde.
+    #[test]
+    fn lecture_attend_le_silence_de_la_dictee() {
+        let t = Instant::now();
+        let s = SILENCE_AVANT_LECTURE;
+        assert!(s > SPEECH_STALE, "plus long qu'une respiration");
+        // Jamais parlé, ou parlé il y a longtemps : pas de parole récente.
+        assert!(!parole_recente(None, t, s));
+        assert!(!parole_recente(Some(t), t + s, s));
+        // Respiration au milieu d'une dictée : la parole n'est plus « en cours », mais récente.
+        let pause = Duration::from_millis(800);
+        assert!(!parole_recente(Some(t), t + pause, SPEECH_STALE));
+        assert!(parole_recente(Some(t), t + pause, s));
+        // Instant postérieur (horloges de deux fils) : récent, sans panique.
+        assert!(parole_recente(Some(t + pause), t, s));
+        assert!(dictee_recente(false, true), "dictée : la lecture attend");
+        assert!(!dictee_recente(true, true), "mode pilote : un ordre, pas une dictée");
+        assert!(!dictee_recente(false, false) && !dictee_recente(true, false));
     }
 
     #[test]

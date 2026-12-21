@@ -10,7 +10,7 @@ use crate::audio::{self, AudioHandle};
 use crate::config::{self, Config};
 use crate::engine::EngineHandle;
 use crate::history::History;
-use crate::pilot::{PilotEnv, PilotHandle, RealDesktop, Recorder, Utterance};
+use crate::pilot::{Origine, PilotEnv, PilotHandle, RealDesktop, Recorder, Utterance};
 use crate::relay::{self, RelayHub, SendResult};
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
@@ -141,13 +141,13 @@ impl PasteCtx {
         if t.forced_cut || after_cut {
             return None;
         }
-        if self.enabled.load(Ordering::Relaxed) && self.matcher.matches(&t.text) {
+        if self.enabled.load(Ordering::Relaxed) && self.matcher.matches_in(&t.text, t.malagasy) {
             return Some(Ok(Command::Paste));
         }
         if !self.enter_enabled.load(Ordering::Relaxed) {
             return None;
         }
-        let form = self.enter_matcher.form(&t.text)?;
+        let form = self.enter_matcher.form_in(&t.text, t.malagasy)?;
         let mut c = EnterContext {
             form,
             min_pause_ms: self.enter_min_pause_ms,
@@ -260,7 +260,7 @@ impl CleanCtx {
         if t.forced_cut || after_cut {
             return None;
         }
-        match self.matcher.matches(&t.text)? {
+        match self.matcher.matches_in(&t.text, t.malagasy)? {
             CleanKind::Words if self.enabled.load(Ordering::Relaxed) => {
                 Some(Command::Clean { words: self.words.load(Ordering::Relaxed).clamp(1, 10) })
             }
@@ -355,7 +355,7 @@ impl CorrectCtx {
         if t.forced_cut || after_cut {
             return None;
         }
-        (self.enabled.load(Ordering::Relaxed) && self.matcher.matches(&t.text)).then_some(Command::Correct)
+        (self.enabled.load(Ordering::Relaxed) && self.matcher.matches_in(&t.text, t.malagasy)).then_some(Command::Correct)
     }
 }
 
@@ -476,7 +476,8 @@ impl AutoCorrection {
         let Some(cc) = ctx.correct.as_ref().filter(|c| c.auto_possible()) else {
             return;
         };
-        if envoye.is_empty() || t.pilot || t.meeting {
+        // Dictée en malgache : jamais de correction auto (le correcteur est français).
+        if envoye.is_empty() || t.pilot || t.meeting || t.malagasy {
             self.minuterie.autre_phrase();
             return;
         }
@@ -856,6 +857,11 @@ pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx) {
     debug!("sv-output terminé");
 }
 
+/// Début de la parole d'une phrase : sa fin réelle moins la durée de son son.
+fn debut_parole(t: &Transcript) -> Instant {
+    t.speech_end_at.checked_sub(Duration::from_millis(u64::from(t.audio_ms))).unwrap_or(t.speech_end_at)
+}
+
 /// Tape une phrase dans la fenêtre au premier plan À CET INSTANT, l'inscrit dans l'historique et
 /// prévient l'App. Renvoie le texte réellement envoyé (avec l'espace de jonction).
 pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>) -> String {
@@ -887,15 +893,51 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
                 backend: t.backend,
                 forced_cut: t.forced_cut,
                 ptt: t.ptt,
+                origine: Origine::Micro,
+                speech_end_at: t.speech_end_at,
+                transcribed_at: t.transcribed_at,
+                audio_ms: t.audio_ms,
+                inference_ms: t.inference_ms,
             }),
             None => debug!(segment = t.segment_id, "ordre du pilote ignoré (pilote indisponible)"),
         }
         return String::new();
     }
+    // Accord vocal en attente hors du mode pilote : un oui ou un non dit seul va au pilote, jamais
+    // tapé dans la fenêtre active (le pilote n'accepte le oui que touche maintenue). Seulement si
+    // sa parole a commencé après l'ouverture de l'accord : un mot dicté juste avant reste de la
+    // dictée (il n'est ni avalé, ni pris pour un refus).
+    // Dictée en malgache : jamais (« Eny », « Tsia » y sont des mots ordinaires) ; l'accord se
+    // donne touche maintenue, et ce segment-là passe par Whisper (`malagasy` faux).
+    if let Some(p) = ctx.pilot.as_ref().filter(|p| p.accord_ouvert_avant(debut_parole(t)))
+        && !t.forced_cut
+        && !t.malagasy
+        && p.mot_d_accord(&t.text)
+    {
+        info!(segment = t.segment_id, "réponse transmise au pilote (accord en attente)");
+        annuler_corrections(ctx);
+        p.utterance(Utterance {
+            segment_id: t.segment_id,
+            text: t.text.clone(),
+            detected_at: t.detected_at,
+            backend: t.backend,
+            forced_cut: false,
+            ptt: false,
+            origine: Origine::Micro,
+            speech_end_at: t.speech_end_at,
+            transcribed_at: t.transcribed_at,
+            audio_ms: t.audio_ms,
+            inference_ms: t.inference_ms,
+        });
+        return String::new();
+    }
     // Tâche du pilote en cours hors du mode pilote (sortie pendant la tâche) : « Ajanony »,
     // « Eny », « Tsia » dits seuls vont au pilote, jamais tapés.
+    // Dictée en malgache : jamais (« Eny », « Tsia » y sont des mots ordinaires ; le pilote reste
+    // en français, ses mots de contrôle passent par le mode pilote).
     if let Some(p) = ctx.pilot.as_ref().filter(|p| p.task_active())
         && !t.forced_cut
+        && !t.malagasy
         && p.is_control_word(&t.text)
     {
         info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
@@ -907,6 +949,11 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
             backend: t.backend,
             forced_cut: false,
             ptt: false,
+            origine: Origine::Micro,
+            speech_end_at: t.speech_end_at,
+            transcribed_at: t.transcribed_at,
+            audio_ms: t.audio_ms,
+            inference_ms: t.inference_ms,
         });
         return String::new();
     }
@@ -953,7 +1000,8 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
                 // Jamais tapé non plus (« Soit valide » au milieu du texte serait du bruit).
                 info!(segment = t.segment_id, motif = %r.describe(), "commande Entrée ignorée (pause insuffisante)");
                 ctx.events.send(AppEvent::Notify {
-                    text: "Dites « Alefa » seul, après une pause.".into(),
+                    text: if t.malagasy { "Dites « Envoie » seul, après une pause." } else { "Dites « Alefa » seul, après une pause." }
+                        .into(),
                     kind: ToastKind::Info,
                 });
                 return String::new();
@@ -992,7 +1040,8 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
     let app = fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default();
     let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
-    let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
+    let smart = !t.malagasy && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     // Jonction (espace, casse) seulement si le curseur n'a pas pu bouger : même fenêtre, même
     // contrôle avec le focus, et aucune frappe ni aucun clic de l'utilisateur depuis.
     let input_seq = userinput::seq();
@@ -1103,7 +1152,8 @@ fn deliver_remote(t: &Transcript, ctx: &OutputCtx, screen: &str, source: synergy
     // Le curseur de ce PC n'a pas bougé, mais la phrase suivante ici ne continue pas celle-ci.
     *last = None;
     let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
-    let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
+    let smart = !t.malagasy && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     let window = Duration::from_secs(ctx.injection.join_window_s as u64);
     let epoch = ctx.clean.as_ref().map(|c| c.epoch.load(Ordering::Relaxed));
     let result = match ctx.relays.as_ref() {
@@ -1576,6 +1626,13 @@ struct App {
     ptt_mic: bool,
     /// Voix du pilote (None : `[pilot] voix = false`, ou pilote indisponible).
     voix: Option<Voix>,
+    /// Accord vocal en attente : la voix ne dit que sa question (rien ne doit parler avant elle).
+    accord_voix: bool,
+    /// Dernière bulle demandée par `AppEvent::Notify` (la réponse écrite du pilote passe par là) :
+    /// l'avertissement de lecture la reprend au lieu de l'effacer.
+    derniere_bulle: Option<(String, ToastKind, Instant)>,
+    /// L'avertissement de lecture a déjà été montré dans cet état d'écoute.
+    lecture_annoncee: std::cell::Cell<bool>,
     /// Session verrouillée : la voix se tait.
     locked: bool,
     busy: bool,
@@ -1608,6 +1665,8 @@ struct App {
     listen_epoch: Arc<AtomicU64>,
     /// Mode réunion.
     meeting: MeetingState,
+    /// Case « Dictée en malgache » : bascule en cours, bulles.
+    mg_menu: crate::malgache::MenuSwitch,
 }
 
 /// Lance l'application (mode normal). Renvoie le code de sortie.
@@ -1788,6 +1847,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         log_text: cfg.log.log_text,
         kb,
     };
+    // Identifiant de la conversation Claude du pilote : une réponse venue d'une autre conversation
+    // n'est pas prise pour la sienne.
+    let session_claude = crate::pilot::claude_paths(&pilot_env).0.join("session.id");
     if cfg.pilot.cerveau == PilotBrain::Claude {
         let (dir, pc_md) = crate::pilot::claude_paths(&pilot_env);
         crate::pilot::claude::start(crate::pilot::claude::Session::new(dir, pc_md), sink.clone());
@@ -1799,6 +1861,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             None
         }
     };
+    // Canal local du pilote (essais par la voie réelle, accords vocaux, hooks de Claude).
+    if let Some(p) = pilot.as_ref() {
+        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone());
+    }
     let ctx = OutputCtx {
         pilot: pilot.clone(),
         injection: cfg.injection.clone(),
@@ -1833,6 +1899,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         .spawn(move || output_loop(tr_rx, ctx))
         .context("création du thread sv-output")?;
 
+    let mg_menu = crate::malgache::MenuSwitch::at_startup(&cfg.engine.dictation_language);
     let mut app = App {
         cfg,
         cfg_path,
@@ -1862,6 +1929,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         ptt_held: false,
         ptt_mic: false,
         voix: None,
+        accord_voix: false,
+        derniere_bulle: None,
+        lecture_annoncee: std::cell::Cell::new(false),
         locked: false,
         busy: false,
         backend: BackendState::Loading,
@@ -1883,6 +1953,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         correction_auto,
         listen_epoch,
         meeting: MeetingState::default(),
+        mg_menu,
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -1903,6 +1974,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
 
     // 7. Raccourcis, icône, bouton flottant.
     app.init_ui();
+    app.maj_voix_possible();
     for w in cfg_warnings {
         toast::show(&w, ToastKind::Warning);
     }
@@ -1958,6 +2030,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         let mut a = a1.borrow_mut();
         while let Ok(ev) = rx.try_recv() {
             a.handle(ev);
+            a.maj_voix_possible();
         }
         a.refresh_ui();
     };
@@ -2041,6 +2114,90 @@ fn apply_with_fallback(hk: &mut hotkeys::Hotkeys, wanted: &HotkeySettings) -> Re
 /// Libellé d'un raccourci actif pour le menu et les bulles (« aucun » s'il n'y en a pas).
 fn hotkey_label(spec: &str) -> String {
     if spec.trim().is_empty() { "aucun".into() } else { hotkeys::display_hotkey(spec) }
+}
+
+/// Ce qui dit un texte et rend son numéro : la voix du pilote (un compteur dans les tests).
+trait Diseur {
+    fn dire(&self, texte: &str) -> u64;
+    /// Lecture demandée : attend plus longtemps la fin de la parole de l'utilisateur.
+    fn lire(&self, texte: &str) -> u64;
+}
+
+impl Diseur for Voix {
+    fn dire(&self, texte: &str) -> u64 {
+        Voix::dire(self, texte)
+    }
+    fn lire(&self, texte: &str) -> u64 {
+        Voix::lire(self, texte)
+    }
+}
+
+/// Au-delà (une vingtaine de secondes de voix), un texte est une lecture longue : réponse de
+/// ChatGPT ou bloc `[lire]`. Une première ligne ne dépasse jamais cette longueur.
+const LECTURE_LONGUE: usize = 300;
+
+/// Vrai si ce texte est une lecture demandée (elle attend plus longtemps la fin de la parole).
+fn est_une_lecture(texte: &str, lecture: bool) -> bool {
+    lecture || texte.chars().count() > LECTURE_LONGUE
+}
+
+/// Avertissement du début d'une lecture longue pendant que le micro écoute : il n'entend rien tant
+/// que la voix parle, et voici comment la couper (sans la touche du pilote aussi). Une ligne, une
+/// seule fois par état d'écoute (`deja`). None : texte court, micro coupé (rien ne se perd), ou
+/// déjà montré.
+fn bulle_de_lecture(texte: &str, ecoute: bool, touche: Option<&str>, deja: bool) -> Option<String> {
+    if deja || !ecoute || texte.chars().count() <= LECTURE_LONGUE {
+        return None;
+    }
+    let touche = touche.map(|t| format!("touche du pilote ({t}), ou ")).unwrap_or_default();
+    Some(format!("Lecture à voix haute, rien n'est dicté pendant ce temps. Pour la couper : {touche}changez d'état d'écoute."))
+}
+
+/// Une bulle plus récente que cela est encore à lire : l'avertissement de lecture la reprend.
+const BULLE_RECENTE: Duration = Duration::from_secs(2);
+
+/// Ce que montre la bulle de l'avertissement de lecture : une bulle chasse la précédente, donc la
+/// réponse écrite qui vient d'être affichée (`derniere` : texte, genre, âge) est reprise au-dessus
+/// de l'avertissement, avec son genre. Sans bulle récente : l'avertissement seul.
+fn bulle_avec_reponse(derniere: Option<(&str, ToastKind, Duration)>, avertissement: &str) -> (String, ToastKind) {
+    match derniere {
+        Some((t, genre, age)) if age < BULLE_RECENTE && !t.trim().is_empty() => (format!("{t}\n{avertissement}"), genre),
+        _ => (avertissement.to_string(), ToastKind::Info),
+    }
+}
+
+/// Bulle d'une lecture abandonnée : rien n'a été lu, et voici où la retrouver (la bulle de la
+/// réponse a disparu depuis longtemps).
+const LECTURE_ABANDONNEE: &str =
+    "Lecture abandonnée (vous parliez encore) : rien n'a été lu. Dites « montre Claude », ou ouvrez ChatGPT, pour la lire.";
+
+/// Un changement d'état d'écoute (raccourci, icône, raccourci du pilote) fait taire la voix : il
+/// existe toujours un geste sans la touche du pilote. Sauf pendant un accord vocal : sa question
+/// doit être dite en entier.
+fn changement_d_etat_coupe_la_voix(accord_voix: bool) -> bool {
+    !accord_voix
+}
+
+/// Applique cette règle à la voix `voix` (appelé à chaque changement d'état d'écoute).
+fn couper_au_changement_d_etat(accord_voix: bool, voix: &crate::voix::Poignee) {
+    if changement_d_etat_coupe_la_voix(accord_voix) {
+        voix.couper();
+    }
+}
+
+/// Confie `texte` à la voix, ou non : jamais pendant un accord vocal (`accord` : seule sa question
+/// est dite, elle-même confiée avec `accord` à faux), ni quand la voix n'est pas permise (réunion,
+/// session verrouillée) ou absente. Rend son numéro s'il lui a été confié.
+fn confier<D: Diseur>(accord: bool, permise: bool, voix: Option<&D>, texte: &str) -> Option<u64> {
+    confier_texte(accord, permise, voix, texte, false)
+}
+
+/// Le même ; `lecture` : lecture demandée (`Diseur::lire`).
+fn confier_texte<D: Diseur>(accord: bool, permise: bool, voix: Option<&D>, texte: &str, lecture: bool) -> Option<u64> {
+    if accord || !permise {
+        return None;
+    }
+    voix.map(|v| if lecture { v.lire(texte) } else { v.dire(texte) })
 }
 
 /// Validation des raccourcis pour le dialogue (fonction simple, sans capture).
@@ -2199,6 +2356,7 @@ impl App {
                 hotkey_toggle: self.meeting.hotkey_toggle.clone(),
                 hotkey_pause: self.meeting.hotkey_pause.clone(),
             },
+            dictation_malagasy: crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language),
         }
     }
 
@@ -2240,6 +2398,11 @@ impl App {
     }
 
     fn handle(&mut self, ev: AppEvent) {
+        // Essais en cours par le canal du pilote : bulles et questions leur sont rendues (la voix
+        // l'est par `prononcer`, qui sait si le texte a vraiment été confié à la voix).
+        if let Some(p) = self.pilot.as_ref() {
+            crate::pilot::canal::observer(p, &ev);
+        }
         match ev {
             AppEvent::TrayClick if self.meeting.live.is_some() => self.dictation_blocked(),
             AppEvent::Hotkey(HotkeyAction::ToggleListening | HotkeyAction::TogglePilot) | AppEvent::Float(FloatEvent::Clicked)
@@ -2306,7 +2469,10 @@ impl App {
                 toast::show("Sooavoice tourne déjà (icône dans la zone de notification).", ToastKind::Info)
             }
             AppEvent::Housekeeping => self.housekeeping(),
-            AppEvent::Notify { text, kind } => toast::show(&text, kind),
+            AppEvent::Notify { text, kind } => {
+                toast::show(&text, kind);
+                self.derniere_bulle = Some((text, kind, Instant::now()));
+            }
             AppEvent::NotifyAction { text, kind, action } => toast::show_action(&text, kind, action),
             AppEvent::Relay(r) => self.on_relay(r),
         }
@@ -2331,6 +2497,9 @@ impl App {
         }
         let was = self.mode;
         self.mode = m;
+        couper_au_changement_d_etat(self.accord_voix, crate::voix::poignee());
+        // Nouvel état : la prochaine lecture longue y est annoncée de nouveau.
+        self.lecture_annoncee.set(false);
         // Le micro suit maintenant l'état, plus la touche du pilote.
         self.ptt_mic = false;
         crate::vad::set_pilot_capture(m == Mode::Pilote);
@@ -2413,22 +2582,73 @@ impl App {
         let r = Reglage::new(&self.cfg.pilot.voix_nom, self.cfg.pilot.voix_vitesse as f32);
         match &self.voix {
             Some(v) => v.regler(r),
-            None => match Voix::demarrer(r, crate::voix::poignee().clone(), crate::vad::user_speaking) {
-                Ok(v) => self.voix = Some(v),
-                Err(e) => warn!("voix du pilote indisponible : {e:#}"),
-            },
+            // Une lecture demandée attend le vrai silence d'une dictée (`lecture_doit_attendre`).
+            None => {
+                let (occupe, occupe_lecture) = (crate::vad::user_speaking, crate::vad::lecture_doit_attendre);
+                match Voix::demarrer_avec(r, crate::voix::poignee().clone(), occupe, occupe_lecture, Some(self.abandon_de_lecture())) {
+                    Ok(v) => self.voix = Some(v),
+                    Err(e) => warn!("voix du pilote indisponible : {e:#}"),
+                }
+            }
         }
     }
 
-    /// Dit ce qui se dit de `texte`. Jamais pendant une réunion (elle enregistre les haut-parleurs)
-    /// ni session verrouillée : la bulle suffit.
+    /// Ce que fait la voix quand elle abandonne une lecture demandée : une bulle, jamais le silence.
+    fn abandon_de_lecture(&self) -> crate::voix::Abandon {
+        let sink = self.sink.clone();
+        Box::new(move || sink.send(AppEvent::Notify { text: LECTURE_ABANDONNEE.into(), kind: ToastKind::Warning }))
+    }
+
+    /// Dit ce qui se dit de `texte` : la première ligne, puis le bloc `[lire]` en entier s'il y en
+    /// a un.
     fn dire(&self, texte: &str) {
-        // Bureau relu aussi : Windows signale une reconnexion alors que l'écran reste verrouillé.
-        let permis = self.meeting.live.is_none() && !self.locked && foreground::input_desktop_is_default();
-        if let Some(v) = self.voix.as_ref().filter(|_| permis)
-            && let Some(t) = crate::pilot::parole::a_dire(texte)
+        for t in crate::pilot::parole::dits(texte) {
+            self.prononcer(&t, false);
+        }
+    }
+
+    /// Dit `texte` tel quel (déjà préparé pour la voix). Une lecture (réponse de ChatGPT, bloc
+    /// `[lire]`) attend jusqu'à une minute que l'utilisateur se taise ; longue, elle est annoncée
+    /// par une bulle si le micro écoute (une fois par état d'écoute, sous la réponse écrite qui
+    /// vient d'être affichée). Jamais pendant une réunion (elle
+    /// enregistre les haut-parleurs), ni session verrouillée, ni pendant un accord vocal (seule sa
+    /// question est dite, quel que soit le chemin du texte) : la bulle suffit. Les essais en cours
+    /// apprennent si le texte a été confié à la voix, et sous quel numéro. `lecture` : réponse de
+    /// ChatGPT à lire.
+    fn prononcer(&self, texte: &str, lecture: bool) {
+        let n = confier_texte(self.accord_voix, self.voix_permise(), self.voix.as_ref(), texte, est_une_lecture(texte, lecture));
+        // Lecture longue confiée à la voix alors que le micro écoute : il sera sourd tout ce temps.
+        if n.is_some()
+            && let Some(b) =
+                bulle_de_lecture(texte, self.mode.listening(), self.ptt_key.as_ref().map(|k| k.label.as_str()), self.lecture_annoncee.get())
         {
-            v.dire(&t);
+            self.lecture_annoncee.set(true);
+            let derniere = self.derniere_bulle.as_ref().map(|(t, genre, quand)| (t.as_str(), *genre, quand.elapsed()));
+            let (bulle, genre) = bulle_avec_reponse(derniere, &b);
+            toast::show(&bulle, genre);
+        }
+        // Mesure : relie la phrase (journal du pilote) au texte numéro `n` de la voix. Jamais le texte.
+        info!(texte = ?n, lecture, caracteres = texte.chars().count(), "voix : texte du pilote à dire");
+        if let Some(p) = self.pilot.as_ref() {
+            crate::pilot::canal::voix_observee(p, texte, n, lecture);
+        }
+    }
+
+    /// Bureau relu aussi : Windows signale une reconnexion alors que l'écran reste verrouillé.
+    fn voix_permise(&self) -> bool {
+        self.meeting.live.is_none() && !self.locked && foreground::input_desktop_is_default()
+    }
+
+    /// Dit au pilote si une question peut être dite maintenant (mêmes conditions que `dire`, le
+    /// bureau de saisie étant relu par le pilote lui-même) et si un oui peut lui parvenir : sinon,
+    /// un accord vocal demandé est refusé au lieu d'attendre une réponse impossible. Lui dit aussi
+    /// si ce oui peut être dit sans la touche (mode pilote en mains libres).
+    fn maj_voix_possible(&self) {
+        if let Some(p) = self.pilot.as_ref() {
+            let touche = self.ptt_key.is_some();
+            let sans_touche = self.mode == Mode::Pilote && !(self.cfg.pilot.ecoute == PilotListen::Touche && touche);
+            p.set_sans_touche(sans_touche);
+            p.set_voix_possible(self.voix.is_some() && self.meeting.live.is_none() && !self.locked && (sans_touche || touche));
         }
     }
 
@@ -2460,14 +2680,43 @@ impl App {
             }
             // Question gardée à l'écran jusqu'à la réponse, réaffichée après une autre bulle.
             PilotEvent::Question(q) => {
+                if q.is_none() {
+                    self.accord_voix = false;
+                }
                 toast::set_sticky(q.as_deref().map(|t| (t, ToastKind::Warning)));
                 if let Some(q) = q {
                     self.dire(&q);
                 }
             }
+            // Question d'un accord : affichée jusqu'à la réponse. La voix est coupée et sa file
+            // vidée, puis la question lui est confiée mot pour mot (sans `parole::dits`, qui
+            // abrège), suivie de la consigne ; jusqu'à la fin de l'accord, elle ne dira rien d'autre.
+            // Le pilote reçoit les numéros des deux textes : il suit ce qui en est réellement sorti
+            // avant d'accepter un oui. Impossible à dire : il refuse l'accord.
+            PilotEvent::QuestionAccord { id, texte, consigne } => {
+                // Ce qui se disait (réponse de Claude, lecture de ChatGPT) est coupé et ne sera
+                // pas repris : dit par une bulle, jamais perdu sans un mot.
+                if !self.accord_voix && crate::voix::poignee().parle() {
+                    toast::show("Ce qui se disait est coupé par la demande d'accord et ne sera pas repris : le texte reste à l'écran.", ToastKind::Info);
+                }
+                self.accord_voix = true;
+                let entier = format!("{texte} {consigne}");
+                toast::set_sticky(Some((&entier, ToastKind::Warning)));
+                crate::voix::poignee().couper();
+                let permise = self.voix_permise();
+                let confiee = confier(false, permise, self.voix.as_ref(), &texte).zip(confier(false, permise, self.voix.as_ref(), &consigne));
+                if let Some(p) = self.pilot.as_ref() {
+                    match confiee {
+                        Some((question, consigne)) => p.question_confiee(id, question, consigne),
+                        None => p.question_muette(id),
+                    }
+                    crate::pilot::canal::voix_observee(p, &entier, confiee.map(|c| c.0), false);
+                }
+            }
             PilotEvent::Dire(t) => self.dire(&t),
+            PilotEvent::Lire(t) => self.prononcer(&t, true),
             PilotEvent::Taire => crate::voix::poignee().couper(),
-            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) => {}
+            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
         }
     }
 
@@ -2796,6 +3045,7 @@ impl App {
                 }
             }
             MenuAction::LearnCommands => self.learn_commands(),
+            MenuAction::ToggleDictationMalagasy => self.toggle_dictation_malagasy(),
             MenuAction::Quit => msgloop::quit(),
         }
     }
@@ -2813,6 +3063,27 @@ impl App {
             Ok(_) => info!("apprentissage des commandes lancé"),
             Err(e) => toast::show(&format!("Apprentissage des commandes impossible : {e}"), ToastKind::Error),
         }
+    }
+
+    /// Case « Dictée en malgache » (logique : `malgache::MenuSwitch`). Refusée pendant une réunion :
+    /// le moteur la transcrit en français et ne doit pas charger 1 Go à ce moment ; la case revient
+    /// à son état au rafraîchissement du menu.
+    fn toggle_dictation_malagasy(&mut self) {
+        if self.meeting.live.is_some() || self.meeting.finishing() {
+            toast::show(crate::malgache::MSG_MEETING, ToastKind::Warning);
+        } else {
+            let on = !crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
+            let bubble = self.mg_menu.request(on, &mut self.cfg.engine.dictation_language);
+            self.save_config();
+            if let Some(e) = self.engine.as_ref() {
+                e.set_dictation_mode(on);
+            }
+            info!(malagasy = on, "langue de la dictée demandée");
+            if let Some((msg, kind)) = bubble {
+                toast::show(msg, kind);
+            }
+        }
+        userinput::restore_foreground_after_menu();
     }
 
     fn on_audio(&mut self, a: AudioEvent) {
@@ -2849,6 +3120,8 @@ impl App {
     fn on_engine(&mut self, e: EngineEvent) {
         match e {
             EngineEvent::Backend(s) => {
+                // Pas de bulle répétée pour l'état renvoyé après le chargement du modèle malgache.
+                let bubble = self.mg_menu.backend_toast(&self.backend, &s);
                 match &s {
                     BackendState::Loading => info!("chargement du modèle"),
                     BackendState::Gpu { device_name } => {
@@ -2859,7 +3132,9 @@ impl App {
                     }
                     BackendState::CpuFallback { reason } => {
                         warn!("mode CPU de secours : {reason}");
-                        toast::show(&format!("Mode CPU de secours : {reason}"), ToastKind::Warning);
+                        if bubble {
+                            toast::show(&format!("Mode CPU de secours : {reason}"), ToastKind::Warning);
+                        }
                     }
                     BackendState::Unavailable { reason } => {
                         error!("transcription indisponible : {reason}");
@@ -2868,13 +3143,15 @@ impl App {
                             // Sinon chaque phrase finirait en erreur, avec une bulle à chaque fois.
                             self.set_mode(Mode::Coupe);
                         }
-                        toast::show(
-                            &format!(
-                                "Transcription indisponible : {reason}.{} Menu > Réessayer le GPU.",
-                                if stopped { " Écoute coupée." } else { "" }
-                            ),
-                            ToastKind::Error,
-                        );
+                        if bubble || stopped {
+                            toast::show(
+                                &format!(
+                                    "Transcription indisponible : {reason}.{} Menu > Réessayer le GPU.",
+                                    if stopped { " Écoute coupée." } else { "" }
+                                ),
+                                ToastKind::Error,
+                            );
+                        }
                     }
                 }
                 self.backend = s;
@@ -2885,6 +3162,22 @@ impl App {
             EngineEvent::Error(e) => {
                 error!("moteur : {e}");
                 toast::show(&format!("Erreur de transcription : {e}"), ToastKind::Error);
+            }
+            // Langue effective de la dictée (mode malgache) ; échec : la dictée reste en français.
+            EngineEvent::DictationMode { malagasy, error } => {
+                info!(malagasy, "langue de la dictée");
+                if let Some(e) = &error {
+                    error!("mode malgache : {e}");
+                }
+                let (bubble, changed) =
+                    self.mg_menu.on_engine(malagasy, error.as_deref(), &mut self.cfg.engine.dictation_language);
+                if changed {
+                    // Échec : la case se décoche, le réglage revient au français.
+                    self.save_config();
+                }
+                if let Some((msg, kind)) = bubble {
+                    toast::show(&msg, kind);
+                }
             }
         }
     }
@@ -3793,6 +4086,116 @@ fn create_float_shown(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sin
 mod tests {
     use super::*;
 
+    /// Pendant un accord vocal, aucun texte n'est confié à la voix, quel que soit son chemin
+    /// (`Dire`, `Lire`, question de Freefall) ; pas non plus en réunion ni session verrouillée.
+    #[test]
+    fn rien_n_est_confie_a_la_voix_pendant_un_accord() {
+        struct Compteur(std::cell::Cell<u64>);
+        impl Diseur for Compteur {
+            fn dire(&self, _texte: &str) -> u64 {
+                self.0.set(self.0.get() + 1);
+                self.0.get()
+            }
+            fn lire(&self, _texte: &str) -> u64 {
+                self.0.set(self.0.get() + 100);
+                self.0.get()
+            }
+        }
+        let v = Compteur(std::cell::Cell::new(0));
+        assert_eq!(confier(true, true, Some(&v), "réponse de ChatGPT"), None);
+        assert_eq!(confier(false, false, Some(&v), "en réunion"), None);
+        assert_eq!(v.0.get(), 0, "rien n'a atteint la voix");
+        assert_eq!(confier(false, true, None::<&Compteur>, "voix coupée"), None);
+        // Hors accord : confié, avec son numéro (la question de l'accord passe par ce chemin).
+        assert_eq!(confier(false, true, Some(&v), "question"), Some(1));
+        assert_eq!(confier(false, true, Some(&v), "consigne"), Some(2));
+        // Lecture demandée : même règle (jamais pendant un accord), par la voie qui attend plus.
+        assert_eq!(confier_texte(true, true, Some(&v), "lecture", true), None);
+        assert_eq!(confier_texte(false, true, Some(&v), "lecture", true), Some(102));
+    }
+
+    /// Lecture longue : annoncée quand le micro écoute, avec un geste qui la coupe sans la touche ;
+    /// une réponse courte et la dictée ordinaire ne changent pas.
+    #[test]
+    fn lecture_longue_annoncee_et_coupable() {
+        let court = "C'est fait.";
+        let long = "mot ".repeat(200);
+        // Texte court : dit comme avant, sans bulle, quel que soit l'état du micro.
+        assert!(!est_une_lecture(court, false));
+        assert_eq!(bulle_de_lecture(court, true, Some("F9"), false), None);
+        assert_eq!(bulle_de_lecture(&"x".repeat(LECTURE_LONGUE), true, None, false), None, "une première ligne n'est jamais annoncée");
+        // Réponse de ChatGPT, même courte, et bloc long : lectures (attente longue).
+        assert!(est_une_lecture(court, true) && est_une_lecture(&long, false));
+        // Micro coupé : rien ne se perd, pas de bulle.
+        assert_eq!(bulle_de_lecture(&long, false, Some("F9"), false), None);
+        // Micro ouvert : la bulle dit que rien n'est dicté et donne toujours un geste sans touche.
+        let sans = bulle_de_lecture(&long, true, None, false).unwrap();
+        assert!(sans.contains("rien n'est dicté") && sans.contains("changez d'état d'écoute") && !sans.contains("touche"), "{sans}");
+        let avec = bulle_de_lecture(&long, true, Some("F9"), false).unwrap();
+        assert!(avec.contains("touche du pilote (F9)") && avec.contains("changez d'état d'écoute"), "{avec}");
+        // Une ligne, et une seule fois par état d'écoute.
+        assert!(!avec.contains('\n') && avec.chars().count() < 140, "{avec}");
+        assert_eq!(bulle_de_lecture(&long, true, Some("F9"), true), None, "déjà montrée dans cet état");
+        // Changer d'état coupe la voix, sauf la question d'un accord.
+        assert!(changement_d_etat_coupe_la_voix(false));
+        assert!(!changement_d_etat_coupe_la_voix(true));
+        // L'abandon ne prétend pas que le texte est à l'écran : il dit où le retrouver.
+        assert!(LECTURE_ABANDONNEE.contains("rien n'a été lu") && LECTURE_ABANDONNEE.contains("montre Claude"));
+        assert!(!LECTURE_ABANDONNEE.contains("à l'écran"));
+    }
+
+    /// L'avertissement de lecture n'efface pas la réponse écrite qui vient d'être affichée : il
+    /// s'y ajoute. Une bulle ancienne n'est pas reprise.
+    #[test]
+    fn avertissement_de_lecture_sous_la_reponse() {
+        let av = "Lecture à voix haute.";
+        let ms = Duration::from_millis;
+        // Réponse affichée à l'instant : reprise en entier, question finale comprise, puis l'avertissement.
+        let reponse = "Claude : le message est prêt.\nJe l'envoie ?";
+        let (b, genre) = bulle_avec_reponse(Some((reponse, ToastKind::Info, ms(5))), av);
+        assert_eq!(b, format!("{reponse}\n{av}"));
+        assert_eq!(genre, ToastKind::Info);
+        // Son genre est gardé (un avertissement reste un avertissement).
+        assert_eq!(bulle_avec_reponse(Some(("Attention.", ToastKind::Warning, ms(100))), av).1, ToastKind::Warning);
+        // Bulle ancienne (déjà lue ou disparue), vide, ou aucune : l'avertissement seul.
+        for d in [Some((reponse, ToastKind::Warning, BULLE_RECENTE)), Some((reponse, ToastKind::Info, ms(60_000))), Some((" ", ToastKind::Info, ms(5))), None] {
+            assert_eq!(bulle_avec_reponse(d, av), (av.to_string(), ToastKind::Info));
+        }
+    }
+
+    /// Changement d'état d'écoute : la voix en cours est réellement coupée, sauf pendant un accord
+    /// vocal (sa question est dite en entier).
+    #[test]
+    fn changement_d_etat_coupe_reellement() {
+        let p = crate::voix::Poignee::default();
+        let n = p.numero_d_essai();
+        couper_au_changement_d_etat(true, &p);
+        assert!(!p.coupee(n), "question d'accord : jamais coupée");
+        couper_au_changement_d_etat(false, &p);
+        assert!(p.coupee(n), "lecture en cours : coupée");
+    }
+
+    /// Accord vocal hors pilote : le début de la parole est sa fin moins sa durée. Un mot commencé
+    /// avant l'ouverture de l'accord n'est pas détourné vers le pilote (il est tapé) ; un mot
+    /// commencé après l'est.
+    #[test]
+    fn debut_de_parole_et_ouverture_de_l_accord() {
+        let base = Instant::now();
+        let s = Duration::from_millis;
+        let ouverture = Some(base + s(10_000));
+        let mot = |fin_ms: u64, audio_ms: u32| Transcript { speech_end_at: base + s(fin_ms), audio_ms, ..transcript("oui", false) };
+        // Commencé 2 s avant l'ouverture, fini après elle : dictée.
+        let avant = mot(10_500, 2_500);
+        assert_eq!(debut_parole(&avant), base + s(8_000));
+        assert!(!crate::pilot::parole_apres(ouverture, debut_parole(&avant)));
+        // Commencé après l'ouverture : réponse à l'accord.
+        let apres = mot(13_000, 2_500);
+        assert_eq!(debut_parole(&apres), base + s(10_500));
+        assert!(crate::pilot::parole_apres(ouverture, debut_parole(&apres)));
+        // Aucun accord ouvert : jamais détourné.
+        assert!(!crate::pilot::parole_apres(None, debut_parole(&apres)));
+    }
+
     /// Le bouton flottant doit être VISIBLE dès sa création par l'App (défaut float_visible = true).
     /// Crée une petite fenêtre ~0,1 s dans la session de l'utilisateur
     /// (scripts/test-interactive.ps1 -Filter bouton_flottant -IncludeIgnored).
@@ -3861,6 +4264,7 @@ mod tests {
             meeting: false,
             pilot: false,
             ptt: false,
+            malagasy: false,
         }
     }
 
@@ -4008,6 +4412,55 @@ mod tests {
         assert!(sans.ends_with("texte d'origine rétabli."), "{sans}");
         let avec = texte_restaure("Correction auto", "rien corrigé", &r, true);
         assert!(avec.contains("presse-papiers") && avec.contains("remplacée"), "{avec}");
+    }
+
+    /// Un oui ou un non dit hors du mode pilote pendant un accord vocal va au pilote ET abandonne
+    /// la correction en cours (contrat §1 bis : le pilote va agir sur le champ).
+    #[test]
+    fn reponse_a_l_accord_abandonne_la_correction() {
+        use crate::pilot::{Desktop, PilotEnv, PilotHandle, fake_command};
+        use crate::pilot::quick::QuickCommand;
+        struct NoDesk;
+        impl Desktop for NoDesk {
+            fn quick(&mut self, _c: &QuickCommand) -> Result<crate::pilot::quick::Effet, String> {
+                Ok(crate::pilot::quick::Effet::default())
+            }
+            fn escape_twice(&mut self) {}
+        }
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-accord-correction-{}", std::process::id()));
+        let (ptx, _prx) = unbounded();
+        let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, cerveau: PilotBrain::Freefall, ..Default::default() };
+        let env = PilotEnv { desktop: Box::new(NoDesk), record: None, work_dir: dir.join("pilote"), status_file: None, freefall_config: None, log_text: false, kb: None };
+        let pilot = PilotHandle::spawn(s, env, EventSink::detached(ptx)).unwrap();
+        let service = CorrectHandle::detachee();
+        let k = CorrectCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)), Some(service.clone()), AutoPartage::default());
+        let (tx, _rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: Some(pilot.clone()),
+            injection: InjectionSettings::default(),
+            history: None,
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(k)),
+        };
+        let fin = Instant::now();
+        pilot.marquer_accord_pour_essai(Some(fin - Duration::from_secs(5)));
+        let a = service.corriger(" il viens demain".into(), false, None, |_| {});
+        assert!(!a.est_annulee());
+        let t = Transcript { segment_id: u64::MAX / 2 + 951, speech_end_at: fin, audio_ms: 500, ..transcript("Oui.", false) };
+        assert!(pilot.accord_ouvert_avant(debut_parole(&t)) && pilot.mot_d_accord(&t.text));
+        let mut last = None;
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert!(a.est_annulee(), "la réponse à l'accord annule la correction");
+        pilot.marquer_accord_pour_essai(None);
+        pilot.shutdown();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// « Amboary » n'est jamais tapé ni mis dans l'historique (point d'entrée du correcteur).
@@ -4168,9 +4621,9 @@ mod tests {
         use crate::pilot::quick::QuickCommand;
         struct NoDesk(Arc<Mutex<Vec<String>>>);
         impl Desktop for NoDesk {
-            fn quick(&mut self, c: &QuickCommand) -> Result<(), String> {
+            fn quick(&mut self, c: &QuickCommand) -> Result<crate::pilot::quick::Effet, String> {
                 self.0.lock().unwrap().push(c.describe());
-                Ok(())
+                Ok(crate::pilot::quick::Effet::default())
             }
             fn escape_twice(&mut self) {}
         }
@@ -4232,14 +4685,53 @@ mod tests {
         assert_eq!(h[0].dest.as_deref(), Some("→ non tapée (tâche du pilote en cours)"));
         assert!(!h[0].delivered);
         assert!(rx.try_iter().any(|e| matches!(e, AppEvent::Notify { .. })));
+        // Dictée en malgache : « Ajanony », « Eny » y sont des mots ordinaires, jamais transmis au
+        // pilote (le pilote reste en français) ; non tapés non plus, la tâche continue.
+        let mg = |text: &str, id: u64| Transcript { malagasy: true, ..seg(text, id, false) };
+        assert_eq!(deliver(&mg("Ajanony.", 5), &ctx, &mut last), "");
+        assert_eq!(deliver(&mg("Eny.", 6), &ctx, &mut last), "");
+        assert!(pilot.task_active());
+        assert_eq!(history.recent(10).unwrap().len(), 3, "phrases malgaches « non tapées »");
         // « Ajanony » dit en dictée pendant la tâche : transmis au pilote (arrêt), pas tapé.
         assert_eq!(deliver(&seg("Ajanony !", 4, false), &ctx, &mut last), "");
         wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::TaskEnded { .. })));
         assert!(!pilot.task_active());
-        assert_eq!(history.recent(10).unwrap().len(), 1, "le mot de contrôle n'est pas « non tapé »");
+        assert_eq!(history.recent(10).unwrap().len(), 3, "le mot de contrôle n'est pas « non tapé »");
         pilot.shutdown();
         assert!(!pilot.task_active());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Mode malgache (segments transcrits par le modèle malgache) : « Colle », « Efface », « Efface
+    /// tout », « Envoie » ; les mots malgaches et les anciennes commandes y sont du texte. Mêmes
+    /// règles (coupes forcées, cases du menu) ; le français ne change pas.
+    #[test]
+    fn mode_malgache_commandes_francaises() {
+        let mg = |text: &str, forced: bool| Transcript { malagasy: true, ..transcript(text, forced) };
+        let on = Arc::new(AtomicBool::new(true));
+        let pc = PasteCtx::new(&legacy(), on.clone());
+        assert_eq!(pc.command(&mg("Kaola.", false)), Some(Command::Paste));
+        for t in ["Apetaho.", "Alefa.", "Alpha.", "Sooa colle.", "Sooa valide.", "Kala."] {
+            assert_eq!(pc.command(&mg(t, false)), None, "{t:?}");
+        }
+        assert_eq!(pc.command(&mg("Aovoa.", false)), Some(Command::Enter));
+        assert_eq!(pc.command(&mg("Tena lava be ity fehezanteny ity", true)), None);
+        assert_eq!(pc.command(&mg("Kaola.", false)), None, "suite d'un segment coupé de force");
+        assert_eq!(pc.command(&mg("Kaola.", false)), Some(Command::Paste));
+        on.store(false, Ordering::Relaxed);
+        assert_eq!(pc.command(&mg("Kaola.", false)), None, "désactivée dans le menu");
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("Kaola.", false)), None);
+        assert_eq!(pc.command(&transcript("Apetaho.", false)), Some(Command::Paste));
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        assert_eq!(cc.command(&mg("Efasa.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&mg("Efa stoa.", false)), Some(Command::CleanAll));
+        assert_eq!(cc.command(&mg("Fafao.", false)), None);
+        assert_eq!(cc.command(&mg("Fafao daholo.", false)), None);
+        assert_eq!(cc.command(&transcript("Fafao.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&transcript("Efasa.", false)), None);
+        cc.all_enabled.store(false, Ordering::Relaxed);
+        assert_eq!(cc.command(&mg("Efa stoa.", false)), None, "désactivée dans le menu");
     }
 
     /// Commande seulement si prononcée seule : pas dans un segment coupé de force, ni juste après
@@ -4439,6 +4931,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             let mut last = None;
             let sent = deliver(&tr("Apetaho.", 1), &ctx, &mut last);
@@ -4550,6 +5043,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             let mut last = None;
             let mut sent = Vec::new();
@@ -4747,6 +5241,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             // Livraison sur un autre thread pendant que celui-ci pompe les messages (le collage attend
             // que la zone de texte lise le presse-papiers).

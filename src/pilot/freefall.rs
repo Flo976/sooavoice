@@ -24,6 +24,69 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Lignes d'erreur gardées (dernier motif d'un refus).
 const STDERR_KEEP: usize = 20;
 
+// ------------------------------------------------------------------ témoin de tâche en cours
+
+/// Témoin posé par l'application dans son dossier de travail (`%LOCALAPPDATA%\Sooavoice\pilote`)
+/// tant qu'une tâche Freefall tourne : `pilote-souris` refuse pendant ce temps (deux souris à la
+/// fois se contrediraient). Freefall peut être lancé par la voix sans `pilote-ordre` : c'est donc
+/// l'application, et elle seule, qui le pose et l'enlève.
+pub const FICHIER_TEMOIN: &str = "freefall.temoin";
+
+/// Au-delà de cet âge, un témoin illisible ne compte plus (application morte en l'écrivant).
+const TEMOIN_ILLISIBLE_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Témoin posé : enlevé à sa destruction (fin de la tâche, arrêt, panique rattrapée).
+#[derive(Debug)]
+pub struct Temoin(PathBuf);
+
+impl Temoin {
+    /// Écrit `<pid de l'application> <pid de Freefall> <tâche>` dans `dossier\freefall.temoin`.
+    pub fn poser(dossier: &Path, pid_application: u32, pid_freefall: u32, tache: u64) -> std::io::Result<Temoin> {
+        let f = dossier.join(FICHIER_TEMOIN);
+        std::fs::write(&f, contenu_du_temoin(pid_application, pid_freefall, tache))?;
+        Ok(Temoin(f))
+    }
+
+    /// Récrit le témoin avec le numéro de Freefall, connu une fois le processus lancé (le témoin
+    /// est posé avant, numéro 0 : l'application vivante suffit à le dire vivant).
+    pub fn completer(&self, pid_application: u32, pid_freefall: u32, tache: u64) -> std::io::Result<()> {
+        std::fs::write(&self.0, contenu_du_temoin(pid_application, pid_freefall, tache))
+    }
+}
+
+impl Drop for Temoin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Contenu du témoin (pur, testé).
+fn contenu_du_temoin(pid_application: u32, pid_freefall: u32, tache: u64) -> String {
+    format!("{pid_application} {pid_freefall} {tache}\n")
+}
+
+/// Le témoin dit-il qu'une tâche tourne ? (pur, testé) Vivant si l'un des deux processus vit
+/// encore (`vivant(pid)`). Illisible : vivant s'il a moins de 10 minutes (dans le doute, la
+/// souris attend ; un témoin abandonné par une application morte ne bloque pas au-delà).
+pub fn temoin_vivant(contenu: &str, age: std::time::Duration, vivant: impl Fn(u32) -> bool) -> bool {
+    let pids: Vec<u32> = contenu.split_whitespace().take(2).filter_map(|m| m.parse().ok()).collect();
+    if pids.len() < 2 {
+        return age < TEMOIN_ILLISIBLE_MAX;
+    }
+    pids.iter().any(|p| *p != 0 && vivant(*p))
+}
+
+/// Témoin de `dossier` présent et vivant (lecture du disque ; absent : faux).
+pub fn freefall_en_cours(dossier: &Path, vivant: impl Fn(u32) -> bool) -> bool {
+    let f = dossier.join(FICHIER_TEMOIN);
+    let Ok(contenu) = std::fs::read_to_string(&f) else {
+        // Présent mais illisible (tenu, droits) : dans le doute, en cours.
+        return f.exists();
+    };
+    let age = std::fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+    temoin_vivant(&contenu, age, vivant)
+}
+
 // ------------------------------------------------------------------ analyse des lignes
 
 /// Résultat final d'une tâche : `result: <statut> after N turn(s), M command(s): <résumé> [<erreur>]`.
@@ -473,6 +536,35 @@ impl Drop for Started {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temoin_de_freefall() {
+        use std::time::Duration;
+        assert_eq!(contenu_du_temoin(12, 34, 5), "12 34 5\n");
+        let c = contenu_du_temoin(12, 34, 5);
+        // Vivant tant que l'application ou Freefall vit.
+        assert!(temoin_vivant(&c, Duration::ZERO, |p| p == 34));
+        assert!(temoin_vivant(&c, Duration::from_secs(9999), |p| p == 12));
+        assert!(!temoin_vivant(&c, Duration::ZERO, |_| false), "les deux sont morts : témoin abandonné");
+        // Illisible : vivant seulement s'il est récent.
+        assert!(temoin_vivant("xx", Duration::from_secs(5), |_| false));
+        assert!(!temoin_vivant("xx", Duration::from_secs(601), |_| true));
+        // Sur disque : posé puis enlevé à la destruction.
+        let dir = std::env::temp_dir().join(format!("sooavoice-temoin-ff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!freefall_en_cours(&dir, |_| true), "absent");
+        // Posé avant le lancement (Freefall encore sans numéro) : vivant par l'application.
+        let t = Temoin::poser(&dir, 12, 0, 5).unwrap();
+        assert!(freefall_en_cours(&dir, |p| p == 12));
+        assert!(!freefall_en_cours(&dir, |p| p == 0), "le numéro 0 n'est jamais tenu pour vivant");
+        t.completer(12, 34, 5).unwrap();
+        assert!(freefall_en_cours(&dir, |p| p == 34));
+        assert!(!freefall_en_cours(&dir, |_| false));
+        drop(t);
+        assert!(!dir.join(FICHIER_TEMOIN).exists() && !freefall_en_cours(&dir, |_| true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
     #[test]
     fn lignes_de_progression() {

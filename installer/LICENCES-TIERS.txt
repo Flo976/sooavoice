@@ -3,9 +3,10 @@
 Bibliothèques livrées à côté de sooavoice.exe
 - cublas64_13.dll, cublasLt64_13.dll : NVIDIA cuBLAS (CUDA Toolkit 13.1). Fichiers redistribuables
   selon le contrat de licence du CUDA Toolkit : https://docs.nvidia.com/cuda/eula/
-- onnxruntime.dll, onnxruntime_providers_shared.dll : ONNX Runtime, licence MIT.
+- onnxruntime.dll, onnxruntime_providers_shared.dll : ONNX Runtime 1.28.2 (celui de sherpa-onnx 2.0.4),
+  licence MIT.
   https://github.com/microsoft/onnxruntime
-- sherpa-onnx-c-api.dll : sherpa-onnx (k2-fsa), licence Apache 2.0.
+- sherpa-onnx-c-api.dll : sherpa-onnx 2.0.4 (k2-fsa), licence Apache 2.0.
   https://github.com/k2-fsa/sherpa-onnx
 - msvcp140.dll, vcruntime140.dll, vcruntime140_1.dll : bibliothèques d'exécution Microsoft
   Visual C++, redistribuables avec Visual Studio 2022.
@@ -30,3 +31,12 @@ Modèles téléchargés par scripts\fetch-models.ps1 (ils ne sont pas dans l'ins
   avec des restrictions d'usage.
 - Qwen3.5-2B et Qwen3.5-4B (Alibaba Qwen, correcteur ; fichiers GGUF Q4_K_M d'Unsloth),
   licence Apache 2.0. Téléchargés seulement si le correcteur est demandé.
+
+Modèle installé à part (mode malgache ; ni dans l'installateur, ni dans fetch-models.ps1)
+- w2v-bert-malagasy-int8 (%LOCALAPPDATA%\Sooavoice\models\w2v-bert-malagasy-int8) : export
+  sherpa-onnx int8 de Flo976/w2v-bert-malagasy, licence CC-BY-4.0.
+  https://huggingface.co/Flo976/w2v-bert-malagasy
+  Dérivé de badrex/w2v-bert-2.0-malagasy-asr (CC-BY-4.0,
+  https://huggingface.co/badrex/w2v-bert-2.0-malagasy-asr), lui-même affiné à partir de
+  facebook/w2v-bert-2.0 (Meta, licence MIT, https://huggingface.co/facebook/w2v-bert-2.0).
+  Modifications : réexport ONNX au format sherpa-onnx et quantification int8.

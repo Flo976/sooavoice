@@ -409,9 +409,19 @@ impl Engine {
 
     /// Comme `transcribe`, avec la probabilité « pas de parole » de Whisper.
     pub fn transcribe_raw(&self, samples: &[f32], opts: &DecodeOptions) -> Result<(String, f32)> {
+        self.transcribe_raw_lang(samples, opts, "fr")
+    }
+
+    /// Comme `transcribe_raw`, dans une autre langue (banc : Whisper forcé en malgache, « mg »).
+    pub fn transcribe_raw_lang(
+        &self,
+        samples: &[f32],
+        opts: &DecodeOptions,
+        language: &str,
+    ) -> Result<(String, f32)> {
         // Un état par appel : simple, le coût de création est inclus dans les mesures du socle.
         let mut state = self.ctx.create_state().map_err(|e| anyhow!("create_state : {e:?}"))?;
-        let out = run_full(&mut state, samples, opts, "fr")?;
+        let out = run_full(&mut state, samples, opts, language)?;
         Ok((out.text, out.no_speech))
     }
 }
@@ -564,6 +574,17 @@ impl SlowMonitor {
     }
 }
 
+/// Moteur demandé pour un segment : choisi EXPLICITEMENT par l'appelant. Seule la dictée peut
+/// aller au modèle malgache ; réunions (direct et passe finale), pilote, banc et `OfflineEngine`
+/// restent en Whisper français.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Voie {
+    /// Whisper français, quel que soit le mode de la dictée.
+    Whisper,
+    /// Dictée : modèle malgache si ce mode est actif (malgache.rs), sinon Whisper français.
+    Dictee,
+}
+
 /// Résultat d'une transcription par le cœur.
 #[derive(Debug, Clone)]
 pub struct CoreOutput {
@@ -605,6 +626,11 @@ struct Core {
     /// Passe finale de réunion en cours : faisceau propre (GPU) et pas de bascule « GPU trop
     /// occupé » (des morceaux de 25 s sont normalement plus longs à transcrire qu'une phrase).
     job_beam: Option<i32>,
+    /// Modèle malgache : chargé au premier passage en malgache, puis gardé (emplacement à part,
+    /// `cpu` reste le repli du Whisper français).
+    mg: Option<crate::malgache::Malagasy>,
+    /// Dictée en malgache effective (mode demandé ET modèle chargé).
+    mg_on: bool,
 }
 
 impl Core {
@@ -623,7 +649,45 @@ impl Core {
             listening: false,
             discards: Default::default(),
             job_beam: None,
+            mg: None,
+            mg_on: false,
         }
+    }
+
+    /// Dictée en malgache (modèle chargé à la demande, puis gardé) ou en français. Échec du
+    /// chargement : la dictée reste en français, raison renvoyée.
+    fn set_dictation_malagasy(&mut self, on: bool) -> std::result::Result<(), String> {
+        if on && self.mg.is_none() {
+            match crate::malgache::Malagasy::load(&self.models_dir, crate::malgache::default_threads()) {
+                Ok(m) => {
+                    tracing::info!(fils = m.threads, chargement_ms = m.load_time.as_millis() as u64, "modèle malgache chargé");
+                    self.mg = Some(m);
+                }
+                Err(e) => {
+                    self.mg_on = false;
+                    crate::malgache::set_active(false);
+                    return Err(format!("{e:#}"));
+                }
+            }
+        }
+        self.mg_on = on;
+        self.settings.dictation_language = if on { crate::malgache::LANG_CODE } else { "fr" }.into();
+        crate::malgache::set_active(on);
+        Ok(())
+    }
+
+    /// Segment de dictée transcrit par le modèle malgache (CPU) et son post-traitement.
+    fn transcribe_malagasy(&mut self, samples: &[f32], vocab: &VocabSnapshot) -> Result<CoreOutput> {
+        let m = self.mg.as_ref().context("modèle malgache non chargé")?;
+        let t0 = Instant::now();
+        let raw = m.transcribe(samples)?;
+        let inference_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let (text, discard_reason) = crate::malgache::postprocess(&raw, audio_ms(samples.len()), &vocab.replacements);
+        if let Some(r) = &discard_reason {
+            let motive = r.split(" (").next().unwrap_or(r).to_string();
+            *self.discards.entry(motive).or_default() += 1;
+        }
+        Ok(CoreOutput { text, raw_text: raw, discard_reason, inference_ms, backend: BackendKind::Cpu })
     }
 
     fn model_path(&self, p: &Path) -> PathBuf {
@@ -856,7 +920,11 @@ impl Core {
     /// Transcrit un segment avec le backend actif ; erreur GPU → bascule CPU et nouvel essai ;
     /// GPU trop lent → bascule CPU pour les segments suivants.
     /// `pilot` : segment du mode pilote, prompt précédé des mots de contrôle (Ajanony, Tsia).
-    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, pilot: bool) -> Result<CoreOutput> {
+    /// `voie` : Whisper, ou dictée (malgache si ce mode est actif).
+    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, pilot: bool, voie: Voie) -> Result<CoreOutput> {
+        if voie == Voie::Dictee && self.mg_on {
+            return self.transcribe_malagasy(samples, vocab);
+        }
         let prompt = match (self.settings.use_prompt, pilot) {
             (false, _) => String::new(),
             (true, false) => vocab.prompt.clone(),
@@ -1000,7 +1068,7 @@ impl OfflineEngine {
     /// `beam` : faisceau sur GPU pour cette passe (None = réglage de la dictée).
     pub fn transcribe_piece(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot, beam: Option<i32>) -> Result<Option<String>> {
         self.core.job_beam = Some(beam.unwrap_or(self.core.settings.gpu_beam_size as i32));
-        let r = self.core.transcribe(samples_16k, vocab, false, false).map(|o| o.text);
+        let r = self.core.transcribe(samples_16k, vocab, false, false, Voie::Whisper).map(|o| o.text);
         self.core.job_beam = None;
         r
     }
@@ -1013,7 +1081,7 @@ impl OfflineEngine {
     /// Texte final dans `text` ; segment jeté (silence, hallucination) → `text` vide.
     pub fn transcribe(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot) -> Result<Transcript> {
         let start = Instant::now();
-        let out = self.core.transcribe(samples_16k, vocab, false, false)?;
+        let out = self.core.transcribe(samples_16k, vocab, false, false, Voie::Whisper)?;
         Ok(Transcript {
             segment_id: 0,
             origin: AudioOrigin::Microphone,
@@ -1031,6 +1099,7 @@ impl OfflineEngine {
             meeting: false,
             pilot: false,
             ptt: false,
+            malagasy: false,
         })
     }
 }
@@ -1084,6 +1153,8 @@ enum Cmd {
     SetSlowMs(u32),
     SetListening(bool),
     Shutdown,
+    /// Dictée en malgache (true) ou en français (false).
+    SetDictationMode(bool),
 }
 
 /// À l'arrêt, délai maximal pour transcrire les phrases encore en file (la dernière phrase dictée
@@ -1140,6 +1211,12 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::SetListening(on));
     }
 
+    /// Dictée en malgache ou en français (menu). Émet Backend(Loading) au premier chargement du
+    /// modèle malgache, puis l'état final et `EngineEvent::DictationMode` (avec l'erreur éventuelle).
+    pub fn set_dictation_mode(&self, malagasy: bool) {
+        let _ = self.cmd.send(Cmd::SetDictationMode(malagasy));
+    }
+
     /// Envoi de tâches au thread moteur depuis un autre thread (passe finale de la réunion).
     pub fn job_sender(&self) -> JobSender {
         JobSender { cmd: self.cmd.clone() }
@@ -1190,11 +1267,33 @@ fn engine_thread(
             emit(EngineEvent::Backend(s));
         }
     };
+    let start_mg = crate::malgache::wants_malagasy(&settings.dictation_language);
     let mut core = Core::new(settings, models_dir, false);
     emit(EngineEvent::Backend(BackendState::Loading));
     core.init();
     flush(&mut core);
     let mut last_activity = Instant::now();
+
+    // Langue de la dictée : Loading au premier chargement du modèle malgache, puis état final
+    // (comme RetryGpu) et langue effective ; échec → reste en français, erreur signalée.
+    let switch_dictation = |core: &mut Core, on: bool| {
+        let loading = on && core.mg.is_none();
+        if loading {
+            emit(EngineEvent::Backend(BackendState::Loading));
+        }
+        let error = core.set_dictation_malagasy(on).err();
+        if loading {
+            core.changed = true;
+        }
+        if let Some(e) = &error {
+            tracing::warn!("dictée en malgache impossible : {e}");
+        }
+        emit(EngineEvent::DictationMode { malagasy: core.mg_on, error });
+    };
+    if start_mg {
+        switch_dictation(&mut core, true);
+        flush(&mut core);
+    }
 
     // Applique une commande ; false = arrêt demandé.
     let apply = |core: &mut Core, vocab: &mut Arc<VocabSnapshot>, cmd: Cmd| -> bool {
@@ -1209,6 +1308,7 @@ fn engine_thread(
             Cmd::ForceCpu(on) => core.set_force_cpu(on),
             Cmd::SetSlowMs(ms) => core.set_slow_ms(ms),
             Cmd::SetListening(on) => core.listening = on,
+            Cmd::SetDictationMode(on) => switch_dictation(core, on),
             // Traitée dans la boucle (elle a besoin de la file des segments).
             Cmd::Job(_) => {}
             Cmd::Shutdown => return false,
@@ -1223,8 +1323,12 @@ fn engine_thread(
             return;
         }
         emit(EngineEvent::Busy { segment_id: seg.id });
+        // Seule la dictée peut aller au malgache : réunion en direct et pilote restent en français.
+        let voie = if seg.meeting || seg.pilot { Voie::Whisper } else { Voie::Dictee };
+        // Langue de CE segment (la bascule n'a lieu qu'entre deux segments, dans ce thread).
+        let malagasy = voie == Voie::Dictee && core.mg_on;
         let busy = Transcribing::start();
-        let result = core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot);
+        let result = core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot, voie);
         drop(busy);
         match result {
             Ok(o) => {
@@ -1248,6 +1352,7 @@ fn engine_thread(
                             meeting: seg.meeting,
                             pilot: seg.pilot,
                             ptt: seg.ptt,
+                            malagasy,
                         });
                     }
                     None => {
@@ -1292,7 +1397,7 @@ fn engine_thread(
                 process(&mut *core, vocab, seg);
             }
             core.job_beam = Some(beam.unwrap_or(core.settings.gpu_beam_size as i32));
-            let r = core.transcribe(samples, vocab, false, false).map(|o| o.text);
+            let r = core.transcribe(samples, vocab, false, false, Voie::Whisper).map(|o| o.text);
             core.job_beam = None;
             flush(&mut *core);
             r
@@ -1533,6 +1638,38 @@ mod tests {
         );
         h.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictee_malgache_sans_modele_reste_en_francais() {
+        let dir = tmp("engine-mg");
+        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+        let (_seg_tx, seg_rx) = crossbeam_channel::bounded::<SpeechSegment>(16);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let settings = EngineSettings { prefer_gpu: false, dictation_language: "mg".into(), ..Default::default() };
+        let h = EngineHandle::spawn(settings, dir.join("models"), Arc::new(VocabSnapshot::default()), seg_rx, out_tx, EventSink::detached(ev_tx)).unwrap();
+        // Démarrage en malgache, modèle absent : Loading, puis langue effective française avec l'erreur.
+        let next_mode = || loop {
+            match ev_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                AppEvent::Engine(EngineEvent::DictationMode { malagasy, error }) => return (malagasy, error),
+                _ => continue,
+            }
+        };
+        let (mg, err) = next_mode();
+        assert!(!mg);
+        assert!(err.as_deref().is_some_and(|e| e.contains("introuvable")), "{err:?}");
+        assert!(!crate::malgache::dictation_is_malagasy());
+        h.set_dictation_mode(false);
+        assert_eq!(next_mode(), (false, None));
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voie_par_defaut_whisper_hors_dictee() {
+        // Sans modèle malgache chargé, la dictée reste sur Whisper même si la voie est « Dictee ».
+        let core = Core::new(EngineSettings { dictation_language: "mg".into(), ..Default::default() }, PathBuf::from("absent"), true);
+        assert!(!core.mg_on && core.mg.is_none());
     }
 
     /// Test d'intégration avec les vrais modèles (%LOCALAPPDATA%\Sooavoice\models) et un WAV

@@ -9,6 +9,211 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
+## Mode pilote : délais (18 décembre 2026)
+
+**Aucune mesure n'a encore été faite** sur le pilote fusionné (cerveau Claude, ouvertures et
+rangement vérifiés, verrous, outils) : ni avec la voix, ni sur le vrai bureau. Seuls les tests
+unitaires ont tourné. Ce qui est en place pour mesurer :
+
+- une ligne « pilote : phrase traitée » par phrase dans `sooavoice.log` : `detection_ms` (fin de la
+  parole → fin détectée), `transcription_ms`, `attente_ms`, `action_ms`, `total_ms`, avec la
+  décision et l'origine (`micro`, `essai`, `local`) ;
+- « pilote : ordre simple exécuté » : `execution_ms` (lancement) et `fenetre_ms` (attente de la
+  fenêtre, 5 s au plus) ;
+- « pilote : accord » : `attente_ms` entre la demande et le verdict ;
+- `sooavoice.exe pilote-essai "<phrase>" --touche` : durée de chaque événement et délai jusqu'à la
+  réponse de Claude, par la voie réelle (UTILISATION.md § 7 bis, « Essai sans micro »).
+
+À mesurer en premier : le délai entre la fin de la parole et le premier effet visible d'un ordre
+simple ; le délai jusqu'à la première parole de Claude ; le coût de la vérification d'une ouverture
+et d'un rangement ; la durée d'un accord vocal (question dite, réponse, verdict).
+
+## Mode pilote : souris de Claude, `pilote-souris` (21 décembre 2026)
+
+**Aucun vrai geste n'a encore été mesuré** : ni clic, ni double clic, ni clic droit, ni survol, ni
+molette, ni question d'accord. Les chiffres du contrat (`docs/superpowers/specs/2026-12-21-pilote-souris-voix-design.md`,
+« Rapidité » : ≈ 1,3 s par clic par nom, 95e centile ≤ 2,5 s ; `survol` ≈ 1,0 s ; `defiler`
+≈ 0,6 s, revu à ≈ 1 s au lot 4 ; `pilote-ecran --reperes` ≤ 600 ms) sont des **objectifs**, pas
+des mesures.
+
+### Ce qui a été mesuré : essais à blanc (`--sans-action`)
+
+Le 21/12/2026, PC de Florent (Windows 11, un écran 2560×1440), **build de mise au point non
+optimisé** (`cargo build --no-default-features`, profil `dev`) : les durées d'un build `release`
+devraient être plus courtes, elles restent à mesurer. Fenêtre active : Chrome sur une page de
+résultats de recherche (nombre d'éléments lus en vue brute non relevé). `--sans-action` lit la fenêtre, la cible,
+l'élément sous le point (une lecture, sans l'attente de 400 ms) et le voisinage, juge, et
+s'arrête : ni premier plan, ni geste, ni constat (leurs durées valent 0). 20 appels par ligne,
+par `scripts\mesure-souris.ps1` :
+
+| Commande | lecture (médiane / 95e c.) | total de la commande | processus entier |
+|---|---|---|---|
+| `pilote-souris clic active "Retour" --sans-action` (bouton de la barre d'outils) | 36 / 40 ms | 168 / 184 ms | 182 / 205 ms |
+| `pilote-souris defiler active --crans 3 --sans-action` (document de la page, `ScrollPattern`) | 37 / 40 ms | 58 / 62 ms | 71 / 78 ms |
+
+- « lecture » : lecture à plat et recherche de la cible par son nom (contrôle 4) ; objectif
+  ≤ 100 ms : tenu ici, sur une page déjà éveillée.
+- « total » : du début de la commande à sa dernière ligne ; « processus entier » : temps vu de
+  l'extérieur (lancement compris, ≈ 14 ms de plus). Pour `clic`, l'écart entre lecture et total
+  (≈ 130 ms) comprend la lecture sous le point et celle du voisinage (jusqu'à 20 000 noms lus) pour
+  le verrou ; elles n'ont pas été chronométrées à part.
+- Un nom **absent** dans un navigateur coûte 2,6 à 2,8 s de lecture (12 appels, même page) : la page est
+  relue pendant 2 s (`REVEIL_NAVIGATEUR`), au cas où le navigateur se réveille, avant le code 2.
+- Pas mesuré : le premier appel dans un navigateur endormi (le contrat l'estime à 2 s au plus).
+
+### Méthode (à suivre pour les vrais gestes)
+
+```powershell
+# à blanc (défaut : --sans-action ajouté, rien ne bouge)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mesure-souris.ps1 -Exe target\release\sooavoice.exe -N 20 clic active "Retour"
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mesure-souris.ps1 -Exe target\release\sooavoice.exe -N 20 defiler active --crans 3
+# vrais gestes : seulement sur la page ou la fenêtre d'essai, Florent prévenu
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mesure-souris.ps1 -Exe target\release\sooavoice.exe -N 20 -Reel clic <fenêtre d'essai> "<bouton>"
+```
+
+Les options du script (`-Exe`, `-N`, `-Reel`, `-Montrer`) s'écrivent en entier **avant** le geste ;
+tout le reste est transmis à `pilote-souris`, et une option du script écrite après le geste (ou
+abrégée, « -R ») est refusée, jamais prise pour `-Reel`. `--sans-action` n'est ajouté que s'il
+manque ; `-Montrer` imprime la commande qui serait lancée, sans rien lancer.
+
+Le script lance N fois la commande, lit la dernière ligne de chaque sortie
+(`durées : lecture … ms, premier plan … ms, geste … ms, constat … ms, total … ms`, que des
+nombres, jamais de nom) et le temps du processus entier, puis imprime médiane, 95e centile, minimum
+et maximum de chaque durée, et les codes de sortie. Le format de la ligne est lié au script par le
+test `ligne_des_durees_lue_par_la_mesure`.
+
+À mesurer ensuite, dans l'ordre du contrat (« Essais réels ») :
+
+1. lecture seule sur Chrome, Edge, l'Explorateur, les Paramètres : `pilote-ecran --reperes`
+   (durée de la recherche des points, nombre d'éléments en vue brute et en vue contrôle,
+   lisibilité des chiffres) et `pilote-souris … --sans-action`, en build `release` ;
+2. fenêtre Win32 d'essai : gestes reçus au bon point, curseur remis, molette avec et sans
+   « défiler les fenêtres inactives », réglage des seuils de pixels (écart moyen ≤ 6, bloc ≤ 24) ;
+3. page d'essai locale dans Edge à profil temporaire : icônes sans nom, menus, listes, canevas,
+   bouton « Envoyer » (code 3 attendu sans le oui de Florent) ;
+4. précision du pointage de Claude (`claude -p`, 20 cibles, `--numero` et `--point`) et
+   confirmation du niveau d'image standard (1 568 px de côté) ;
+5. durées des vrais gestes (20 par geste, médiane et 95e centile) : premier plan, deux lectures à
+   400 ms, geste, constat (400 ms, puis 1 s si rien n'est vu) ;
+6. une vraie tâche du mode pilote avec Florent.
+
+## Mode malgache : moteur seul (21 décembre 2026)
+
+`sooavoice.exe bench-fichiers <refs.tsv> --moteur malgache [--threads N]`, build release sans CUDA
+(`--no-default-features` : le moteur malgache tourne sur CPU dans tous les cas), sherpa-onnx 2.0.4,
+modèle `w2v-bert-malagasy-int8` (export sherpa int8). Corpus : 200 phrases courtes du test de
+`badrex/malagasy-speech-full` (978 s, locuteurs jamais vus). Texte mesuré = texte final de la
+dictée (rejet du bruit et post-traitement compris). Mémoire : pic de l'ensemble de travail du
+processus, relevé de l'extérieur toutes les 200 ms.
+
+| Corpus | Fils | WER `wer::normalize` | WER mots/espaces | Médiane | p95 | Max | Pic mémoire |
+|---|---|---|---|---|---|---|---|
+| 200 phrases (moy. 4,9 s) | 8 | 15,19 % (273/1797) | 15,70 % | 343 ms | 436 ms | 552 ms | 1,10 Go |
+| 200 phrases | 4 | 15,19 % | 15,70 % | 530 ms | 638 ms | 763 ms | 1,10 Go |
+| 200 phrases | 2 | 15,19 % | 15,70 % | 918 ms | 1 100 ms | 1 293 ms | 1,10 Go |
+| 43 segments de 15 à 18 s (phrases mises bout à bout, 0,3 s de silence) | 8 | 18,91 % | 19,93 % | 1 980 ms | 2 241 ms | 2 483 ms | 1,98 Go |
+
+- Référence Python (WSL, même modèle) : 15,4 % sur 958 phrases, 0,36 s par phrase de 4,8 s sur
+  8 fils, 0,65 s sur 4 : l'extraction de caractéristiques et le décodage de sherpa sont conformes.
+- Relancé après le contrôle de version de la DLL (`malgache::SHERPA_VERSION`) : mêmes résultats
+  (15,19 %, 273/1797 ; 15,70 %, 261/1662 ; 0 jetée), médiane 337 ms, p95 417 ms, max 576 ms sur 8 fils.
+
+**Contrôle de la quantification (contrat § 2)** : les mêmes 200 phrases passées dans
+`infer_int8.py` (int8 publié par canal, `hf_release/w2v-bert-malagasy-onnx-int8/model.onnx`,
+onnxruntime 1.32.0, glouton, 8 fils, WSL), WER recalculé avec les deux normalisations du banc :
+
+| Export | WER `wer::normalize` | WER mots/espaces (comme jiwer) | Médiane |
+|---|---|---|---|
+| int8 publié (`infer_int8.py`) | 14,58 % (262/1797) | 15,28 % (254/1662) | 364 ms |
+| export sherpa (`bench-fichiers --moteur malgache`) | 15,19 % (273/1797) | 15,70 % (261/1662) | 337 ms |
+| **écart** | **+0,61 point** | **+0,42 point** | |
+
+Phrase par phrase : l'export sherpa fait mieux sur 11 phrases, moins bien sur 17 (172 égales) :
+écart non significatif (test du signe, p ≈ 0,34). Au seuil du contrat (0,5 point), le contrôle
+**passe** avec la normalisation des mesures Python (jiwer, celle du tableau du § 1 du contrat) et
+**dépasse** de 0,11 point avec `wer::normalize` (qui coupe aussi aux tirets et apostrophes).
+Décision laissée à l'utilisateur : garder l'export int8 de sherpa (876 Mo) ou réexporter en fp32
+(2,4 Go, plus lent, non mesuré dans Sooavoice).
+- Chargement : 1,6 à 1,75 s, dont 0,32 s de vérification SHA-256 (876 Mo).
+- Rejet du bruit (`malgache::reject_reason`) : débit des sorties brutes sur les 200 phrases,
+  min 3,6 lettres/s, 1er centile 4,2, médiane 9,7 ; seuil 2,0 lettres/s sous 3 mots : aucune
+  phrase jetée. Silence et bruit blanc faible (2 s) : sortie vide (test ignoré
+  `malgache_vrai_modele`). **Non mesuré** : souffle, clics, toux, bruit de fond réels.
+- Segments longs : délai médian au-dessus du seuil de 1,5 s du contrat, WER en hausse (jonctions
+  artificielles entre locuteurs différents : la hausse réelle est sans doute plus faible).
+- Comment : fichiers WAV 16 kHz mono et texte de référence normalisé (`refs.tsv`), passés un par un
+  dans `malgache::Malagasy` (pas de micro, pas de VAD) ; délai = transcription seule, chargement
+  exclu. Mémoire : processus `bench-fichiers` seul (sans Whisper chargé).
+- **Non mesuré** (contrat § 6) : WER de phrases dictées par l'utilisateur (`sooavoice.exe bench
+  --moteur malgache --textes <phrases malgaches>`, ou `--replay <session>`, existe mais n'a pas
+  tourné : il faut le micro) ; comparaison avec le Whisper actuel forcé en `mg` ; mémoire de l'appli
+  complète (Whisper + modèle malgache) ; build CUDA ; délai et rejet du bruit en dictée réelle au
+  micro (l'appli n'a pas été lancée) ; passe finale des réunions AVEC transcription sous 2.0.4
+  (seule la diarisation est remesurée, ci-dessous) ; voix de synthèse : seulement au travers du
+  test `malgache_commandes_tts`, pas d'écoute.
+
+**Réunions après la montée de sherpa-onnx 2.0.1 → 2.0.4** (contrat § 2, § 6.5) : jeu dégradé
+(§ « Jeu d'essai dégradé » ci-dessous), `reunion-fichier --diarisation-seule --seuil-diarisation
+0.6 --seuil-fusion 0.65`, build release CPU de la branche, empreintes vides. Comparé aux chiffres
+2.0.1 du tableau « Exactitude d'attribution » (mode auto, 0,65) :
+
+| Réunion | Intervenants 2.0.1 → 2.0.4 | Juste (système) 2.0.1 → 2.0.4 |
+|---|---|---|
+| d1-julie, d1-paul, d1-hortense | 1, 1, 1 → 1, 1, 1 | 100 % → 100 % |
+| d1-julie-forte / d1-paul-forte | 2 / 2 → 2 / 2 | 58,2 / 60,1 % → 58,5 / 57,8 % |
+| d2-julie-hortense | 2 → 2 | 99,5 % → 99,5 % |
+| d2-julie-paul | 2 → 2 | 100 % → 100 % |
+| d2-julie-paul-forte | 3 → 3 | 82,2 % → 82,2 % |
+| d3-a / d3-b | 3 / 3 → 3 / 3 | 100 % → 100 % |
+| d3-a-forte | 4 → 4 | 89,6 % → 93,0 % |
+
+Même nombre d'intervenants sur les 11 jeux ; l'attribution ne bouge que sur les variantes fortes
+(−2,3 à +3,4 points). Pas de régression de la diarisation. Durée : 13 à 38 s de diarisation
+pour 10 à 30 min d'audio.
+- Case du menu « Dictée en malgache » (bascule, bulles, retour au français sur échec) : vérifiée
+  par les tests unitaires (`malgache::tests::case_du_menu_*`, `ui::tray::tests`), pas à l'écran.
+
+## Mode malgache : commandes vocales françaises (21 décembre 2026)
+
+En mode malgache, Apetaho, Fafao, Fafao daholo et Alefa sont coupés et remplacés par « Colle »,
+« Efface », « Efface tout », « Envoie » (contrat, D2). Formes connues : `malgache.rs` (`COLLE`,
+`EFFACE`, `EFFACE_TOUT`, `ENVOIE`).
+
+**Formes relevées** (test ignoré `malgache_commandes_tts`, rien n'est joué) : chaque commande
+synthétisée par Supertonic (F1 à M5) et la voix de Windows, vitesses 0,8 / 1 / 1,25, 0,3 s de
+silence de part et d'autre, passée dans le vrai modèle malgache. Supertonic n'est pas déterministe :
+trois passages de 130 synthèses. Formes les plus fréquentes : « kaola », « kala » (Colle) ;
+« efasa », « efa sa », « efa asa », « efa » (Efface) ; « efa stoa », « efa sydoa », « efa sitoa »
+(Efface tout) ; « aovoa », « avoa », « avoay », « avoahy » (Envoie).
+
+**Contrôle sur du malgache** (corpus de WSL `milo-stt/lm/v2/corpus`, fréquences sur 50 millions
+de mots de lorenzo, wiki, train et cc100) : sont exclues les formes qui sont des mots malgaches
+(« kala », « kalo », « kaly » : chanson, repas ; « efa » : déjà ; « avoay » : fais sortir ;
+« avoaka »), celles qui s'écrivent comme une suite de mots courants (« ao voa » = « aovoa »,
+« efa toa » = « efatoa ») et les voisins à une lettre fréquents. Test ignoré
+`commandes_francaises_corpus_malgache` (`SOOAVOICE_TEST_REFS_MG`), chaque morceau de 1 à 4 mots
+de chaque phrase passé aux reconnaisseurs :
+
+| Corpus | Phrases | Morceaux | Commandes reconnues |
+|---|---|---|---|
+| corpus-mg/refs.tsv (test de badrex, dictée) | 200 | 5 451 | 0 |
+| train.txt (transcriptions) | 28 048 | 3,5 M | 0 |
+| bible.txt | 21 442 | 1,8 M | 0 |
+| lorenzo.txt (presse, forums) | 138 454 | 31,9 M | 61, toutes du français cité (« envoy », « en voie », « envoi ») |
+| wiki.txt | 109 245 | 65,1 M | 11 : « envoy » ×5, « kolle » ×3, « en voie », « envoie », « envoies » |
+
+Une tolérance d'une lettre sur des formes de 5 lettres prenait encore des mots rares (« kaoba »,
+« efana », « angoa », « raona »…, 1 à 3 fois sur 32 M) : elle ne vaut qu'à partir de 6 lettres (7
+pour Efface tout), sur un seul mot (ou derrière « efa s », « efa z » pour Efface tout).
+
+**Taux de reconnaissance** des voix de synthèse (dernier passage, formes fixées sur les deux
+premiers) : Colle 16/33, Efface 16/33, Efface tout 17/33, Envoie 13/32 ; aucune synthèse prise pour
+une autre commande. Prudent par construction : une commande ratée est tapée comme texte (visible,
+effaçable). **Non mesuré** : la voix de l'utilisateur ; le mode apprentissage
+(`apprendre-commandes` en mode malgache) range ses formes dans `colle_variants`,
+`efface_variants`, `efface_tout_variants`, `envoie_variants`, avec un avertissement si une forme
+n'est faite que de malgache courant (« kala », « efa asa »).
+
 ## Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 
 **Le cas réel** : 02/11/2026 08:09-09:03, Google Meet, 54 min, **un seul** interlocuteur
@@ -454,3 +659,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-interactive.ps1
 ```
 
 Chaque rejeu écrit `rapport.md` et `rapport.json` dans `testdata\banc-tts\rejeu-<date>-<réglages>\`.
+
+
+### Comparaison : Whisper actuel forcé en malgache (21/12/2026)
+
+Mêmes 200 phrases (`corpus-mg/refs.tsv`, test court de `badrex/malagasy-speech-full`), même normalisation
+(`wer::normalize`), `bench-fichiers --moteur whisper-mg --cpu --model ggml-large-v3-turbo-q8_0.bin --threads 8`
+(build sans CUDA : le délai n'est pas celui du GPU, la justesse si).
+
+| Moteur | WER | Délai médian |
+|---|---|---|
+| w2v-bert malgache (int8, sherpa, 8 fils) | **15,19 %** | 337 ms |
+| Whisper large-v3-turbo q8_0 forcé en `mg` (CPU) | 114,52 % (2058 erreurs / 1797 mots) | 1 432 ms |
+
+Whisper invente une orthographe phonétique (« Apoog tel samnyaf aytana… » pour « boky telo samihafa ahitana… ») :
+inutilisable comme moteur malgache.
+
+### Quantification de l'export sherpa : décision
+
+Sur 958 phrases courtes (Python, WSL, appariées) : export sherpa int8 15,44 %, int8 publié 15,41 %, fp32 15,11 % ;
+écart sherpa − publié +0,04 point, IC95 [−0,33 ; +0,42]. Sur 200 phrases : +0,42 à +0,61 point selon la normalisation,
+non significatif (11 phrases meilleures, 17 moins bonnes). L'échantillon de 958 est le plus fiable : l'export int8
+est gardé (seuil du contrat : 0,5 point).

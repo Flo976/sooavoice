@@ -333,6 +333,15 @@ impl Config {
             e.language = d.engine.language.clone();
             w.push(fix("engine.language", &format!("doit être \"fr\" (trouvé « {was} »)"), &e.language));
         }
+        // Langue de la dictée : "fr" ou "mg" (mode malgache) ; toute autre valeur → "fr".
+        let lang = e.dictation_language.trim().to_ascii_lowercase();
+        if lang != "fr" && lang != "mg" {
+            let was = e.dictation_language.clone();
+            e.dictation_language = d.engine.dictation_language.clone();
+            w.push(fix("engine.dictation_language", &format!("attendu \"fr\" ou \"mg\" (trouvé « {was} »)"), &e.dictation_language));
+        } else if lang != e.dictation_language {
+            e.dictation_language = lang;
+        }
         clamp_u32(&mut e.gpu_beam_size, 1, 8, "engine.gpu_beam_size", &mut w);
         clamp_u32(&mut e.max_prompt_chars, 0, 2_000, "engine.max_prompt_chars", &mut w);
 
@@ -363,6 +372,11 @@ impl Config {
             clean_variants(std::mem::take(&mut c.fafao_daholo_variants), "fafao_daholo_variants", 4, 28, &mut w);
         c.alefa_variants = clean_variants(std::mem::take(&mut c.alefa_variants), "alefa_variants", 3, 24, &mut w);
         c.amboary_variants = clean_variants(std::mem::take(&mut c.amboary_variants), "amboary_variants", 3, 24, &mut w);
+        c.colle_variants = clean_variants(std::mem::take(&mut c.colle_variants), "colle_variants", 3, 24, &mut w);
+        c.efface_variants = clean_variants(std::mem::take(&mut c.efface_variants), "efface_variants", 3, 24, &mut w);
+        c.efface_tout_variants =
+            clean_variants(std::mem::take(&mut c.efface_tout_variants), "efface_tout_variants", 4, 28, &mut w);
+        c.envoie_variants = clean_variants(std::mem::take(&mut c.envoie_variants), "envoie_variants", 3, 24, &mut w);
         clamp_u32(&mut c.clean_words, 1, 10, "commands.clean_words", &mut w);
         clamp_u32(&mut c.enter_min_pause_ms, 0, 10_000, "commands.enter_min_pause_ms", &mut w);
         let k = &mut self.correcteur;
@@ -733,9 +747,11 @@ mod tests {
 
     #[test]
     fn mvp_limits_and_migration() {
-        let text = "[engine]\nlanguage = \"auto\"\n\n[history]\nretention_days = 365\n\n[injection]\ncontinuation_case = \"keep\"\n";
+        let text = "[engine]\nlanguage = \"auto\"\ndictation_language = \"MG\"\n\n[history]\nretention_days = 365\n\n[injection]\ncontinuation_case = \"keep\"\n";
         let (c, w) = Config::from_toml_str(text).unwrap();
         assert_eq!(c.engine.language, "fr");
+        // Dictée en malgache gardée (casse normalisée, sans avertissement) ; Whisper reste en français.
+        assert_eq!(c.engine.dictation_language, "mg");
         assert_eq!(c.history.retention_days, 30);
         assert_eq!(c.injection.continuation_case, "smart");
         assert!(c.migrated);
@@ -751,6 +767,18 @@ mod tests {
         let (c, w) = Config::from_toml_str(&text).unwrap();
         assert_eq!(c.injection.continuation_case, "keep");
         assert!(!c.migrated && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn dictation_language_setting() {
+        assert_eq!(Config::default().engine.dictation_language, "fr");
+        // Ancien fichier sans le champ : français.
+        let (c, w) = Config::from_toml_str("version = 2\n\n[engine]\nuse_prompt = true\n").unwrap();
+        assert_eq!(c.engine.dictation_language, "fr");
+        assert!(w.iter().all(|m| !m.contains("dictation_language")), "{w:?}");
+        let (c, w) = Config::from_toml_str("[engine]\ndictation_language = \"en\"\n").unwrap();
+        assert_eq!(c.engine.dictation_language, "fr");
+        assert!(w.iter().any(|m| m.contains("engine.dictation_language")), "{w:?}");
     }
 
     #[test]
@@ -825,6 +853,25 @@ mod tests {
         assert_eq!(w.len(), 2, "{w:?}");
         let t = c.to_toml_string().unwrap();
         assert!(t.contains("legacy_sooa = true") && t.contains("alefa_variants") && t.contains("amboary_variants"), "{t}");
+    }
+
+    #[test]
+    fn variantes_du_mode_malgache_a_part() {
+        // Clés distinctes : les variantes malgaches (Apetaho…) ne sont pas touchées.
+        let text = "[commands]\napetaho_variants = [\"Apetahou\"]\ncolle_variants = [\"kaolah\", \"kaolah\"]\n\
+                    efface_variants = [\"efasah\"]\nefface_tout_variants = [\"efa sy toha\", \"une phrase bien trop longue pour une commande\"]\n\
+                    envoie_variants = [\"anvoah\"]\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.commands.apetaho_variants, vec!["Apetahou".to_string()]);
+        assert_eq!(c.commands.colle_variants, vec!["kaolah".to_string()]);
+        assert_eq!(c.commands.efface_variants, vec!["efasah".to_string()]);
+        assert_eq!(c.commands.efface_tout_variants, vec!["efa sy toha".to_string()]);
+        assert_eq!(c.commands.envoie_variants, vec!["anvoah".to_string()]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let d = Config::default();
+        assert!(d.commands.colle_variants.is_empty() && d.commands.envoie_variants.is_empty());
+        let t = c.to_toml_string().unwrap();
+        assert!(t.contains("colle_variants") && t.contains("efface_tout_variants"), "{t}");
     }
 
     #[test]

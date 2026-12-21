@@ -56,6 +56,8 @@ pub const ID_MEETING: &str = "meeting";
 pub const ID_MEETING_PAUSE: &str = "meeting_pause";
 pub const ID_VOICEPRINTS: &str = "voiceprints";
 pub const ID_MEETINGS_DIR: &str = "meetings_dir";
+/// Case « Dictée en malgache » (`[engine] dictation_language`).
+pub const ID_DICTATION_MG: &str = "dictation_malagasy";
 /// Préfixe des entrées du sous-menu Micro ; `device:` seul = périphérique par défaut.
 pub const ID_DEVICE_PREFIX: &str = "device:";
 
@@ -91,6 +93,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_VOICEPRINTS => MenuAction::Voiceprints,
         ID_MEETINGS_DIR => MenuAction::OpenMeetingsDir,
         ID_QUIT => MenuAction::Quit,
+        ID_DICTATION_MG => MenuAction::ToggleDictationMalagasy,
         other if other.starts_with(ID_CLEAN_WORDS_PREFIX) => {
             let n: u32 = other[ID_CLEAN_WORDS_PREFIX.len()..].parse().ok()?;
             if !(1..=10).contains(&n) {
@@ -210,10 +213,23 @@ fn with_hotkey(base: &str, hk: &str) -> String {
     if hk.trim().is_empty() { base.to_string() } else { format!("{base}\t{}", escape_menu_text(hk.trim())) }
 }
 
+/// Mots des commandes vocales actifs : malgaches, ou français en dictée malgache (contrat, D2).
+/// Ordre : coller, effacer, tout effacer, Entrée.
+fn command_words(menu: &MenuState) -> [&'static str; 4] {
+    if menu.dictation_malagasy {
+        ["Colle", "Efface", "Efface tout", "Envoie"]
+    } else {
+        ["Apetaho", "Fafao", "Fafao daholo", "Alefa"]
+    }
+}
+
 /// Ligne grisée des mots-clés actuels des commandes vocales.
 pub fn keywords_text(menu: &MenuState) -> String {
+    let [colle, efface, tout, entree] = command_words(menu);
+    // « Amboary » : dictée en français seulement (mot malgache ordinaire, correcteur français).
+    let corriger = if menu.dictation_malagasy { "" } else { ", Amboary = corriger" };
     format!(
-        "Mots-clés : Apetaho = coller, Fafao = effacer {} mots, Fafao daholo = tout effacer, Alefa = Entrée, Amboary = corriger",
+        "Mots-clés : {colle} = coller, {efface} = effacer {} mots, {tout} = tout effacer, {entree} = Entrée{corriger}",
         menu.clean_words
     )
 }
@@ -230,7 +246,27 @@ pub fn delai_label(n: u32) -> String {
 
 /// Entrée de la commande « Fafao » (nombre de mots du menu).
 pub fn clean_cmd_text(menu: &MenuState) -> String {
-    format!("Commande « Fafao » (effacer {} mots)", menu.clean_words)
+    format!("Commande « {} » (effacer {} mots)", command_words(menu)[1], menu.clean_words)
+}
+
+/// Entrée de la commande « Apetaho » / « Colle ».
+pub fn paste_cmd_text(menu: &MenuState) -> String {
+    format!("Commande « {} » (coller)", command_words(menu)[0])
+}
+
+/// Entrée de la commande « Fafao daholo » / « Efface tout ».
+pub fn clean_all_cmd_text(menu: &MenuState) -> String {
+    format!("Commande « {} » (tout effacer)", command_words(menu)[2])
+}
+
+/// Entrée de la commande « Alefa » / « Envoie ».
+pub fn enter_cmd_text(menu: &MenuState) -> String {
+    format!("Commande « {} » (Entrée, après une pause)", command_words(menu)[3])
+}
+
+/// Sous-menu du nombre de mots effacés.
+pub fn clean_sub_text(menu: &MenuState) -> String {
+    format!("« {} » efface", command_words(menu)[1])
 }
 
 fn retry_visible(menu: &MenuState) -> bool {
@@ -283,6 +319,8 @@ struct Built {
     device_default: CheckMenuItem,
     devices: Vec<(DeviceId, CheckMenuItem)>,
     structure: Structure,
+    dictation_mg: CheckMenuItem,
+    clean_sub: Submenu,
 }
 
 pub struct Tray {
@@ -398,10 +436,13 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.cpu_only.set_checked(menu.cpu_only);
     b.quality.set_checked(menu.quality_first);
     b.keywords.set_text(keywords_text(menu));
+    b.paste_cmd.set_text(paste_cmd_text(menu));
     b.paste_cmd.set_checked(menu.paste_command);
     b.clean_cmd.set_text(clean_cmd_text(menu));
     b.clean_cmd.set_checked(menu.clean_command);
+    b.clean_all_cmd.set_text(clean_all_cmd_text(menu));
     b.clean_all_cmd.set_checked(menu.clean_all_command);
+    b.enter_cmd.set_text(enter_cmd_text(menu));
     b.enter_cmd.set_checked(menu.enter_command);
     b.enter_soit.set_checked(menu.enter_accept_soit);
     b.enter_soit.set_enabled(menu.enter_command && menu.legacy_sooa);
@@ -418,6 +459,8 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     for (id, item) in &b.devices {
         item.set_checked(menu.selected_device.as_ref() == Some(id));
     }
+    b.dictation_mg.set_checked(menu.dictation_malagasy);
+    b.clean_sub.set_text(clean_sub_text(menu));
 }
 
 fn build_menu(menu: &MenuState) -> Result<Built> {
@@ -475,19 +518,11 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let cpu_only = CheckMenuItem::with_id(ID_CPU_ONLY, "Utiliser le processeur (sans carte graphique)", true, menu.cpu_only, None);
     let quality = CheckMenuItem::with_id(ID_QUALITY, "Priorité à la qualité (garder la carte graphique, même lente)", true, menu.quality_first, None);
     let keywords = MenuItem::with_id(ID_KEYWORDS, keywords_text(menu), false, None);
-    let paste_cmd =
-        CheckMenuItem::with_id(ID_PASTE_CMD, "Commande « Apetaho » (coller)", true, menu.paste_command, None);
+    let paste_cmd = CheckMenuItem::with_id(ID_PASTE_CMD, paste_cmd_text(menu), true, menu.paste_command, None);
     let pair = MenuItem::with_id(ID_PAIR, "Appairer une machine Linux (relais)…", true, None);
     let clean_cmd = CheckMenuItem::with_id(ID_CLEAN_CMD, clean_cmd_text(menu), true, menu.clean_command, None);
-    let clean_all_cmd = CheckMenuItem::with_id(
-        ID_CLEAN_ALL_CMD,
-        "Commande « Fafao daholo » (tout effacer)",
-        true,
-        menu.clean_all_command,
-        None,
-    );
-    let enter_cmd =
-        CheckMenuItem::with_id(ID_ENTER_CMD, "Commande « Alefa » (Entrée, après une pause)", true, menu.enter_command, None);
+    let clean_all_cmd = CheckMenuItem::with_id(ID_CLEAN_ALL_CMD, clean_all_cmd_text(menu), true, menu.clean_all_command, None);
+    let enter_cmd = CheckMenuItem::with_id(ID_ENTER_CMD, enter_cmd_text(menu), true, menu.enter_command, None);
     let enter_soit = CheckMenuItem::with_id(
         ID_ENTER_SOIT,
         "Anciennes commandes : accepter « Soit valide »",
@@ -513,7 +548,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         delai_silence.push((n, item));
     }
     let learn = MenuItem::with_id(ID_LEARN_CMDS, "Apprendre les commandes vocales…", true, None);
-    let clean_sub = Submenu::new("« Fafao » efface", true);
+    let clean_sub = Submenu::new(clean_sub_text(menu), true);
     let mut clean_words = Vec::new();
     for n in CLEAN_WORDS_CHOICES {
         let item = CheckMenuItem::with_id(
@@ -526,6 +561,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         clean_sub.append(&item)?;
         clean_words.push((n, item));
     }
+    let dictation_mg = CheckMenuItem::with_id(ID_DICTATION_MG, "Dictée en malgache", true, menu.dictation_malagasy, None);
     let retry = MenuItem::with_id(ID_RETRY_GPU, "Réessayer le GPU", true, None);
     let open_data = MenuItem::with_id(ID_OPEN_DATA, "Ouvrir le dossier des données", true, None);
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
@@ -535,7 +571,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &cpu_only, &quality])?;
+    m.append_items(&[&dictation_mg, &add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &cpu_only, &quality])?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&keywords, &paste_cmd, &clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd])?;
     if menu.legacy_sooa {
@@ -578,6 +614,8 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         device_default,
         devices,
         structure: Structure::of(menu),
+        dictation_mg,
+        clean_sub,
     })
 }
 
@@ -619,6 +657,7 @@ mod tests {
             legacy_sooa: false,
             clean_words: 5,
             meeting: Default::default(),
+            dictation_malagasy: false,
         }
     }
 
@@ -660,6 +699,7 @@ mod tests {
             (ID_MEETING_PAUSE, MenuAction::MeetingPause),
             (ID_VOICEPRINTS, MenuAction::Voiceprints),
             (ID_MEETINGS_DIR, MenuAction::OpenMeetingsDir),
+            (ID_DICTATION_MG, MenuAction::ToggleDictationMalagasy),
         ];
         for (id, action) in all {
             assert_eq!(parse_menu_id(id), Some(action));
@@ -697,6 +737,34 @@ mod tests {
         assert_eq!(device_label("Micro", true), "Micro (par défaut de Windows)");
         assert_eq!(correction_auto_text(&s), "Correction automatique (après 2 s de silence)");
         assert_eq!([delai_label(1), delai_label(5)], ["1 seconde", "5 secondes"]);
+    }
+
+    #[test]
+    fn mots_des_commandes_selon_la_langue_de_la_dictee() {
+        let mut s = state();
+        // Mode français : libellés d'avant, à l'identique (« Amboary » du correcteur compris).
+        assert_eq!(
+            keywords_text(&s),
+            "Mots-clés : Apetaho = coller, Fafao = effacer 5 mots, Fafao daholo = tout effacer, Alefa = Entrée, Amboary = corriger"
+        );
+        assert_eq!(paste_cmd_text(&s), "Commande « Apetaho » (coller)");
+        assert_eq!(clean_cmd_text(&s), "Commande « Fafao » (effacer 5 mots)");
+        assert_eq!(clean_all_cmd_text(&s), "Commande « Fafao daholo » (tout effacer)");
+        assert_eq!(enter_cmd_text(&s), "Commande « Alefa » (Entrée, après une pause)");
+        assert_eq!(clean_sub_text(&s), "« Fafao » efface");
+        // Dictée en malgache : commandes françaises.
+        s.dictation_malagasy = true;
+        assert_eq!(
+            keywords_text(&s),
+            "Mots-clés : Colle = coller, Efface = effacer 5 mots, Efface tout = tout effacer, Envoie = Entrée"
+        );
+        assert_eq!(paste_cmd_text(&s), "Commande « Colle » (coller)");
+        assert_eq!(clean_cmd_text(&s), "Commande « Efface » (effacer 5 mots)");
+        assert_eq!(clean_all_cmd_text(&s), "Commande « Efface tout » (tout effacer)");
+        assert_eq!(enter_cmd_text(&s), "Commande « Envoie » (Entrée, après une pause)");
+        assert_eq!(clean_sub_text(&s), "« Efface » efface");
+        // La case ne change pas la structure du menu (mise à jour sur place).
+        assert_eq!(Structure::of(&s), Structure::of(&state()));
     }
 
     #[test]

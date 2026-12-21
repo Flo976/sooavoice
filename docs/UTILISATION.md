@@ -182,6 +182,35 @@ terminal comme ailleurs, avec ces règles :
 Le terminal intégré d'un éditeur (VS Code) n'est pas reconnu comme terminal : il reçoit le texte
 comme un éditeur (tapé), retours à la ligne compris.
 
+### Dictée en malgache
+
+Menu de l'icône > **Dictée en malgache** (case à cocher, gardée dans `config.toml` :
+`[engine] dictation_language = "mg"`, `"fr"` par défaut).
+
+- **Cochée** : la dictée passe en malgache tout de suite, sans relancer. La première fois, bulle
+  « Chargement du modèle malgache… » (environ 2 s), puis « Dictée en malgache. » ; le modèle reste
+  ensuite en mémoire (environ 1,1 Go). Si le modèle est absent ou abîmé (taille et empreinte
+  SHA-256 vérifiées avant le chargement), une bulle d'erreur le dit, la case se décoche et la
+  dictée reste en français.
+- **Décochée** : retour immédiat au français (bulle « Dictée en français. »).
+- **Au lancement**, si la case était cochée, le modèle malgache se charge juste après celui de
+  Whisper ; s'il manque, la dictée française marche normalement (bulle d'erreur, case décochée).
+- **Texte** : minuscules sans accents (le modèle n'en a pas) ; Sooavoice ajoute la majuscule
+  initiale et le point final. Pas de vocabulaire (ce modèle n'a pas de prompt) ; les
+  **remplacements** (§ 5) s'appliquent ; la casse « intelligente » française
+  (`continuation_case`) est coupée.
+- **Commandes vocales** : en français, « Colle », « Efface », « Efface tout », « Envoie » (voir
+  « En mode malgache » ci-dessous) ; les libellés du menu suivent.
+- **Reste en français** : le mode pilote (et ses mots Ajanony, Eny, Tsia) et les réunions
+  (transcription en direct et finale). Pendant une réunion, la case ne peut pas être changée
+  (bulle) : changez-la après.
+- **Modèle** : `%LOCALAPPDATA%\Sooavoice\models\w2v-bert-malagasy-int8\` (`model.int8.onnx`,
+  876 Mo, et `tokens.txt`) : w2v-BERT 2.0 malgache (Flo976/w2v-bert-malagasy, CC-BY-4.0), sur le
+  processeur. Il n'est **pas** dans l'installateur ni dans `fetch-models.ps1`.
+- **Mesurer** : `sooavoice.exe bench-fichiers <refs.tsv> --moteur malgache [--threads N]` (fichiers
+  WAV et références, sans micro) ; `sooavoice.exe bench --moteur malgache --textes <phrases.txt>`
+  (phrases malgaches lues au micro, comme le banc français) ou `--replay <session>`.
+
 ### Commandes vocales : les mots-clés malgaches
 
 Les commandes sont des **mots malgaches**, un verbe par action, choisis parce qu'ils n'ont pas
@@ -230,6 +259,29 @@ tout effacer, Alefa = Entrée, Amboary = corriger ».
 - **Si Whisper les écrit autrement chez vous** : lancez l'apprentissage (ci-dessous), ou ajoutez
   la transcription vue dans l'historique à `apetaho_variants`, `fafao_variants`,
   `fafao_daholo_variants`, `alefa_variants` ou `amboary_variants` (§ 8, relancer l'appli).
+
+#### En mode malgache (dictée en malgache)
+
+Apetaho, Fafao, Fafao daholo et Alefa sont alors du malgache ordinaire : ils sont **tapés comme du
+texte**. Les commandes deviennent des mots **français**, dits seuls entre deux pauses, avec les
+mêmes cases du menu et les mêmes garde-fous :
+
+| Dire | Action |
+|---|---|
+| **Colle** | Ctrl+V (comme Apetaho) |
+| **Efface** | efface les 5 derniers mots dictés (comme Fafao) |
+| **Efface tout** | efface tout ce que Sooavoice a tapé ici (comme Fafao daholo) |
+| **Envoie** | touche Entrée, après une pause (comme Alefa) ; refusée si la phrase précédente finit par un mot de liaison malgache (« sy », « ary », « fa », « ka », « ny »…) il y a moins de 3 s |
+
+- Le modèle malgache écrit ces mots à sa façon (« kaola », « efasa », « efa stoa », « aovoa »…) ;
+  les formes qui sont du malgache courant (« kala », « efa », « efa asa », « avoay ») ne sont
+  **jamais** des commandes. Il en rate donc une partie (environ une sur deux avec les voix de
+  synthèse ; docs/MESURES.md) : lancez l'apprentissage **en mode malgache**, il range vos formes
+  dans `colle_variants`, `efface_variants`, `efface_tout_variants` et `envoie_variants` (les
+  variantes d'Apetaho… ne changent pas).
+- **Pilote** : il reste en français. Une phrase dictée en malgache n'est **jamais** prise pour
+  « Eny », « Tsia » ou « Ajanony » (ce sont des mots courants) ; pendant une tâche, répondez ou
+  arrêtez par le mode pilote (transcrit en français).
 
 #### Apprendre les commandes (votre voix)
 
@@ -541,6 +593,9 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
   la fait entendre (§ 7 bis).
 - **Démarrer une réunion** / **Arrêter la réunion**, **Mettre la réunion en pause**,
   **Empreintes vocales…**, **Ouvrir le dossier des réunions** : voir § 7.
+- **Dictée en malgache** : la dictée en malgache, commandes en français (voir « Dictée en
+  malgache »). Les libellés des commandes ci-dessous deviennent alors « Colle », « Efface »,
+  « Efface tout », « Envoie ».
 - **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
   un mot (voir § 4).
 - **Remplacements…** : corrige automatiquement une transcription récurrente (voir § 5).
@@ -1144,11 +1199,16 @@ contexte d'une demande à l'autre.
 | « Freefall, clique sur … » | confie la tâche à Freefall ; s'il ne la finit pas, **Claude la reprend** |
 
 - Claude agit **sans demander de permission** (`--dangerously-skip-permissions`) avec ses outils :
-  Chrome, connecteurs, fichiers. Il commande aussi les fenêtres, les applications et ChatGPT par
-  `sooavoice.exe pilote-ordre "<ordre>"`.
-- Il a pour consigne d'envoyer un mail seul si le destinataire est certain, de **demander** sinon,
-  et toujours avant un paiement ou une suppression définitive ; de ne jamais taper de mot de passe.
-  C'est une consigne donnée au modèle, pas un verrou technique.
+  Chrome, connecteurs, fichiers, et les outils de Sooavoice (voir « Les outils que Sooavoice donne à
+  Claude »).
+- Sa consigne met la **confiance** en tête : il ne dit « c'est fait » que s'il l'a constaté. Sa
+  première phrase dit le résultat et son degré : fait et constaté ; fait, non vérifié (et quoi) ;
+  pas pu (et pourquoi).
+- Il ne vous demande pas de confirmation, sauf pour une décision qui vous revient (deux contacts du
+  même nom, un texte que vous lui avez demandé de préparer). Paiement, suppression définitive,
+  envoi à un destinataire incertain : votre accord est exigé (voir « Verrous »). Un mail dont vous
+  dictez le contenu, à un destinataire certain, part sans question. Il ne tape jamais de mot de
+  passe.
 - Fermer la fenêtre termine la conversation ; la demande suivante en ouvre une autre. Quitter
   Sooavoice ne la ferme pas : elle est retrouvée au lancement suivant. Après une mise à jour de
   Sooavoice, **fermez-la** : une conversation garde la consigne de son ouverture (« Nouvelle
@@ -1165,8 +1225,21 @@ défaut de Windows). La voix est fabriquée sur le PC.
   une, au plus 300 caractères environ. Le reste est dans la bulle et dans la conversation. Sont
   dits aussi : les confirmations demandées par Freefall, les échecs, les ordres refusés, et
   « Freefall pense avoir fini » (il n'a pas vérifié). Un ordre simple réussi n'est pas annoncé.
+- **Lecture longue** : quand un texte doit être entendu en entier (un brouillon avant envoi, la
+  réponse de ChatGPT, la description de l'écran), Claude le met dans un bloc `[lire]` … `[/lire]`.
+  Le bloc est dit en entier après la première ligne, jusqu'à 4000 caractères (quatre à cinq
+  minutes) ; au-delà, la voix s'arrête en fin de phrase et dit « La suite est à l'écran. ». Le
+  code, les tableaux, les adresses web et les chemins ne sont pas dits ; quand des lignes de code
+  ou de tableau, une adresse web (même sans « https:// ») ou un morceau de code qui ne se prononce
+  pas (un montant écrit avec son symbole, une formule) ont été retirés d'un texte lu jusqu'au bout, la voix finit
+  par « Une partie du texte ne se lit pas à voix haute : elle est à l'écran. » (vous savez ainsi
+  qu'un brouillon n'a pas été entendu en entier). Un bloc de code ouvert et jamais refermé ne
+  fait pas taire la suite du texte. Les balises ne sont ni dites ni affichées.
 - **Répondre** : maintenez Ctrl droit et parlez. L'appui fait **taire la voix tout de suite**, et ce
-  qu'elle avait encore à dire est abandonné. « Ajanony » la fait taire aussi.
+  qu'elle avait encore à dire est abandonné. « Ajanony » la fait taire aussi, et tout changement
+  d'état d'écoute (raccourci d'écoute, entrée ou sortie du mode pilote) la coupe, sauf pendant une
+  question d'accord. Une lecture longue attend que vous ayez fini de parler (hors du mode pilote :
+  3 s de silence) ; si vous parlez encore au bout de 60 s, elle est abandonnée et une bulle le dit.
 - **Pendant que la voix parle, le micro est sourd** (dictée et mains libres), sinon elle serait prise
   pour vous : attendez la fin, ou maintenez la touche.
 - Si vous êtes en train de parler, la voix attend que vous ayez fini ; au bout de 10 s elle renonce,
@@ -1226,9 +1299,26 @@ commentaires » part à Freefall) :
    « Adobe Acrobat ») ; avant l'adresse : « Ouvre Paint.net » lance l'application Paint.NET si
    elle est installée ;
 4. comme **adresse** dite ou écrite : « Ouvre malt.fr », « Ouvre le site exemple point com » ;
-5. sinon, un nom court (3 mots au plus, sans « et », « pour », « dans »…) est **cherché sur
-   Google**, dans le profil Chrome par défaut (« Default ») si la base connaît Chrome, sinon dans
-   le navigateur par défaut : « Ouvre Steam » (non installé) ouvre la recherche.
+5. sinon, le nom est **inconnu**. Avec `cerveau = "claude"` (le défaut), rien n'est ouvert et la
+   phrase part à Claude, qui cherche ce que vous désignez : jamais de recherche Google à la place
+   (elle « réussirait » sans rien ouvrir de ce qui est demandé). Avec `cerveau = "freefall"`, un
+   nom court (3 mots au plus, sans « et », « pour », « dans »…) est cherché sur Google, dans le
+   profil Chrome par défaut (« Default ») si la base connaît Chrome, sinon dans le navigateur par
+   défaut. « Cherche … sur Google » lance toujours une recherche.
+
+**Ouverture vérifiée.** Après le lancement, Sooavoice attend la fenêtre (5 s au plus) et la
+reconnaît : fenêtre du programme, ou fenêtre du navigateur qui porte le nom du site. Le résultat a
+trois degrés : fait et constaté ; lancé mais non constaté (bulle « Ouverture non vérifiée : … »,
+par exemple quand une fenêtre est passée devant sans être reconnue, ou quand rien de nouveau
+n'est apparu et qu'une fenêtre déjà ouverte, devant ou derrière, porte seulement le nom dans son
+titre : un document, un dossier ou un terminal de ce nom n'est pas le programme, et cette fenêtre
+n'est pas mise au premier plan. Une application que Sooavoice ne reconnaît que par son titre
+(certaines applications du Store) et qui était déjà ouverte sans passer devant donne le même
+résultat) ; échec (rien ne s'est ouvert).
+Le profil Chrome d'une fenêtre ne se lit pas : une ouverture dans un profil est notée « profil non
+vérifiable ». Une application qui met plus de 5 s à démarrer est comptée en échec, et reprise par
+Claude. « Tu peux annuler », « peux-tu fermer la fenêtre ? » ne sont jamais pris pour un raccourci :
+ces phrases vont à Claude.
 
 La correspondance est volontairement **stricte** : « Ouvre X » ne lance jamais autre chose que X.
 Une lettre d'écart n'est tolérée que pour un nom de 6 lettres ou plus (« Affiniti »), ou en fin de
@@ -1251,6 +1341,11 @@ puis passe la phrase entière à Freefall avec la note « X vient d'être ouvert
 deuxième fois ». X inconnu (« Ouvre Steam et… ») : Freefall l'ouvre lui-même par le menu
 Démarrer, et Entrée y est demandée à la voix. `quick_commands = false` désactive aussi ceci.
 
+Avec `cerveau = "claude"`, la suite va à Claude au lieu de Freefall, précédée d'une note entre
+crochets qui dit ce que Sooavoice a constaté : « a déjà ouvert … : fenêtre constatée. Ne rouvre
+pas », « a lancé l'ouverture de … : non vérifié. Regarde l'écran avant de rouvrir », ou « a tenté
+d'ouvrir …, sans le constater : motif ». X inconnu : la phrase part telle quelle.
+
 ### Base de connaissance du PC
 
 Sooavoice apprend ce que contient **ce** PC pour ouvrir juste du premier coup, sans recherche
@@ -1267,7 +1362,7 @@ Windows à l'aveugle. Tout reste sur le PC.
   banques, paiement, impôts, santé, sites pour adultes par défaut) écarte tout domaine qui en
   contient un motif, aussi des fichiers récents. La navigation privée n'est jamais lue.
 - **Profils Chrome** : noms lus dans `Local State` (nom du profil, du raccourci, du compte, et le
-  domaine du compte : « jean@dexyu.com » → « dexyu » ; pas gmail, outlook…).
+  domaine du compte : « jean@exemple.com » → « exemple » ; pas gmail, outlook…).
 - **Dossiers** : accès rapide de l'Explorateur, récents de Windows, projets
   `%USERPROFILE%\dev\*`. Les fichiers récents qui lancent un programme (`.exe`, `.msi`, scripts
   `.js`, `.vbs`, `.ps1`, `.hta`, raccourcis…) ne sont jamais gardés : « ouvre facture » n'ouvre
@@ -1296,14 +1391,14 @@ défaut. À la voix :
 
 | Dites | Effet |
 |---|---|
-| « Ouvre Chrome avec le profil Dexyu » | Chrome dans ce profil (page de démarrage) |
+| « Ouvre Chrome avec le profil Travail » | Chrome dans ce profil (page de démarrage) |
 | « Ouvre Supabase avec le profil Travail » | le site dans ce profil (inconnu : recherche Google dans ce profil) |
-| « Ouvre Chrome avec le profil Dexyu et connecte-toi sur Supabase » | Sooavoice ouvre le site dans le profil, puis Freefall se connecte |
+| « Ouvre Chrome avec le profil Travail et connecte-toi sur Supabase » | Sooavoice ouvre le site dans le profil, puis Freefall se connecte |
 
 Un nom porté par deux profils : le plus utilisé l'emporte. Profil inconnu : bulle « Profil Chrome
 « X » inconnu », rien n'est ouvert. Sans base de connaissance (désactivée, ou pas encore chargée
 juste après le démarrage) : la phrase part à Freefall comme une tâche ordinaire. Ajoutez vos propres noms de profil par l'apprentissage
-(« Retiens : développeur, c'est le profil Dexyu »).
+(« Retiens : développeur, c'est le profil Travail »).
 
 **« … et connecte-toi ».** Toute tâche qui demande de se connecter (« Ouvre X et connecte-toi »,
 « Connecte-toi sur Supabase », même si X est inconnu ou que les ordres simples sont désactivés)
@@ -1319,7 +1414,7 @@ code de validation (2FA) est demandé : à vous de le saisir.
 | « Retiens : mon CRM, c'est app.exemple.fr » / « Retiens que mon CRM c'est app.exemple.fr » | alias : « Ouvre mon CRM » ouvre ce site (bulle « Retenu : mon CRM → app.exemple.fr ») |
 | « Retiens : la compta, c'est le dossier Factures » | alias vers un dossier de la base |
 | « Retiens : musique, c'est Spotify » | alias vers une application de la base |
-| « Retiens : développeur, c'est le profil Dexyu » | nom de profil Chrome |
+| « Retiens : développeur, c'est le profil Travail » | nom de profil Chrome |
 | « Oublie mon CRM » | supprime l'alias (bulle « Oublié : mon CRM ») |
 
 Articles et possessifs en tête sont ignorés (« mon CRM » = « le CRM » = « CRM »). Y doit être
@@ -1376,8 +1471,17 @@ reste de cette section décrit les onglets séparés.
 |---|---|
 | « Claude, corrige le test qui échoue » / « Demande à Claude de … » / « Dis à Claude … » | Claude Code dans un **nouvel onglet Windows Terminal**, visible, dossier `ClaudePilote` |
 | « Claude, dans Sooavoice, lance les tests » / « Claude, dans le dossier Factures, renomme les PDF » | même chose, dans ce dossier (base de connaissance : projets `dev\*`, accès rapide, alias) |
-| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande écrite, relue, envoyée ; l'envoi est vérifié |
+| « ChatGPT, une idée de titre » / « Demande à ChatGPT … » | **ChatGPT Desktop** ouvert ou mis au premier plan, nouvelle conversation (Ctrl+Maj+O), demande écrite, relue, envoyée ; l'envoi est vérifié. Si aucun message n'était reconnu avant le raccourci, rien ne prouve que la conversation est neuve : la bulle dit « ChatGPT : demande envoyée (nouvelle conversation non vérifiée) » |
 
+- **« … et lis-moi la réponse »** (aussi « et lis-la-moi », « et réponds-moi à voix haute », « et
+  dis-moi ce qu'il répond ») : la suite est retirée de la demande, Sooavoice envoie le reste à
+  ChatGPT, attend la fin de la réponse (2 minutes au plus ; bulle « ChatGPT réfléchit… » après 8 s
+  sans début de réponse), dit « ChatGPT répond : » puis **lit la réponse en entier** (4000
+  caractères au plus, code non dit). Le pilote reste libre pendant l'attente. « Ajanony » ou une
+  nouvelle demande à ChatGPT abandonne l'attente (bulle « réponse précédente non lue »). Si la
+  réponse ne peut pas être lue, Claude reprend, en sachant que la demande est déjà partie. Ces
+  suites ne sont reconnues qu'après « et », « puis », « ensuite » ou une virgule : « voici ma
+  lettre, lis-la » reste une demande entière.
 - **Mot-clé en tête seulement**, et pour « Claude, … » / « ChatGPT, … » suivi d'une ponctuation
   (virgule, deux-points, point) : « Claude est en retard » ou « écris à Claude que … » partent à
   Freefall comme avant, « Ouvre Claude » ouvre l'application. Variantes de transcription
@@ -1390,8 +1494,14 @@ reste de cette section décrit les onglets séparés.
   devient “ ”, `%` devient `％` ; `&`, `|`, `<`, `>` restent tels quels (aucun shell).
 - **Dossier par défaut** : `%USERPROFILE%\ClaudePilote`, créé au premier usage avec un `CLAUDE.md`
   (lancé à la voix depuis Sooavoice, tout autorisé, réponses courtes en français, description du PC
-  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md`). Ce `CLAUDE.md` n'est jamais réécrit :
-  modifiez-le à votre goût. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
+  dans `%LOCALAPPDATA%\Sooavoice\connaissance\PC.md` ; l'accord pour un paiement, une
+  suppression définitive ou un envoi à un destinataire incertain est demandé à la voix par
+  Sooavoice, pas par Claude). Sa première ligne est un marqueur de Sooavoice (version et
+  empreinte du texte). Tant que le fichier est resté tel que Sooavoice l'a écrit (marqueur et
+  texte intacts, ou copie exacte d'un ancien texte généré sans marqueur), une mise à jour le
+  remplace au prochain lancement de la conversation du pilote, ou d'un « Claude, … » dans ce
+  dossier. Dès que vous le modifiez, il est à
+  vous et n'est plus jamais réécrit ; supprimez-le pour recevoir le nouveau. Dossier nommé mais inconnu (ou absent du disque) : dossier par défaut,
   signalé dans la bulle, la demande entière est passée à Claude.
 - **Dossiers acceptés** (Claude y travaille « tout autorisé ») : projets `%USERPROFILE%\dev\*`,
   accès rapide de l'Explorateur, et dossiers appris par alias (« Retiens : compta, c'est le
@@ -1407,6 +1517,8 @@ reste de cette section décrit les onglets séparés.
   Freefall y demande toujours confirmation, « ferme la fenêtre » y reste refusé).
 - Bulles : « Claude : demande envoyée (dossier X) », « Claude : demande envoyée (conversation en
   cours) », « ChatGPT : demande envoyée » ; en cas d'échec « … : demande non envoyée (motif) ».
+  Pour Claude, « envoyée » veut dire onglet lancé, ou demande tapée dans la fenêtre revérifiée :
+  rien ne relit que Claude Code a démarré ni qu'il a reçu la demande.
   Historique : « → Claude », « → ChatGPT ». Le journal ne contient jamais le texte de la demande,
   ni le nom d'un dossier dit à la voix.
 - **Pendant une tâche Freefall**, une demande déléguée **arrête d'abord la tâche** (comme
@@ -1427,10 +1539,231 @@ plus abandonné : la voix dit « Ça n'a pas marché. Claude regarde et reprend.
 votre phrase et le motif. Il regarde l'écran, trouve ce qui bloque (fenêtre d'accueil, mauvaise
 page…), adapte et vérifie. Après trois essais différents, il s'arrête et vous pose une question.
 
-- « ChatGPT : demande envoyée » n'est affiché que si la zone de saisie s'est vidée. Un brouillon déjà
-  présent n'est jamais écrasé : c'est un échec, repris par Claude.
+- « ChatGPT : demande envoyée » n'est affiché que si l'envoi est prouvé : zone de saisie vidée, et
+  demande visible dans la conversation ou réponse commencée. Zone vidée sans cette seconde preuve :
+  « envoi non vérifié », et Claude a pour règle de ne pas renvoyer la demande à l'aveugle. Un
+  brouillon déjà présent n'est jamais écrasé, et rien n'est écrit si la conversation est illisible :
+  ce sont des échecs, repris par Claude.
 - Pas de reprise : session verrouillée, « annule le rangement » sans rien à annuler, tâche que vous
   avez arrêtée.
+
+### Verrous : paiement, suppression définitive, envoi incertain
+
+Claude agit seul, sauf pour trois gestes, qui exigent votre accord :
+
+- un **paiement** (achat, commande, abonnement, don) ;
+- une **suppression définitive** (fichier hors du dossier temporaire, corbeille vidée, compte,
+  données d'une base) ;
+- un **envoi** à un destinataire pas encore confirmé, ou depuis une messagerie web.
+
+Les onglets ouverts par « Claude, … » (voir « Déléguer à Claude Code ou ChatGPT ») sont lancés avec
+les mêmes réglages : le verrou les surveille aussi.
+
+Principe : chaque appel d'outil de la conversation Claude passe devant Sooavoice avant d'être
+exécuté. Sooavoice le laisse passer, le **refuse** (Claude
+reçoit un motif qui commence par « Verrou Sooavoice : » et doit s'y prendre autrement, ou renoncer),
+ou vous **demande l'accord** à voix haute. Tout le reste
+est libre : aucune confirmation n'est ajoutée ailleurs.
+
+**Donner l'accord.** La voix se tait, puis pose la question (« Envoyer le devis à … ? Maintenez la
+touche du pilote, puis dites oui ou non. »). La question reste affichée dans une bulle jusqu'à la
+réponse.
+
+- **Maintenez la touche du pilote et dites « oui »** (aussi « d'accord », « OK », « je confirme »,
+  « Eny »), seul. En mode pilote mains libres, la question finit par « Dites oui ou non. » et la
+  touche n'est pas nécessaire.
+- Le oui ne compte que s'il vient de votre micro et si vous avez **commencé à parler après le
+  début de la question**. Un oui dit avant, coupé, ou injecté par `pilote-essai` est ignoré.
+- « Non » (aussi « annule », « stop », « Tsia », « Ajanony ») refuse, d'où qu'il vienne. Toute autre phrase refuse aussi : rien n'est
+  fait, et la phrase suit son chemin normal.
+- **Sans réponse** dans le délai (30 s par défaut après la fin de la question, 60 s au plus) :
+  refus, la voix dit « Pas de réponse : je n'ai rien fait. ».
+- Un destinataire accepté une fois est retenu (par une empreinte, jamais son adresse en clair) :
+  les envois suivants à cette adresse ne redemandent pas.
+
+**Quand la question ne peut pas être dite, c'est non.** En **réunion**, session **verrouillée**,
+« Réponses à voix haute » décoché, ou hors du mode pilote sans touche configurée : l'accord est
+refusé tout de suite, avec une bulle (« la question ne peut pas être dite maintenant. Refusé, rien
+n'a été fait. »). De même si la voix ne se tait pas en 5 s ou si la question n'a pas commencé en
+15 s. Pendant une tâche Freefall ou un autre accord : refus aussi. Claude doit alors vous dire que
+le geste n'a pas été fait, sans le tenter autrement ni relancer le même appel de lui-même :
+redemandez-le si vous le voulez toujours.
+
+Limites à connaître : le verrou lit le nom de l'outil et ce qu'on lui passe, pas son effet. Il lit
+aussi le script qu'une commande lance (écrit dans un appel précédent) et refuse les frappes ou
+clics simulés quand un navigateur ou une messagerie est devant. Mais son analyse reste une liste de
+formes connues : une forme inhabituelle, un programme compilé ou Freefall (`pilote-ordre
+--freefall`, qui a ses propres confirmations) lui échappent. La consigne de Claude lui interdit
+ces moyens pour les trois gestes ; ce n'est alors qu'une consigne, pas un mécanisme. `pilote-ui`
+a son propre verrou sur le nom du bouton et ce qui l'entoure : il demande l'accord à voix haute
+avant de cliquer, et rend le code 3 sans rien faire si l'accord n'est pas donné. `pilote-souris`
+applique le même verrou à l'élément **réellement sous le curseur**, relu juste avant le geste
+(voir « La souris de Claude »).
+
+### Les outils que Sooavoice donne à Claude
+
+Des sous-commandes courtes, sans l'application, que Claude lance lui-même. Elles disent sur leur
+sortie ce qui a été **constaté**. Vous pouvez les lancer à la main pour voir ce que Claude voit.
+
+| Commande | Rôle |
+|---|---|
+| `pilote-ordre "<ordre>"` | ouverture, rangement, onglet, demande à ChatGPT, exécutés comme à la voix. Lignes « vérifié : oui » ou « non », puis « détail : … » ou « échec : … » |
+| `pilote-ordre "ChatGPT, <demande>" --lire` | envoie, attend la réponse et l'imprime entre « --- réponse de ChatGPT » et « --- fin » (rien n'est dit à voix haute) |
+| `pilote-ordre --freefall "<étape>"` | une étape par Freefall, dernier recours ; refusé pour envoyer, payer ou supprimer |
+| `pilote-ecran [--sans-image] [--fenetre <fenêtre>] [--ecran <n>]` | fenêtre au premier plan, fenêtres ouvertes, écrans, session verrouillée ou non, en texte ; puis une capture PNG dans `%TEMP%\sooavoice-pilote-ecran` (supprimée après 10 minutes) |
+| `pilote-ui lire <fenêtre>` | éléments de la fenêtre par UI Automation (rôle, nom, valeur, repère #n) ; pour Chrome et Edge, la page de l'onglet actif si le navigateur l'expose |
+| `pilote-ui cliquer <fenêtre> "<nom>"` | actionne un élément sans souris ni clavier simulés, sans prendre le premier plan, puis dit ce qui a changé ; un candidat unique est exigé, dans une fenêtre désignée sans égalité |
+| `pilote-ui ecrire <fenêtre> "<champ>" "<texte>"` | remplace le contenu d'un champ et le relit ; jamais un champ mot de passe |
+| `pilote-ui pointer <fenêtre> "<champ>"` | vrai clic au centre d'un champ de saisie, pour y placer le curseur (remplissage automatique du navigateur) ; prend le premier plan ; rien n'est cliqué si autre chose que ce champ se trouve à son emplacement ; jamais un champ mot de passe |
+| `pilote-ui attendre <fenêtre> "<texte>" [--delai <s>]` | attend qu'un élément de ce nom apparaisse (15 s par défaut, 600 s au plus) |
+| `pilote-ecran --reperes --fenetre <fenêtre>` | capture d'une fenêtre où chaque élément lisible porte un numéro de capture `[k]` (liste aussi en texte), avec une règle graduée tous les 100 px ; pour `pilote-souris` |
+| `pilote-souris <geste> <fenêtre> "<nom>" [--role <rôle>]` | **vrai geste de souris** (`clic`, `double`, `droit`, `survol`) sur un élément nommé ; la fenêtre passe au premier plan, le curseur revient ; voir « La souris de Claude » |
+| `pilote-souris <geste> <fenêtre> --capture <image> --numero <k>` ou `--point <x>,<y>` | même geste sur un numéro ou un point d'une capture `--reperes` (60 s, un seul geste) |
+| `pilote-souris defiler <fenêtre> ["<zone>"] --crans <n>` | fait défiler une zone (de -15 à 15 crans, négatif vers le haut), par l'accessibilité d'abord, sinon à la molette |
+| `pilote-fichier chercher <mots> [--type pdf,docx] [--dans <dossier>]` | cherche par le nom dans vos dossiers (Documents, Bureau, Téléchargements…, `dev`, dossiers synchronisés), en lecture seule ; dit si un candidat est net |
+| `pilote-fichier ouvrir "<chemin>"` | ouvre avec l'application par défaut et constate la fenêtre ; refuse programmes, scripts et raccourcis |
+
+- `<fenêtre>` : « active », un programme (chrome, terminal, excel…) ou des mots du titre. Les
+  fenêtres de Sooavoice ne se pilotent pas. Plusieurs fenêtres à égalité (deux fenêtres du même
+  programme) : `lire` et `attendre` prennent la plus haute et le disent ; `cliquer` et `ecrire`
+  ne font rien (code 2, fenêtres listées), il faut préciser par des mots du titre ou « active ».
+- `pilote-ui cliquer` lit la fenêtre deux fois avant le geste, à 1,5 s d'écart, pour savoir ce
+  qui y change tout seul, puis jusqu'à deux fois après. Valent « constaté » : l'état de
+  l'élément (coché, sélectionné, désactivé, valeur), sa disparition, la fermeture de la fenêtre,
+  son titre s'il était stable, une fenêtre du même programme ouverte ou fermée. Le contenu de la
+  fenêtre qui change, seul, ne prouve pas le geste (un message entrant fait de même) : « effet
+  non constaté », code 1.
+- `pilote-fichier ouvrir` ne tient pas un terminal pour la preuve de l'ouverture (le titre de
+  celui où tourne Claude reprend souvent le nom du fichier demandé).
+- Codes de `pilote-ecran`, `pilote-ui`, `pilote-souris` et `pilote-fichier` : **0** le geste a agi, constat à
+  l'appui (pour un clic : ce qui a changé, pas la preuve que le but est atteint) ; **1** échec
+  ou effet non constaté ; **2** ambigu ou introuvable (candidats listés, rien n'est fait) ; **3**
+  refusé, rien n'est fait : accord vocal non donné ou impossible à demander pour un geste
+  verrouillé, ou mot de passe (`pilote-ui`, `pilote-souris`), élément sans nom dans un contexte
+  sensible sans votre oui, double clic verrouillé, clic droit qui collerait (`pilote-souris`),
+  fenêtre de Sooavoice, programme, script, raccourci ou fichier sans extension (`pilote-fichier ouvrir`).
+- Codes de `pilote-ordre` : **0** l'ordre est parti, et la ligne « vérifié » dit si l'effet est
+  constaté ; **1** échec (ou tâche Freefall non finie, ou réponse de ChatGPT non lue, par exemple
+  « conversation trop longue pour être lue en entier » quand la fenêtre dépasse ce que Sooavoice
+  lit : un début de réponse n'est jamais rendu comme la réponse) ; **2** rien
+  n'a été fait : ordre non reconnu, ou « nom inconnu » pour « ouvre <nom> » (jamais de recherche
+  Google à la place).
+- Ces outils n'écrivent rien au journal de ce qu'ils lisent : titres et noms ne vont que sur leur
+  sortie. `pilote-ordre` y note son début et sa fin (nombres et durées).
+- Jamais essayés sur un vrai bureau à ce jour : `pilote-ecran`, `pilote-ui` et `pilote-fichier
+  ouvrir` ne sont couverts que par des tests de leur logique. En particulier, rien ne prouve encore
+  que Chrome expose le contenu de ses pages à `pilote-ui`. (Depuis, `pilote-souris --sans-action` a lu
+  une page de Chrome en vue brute ; voir « La souris de Claude ».)
+
+### La souris de Claude (`pilote-souris`)
+
+Quand un élément n'a pas de nom, ne réagit qu'à la souris (double clic, clic droit, menu au
+survol, zone à faire défiler) ou ne se laisse pas actionner par `pilote-ui cliquer`, Claude se
+sert d'une vraie souris : `pilote-souris`. Elle remplace Freefall pour ces cas : plus rapide, et
+Sooavoice lit ce qu'elle va toucher. Le défilement à la voix (« défile », « descends ») ne change pas.
+
+**Ce que vous voyez.** Pour un clic, un double clic, un clic droit ou un survol, la fenêtre visée
+**passe au premier plan** (même si vous travailliez dans une autre) et le curseur va sur
+l'élément, puis **revient où il était** une fois le résultat constaté. Après un survol, il reste
+sur l'élément pour que le menu reste ouvert. Le défilement se fait le plus souvent sans souris
+ni premier plan (par l'accessibilité) ; sinon à la molette au point, la fenêtre pouvant passer
+devant. Claude préfère donc `pilote-ui cliquer`, qui ne déplace rien, quand il suffit.
+
+**Vous gardez la main.** Avant de bouger la souris, Sooavoice attend **1 s sans saisie de votre
+part** (clavier ou souris) et renonce au bout de **3 s** : rien n'est fait (« l'utilisateur se
+sert de la souris »), Claude relancera plus tard. Rien non plus si un bouton de la souris ou Ctrl,
+Alt, Maj, Windows est enfoncé, si la session est verrouillée, si la souris est sur un autre PC
+(Synergy), si une tâche Freefall tourne, ou si une autre commande `pilote-souris` est en cours
+(une à la fois : mutex `Local\sooavoice-souris`).
+
+**Comment Claude vise.** Trois façons, une par appel :
+
+| Visée | Commande | Pour |
+|---|---|---|
+| par le nom | `pilote-souris clic chrome "Exporter" [--role Bouton]` | un élément nommé ; plusieurs candidats : code 2 et leur liste |
+| par un numéro de capture | `pilote-ecran --reperes --fenetre chrome`, puis `pilote-souris clic chrome --capture <image> --numero 12` | une icône sans nom ; chaque élément lisible porte un numéro `[k]` sur l'image |
+| par un point | même capture, puis `--capture <image> --point 812,344` | un dessin, une image, un canevas immobile ; pixels de l'image, règle tous les 100 px |
+
+Une capture `--reperes` ne vaut que **60 s**, tant que la fenêtre n'a pas bougé, et pour **un
+seul geste** dans cette fenêtre (un geste ou un défilement la rend caduque) ; pour un point, la zone
+autour doit être restée identique à l'image. Sinon : rien n'est fait, Claude refait la capture. Les
+numéros sont dessinés dans l'image, pas à l'écran : vous ne voyez rien. À côté de chaque image,
+une fiche `ecran-<horodatage>.json` sert à Sooavoice seul ; le verrou interdit à Claude de la lire
+ou de l'écrire, et Sooavoice refuse une fiche dont l'empreinte n'est pas celle qu'il a gardée.
+
+**Ce qui est jugé.** Juste avant le geste, Sooavoice lit l'élément **réellement sous le point**
+(deux lectures concordantes à 400 ms, puis une dernière juste avant d'appuyer), jamais le nom donné
+par Claude, et le juge par le même verrou que `pilote-ui cliquer` :
+
+- **envoi, paiement, suppression définitive** (aussi le texte « 12,90 € » d'un lien « Payer ») :
+  question à voix haute, comme pour les autres verrous (« Je dois cliquer sur « Envoyer » … Je le
+  fais ? ») ;
+- **élément sans nom** dans un navigateur, une messagerie, une application du Store, un programme
+  inconnu, une application de `toujours_demander_apps` ou une fenêtre de `titres_messagerie`, ou
+  dans un dialogue de paiement ou de suppression définitive (quel que soit le programme) : Sooavoice
+  vous **demande un oui**, par une question qu'il construit lui-même à partir de ce qu'il lit, jamais
+  d'une description venue de Claude : « Je dois cliquer sur un élément sans nom dans chrome, près
+  de « Rechercher ». D'accord ? » (le programme, puis le texte lisible le plus proche du point, à
+  200 px au plus, 60 caractères), ou « … dans chrome, aucun texte lisible autour. D'accord ? ».
+  Dans une page web, ce texte voisin est celui de la page : la question dit où est l'élément, pas
+  ce qu'il fait. À vous de juger ;
+- un élément sans nom dans un programme connu et non sensible (Paint, un logiciel métier) : le clic
+  part sans question ;
+- `droit`, `survol` et `defiler` ne valident rien : jamais de question ; c'est le clic suivant,
+  dans le menu ouvert, qui est jugé.
+
+Après un oui, la fenêtre, le point et l'élément sont relus : s'ils ont bougé pendant la question,
+rien n'est fait. **Non, pas de réponse, ou question impossible** : code 3, rien n'est fait, et la
+consigne interdit à Claude d'essayer autrement (ni Freefall, ni clic par référence dans Chrome, ni
+script) ; il doit vous dire que le geste n'a pas été fait.
+
+**Toujours refusés** (code 3, sans question) : un champ mot de passe ; une fenêtre de Sooavoice ;
+un double clic sur un élément verrouillé ou sans nom en contexte sensible (« fais un clic simple » :
+un seul oui ne couvre pas deux clics) ; un double clic, ou « Ouvrir » / « Exécuter en tant
+qu'administrateur », dans l'Explorateur ou sur le bureau (Claude passe par `pilote-fichier
+ouvrir`) ; un clic droit dans un terminal, ou dans un éditeur (VS Code, Cursor, JetBrains) ou sur
+un élément nommé « Terminal… » quand le presse-papiers contient plusieurs lignes (le collage y
+exécuterait des commandes).
+
+**Défilement.** `pilote-souris defiler chrome --crans 3` fait défiler la page (sans zone : le
+document du navigateur, ou la zone au centre de la fenêtre). La molette n'est jamais envoyée sur
+une liste déroulante, un champ numérique ou un curseur de réglage, dont elle changerait la valeur
+(code 1). La sortie dit `défilement : 40 % → 65 %`, `fin atteinte : oui/non` et les éléments
+entrés dans la vue.
+
+**La sortie.** Chaque appel imprime la fenêtre, la cible, puis une ligne fixe `geste : fait` ou
+`geste : non fait (<raison>)` (ou `fait (en partie)`), ce qui a été lu sous le point, ce qui a été
+**constaté** (élément changé ou disparu, fenêtre du programme apparue, focus, entrées du menu
+ouvert par un clic droit, pixels changés pour un point sans élément nommé) ou « effet non
+constaté », et une dernière ligne `durées : lecture …, premier plan …, geste …, constat …,
+total … ms` (que des nombres). « non fait » se corrige et se relance sans risque ; « fait » sans
+constat se relit avant de recommencer. Codes : 0 fait et constaté, 1 non fait ou effet non
+constaté, 2 ambigu, introuvable, hors de la vue ou capture sans fiche, 3 refusé.
+
+**Essayer à la main, sans rien bouger** : `--sans-action` décrit la fenêtre, la cible, l'élément
+sous le point et le verdict (« le geste serait fait sans question », « demanderait l'accord : … »,
+ou le refus), sans premier plan, sans geste, sans question :
+
+```powershell
+sooavoice.exe pilote-souris clic active "Retour" --sans-action | Write-Output; $LASTEXITCODE
+sooavoice.exe pilote-souris defiler active --crans 3 --sans-action | Write-Output; $LASTEXITCODE
+```
+
+Le `| Write-Output` est nécessaire : `sooavoice.exe` est une application fenêtrée, et sans tube
+PowerShell n'attend pas sa fin (la sortie arrive après l'invite et `$LASTEXITCODE` est faux).
+Code 0 quand le geste serait permis (y compris après un oui), 3 quand il serait refusé ; 1 ou 2
+quand il ne pourrait pas être fait, pour les mêmes motifs que sans l'option (fenêtre introuvable
+ou ambiguë, capture périmée, Freefall en cours…), et 1 pour `defiler` quand la molette, seul
+moyen, tomberait sur une valeur (liste déroulante, champ numérique, curseur de réglage).
+
+**Hors de cette version** : glisser-déposer ; jeux, vidéos, cartes et toute zone animée (la zone
+change entre la capture et le geste : refus à chaque fois) ; clic du milieu, défilement horizontal,
+Ctrl+clic, Maj+clic, appui long ; viser sur une capture de tout l'écran ; les ordres vocaux directs
+(« clique sur … »), prévus ensuite.
+
+**Pas encore essayé avec un vrai geste.** À ce jour, seules la logique (tests) et des lectures à
+blanc (`--sans-action`, dans Chrome) ont tourné ; aucun clic réel, aucune question d'accord réelle,
+aucune capture `--reperes` sur le bureau. Les durées lues à blanc sont dans `docs/MESURES.md`.
 
 ### Ranger les fenêtres et aller sur un onglet
 
@@ -1482,8 +1815,20 @@ entière** comme les ordres simples, après le mot-clé de délégation et avant
   le menu d'un onglet s'il n'a pas l'élément attendu, seulement si le navigateur est au premier
   plan). Pendant une tâche Freefall, ces ordres sont ignorés comme les autres. Pas de rangement
   automatique à l'ouverture d'une fenêtre, pas de bureaux virtuels, pas d'onglets Firefox.
-- Le journal note l'ordre (noms dits), le temps et les nombres de fenêtres ; jamais les titres des
-  fenêtres ou des onglets.
+- **Rangement vérifié** : après le placement, la position de chaque fenêtre est relue (à 8 pixels
+  près). La bulle « Disposition : … » ou « Écran rangé : … » n'est donnée que si tout est en place ;
+  sinon le motif dit ce qui manque (fenêtre réduite, restée à sa place, sur un autre écran,
+  recouverte…) et, avec `cerveau = "claude"`, Claude reprend. Une fenêtre qui garde sa taille
+  minimale, plus grande que sa case, est signalée sans être un échec. « Va sur l'onglet X » dit
+  « Onglet affiché » si la sélection est relue, « sélection non vérifiée » sinon. « Annule le
+  rangement » relit aussi : « annulation incomplète : 2 fenêtres sur 3 remises comme avant ».
+  L'annulation remet les fenêtres à leur place, sans rattacher un onglet que le rangement avait
+  détaché ni refermer un programme qu'il avait lancé : la bulle le dit (« … ; 1 onglet détaché
+  par le rangement n'est pas rattaché »).
+- « Le terminal » : entre deux fenêtres de terminal qui correspondent aussi bien, celle de la
+  conversation du pilote passe après l'autre.
+- Le journal note le type de l'ordre, le temps et les nombres de fenêtres ; jamais les noms dits
+  ni les titres des fenêtres ou des onglets.
 
 ### Mots de contrôle (malgache, seuls entre deux pauses)
 
@@ -1594,25 +1939,76 @@ reste Ctrl+W ; « Ferme les fenêtres », « Ferme tout » ou une phrase plus lo
 
 ### Essai sans micro
 
+`pilote-essai "<phrase>"` passe par la **voie réelle** : la phrase est injectée dans le pilote de
+l'application en cours, par un canal local (voir plus bas). Elle suit le même chemin qu'une phrase
+dite : ordre simple, conversation Claude, voix, bulles, historique, journal. La commande affiche les
+événements au fil de l'eau avec leurs durées (`[traité]`, `[bulle]`, `[voix]`, `[question]`,
+`[réponse]`, `[fin]`) et attend la réponse de Claude.
+
 ```
-sooavoice.exe pilote-ordre "mets Word et Excel côte à côte"      # ordre simple seulement (utilisé par Claude)
-sooavoice.exe pilote-ordre --freefall "clique sur Exporter"      # une étape par Freefall : lignes « statut » et « détail », code 0 seulement si « done »
-sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action   # dit ce qui serait fait
-sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action        # résolu par la base enregistrée
+sooavoice.exe pilote-essai "Ouvre le bloc-notes" --touche            # comme dit touche maintenue, pour de vrai
+sooavoice.exe pilote-essai "Résume mes mails du jour" --touche --attendre 300   # attend la réponse de Claude 300 s au plus
+sooavoice.exe pilote-essai "Ouvre le bloc-notes" --sans-action       # dit ce qui serait fait
+sooavoice.exe pilote-essai "Ouvre Affinity" --sans-action            # résolu par la base enregistrée
 sooavoice.exe pilote-essai "Envoie le mail, confirme" --faux --sans-action   # faux Freefall
-sooavoice.exe pilote-essai "Ouvre Gmail et écris un brouillon à Paul"         # pour de vrai
+sooavoice.exe pilote-essai "Range l'écran" --local                   # pilote propre à la commande, pour de vrai
 sooavoice.exe pilote-essai "Claude, dans Sooavoice, lance les tests" --sans-action  # dossier et ligne de commande
-sooavoice.exe pilote-essai "Range l'écran" --sans-action                 # plan : fenêtre → rectangle
+sooavoice.exe pilote-ordre "mets Word et Excel côte à côte"          # ordre simple seulement (utilisé par Claude)
+sooavoice.exe pilote-ordre "ChatGPT, une idée de titre" --lire       # envoie, attend et imprime la réponse
+sooavoice.exe pilote-ordre --freefall "clique sur Exporter"          # une étape par Freefall : lignes « statut » et « détail », code 0 seulement si « done »
 sooavoice.exe voix-essai "Rendez-vous à 14h30." --voix M1 --vitesse 1.1         # dit le texte (voix F1 à F5, M1 à M5, Windows)
 sooavoice.exe voix-essai "Rendez-vous à 14h30." --wav essai.wav                 # l'écrit sans rien jouer
 ```
 
-Même chemin qu'en mode pilote ; les lignes tapées ensuite sont dites comme des phrases
-(« Eny », « Ajanony »). `--faux` utilise `testdata\faux-freefall.ps1` (aucune action de Freefall,
-pas de vérification du modèle) ; `--sans-action` décrit les ordres simples sans les exécuter, et
-pour une délégation affiche le dossier et la ligne de commande échappée sans rien lancer ni créer ;
-pour un rangement, il lit les vraies fenêtres et affiche le plan calculé (fenêtre → rectangle en
-pixels physiques, réduite, agrandie, onglet qui serait détaché) sans rien déplacer.
+| Drapeau de `pilote-essai` | Effet |
+|---|---|
+| (aucun) | voie réelle, dans l'application en cours ; hors du mode pilote, la phrase est ignorée comme une phrase dite sans la touche |
+| `--touche` | phrase traitée comme dite **touche maintenue** : adressée au pilote dans tous les états |
+| `--attendre <s>` | attente de la réponse de Claude (180 s par défaut) |
+| `--local` | pilote propre à la commande, même si l'application tourne : ni voix ni historique |
+| `--sans-action` | pilote propre à la commande ; décrit les ordres simples sans les exécuter |
+| `--faux` | pilote propre à la commande ; faux Freefall (`testdata\faux-freefall.ps1`), sans vérification du modèle |
+
+Codes de sortie par la voie réelle : **0** phrase traitée ou réponse reçue ; **1** refus, échec,
+ou réponse peut-être due à une demande antérieure encore en cours (ligne `[attention]`) ; **3**
+délai écoulé sans réponse ; **4** application absente (rien n'a été fait : lancez-la, ou ajoutez
+`--local`).
+
+- Un essai **ne peut pas dire oui** : un « Eny » ou un « oui » injecté ne confirme ni un geste de
+  Freefall ni un accord de verrou (il est ignoré, code 1). Un « Tsia » injecté refuse.
+- Une ligne `[voix] … (non dit : voix coupée, réunion, session verrouillée ou accord vocal en
+  cours)` signale un texte qui aurait été dit.
+- Avec `--local`, `--sans-action` ou `--faux`, les lignes tapées ensuite sont dites comme des
+  phrases (« Eny », « Tsia », « Ajanony ») et, là, comptent.
+- `--sans-action` affiche, pour une délégation, le dossier et la ligne de commande échappée sans
+  rien lancer ni créer ; pour un rangement, il lit les vraies fenêtres et affiche le plan calculé
+  (fenêtre → rectangle en pixels physiques, réduite, agrandie, onglet qui serait détaché) sans rien
+  déplacer.
+
+**Canal local.** L'application sert un tube nommé (`\\.\pipe\sooavoice-pilote-<SID>-<session Windows>`), réservé à
+votre compte sur ce PC, clients distants refusés. Il sert à `pilote-essai` et aux demandes d'accord
+des verrous. S'il est absent (application arrêtée, pilote indisponible), `pilote-essai` rend le
+code 4. Rien du texte d'une phrase, d'une question ou d'une réponse n'y est journalisé.
+
+**Mesure des délais.** Chaque phrase adressée au pilote laisse **une** ligne « pilote : phrase
+traitée » dans `sooavoice.log`, sans son texte :
+
+| Champ | Sens |
+|---|---|
+| `decision` | ce que le pilote en a fait : `quick` (ordre simple), `arrange`, `delegue`, `session` (conversation Claude), `tache` (Freefall), `controle`, `apprend`, `court`, `vide`, `accord` |
+| `origine` | `micro`, `essai` (injectée par `pilote-essai`) ou `local` (pilote d'une sous-commande) |
+| `ptt` | dite touche maintenue |
+| `audio_ms`, `inference_ms` | durée de la parole, durée de la transcription par le moteur |
+| `detection_ms` | de la fin réelle de la parole à sa détection (silence attendu) |
+| `transcription_ms` | de la détection au texte |
+| `attente_ms` | du texte à l'entrée dans le pilote |
+| `action_ms` | traitement par le pilote (pour une demande à Claude : pas jusqu'à sa réponse) |
+| `total_ms` | de la détection à la fin du traitement |
+
+Les ordres simples ajoutent « pilote : ordre simple exécuté » (`execution_ms`, `fenetre_ms`,
+`verifie`), les rangements « pilote : rangement fait », les accords « pilote : accord » (catégorie,
+accordé ou non, motif, attente). Le délai jusqu'à la réponse de Claude se lit avec `pilote-essai`
+(ligne `[durée]`).
 
 ### Réglages (`[pilot]` de `config.toml`)
 
@@ -1697,6 +2093,7 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[engine]` | `prefer_gpu` | true | false = toujours le CPU |
 | `[engine]` | `min_free_vram_mb` | 3000 | VRAM libre exigée pour le GPU |
 | `[engine]` | `language` | `fr` | **toujours `fr`** : toute autre valeur est ramenée à `fr` |
+| `[engine]` | `dictation_language` | `fr` | `mg` = dictée en malgache (case du menu) ; toute autre valeur est ramenée à `fr` |
 | `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères (voir ci-dessous) |
 | `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
 | `[injection]` | `allow_terminals` | false | true = taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL…), jamais de touche Entrée, collage par Maj+Inser ; sinon presse-papiers + bulle |
@@ -1751,6 +2148,9 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Empreintes vocales (chiffrées) | `%LOCALAPPDATA%\Sooavoice\voix\` |
 | Audio temporaire d'une réunion (supprimé après le nommage) | `%LOCALAPPDATA%\Sooavoice\reunion-temp\` |
 | Mode pilote : traces des tâches Freefall, état du modèle (`status.json`) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
+| Mode pilote : témoin « Freefall en cours » (`freefall.temoin`, enlevé à la fin de la tâche) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
+| Mode pilote : captures PNG et fiches `ecran-*.json` de `pilote-ecran` (supprimées après 10 minutes) | `%TEMP%\sooavoice-pilote-ecran\` |
+| Mode pilote : empreintes des fiches et instant du dernier geste par fenêtre (`pilote-souris`) | `%LOCALAPPDATA%\Sooavoice\pilote\captures\` |
 
 L'historique et les textes personnels sont dans `%LOCALAPPDATA%` (« Local ») : ils ne suivent pas
 un profil itinérant ni une synchronisation du profil. Ils ne sont pas chiffrés. L'ancien
