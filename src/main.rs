@@ -115,6 +115,12 @@ enum Cmd {
         #[command(subcommand)]
         action: pilot::outils::UiAction,
     },
+    /// Vrai geste de souris (clic, double, droit, survol) sur un élément nommé d'une fenêtre, ou
+    /// désigné par son numéro sur une capture pilote-ecran --reperes, pour Claude Code : la fenêtre passe au premier plan, le curseur revient (sauf survol). L'élément
+    /// sous le point est jugé par le verrou des gestes. defiler : une zone, la page ou le centre de
+    /// la fenêtre, par l'accessibilité sinon par la molette. Codes : 0 fait et constaté, 1 non fait ou effet non
+    /// constaté, 2 ambigu ou introuvable, 3 refusé (accord non donné, mot de passe…)
+    PiloteSouris(pilot::outils::SourisArgs),
     /// Fichiers de l'utilisateur, pour Claude Code : recherche par le nom (lecture seule),
     /// ouverture constatée. Codes : 0 fait, 1 échec, 2 introuvable, 3 refusé (exécutable, script)
     PiloteFichier {
@@ -503,6 +509,7 @@ fn real_main() -> Result<i32> {
         Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) => return pilot::ordre(&ordre, freefall, sans_action, lire),
         Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
         Some(Cmd::PiloteUi { action }) => return Ok(pilot::outils::ui::executer(&action)),
+        Some(Cmd::PiloteSouris(a)) => return Ok(pilot::outils::souris::executer(&a)),
         Some(Cmd::PiloteFichier { action }) => return Ok(pilot::outils::fichier::executer(&action)),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,

@@ -47,7 +47,7 @@ fn exe_base(name: &str) -> String {
 }
 
 /// Vrai si `exe` est dans la liste (casse et « .exe » ignorés).
-fn exe_in(exe: &str, list: &[String]) -> bool {
+pub(crate) fn exe_in(exe: &str, list: &[String]) -> bool {
     let e = exe_base(exe);
     !e.is_empty() && list.iter().any(|a| exe_base(a) == e)
 }

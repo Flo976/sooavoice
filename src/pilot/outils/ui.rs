@@ -48,6 +48,8 @@ const ATTENTE_EFFET_LENT: Duration = Duration::from_millis(900);
 /// aussi longue que l'observation d'après le geste, sinon un contenu qui bouge moins vite que le
 /// témoin (compteur, message entrant) passerait pour stable.
 const ATTENTE_TEMOIN: Duration = Duration::from_millis(1500);
+/// Résumé d'un accord demandé par `cliquer`, pour le journal de l'application.
+pub(super) const RESUME_ACCORD: &str = "geste verrouillé dans une fenêtre (pilote-ui)";
 /// Attente du retour de l'application actionnée (un dialogue modal retient l'appel).
 const ATTENTE_ACTION: Duration = Duration::from_secs(3);
 /// Attente avant de relire un champ écrit.
@@ -213,7 +215,7 @@ pub fn roles_depuis(liste: &str) -> Result<Vec<Role>, String> {
         .collect()
 }
 
-fn role_inconnu(nom: &str) -> String {
+pub(super) fn role_inconnu(nom: &str) -> String {
     let connus: Vec<&str> = Role::TOUS.iter().map(|r| r.nom()).collect();
     format!("rôle inconnu : « {} ». Rôles : {}", tronque(nom, 30), connus.join(", "))
 }
@@ -595,7 +597,7 @@ fn premier_document_vide(noeuds: &[Noeud]) -> bool {
 
 // ------------------------------------------------------------------ UI Automation
 
-mod uia {
+pub(super) mod uia {
     use std::time::Instant;
 
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -616,7 +618,7 @@ mod uia {
     /// Client UI Automation avec sa demande de cache (un appel inter-processus par élément).
     /// Ordre des champs : les interfaces sont libérées avant `CoUninitialize`.
     pub struct Session {
-        auto: IUIAutomation,
+        pub(in crate::pilot::outils) auto: IUIAutomation,
         walker: IUIAutomationTreeWalker,
         cache: IUIAutomationCacheRequest,
         _com: Com,
@@ -675,6 +677,34 @@ mod uia {
             // SAFETY : création d'objets COM du système.
             unsafe {
                 let auto: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err)?;
+                let walker = auto.ControlViewWalker().map_err(err)?;
+                let cache = auto.CreateCacheRequest().map_err(err)?;
+                for p in PROPRIETES {
+                    cache.AddProperty(*p).map_err(err)?;
+                }
+                Ok(Self { auto, walker, cache, _com: com })
+            }
+        }
+
+        /// Session bornée, réservée à la souris (`pilote-souris`) : `CUIAutomation8` et
+        /// `IUIAutomation2`, transaction de 1,2 s et connexion de 1 s au plus par appel (une
+        /// application qui ne répond pas ne retient pas le geste). Repli sur `CUIAutomation` si
+        /// `CUIAutomation8` manque (Windows ancien) : délais par défaut.
+        pub fn ouvrir_bornee() -> Result<Self, String> {
+            use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation2};
+            use windows::core::Interface;
+            let com = Com::init();
+            let err = |e: windows::core::Error| format!("UI Automation indisponible ({e})");
+            // SAFETY : création d'objets COM du système.
+            unsafe {
+                let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
+                    Ok(a) => a,
+                    Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(err)?,
+                };
+                if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+                    let _ = a2.SetTransactionTimeout(1200);
+                    let _ = a2.SetConnectionTimeout(1000);
+                }
                 let walker = auto.ControlViewWalker().map_err(err)?;
                 let cache = auto.CreateCacheRequest().map_err(err)?;
                 for p in PROPRIETES {
@@ -1132,6 +1162,17 @@ fn instantane(hwnd: isize, arbre: Option<&uia::Arbre>, cible: &Noeud) -> Instant
     }
 }
 
+/// Juste avant un geste de `cliquer`, `pointer` ou `ecrire` : l'instant en est noté pour la fenêtre,
+/// ce qui consomme ses captures numérotées (`pilote-ecran --reperes`) faites avant : une ligne
+/// remontée après « Archiver » ne doit pas être touchée par un `--numero` d'avant. Échec : rien
+/// n'est fait (code 1).
+fn noter_le_geste(hwnd: isize) -> Result<(), i32> {
+    super::souris::capture::noter_geste_maintenant(hwnd).map_err(|e| {
+        dire!("échec : {e} ; rien n'a été fait");
+        CODE_ECHEC
+    })
+}
+
 fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
     if normalize(nom).is_empty() {
         dire!("échec : un nom d'élément est exigé (Sooavoice n'actionne pas un élément sans savoir ce qu'il est)");
@@ -1158,7 +1199,7 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
     // Le verrou regarde le nom, mais aussi ce qui porte l'élément et ce qui l'entoure.
     let (porteurs, cadre) = contexte_de(&a.noeuds, i, &w.title);
     if let Some((categorie, question)) = super::geste_verrouille_dans(&cible.nom, &w.exe, &porteurs, &cadre) {
-        match super::demander_accord(categorie, &question) {
+        match super::demander_accord(categorie, &question, RESUME_ACCORD) {
             Ok(true) => dire!("accord vocal donné"),
             Ok(false) => {
                 dire!("refusé : l'utilisateur n'a pas donné son accord ({categorie:?}). Rien n'a été fait ; ne le fais par aucun autre moyen.");
@@ -1180,6 +1221,12 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
     };
     let avant = instantane(w.hwnd, Some(&relu), &cible);
     drop(relu);
+    if let Err(code) = super::oublier_les_onglets() {
+        return code;
+    }
+    if let Err(code) = noter_le_geste(w.hwnd) {
+        return code;
+    }
     let motif = match uia::actionner(&a.elements[i], ATTENTE_ACTION) {
         Ok(m) => m,
         Err(e) => {
@@ -1204,6 +1251,8 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
             break;
         }
     }
+    // Oubli de nouveau, après le constat : un relevé des onglets fait pendant le geste ne vaut plus.
+    super::oublier_les_onglets_apres();
     if vu.preuves.is_empty() {
         if vu.autres.is_empty() {
             dire!("effet non constaté : rien d'observable n'a changé. Le geste a pu agir quand même : vérifier avant de recommencer.");
@@ -1233,68 +1282,6 @@ fn cliquer(sel: &str, nom: &str, role: Option<&str>, n: Option<usize>) -> i32 {
 /// texte (50020), groupe (50026), volet (50033).
 fn descendant_inerte(type_de_controle: i32) -> bool {
     matches!(type_de_controle, 50020 | 50026 | 50033)
-}
-
-/// Coordonnée absolue de SendInput (0 à 65535 sur le bureau virtuel) du pixel `v`, pour un bureau
-/// qui commence à `origine` et mesure `taille` pixels.
-fn absolu(v: i32, origine: i32, taille: i32) -> i32 {
-    let taille = i64::from(taille.max(2));
-    ((i64::from(v) - i64::from(origine)) * 65535 / (taille - 1)).clamp(0, 65535) as i32
-}
-
-/// Drapeaux (appui, relâchement) du bouton PRINCIPAL : Windows échange aussi les boutons des clics
-/// injectés quand la souris est réglée pour un gaucher.
-fn bouton_principal(inverse: bool) -> (u32, u32) {
-    // MOUSEEVENTF_RIGHTDOWN/UP = 0x8/0x10 ; MOUSEEVENTF_LEFTDOWN/UP = 0x2/0x4.
-    if inverse { (0x0008, 0x0010) } else { (0x0002, 0x0004) }
-}
-
-/// Clic principal au pixel (x, y) : déplacement absolu, appui et relâchement d'un seul bloc, puis
-/// curseur remis où il était. `Ok(true)` : le curseur était bien sur (x, y) juste après le clic.
-fn clic_souris(x: i32, y: i32) -> Result<bool, String> {
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos,
-    };
-    let souris = |dx: i32, dy: i32, f: MOUSE_EVENT_FLAGS| INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 } },
-    };
-    // SAFETY : appels Win32 sans pointeur gardé ; tableaux valides, taille de structure exacte.
-    unsafe {
-        // Boutons gauche, droit et milieu (1, 2, 4) : un glisser en cours serait déposé ici.
-        if [1, 2, 4].iter().any(|b| GetAsyncKeyState(*b) as u16 & 0x8000 != 0) {
-            return Err("un bouton de la souris est enfoncé (geste de l'utilisateur en cours)".into());
-        }
-        let mut avant = POINT::default();
-        let connu = GetCursorPos(&mut avant).is_ok();
-        let (appui, relache) = bouton_principal(GetSystemMetrics(SM_SWAPBUTTON) != 0);
-        let ax = absolu(x, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN));
-        let ay = absolu(y, GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        let bloc = [
-            souris(ax, ay, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK),
-            souris(0, 0, MOUSE_EVENT_FLAGS(appui)),
-            souris(0, 0, MOUSE_EVENT_FLAGS(relache)),
-        ];
-        let envoyes = SendInput(&bloc, size_of::<INPUT>() as i32);
-        if envoyes == 2 {
-            // Appui parti sans son relâchement : ne pas laisser le bouton enfoncé.
-            let _ = SendInput(&bloc[2..], size_of::<INPUT>() as i32);
-        }
-        let mut ici = POINT::default();
-        let sur_le_point = GetCursorPos(&mut ici).is_ok() && (ici.x - x).abs() <= 2 && (ici.y - y).abs() <= 2;
-        std::thread::sleep(Duration::from_millis(60));
-        if connu {
-            let _ = SetCursorPos(avant.x, avant.y);
-        }
-        if envoyes != 3 {
-            return Err("Windows a refusé le clic (fenêtre protégée ou saisie bloquée)".into());
-        }
-        Ok(sur_le_point)
-    }
 }
 
 /// `pilote-ui pointer` : vrai clic au centre d'un champ de saisie, pour y placer le curseur (et
@@ -1353,8 +1340,16 @@ fn pointer(sel: &str, champ: &str, n: Option<usize>) -> i32 {
     }
     let focus_avant = uia::a_le_focus(el);
     let valeur_avant = cible.valeur.clone().unwrap_or_default();
-    let sur_le_point = match clic_souris(x, y) {
-        Ok(v) => v,
+    if let Err(code) = super::oublier_les_onglets() {
+        return code;
+    }
+    if let Err(code) = noter_le_geste(w.hwnd) {
+        return code;
+    }
+    // Curseur remis 60 ms après le clic, comme avant ; sans le mutex de pilote-souris (comportement
+    // de pointer inchangé en v1).
+    let sur_le_point = match crate::win::souris::geste_sans_verrou(x, y, crate::win::souris::Geste::Clic, true) {
+        Ok(e) => e.sur_le_point,
         Err(e) => {
             dire!("échec : {e} ; rien n'a été cliqué");
             return CODE_ECHEC;
@@ -1363,6 +1358,7 @@ fn pointer(sel: &str, champ: &str, n: Option<usize>) -> i32 {
     std::thread::sleep(ATTENTE_EFFET);
     let focus = uia::a_le_focus(el);
     let valeur_apres = uia::Champ::de(el).ok().and_then(|c| c.lire()).unwrap_or_default();
+    super::oublier_les_onglets_apres();
     if valeur_apres != valeur_avant {
         dire!("le contenu du champ a changé ({} caractères maintenant)", valeur_apres.chars().count());
     }
@@ -1418,12 +1414,22 @@ fn ecrire(sel: &str, champ: &str, texte: &str, role: Option<&str>, n: Option<usi
             return CODE_ECHEC;
         }
     };
+    if let Err(code) = super::oublier_les_onglets() {
+        return code;
+    }
+    if let Err(code) = noter_le_geste(w.hwnd) {
+        return code;
+    }
     if let Err(e) = champ.ecrire(texte) {
+        // L'écriture a pu partir en partie.
+        super::oublier_les_onglets_apres();
         dire!("échec : {e}");
         return CODE_ECHEC;
     }
     std::thread::sleep(ATTENTE_RELECTURE);
-    match champ.lire() {
+    let relu = champ.lire();
+    super::oublier_les_onglets_apres();
+    match relu {
         Some(v) if meme_texte(&v, texte) => {
             dire!("écrit et relu : le champ contient le texte ({} caractères)", texte.chars().count());
             CODE_FAIT
@@ -1493,6 +1499,26 @@ pub fn executer(a: &UiAction) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Corps de la fonction `fn <nom>(` de ce fichier (jusqu'à la fonction suivante).
+    fn corps(source: &str, nom: &str) -> String {
+        let debut = source.find(&format!("\nfn {nom}(")).unwrap_or_else(|| panic!("fn {nom} absente"));
+        let reste = &source[debut + 1..];
+        let fin = reste[1..].find("\nfn ").map_or(reste.len(), |i| i + 1);
+        reste[..fin].to_string()
+    }
+
+    #[test]
+    fn cliquer_pointer_ecrire_consomment_les_captures() {
+        // L'instant du geste est noté (captures numérotées de la fenêtre consommées) avant le geste.
+        let source = include_str!("ui.rs");
+        for (f, geste) in [("cliquer", "uia::actionner("), ("pointer", "geste_sans_verrou("), ("ecrire", "champ.ecrire(texte)")] {
+            let c = corps(source, f);
+            let note = c.find("noter_le_geste(w.hwnd)").unwrap_or_else(|| panic!("{f} ne note pas le geste"));
+            let part = c.find(geste).unwrap_or_else(|| panic!("{f} : geste {geste} absent"));
+            assert!(note < part, "{f} : instant noté après le geste");
+        }
+    }
 
     fn n(repere: usize, profondeur: usize, role: Role, nom: &str) -> Noeud {
         Noeud {
@@ -1692,6 +1718,8 @@ mod tests {
 
     #[test]
     fn pointer_calculs() {
+        // Coordonnées absolues et boutons, maintenant dans crate::win::souris (même calcul).
+        use crate::win::souris::{absolu, bouton_principal};
         // Bureau virtuel de deux écrans, le premier à gauche de l'origine.
         assert_eq!(absolu(-2560, -2560, 5120), 0);
         assert_eq!(absolu(2559, -2560, 5120), 65535);
