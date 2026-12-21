@@ -8,11 +8,58 @@
 //! décision actuelle à celle de 0a4bf15 : égalité, pas seulement inclusion.
 #![allow(dead_code)]
 
+/// `src/voicecmd.rs` de 0a4bf15 : `normalize` et `fold_accent`, copiés tels quels, pour que les
+/// oracles ne partagent pas la normalisation d'aujourd'hui (une retouche de `normalize` ferait
+/// bouger les deux côtés à la fois ; `normalize_egal_a_0a4bf15` la compare à cette copie).
+mod voicecmd {
+    pub fn normalize(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut space = true;
+        for ch in text.chars().flat_map(char::to_lowercase) {
+            let folded = fold_accent(ch);
+            for c in folded.chars() {
+                if c.is_alphanumeric() {
+                    out.push(c);
+                    space = false;
+                } else if !space {
+                    out.push(' ');
+                    space = true;
+                }
+            }
+        }
+        if out.ends_with(' ') {
+            out.pop();
+        }
+        out
+    }
+
+    fn fold_accent(c: char) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        let base = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'ç' => 'c',
+            'è' | 'é' | 'ê' | 'ë' => 'e',
+            'ì' | 'í' | 'î' | 'ï' => 'i',
+            'ñ' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+            'ù' | 'ú' | 'û' | 'ü' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'š' | 'ș' | 'ş' => 's',
+            'č' | 'ć' => 'c',
+            'ž' => 'z',
+            'œ' => return Cow::Borrowed("oe"),
+            'æ' => return Cow::Borrowed("ae"),
+            c => return Cow::Owned(c.to_string()),
+        };
+        Cow::Owned(base.to_string())
+    }
+}
+
 /// `src/pilot/outils/mod.rs` de 0a4bf15 : lexique du verrou, `categorie_du_cadre`,
 /// `geste_verrouille_dans` (et ce dont elles dépendent dans la même section).
 mod verrou {
     use super::super::{Categorie, tronque};
-    use crate::voicecmd::normalize;
+    use super::voicecmd::normalize;
 
     /// Verbes (mots entiers, normalisés) qui paient, achètent, commandent ou abonnent par eux-mêmes.
     /// « pay » compris, même dans « Google Pay » : sur une page de paiement, ce bouton paie.
@@ -433,7 +480,7 @@ mod tests {
     /// `categorie_du_cadre` de 0a4bf15 ; `suppression_lue_comme_a_0a4bf15` vérifie qu'il dit, sur
     /// chaque texte sans paiement, exactement ce que dit la copie.
     fn suppression_definitive_0a4bf15(cadre: &[String]) -> bool {
-        use crate::voicecmd::normalize;
+        use super::voicecmd::normalize;
         const LOCUTIONS_SUPPRESSION: &[&str] = &["vider la corbeille", "videz la corbeille", "empty trash", "empty the trash", "empty recycle bin", "empty the recycle bin", "empty bin"];
         const VERBES_SUPPRESSION: &[&str] = &["supprimer", "supprimez", "supprime", "suppression", "effacer", "effacez", "efface", "delete", "erase", "remove"];
         const DEFINITIF: &[&str] = &["definitivement", "definitive", "definitif", "permanently", "permanent", "forever", "irreversible"];
@@ -770,5 +817,93 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Texte d'un élément de `src` qui commence à la ligne de `sig` : jusqu'à l'accolade qui ferme
+    /// la première ouverte (fonction), ou jusqu'au premier « ;\n » (constante). Fins de ligne CRLF
+    /// ramenées à LF.
+    fn extrait(src: &str, sig: &str) -> Option<String> {
+        let src = src.replace('\r', "");
+        let i = src.find(sig)?;
+        let debut = src[..i].rfind('\n').map_or(0, |k| k + 1);
+        if sig.starts_with("const ") || sig.starts_with("pub const ") {
+            let fin = i + src[i..].find(";\n")?;
+            return Some(src[debut..=fin].to_string());
+        }
+        let ouverte = i + src[i..].find('{')?;
+        let mut profondeur = 0usize;
+        for (k, c) in src[ouverte..].char_indices() {
+            match c {
+                '{' => profondeur += 1,
+                '}' => {
+                    profondeur -= 1;
+                    if profondeur == 0 {
+                        return Some(src[debut..=ouverte + k].to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Relecture de 1c3cb30 : `surete::juger` (élément sans nom, fenêtre sensible, double clic,
+    /// Explorateur), `verdict_au_point`, `lecture::voisins` (le vrai cadre), le bloc du verrou de
+    /// `pilote-ui cliquer`, et ce que partagent copie et production (`normalize`, `tronque`,
+    /// `Maillon::role`, `Role::de_type`, `distance`, bornes du voisinage) n'ont pas d'oracle de
+    /// comportement : leur texte est figé tel qu'à 0a4bf15.
+    /// Toute retouche fait échouer ce test ; elle doit d'abord être proposée à l'utilisateur.
+    #[test]
+    fn textes_figes_comme_a_0a4bf15() {
+        let fige = include_str!("oracle_0a4bf15_textes.txt").replace('\r', "");
+        let sources: &[(&str, &str)] = &[
+            ("src/pilot/outils/souris/surete.rs", include_str!("souris/surete.rs")),
+            ("src/pilot/outils/souris/mod.rs", include_str!("souris/mod.rs")),
+            ("src/pilot/outils/souris/lecture.rs", include_str!("souris/lecture.rs")),
+            ("src/pilot/outils/souris/cherche.rs", include_str!("souris/cherche.rs")),
+            ("src/pilot/outils/mod.rs", include_str!("mod.rs")),
+            ("src/pilot/outils/ui.rs", include_str!("ui.rs")),
+            ("src/voicecmd.rs", include_str!("../../voicecmd.rs")),
+            ("src/win/foreground.rs", include_str!("../../win/foreground.rs")),
+        ];
+        let mut vus = 0;
+        for section in fige.split("@@@ ").skip(1) {
+            let (tete, texte) = section.split_once('\n').expect("en-tête de section");
+            let (chemin, quoi) = tete.split_once(" :: ").expect("chemin :: élément");
+            let src = sources.iter().find(|(c, _)| *c == chemin).unwrap_or_else(|| panic!("source inconnue : {chemin}")).1.replace('\r', "");
+            if quoi == "bloc du verrou de cliquer" {
+                assert!(texte.contains("geste_verrouille_dans") && src.contains(texte), "bloc du verrou de pilote-ui cliquer retouché depuis 0a4bf15");
+            } else {
+                let avant = extrait(texte, quoi).unwrap_or_else(|| panic!("{quoi} absent du texte figé"));
+                let maintenant = extrait(&src, quoi).unwrap_or_else(|| panic!("{quoi} absent de {chemin}"));
+                assert_eq!(maintenant, avant, "{chemin} : {quoi} retouché depuis 0a4bf15");
+            }
+            vus += 1;
+        }
+        assert_eq!(vus, 26, "sections du texte figé");
+    }
+
+    /// La normalisation d'aujourd'hui (verrou, recherche des noms) rend, sur des textes générés
+    /// (accents, majuscules accentuées, ligatures, ponctuation, chiffres, espaces), exactement ce
+    /// que rend celle de 0a4bf15.
+    #[test]
+    fn normalize_egal_a_0a4bf15() {
+        let lettres = [
+            "a", "Z", "é", "É", "À", "ç", "Ç", "œ", "Œ", "æ", "ß", "İ", "ș", "Ș", "ñ", "ü", "Ÿ", "ÿ", "ž", "č", "1", "9", " ", "  ", "'", "’", "-", "_", ".", ",", "!", "«", "»", "\u{a0}", "\t", "➤", "×", "ǅ", "Ω", "я",
+        ];
+        let mut n = 0;
+        for a in lettres {
+            for b in lettres {
+                for c in lettres {
+                    let t = format!("{a}{b}{c}");
+                    assert_eq!(crate::voicecmd::normalize(&t), super::voicecmd::normalize(&t), "{t:?}");
+                    n += 1;
+                }
+            }
+        }
+        for t in ["Supprimer définitivement", "  ÉCRIRE À l’équipe ! ", "Payer 12,50 €", "Vider la corbeille", "CRÉER", "Œuvre", "Mot-de-passe"] {
+            assert_eq!(crate::voicecmd::normalize(t), super::voicecmd::normalize(t), "{t:?}");
+        }
+        assert_eq!(n, lettres.len().pow(3));
     }
 }

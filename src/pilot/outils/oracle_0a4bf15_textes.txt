@@ -1,0 +1,277 @@
+// Textes de 0a4bf15 (`git show 0a4bf15:<chemin>`), tels quels : parties du verrou que les
+// oracles de comportement ne copient pas. Lu par `textes_figes_comme_a_0a4bf15`. Ne pas retoucher.
+@@@ src/pilot/outils/souris/surete.rs :: pub fn juger(
+pub fn juger(s: &Situation) -> Verdict {
+    if s.mot_de_passe {
+        return Verdict::Refus(sortie_refus("Sooavoice ne clique pas dans un champ mot de passe"));
+    }
+    let explorateur = s.exe.eq_ignore_ascii_case("explorer.exe");
+    let noms = || std::iter::once(s.nom).chain(s.porteurs.iter().map(String::as_str));
+    if explorateur && s.geste == GesteSouris::Double {
+        return Verdict::Refus(sortie_refus("un double clic dans l'Explorateur ouvre ou lance ; pour ouvrir un fichier, pilote-fichier ouvrir"));
+    }
+    if explorateur && s.geste == GesteSouris::Clic && noms().any(ouvre) {
+        return Verdict::Refus(sortie_refus("ouvrir ou lancer depuis l'Explorateur ne se fait pas à la souris ; pour ouvrir un fichier, pilote-fichier ouvrir"));
+    }
+    if matches!(s.geste, GesteSouris::Survol | GesteSouris::Defiler) {
+        return Verdict::Libre;
+    }
+    if s.geste == GesteSouris::Droit {
+        if crate::win::foreground::is_terminal(s.exe, s.classe) {
+            return Verdict::Refus(sortie_refus("un clic droit dans un terminal y colle le presse-papiers"));
+        }
+        let prog = normalize(&programme_dit(s.exe));
+        let terminal_nomme = noms().any(|n| normalize(n).starts_with("terminal"));
+        if (EDITEURS_A_TERMINAL.contains(&prog.as_str()) || terminal_nomme) && (s.presse_papiers_multiligne)() {
+            return Verdict::Refus(sortie_refus("un clic droit collerait plusieurs lignes dans un terminal intégré"));
+        }
+        return Verdict::Libre;
+    }
+    if let Some((categorie, question)) = geste_verrouille_dans(s.nom, s.exe, s.porteurs, s.cadre) {
+        if s.geste == GesteSouris::Double {
+            return Verdict::Refus(REFUS_CLIC_SIMPLE.to_string());
+        }
+        return Verdict::Accord { categorie, question, resume: RESUME_VERROUILLE, sans_nom: false };
+    }
+    // Jugé comme le verrou juge les noms (lettres et chiffres seulement) : un nom fait d'un seul
+    // symbole ou d'un glyphe d'icône (« ➤ », « ✓ », « × ») ne dit rien, il vaut « sans nom ».
+    let sans_nom = normalize(s.nom).is_empty() && s.porteurs.iter().all(|p| normalize(p).is_empty());
+    let cadre_grave = categorie_du_cadre(s.cadre);
+    if sans_nom && (s.sensible || cadre_grave.is_some()) {
+        if s.geste == GesteSouris::Double {
+            return Verdict::Refus(REFUS_CLIC_SIMPLE.to_string());
+        }
+        // Catégorie dite au canal : celle du dialogue, sinon l'envoi (navigateur, messagerie).
+        let categorie = cadre_grave.unwrap_or(Categorie::Envoi);
+        return Verdict::Accord { categorie, question: question_sans_nom(s.exe, s.texte_voisin), resume: RESUME_SANS_NOM, sans_nom: true };
+    }
+    Verdict::Libre
+}
+@@@ src/pilot/outils/souris/surete.rs :: fn ouvre(
+fn ouvre(nom: &str) -> bool {
+    let n = normalize(nom);
+    let premier = n.split(' ').next().unwrap_or_default();
+    matches!(premier, "ouvrir" | "open") || n.starts_with("executer en tant") || n.starts_with("run as")
+}
+@@@ src/pilot/outils/souris/surete.rs :: const EDITEURS_A_TERMINAL
+const EDITEURS_A_TERMINAL: &[&str] = &[
+    "code", "code - insiders", "cursor", "windsurf", "idea64", "idea", "pycharm64", "pycharm", "webstorm64", "rider64", "clion64", "goland64", "phpstorm64",
+    "rubymine64", "datagrip64", "studio64", "fleet",
+];
+@@@ src/pilot/outils/souris/surete.rs :: const REFUS_CLIC_SIMPLE
+pub const REFUS_CLIC_SIMPLE: &str = "refusé : fais un clic simple ; rien n'a été fait";
+@@@ src/pilot/outils/souris/surete.rs :: pub fn sortie_refus(
+pub fn sortie_refus(motif: &str) -> String {
+    format!("refusé : {motif} ; rien n'a été fait, ne le fais par aucun autre moyen.")
+}
+@@@ src/pilot/outils/souris/surete.rs :: pub fn programme_dit(
+pub fn programme_dit(exe: &str) -> String {
+    let p = exe.trim();
+    let nu = if p.len() > 4 && p.is_char_boundary(p.len() - 4) && p[p.len() - 4..].eq_ignore_ascii_case(".exe") { &p[..p.len() - 4] } else { p };
+    if nu.is_empty() { "cette fenêtre".to_string() } else { nu.to_string() }
+}
+@@@ src/pilot/outils/souris/surete.rs :: pub fn fenetre_sensible(
+pub fn fenetre_sensible(exe: &str, titre: &str, toujours_demander: &[String], titres_messagerie: &[String]) -> bool {
+    crate::pilot::verrou::programme_sensible(exe) || crate::pilot::confirm::exe_in(exe, toujours_demander) || crate::pilot::confirm::messaging_title(titre, titres_messagerie).is_some()
+}
+@@@ src/pilot/outils/souris/surete.rs :: pub fn question_sans_nom(
+pub fn question_sans_nom(programme: &str, texte_voisin: Option<&str>) -> String {
+    let p = programme_dit(programme);
+    match texte_voisin.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!("Je dois cliquer sur un élément sans nom dans {p}, près de « {} ». D'accord ?", tronque(t, super::cherche::VOISIN_MAX_CARACTERES)),
+        None => format!("Je dois cliquer sur un élément sans nom dans {p}, aucun texte lisible autour. D'accord ?"),
+    }
+}
+@@@ src/pilot/outils/souris/mod.rs :: fn verdict_au_point(
+fn verdict_au_point(f: &FenetreJugee, chaine: &[Maillon], rang: usize, voisins: Result<Vec<Voisin>, String>, point: (i32, i32)) -> Result<Verdict, String> {
+    let voisins = voisins.map_err(|e| format!("voisinage illisible ({e})"))?;
+    let (nom, porteurs, cadre) = if f.par_point { cherche::contexte_d_un_point(chaine, &voisins, point, f.titre) } else { cherche::contexte_plat(chaine, &voisins, point, f.titre) };
+    let voisin = cherche::texte_voisin(&voisins, point);
+    Ok(surete::juger(&surete::Situation {
+        geste: f.geste,
+        exe: f.exe,
+        classe: f.classe,
+        nom: &nom,
+        porteurs: &porteurs,
+        cadre: &cadre,
+        // Un point de capture n'a pas de cible désignée : toute la chaîne lue sous lui compte.
+        mot_de_passe: if f.par_point { chaine.iter().any(|m| m.mot_de_passe) } else { cherche::mot_de_passe_sous_le_point(chaine, rang) },
+        sensible: f.sensible,
+        texte_voisin: voisin.as_deref(),
+        presse_papiers_multiligne: f.presse_papiers_multiligne,
+    }))
+}
+@@@ src/pilot/outils/souris/lecture.rs :: pub fn voisins(
+    pub fn voisins(&self, racine: Option<&IUIAutomationElement>, hwnd: isize) -> Result<Vec<Voisin>, String> {
+        let req = self.requete_souris()?;
+        // SAFETY : appels COM ; tout échec est rendu.
+        unsafe {
+            let racine = match racine {
+                Some(r) => r.clone(),
+                None => self.auto.ElementFromHandleBuildCache(arrange::win_handle(hwnd), &req).map_err(err)?,
+            };
+            let vide = self.auto.CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from("")).map_err(err)?;
+            let nomme = self.auto.CreateNotCondition(&vide).map_err(err)?;
+            let tous = racine.FindAllBuildCache(TreeScope_Descendants, &nomme, &req).map_err(err)?;
+            let n = tous.Length().map_err(err)?.max(0) as usize;
+            if n > VOISINS_MAX {
+                return Err(format!("voisinage trop grand ({n} éléments nommés, {VOISINS_MAX} au plus)"));
+            }
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                let l = lu_de(&tous.GetElement(i as i32).map_err(err)?);
+                if !l.hors_vue && !l.noeud.nom.trim().is_empty() {
+                    v.push(Voisin { role: l.noeud.role, nom: l.noeud.nom, rect: l.rect });
+                }
+            }
+            Ok(v)
+        }
+    }
+@@@ src/pilot/outils/souris/cherche.rs :: pub fn texte_voisin(
+pub fn texte_voisin(voisins: &[Voisin], point: (i32, i32)) -> Option<String> {
+    voisins
+        .iter()
+        .filter(|v| !v.nom.trim().is_empty() && !matches!(v.role, Role::Fenetre | Role::Document | Role::Decor))
+        .map(|v| (distance(&v.rect, point), v))
+        .filter(|(d, _)| *d <= i64::from(VOISIN_MAX_PX))
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, v)| tronque(&v.nom, VOISIN_MAX_CARACTERES))
+}
+@@@ src/pilot/outils/souris/cherche.rs :: pub fn mot_de_passe_sous_le_point(
+pub fn mot_de_passe_sous_le_point(chaine: &[Maillon], rang: usize) -> bool {
+    chaine.iter().take(rang + 1).any(|m| m.mot_de_passe)
+}
+@@@ src/pilot/outils/souris/cherche.rs :: fn role(
+    pub fn role(&self) -> Role {
+        Role::de_type(self.type_id)
+    }
+@@@ src/pilot/outils/mod.rs :: fn tronque(
+pub fn tronque(s: &str, max: usize) -> String {
+    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = flat.trim();
+    if flat.chars().count() <= max {
+        return flat.to_string();
+    }
+    let mut out: String = flat.chars().take(max).collect();
+    out.push('…');
+    out
+}
+@@@ src/voicecmd.rs :: pub fn normalize(
+pub fn normalize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = true;
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        let folded = fold_accent(ch);
+        for c in folded.chars() {
+            if c.is_alphanumeric() {
+                out.push(c);
+                space = false;
+            } else if !space {
+                out.push(' ');
+                space = true;
+            }
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+@@@ src/voicecmd.rs :: fn fold_accent(
+fn fold_accent(c: char) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    let base = match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'š' | 'ș' | 'ş' => 's',
+        'č' | 'ć' => 'c',
+        'ž' => 'z',
+        'œ' => return Cow::Borrowed("oe"),
+        'æ' => return Cow::Borrowed("ae"),
+        c => return Cow::Owned(c.to_string()),
+    };
+    Cow::Owned(base.to_string())
+}
+@@@ src/win/foreground.rs :: pub fn is_terminal(
+pub fn is_terminal(process_name: &str, class: &str) -> bool {
+    TERMINAL_EXES.iter().any(|e| process_name.eq_ignore_ascii_case(e))
+        || TERMINAL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
+}
+@@@ src/win/foreground.rs :: const TERMINAL_EXES
+const TERMINAL_EXES: &[&str] = &[
+    "WindowsTerminal.exe", "WindowsTerminalPreview.exe", "OpenConsole.exe", "conhost.exe", "cmd.exe",
+    "powershell.exe", "pwsh.exe", "powershell_ise.exe", "wsl.exe", "wslhost.exe", "bash.exe", "ubuntu.exe",
+    "ubuntu2204.exe", "ubuntu2404.exe", "debian.exe", "kali.exe", "mintty.exe", "git-bash.exe", "alacritty.exe",
+    "wezterm.exe", "wezterm-gui.exe", "kitty.exe", "Hyper.exe", "Tabby.exe", "ConEmu.exe", "ConEmu64.exe",
+    "Cmder.exe", "putty.exe", "kitty_portable.exe", "MobaXterm.exe", "Termius.exe", "FluentTerminal.App.exe",
+    "ssh.exe", "Warp.exe", "rio.exe", "ghostty.exe",
+];
+@@@ src/pilot/outils/souris/cherche.rs :: pub const VOISIN_MAX_PX
+pub const VOISIN_MAX_PX: i32 = 200;
+@@@ src/pilot/outils/souris/cherche.rs :: pub const VOISIN_MAX_CARACTERES
+pub const VOISIN_MAX_CARACTERES: usize = 60;
+@@@ src/pilot/outils/souris/cherche.rs :: pub fn distance(
+pub fn distance(r: &Rect, (x, y): (i32, i32)) -> i64 {
+    let dx = i64::from((r.left - x).max(0).max(x - (r.right - 1)));
+    let dy = i64::from((r.top - y).max(0).max(y - (r.bottom - 1)));
+    ((dx * dx + dy * dy) as f64).sqrt().round() as i64
+}
+@@@ src/pilot/outils/souris/lecture.rs :: pub const VOISINS_MAX
+pub const VOISINS_MAX: usize = 20_000;
+@@@ src/pilot/outils/ui.rs :: pub fn de_type(
+    pub fn de_type(id: i32) -> Role {
+        match id {
+            50000 | 50031 => Role::Bouton,
+            50002 => Role::Case,
+            50003 => Role::Choix,
+            50004 | 50016 => Role::Champ,
+            50005 => Role::Lien,
+            50006 => Role::Image,
+            50007 => Role::Element,
+            50008 => Role::Liste,
+            50009 | 50011 => Role::Menu,
+            50010 | 50017 | 50021 | 50037 | 50040 => Role::Barre,
+            50012 | 50015 => Role::Curseur,
+            50013 => Role::Option,
+            50014 | 50027 | 50038 => Role::Decor,
+            50018 => Role::Onglets,
+            50019 => Role::Onglet,
+            50020 => Role::Texte,
+            50023 => Role::Arbre,
+            50024 => Role::Noeud,
+            50026 => Role::Groupe,
+            50028 | 50036 => Role::Tableau,
+            50029 => Role::Ligne,
+            50030 => Role::Document,
+            50032 => Role::Fenetre,
+            50033 => Role::Volet,
+            50034 | 50035 => Role::Entete,
+            _ => Role::Autre,
+        }
+    }
+@@@ src/pilot/outils/souris/surete.rs :: pub const RESUME_VERROUILLE
+pub const RESUME_VERROUILLE: &str = "geste de souris verrouillé (pilote-souris)";
+@@@ src/pilot/outils/souris/surete.rs :: pub const RESUME_SANS_NOM
+pub const RESUME_SANS_NOM: &str = "élément sans nom (pilote-souris)";
+@@@ src/pilot/outils/ui.rs :: bloc du verrou de cliquer
+    // Le verrou regarde le nom, mais aussi ce qui porte l'élément et ce qui l'entoure.
+    let (porteurs, cadre) = contexte_de(&a.noeuds, i, &w.title);
+    if let Some((categorie, question)) = super::geste_verrouille_dans(&cible.nom, &w.exe, &porteurs, &cadre) {
+        match super::demander_accord(categorie, &question, RESUME_ACCORD) {
+            Ok(true) => dire!("accord vocal donné"),
+            Ok(false) => {
+                dire!("refusé : l'utilisateur n'a pas donné son accord ({categorie:?}). Rien n'a été fait ; ne le fais par aucun autre moyen.");
+                return CODE_REFUSE;
+            }
+            Err(e) => {
+                dire!("refusé : geste verrouillé ({categorie:?}), {e}. Rien n'a été fait ; demande à l'utilisateur de le faire lui-même.");
+                return CODE_REFUSE;
+            }
+        }
+    }
