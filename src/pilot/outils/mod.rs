@@ -32,6 +32,8 @@ pub mod fichier;
 pub mod reperes;
 pub mod souris;
 pub mod ui;
+#[cfg(test)]
+mod oracle_0a4bf15;
 
 use std::path::PathBuf;
 
@@ -542,20 +544,32 @@ pub fn geste_verrouille(nom: &str, programme: &str) -> Option<(Categorie, String
 /// Catégorie dite par le cadre d'un bouton de confirmation : étape de paiement ou suppression
 /// définitive. (Pas d'envoi : un titre qui parle d'envoyer ne dit pas que « OK » envoie.)
 pub(crate) fn categorie_du_cadre(cadre: &[String]) -> Option<Categorie> {
-    let mut vue = None;
+    // Même décision qu'à 0a4bf15 : le paiement d'abord, sinon la suppression définitive.
+    match graves_du_cadre(cadre) {
+        (true, _) => Some(Categorie::Paiement),
+        (false, true) => Some(Categorie::Suppression),
+        (false, false) => None,
+    }
+}
+
+/// Ce que dit le cadre, les deux cas lus séparément, avec le lexique de 0a4bf15 tel quel :
+/// (paiement, suppression définitive). Un cadre peut dire les deux (« Paiement – Paramètres »,
+/// « Supprimer définitivement cette carte ? ») : le paiement ne masque plus la suppression.
+fn graves_du_cadre(cadre: &[String]) -> (bool, bool) {
+    let (mut paiement, mut suppression) = (false, false);
     for texte in cadre {
         let n = normalize(texte);
         let mots: Vec<&str> = n.split(' ').filter(|m| !m.is_empty()).collect();
         if rang_mot(&mots, CADRE_PAIEMENT).is_some() || rang_locution(&mots, LOCUTIONS_CADRE_PAIEMENT).is_some() || rang_locution(&mots, LOCUTIONS_PAIEMENT).is_some() {
-            return Some(Categorie::Paiement);
+            paiement = true;
         }
         let definitif = rang_mot(&mots, DEFINITIF).is_some() || rang_locution(&mots, SANS_RETOUR).is_some();
         let compte = rang_mot(&mots, VERBES_SUPPRESSION).is_some() && rang_mot(&mots, COMPTES).is_some();
         if definitif || compte || rang_locution(&mots, LOCUTIONS_SUPPRESSION).is_some() {
-            vue = Some(Categorie::Suppression);
+            suppression = true;
         }
     }
-    vue
+    (paiement, suppression)
 }
 
 /// Geste verrouillé, en tenant compte de ce qui entoure l'élément :
@@ -563,7 +577,9 @@ pub(crate) fn categorie_du_cadre(cadre: &[String]) -> Option<Categorie> {
 ///   lien « Payer » : l'actionner, c'est actionner le lien) ;
 /// - `cadre` : titre de la fenêtre, noms des éléments qui le contiennent, textes du dialogue. Un
 ///   bouton passe-partout (« Confirmer », « Valider », « Oui », « OK », ou « Supprimer » pour une
-///   suppression) y est verrouillé si ce cadre dit un paiement ou une suppression définitive.
+///   suppression) y est verrouillé si ce cadre dit un paiement ou une suppression définitive ; un
+///   verbe de suppression l'est par une suppression définitive, même si le cadre dit aussi un
+///   paiement (`graves_du_cadre`).
 pub fn geste_verrouille_dans(nom: &str, programme: &str, porteurs: &[String], cadre: &[String]) -> Option<(Categorie, String)> {
     if let Some(v) = geste_verrouille(nom, programme) {
         return Some(v);
@@ -587,9 +603,15 @@ pub fn geste_verrouille_dans(nom: &str, programme: &str, porteurs: &[String], ca
     if !confirme && !supprime {
         return None;
     }
-    let c = match categorie_du_cadre(cadre)? {
-        Categorie::Paiement if !confirme => return None,
-        c => c,
+    // Comme à 0a4bf15 : un mot de confirmation est verrouillé par un paiement du cadre (Paiement),
+    // sinon par une suppression définitive. Seule différence (règle de l'utilisateur : une
+    // suppression définitive ne part jamais sans son oui) : un verbe de suppression (« Supprimer »,
+    // « Delete », « Vider ») est verrouillé par une suppression définitive du cadre même si le cadre
+    // dit aussi un paiement ; à 0a4bf15, le paiement le libérait.
+    let c = match graves_du_cadre(cadre) {
+        (true, _) if confirme => Categorie::Paiement,
+        (_, true) => Categorie::Suppression,
+        _ => return None,
     };
     Some((c, question(VERBE_CLIC, nom, &prog, c, ", d'après ce qui l'entoure")))
 }

@@ -145,9 +145,22 @@ clic de souris doit donc rester **dans l'outil**, comme pour `cliquer`.
      l'outil est lancé (script `.py` ou `.ps1`, `cmd /c`, `Start-Process`). Si l'écriture échoue :
      rien n'est fait, code 1 « état du navigateur non mis à jour » ;
    - (b) **en secours, dans le hook** : en `PreToolUse`, toute commande (et tout script lu) qui
-     contient la sous-chaîne `pilote-souris`, `pilote-ui` ou `pilote-ordre` (Freefall, « ouvre … »)
-     fait oublier les onglets de la session, dans les branches Libre et Accordé. S'il ne peut pas
-     écrire, l'appel est refusé, comme `panne()` (`verrou_hook.rs:401`) ;
+     nomme `pilote-ordre` ou `pilote-souris`, ou qui lance un vrai geste de `pilote-ui`, fait
+     oublier les onglets de la session, dans les branches Libre et Accordé. Seule dispense :
+     `pilote-ui lire` ou `attendre` (le mot qui suit `pilote-ui` dans la même commande ;
+     `commandes()` : un `#` hors guillemets termine la commande, une alternative `if`/`else` ou
+     une sous-commande dans une variable font un geste). Pour `pilote-ordre` et `pilote-souris`,
+     c'est exactement 0a4bf15 : la simple mention suffit (`verrou_hook::TOUJOURS_GESTE`), `--sans-action`
+     compris. La dispense de `--sans-action` essayée entre-temps a été retirée après relecture : un
+     `--sans-action` que le hook lit peut ne pas arriver au programme (sous Windows PowerShell 5.1,
+     un `"` dans une chaîne entre apostrophes, `'ouvre l"été' --sans-action`, recolle l'option au
+     texte de l'ordre ; un relais `relais.cmd` peut laisser tomber un argument ; une liste peut être
+     modifiée ensuite), et `pilote-ordre` n'oublie pas lui-même les onglets : le hook est sa seule
+     protection. Une simple mention (`grep pilote-ordre`, un message de commit) fait oublier les
+     onglets sans refus, comme avant. **Limite, identique à 0a4bf15** : un nom que le shell recompose
+     (`pilote-or''dre`, `pilote-or\dre`, `pilote-or`dre` sous PowerShell, `'pilote-'+'ordre'`) n'est
+     pas vu : il faut l'écrire exprès ; le « oui » vocal n'est pas contourné, seuls des onglets restent
+     tenus pour connus. S'il ne peut pas écrire, l'appel est refusé, comme `panne()` (`verrou_hook.rs:401`) ;
    - tests : `pilote-souris` puis clic par référence étiquetée « Envoyer » → `MOTIF_ONGLET` ;
      après `tabs_context_mcp` → jugé à nouveau ; `read_page` seul ne suffit pas ; même chose
      après `pilote-ui cliquer` et `pilote-ordre --freefall` ; écriture impossible → refus.
@@ -203,9 +216,11 @@ clic de souris doit donc rester **dans l'outil**, comme pour `cliquer`.
   comme `chatgpt.rs:755-756`) pour garder les `div` cliquables des pages web, propriétés en cache
   (`Name`, `ControlType`, `BoundingRectangle`, `IsOffscreen`, `IsEnabled`, `IsPassword`,
   `ProcessId`, motifs disponibles).
-- **Condition** : seulement sur le nom et le rôle. « Nom contient » le plus long mot **sans lettre
-  accentuée** de la demande (`CreatePropertyConditionEx`, `IgnoreCase | MatchSubstring` : UIA tient
-  compte des accents, `normalize` non). Si ce pré-filtre ne trouve rien, ou si
+- **Condition** : seulement sur le nom et le rôle. « Nom contient » un morceau de la demande **replié
+  des deux côtés** : la demande sans accents (`normalize`), puis ce morceau sous chacune des formes
+  accentuées qu'un nom peut porter (« reer », « réer »…, 50 au plus), réunies par « ou »
+  (`CreatePropertyConditionEx`, `IgnoreCase | MatchSubstring` : UIA tient compte des accents,
+  `normalize` non ; « Creer » trouve « Créer » et l'inverse). Si ce pré-filtre ne trouve rien, ou si
   `CreatePropertyConditionEx` échoue (Windows ancien), nouvelle lecture à plat sans condition de
   nom. **Pas de filtre « actionnable »** : on vise justement des éléments sans motif d'action
   (`div`, texte cliquable). Les actionnables passent ensuite devant, comme `candidats`
@@ -431,8 +446,75 @@ changement de ses listes :
 - **porteurs** : l'élément lui-même et ses parents **actionnables** (lien, bouton, élément de
   liste avec motif d'action) : un texte « 12,90 € » dans un lien « Payer » est un paiement ;
 - **cadre** : titre de la fenêtre, noms des simples ancêtres (document, groupe, barre), et noms
-  du voisinage lus à plat dans le plus proche ancêtre fenêtre ou dialogue (80 au plus). Fonction
-  pure `contexte_plat`, testée comme `ui::contexte_de` (`ui.rs:435`).
+  du voisinage lus à plat dans le plus proche ancêtre fenêtre ou dialogue : **les 80 plus proches
+  du point, tous rôles confondus (textes, champs, cases, options, mais aussi boutons, liens, menus,
+  nœuds), sans limite de distance**, jugés par `categorie_du_cadre` (`cherche::contexte_plat`,
+  pur). C'est exactement le cadre de 0a4bf15, rétabli après contre-relecture : la version
+  intermédiaire (rayon de 600 px, boutons, liens, menus et nœuds écartés, lexique plus strict au
+  loin) laissait partir sans question des cas que 0a4bf15 verrouillait (« Cette action est
+  irréversible » ou « Pay with card » à plus de 600 px, bouton « Supprimer définitivement » à 80 px
+  d'un « OK », étape de paiement dont les mots graves sont sur des boutons ou des liens). Le test
+  `cadre_sur_ensemble_de_0a4bf15` garde une copie de l'ancien calcul comme oracle et affirme, sur
+  quelques dizaines de milliers de voisinages construits (rôles × distances × textes graves ou
+  anodins × nombre de voisins jusqu'à 120), « verrouillé à 0a4bf15 ⇒ verrouillé maintenant ».
+  Le lexique de `categorie_du_cadre` et la décision de `geste_verrouille_dans` sont ceux de
+  0a4bf15, à l'identique, sauf le trou fermé en v1 (« Trou fermé en v1 » ci-dessous ; règle de
+  l'utilisateur : ni question en moins, ni question en plus sans son accord). Les mots ajoutés
+  entre-temps (« paiements », « payments », « cryptogramme », « CVV », « CVC », « numéro de la
+  carte », « n° de carte ») ont été retirés : ils changeaient des décisions de 0a4bf15 ; ils sont
+  proposés à l'utilisateur (section suivante). La lecture séparée paiement / suppression
+  (`graves_du_cadre`) est rétablie, avec le lexique de 0a4bf15 tel quel, pour fermer ce seul
+  trou. `ui::contexte_de` (`pilote-ui cliquer`) est
+  celui de 0a4bf15 : borné par la structure (la plus grande boîte de 80 éléments au plus qui
+  contient l'élément), textes et en-têtes seulement, 60 au plus, dans l'ordre de l'arbre (la
+  correction « textes graves hors du plafond » n'existait pas à 0a4bf15 : retirée, proposée).
+  **Oracles d'égalité** (`outils/oracle_0a4bf15.rs`, tests seulement) : copies telles quelles du
+  code de 0a4bf15 (lexique et section du verrou de `outils/mod.rs`, `contexte_de` de `ui.rs`,
+  `contexte_plat` et `contexte_d_un_point` de `souris/cherche.rs`) ; trois tests affirment, sur des
+  cas générés par boucles, décision actuelle == décision de 0a4bf15 (catégorie et question, cadre
+  et porteurs), pas seulement l'inclusion, **sauf exactement le trou fermé** (`ecart_admis` : la
+  seule différence admise est 0a4bf15 libre et maintenant « suppression définitive », pour un verbe
+  de suppression, dans un cadre où un mot de paiement masque, à 0a4bf15, une suppression définitive
+  de son lexique ; toute autre différence fait échouer) : `verrou_egal_a_0a4bf15` (noms × porteurs × programmes
+  × cadres d'un ou deux textes), `contexte_de_pilote_ui_egal_a_0a4bf15` (rôles × textes × nombre de
+  voisins jusqu'à 85 × position), `cadre_pilote_souris_egal_a_0a4bf15` (distances × textes ×
+  nombre de voisins jusqu'à 120 × chaînes sous le point). Preuve par mutation faite : le code de
+  dd7c8d8 remis à la place les fait échouer.
+- **Trou fermé en v1 (suppression définitive sans accord)** — règle de l'utilisateur : une
+  suppression définitive ne part jamais sans son oui. À 0a4bf15, un seul mot de paiement dans le
+  cadre faisait juger tout le cadre « paiement », et un verbe de suppression qui n'est pas un mot
+  de confirmation (« Supprimer », « Delete », « Remove », « Effacer », « Vider ») y était libre.
+  Scénario exact (`trou_de_0a4bf15_paiement_libere_une_suppression_definitive`, sur la copie de
+  0a4bf15) : cadre [« Paiement – Paramètres », « Supprimer définitivement cette carte ? »], geste
+  « Supprimer » dans chrome.exe → aucune question à 0a4bf15 (`pilote-ui cliquer chrome
+  "Supprimer"` ou `pilote-souris clic chrome "Supprimer"`) ; de même « Delete » dans [« Payment
+  settings », « Delete your account »]. Correction : `graves_du_cadre` lit, avec le lexique de
+  0a4bf15 à l'identique, la présence d'un paiement et celle d'une suppression définitive
+  séparément ; dans `geste_verrouille_dans`, un verbe de suppression est verrouillé
+  (« c'est une suppression définitive ») si le cadre dit une suppression définitive, même s'il dit
+  aussi un paiement. Rien d'autre ne change : un mot de confirmation (« OK », « Confirmer », « Oui,
+  supprimer ») sous un paiement reste « c'est un paiement », « Supprimer » sous un paiement seul
+  reste libre, `categorie_du_cadre` rend ce qu'elle rendait à 0a4bf15. Test :
+  `paiement_ne_libere_plus_une_suppression_definitive`. Preuves par mutation : correction retirée,
+  ce test et les trois oracles échouent ; correction élargie (« OK » d'un cadre mixte jugé
+  suppression, « Supprimer » verrouillé sous un paiement seul, « OK » verrouillé sans cadre),
+  les oracles échouent (« écart non admis »).
+- **Trous fermés en v1 (variable de la commande détournée, correction G)** — la commande est
+  lancée par la conversation, qui peut changer ses variables d'environnement
+  (`LOCALAPPDATA=C:\vide "<exe>" pilote-souris …`, `APPDATA=C:\vide …`). Si la commande ne lisait que
+  le dossier de sa variable, comme `config::local_data_dir` et `config::config_path` : (trou 7) le
+  témoin Freefall de l'application n'était pas vu, la souris agissait pendant Freefall ; (trou 8)
+  une configuration vide faisait oublier `toujours_demander_apps` et `titres_messagerie`, un clic
+  sans nom dans une fenêtre sensible de l'utilisateur partait sans question. Correction
+  (`souris/mod.rs` : `dossier_connu`, `dossier_de_la_variable`, `dossiers_a_lire`, `freefall_dans`,
+  `unir_reglages`) : `freefall_en_cours` et `reglages_sensibles` lisent le dossier connu de Windows
+  (`SHGetKnownFolderPath`, LocalAppData et RoamingAppData : celui de l'application) puis celui de la
+  variable s'il diffère, et réunissent les deux (un témoin vivant suffit ; les fenêtres sensibles
+  sont l'union, casse ignorée ; aucun dossier sûr : Freefall tenu pour en cours). Rien ne
+  rétrécit : la variable non détournée vaut le dossier connu (un seul dossier lu, décisions de
+  0a4bf15) ; une question en plus n'arrive que si la commande détourne la variable vers une
+  configuration qui ajoute des fenêtres sensibles. Test : `dossiers_de_l_utilisateur_fiables`.
+- **Proposition hors v1** : voir « Proposition à soumettre à l'utilisateur (hors v1) » ci-dessous.
 
 Il s'applique à `clic` et `double` (l'accord pour un élément sans nom, à `clic` seul : un
 double clic sans nom en contexte sensible est refusé). `droit`, `survol` et `defiler` ne valident rien (ils ouvrent un menu, montrent ou font défiler) : pas d'accord, sauf
@@ -441,6 +523,65 @@ les refus ci-dessous ; le clic suivant dans le menu est jugé.
 « Supprimer » seul n'est pas verrouillé, comme pour `pilote-ui cliquer` (la corbeille reste) :
 (choix) la souris de Claude suit exactement le même verrou que `cliquer`, pour que Claude n'ait
 pas deux règles. (La question « un oui pour Supprimer tout court » passe en phase 2, pour la voix.)
+
+### Proposition à soumettre à l'utilisateur (hors v1)
+
+Rien de ce qui suit n'est dans la v1 : le verrou rend exactement les décisions de 0a4bf15
+(oracles d'égalité ci-dessus), hormis les trous fermés en v1 (« paiement + suppression », et les
+variables détournées par la commande, trous 7 et 8 ci-dessous). Chaque point est à proposer à l'utilisateur ; s'il l'accepte, le
+test d'oracle est remplacé par la liste des cas changés qu'il aura validée. Règle de l'utilisateur :
+entre une question en trop et un clic grave sans question, la question en trop gagne.
+
+1. **Réduire les questions en trop** (confort, pas de sûreté). Scénario : page de boutique dont le
+   pied de page dit « Paiement sécurisé » ; `pilote-souris clic chrome "OK"` sur le bandeau de
+   cookies demande « c'est un paiement, d'après ce qui l'entoure » (le cadre de `pilote-souris`
+   prend les 80 noms les plus proches, tous rôles, sans limite de distance) ; de même un « OK »
+   près de « Résultat définitif des élections ». Toute réduction (rayon, rôles écartés, lexique
+   plus strict au loin) retire aussi des cas graves verrouillés : à décider cas par cas.
+2. **Élargir `contexte_de` de `pilote-ui` aux rôles Champ, Case, Option, Onglet, Élément.**
+   Les deux à la fois. Sûreté : un dialogue où seule une case dit la gravité (case « Je comprends
+   que cette suppression est définitive », puis « OK ») : à 0a4bf15, `pilote-ui cliquer … "OK"`
+   part sans question : **vrai trou**. Une option seule (« Carte bancaire » sélectionnée, puis
+   « Continuer ») : le plus souvent du confort en moins (« Continuer » mène d'habitude à l'étape de
+   paiement, jugée à son tour), un vrai trou si ce « Continuer » règle. Confort en moins : un dialogue de préférences aux onglets « Général »,
+   « Paiement », « Compte » et un « OK » demanderait « c'est un paiement » ; de même un élément de
+   liste « Reçu de paiement.pdf », ou une case NON cochée « Supprimer définitivement les fichiers ».
+   (`pilote-souris` prend déjà tous les rôles.)
+3. **Mots ajoutés au lexique du cadre** : « paiements », « payments », « cryptogramme », « cvv »,
+   « cvc », « numéro de la carte », « n° de carte », « no de carte ». Sûreté : un formulaire de
+   carte qui ne dit ni « paiement », ni « carte bancaire », ni « card number » (« Numéro de la
+   carte », « Cryptogramme », « Date d'expiration », bouton « Valider » qui règle la commande) part
+   sans question à 0a4bf15 : **vrai trou possible** (si la page ne porte aucun autre mot de
+   paiement). Confort en moins : un menu ou un titre « Paiements et abonnements », « Payments »
+   fait demander « c'est un paiement » pour tout « OK », « Continuer », « Valider » d'un filtre ou
+   d'une bannière.
+4. **Trous de 0a4bf15 trouvés** (gardés tels quels en v1, sauf le premier et les trous 7 et 8) :
+   - **Paiement + suppression dans le même cadre** : **fermé en v1 (suppression définitive sans
+     accord)**, voir « Trou fermé en v1 » ci-dessus. Scénario : cadre [« Paiement – Paramètres »,
+     « Supprimer définitivement cette carte ? »], geste « Supprimer » : libre à 0a4bf15, verrouillé
+     maintenant (« c'est une suppression définitive »).
+   - **Plafond de 60 textes de `pilote-ui`** : **vrai trou**. Le cadre ne garde que les 60
+     premiers textes de la boîte, dans l'ordre de l'arbre. Scénario : dialogue web « Supprimer
+     75 fichiers » qui liste les noms de fichiers (textes) puis « Ces éléments seront supprimés
+     définitivement. » et « OK » : l'avertissement est éjecté, `pilote-ui cliquer … "OK"` part sans
+     question (figé dans `contexte_de_pilote_ui_egal_a_0a4bf15`). Correctif proposé : les textes
+     graves entrent tous, hors du plafond (aucune question en plus : ils ne font entrer que des
+     textes graves que le plafond coupait).
+   - **Boîte de 80 éléments de `pilote-ui`** : **vrai trou possible**. Dans un dialogue de plus de
+     80 éléments, la boîte est le plus grand ancêtre de 80 éléments au plus (le pied du dialogue,
+     par exemple) : un avertissement placé ailleurs dans le dialogue n'est pas lu, seul le nom du
+     dialogue (s'il en a un) entre au cadre. Scénario : grande fenêtre modale sans nom, texte
+     « Cette action est irréversible » en tête, bouton « Confirmer » dans un pied de 10 éléments.
+   - **Élément visé par `pilote-ui` dont seule la case ou l'option dit la gravité** : voir le point 2.
+   - **Nom recomposé par le shell** (hook, `pilote-or''dre`) : trou indirect, pas un clic grave sans
+     question (le « oui » vocal reste demandé par les outils) ; seuls des onglets de Chrome restent
+     tenus pour connus après un vrai ordre. Demande d'écrire le nom exprès.
+   - **Trou 7, témoin Freefall par `%LOCALAPPDATA%` détourné** : **fermé en v1**, voir « Trous fermés
+     en v1 (variable de la commande détournée) » ci-dessus. Scénario : `LOCALAPPDATA=C:\vide` devant
+     la commande pendant Freefall : le témoin n'était pas lu, le geste partait.
+   - **Trou 8, réglages sensibles par `%APPDATA%` détourné** : **fermé en v1**, même section.
+     Scénario : `APPDATA=C:\vide`, programme de `toujours_demander_apps`, clic sans nom : parti
+     sans question ; maintenant les réglages de l'utilisateur sont lus aussi.
 
 ### Accord pour un élément sans nom (décision de Florent)
 
@@ -451,7 +592,8 @@ Si ni l'élément sous le point ni aucun porteur n'a de nom (avec un nom vide,
     verrou, `verrou.rs:1842-1852` : navigateurs, `msedgewebview2`, messageries, Signal, Beeper,
     applications du Store ; programme inconnu = sensible), de `toujours_demander_apps` et de
     `titres_messagerie` (réglages, `types.rs:1124`, `config.rs:396` : l'outil charge la
-    configuration par `Config::load_or_default`) ;
+    configuration par `Config::load_or_default`, dans le dossier connu de Windows et dans celui de
+    `%APPDATA%` s'il diffère, réunis : voir « Trous fermés en v1 ») ;
   - ou `categorie_du_cadre(cadre)` rend une catégorie (dialogue de paiement ou de suppression
     définitive, dans n'importe quel programme).
 
@@ -733,8 +875,11 @@ Chacun testé seul, suite complète verte à la fin de chaque lot, un commit par
      que le constat (au-delà de quelques centaines de millisecondes) et un relevé fait entre la
      fin du constat et son arrivée laissent encore l'ancien hôte noté.
    - Fait (b) : en `PreToolUse`, une commande (`command`, `cmd`, `script`) ou un script lu pour
-     le classement (le disque du classement est observé au passage) qui contient `pilote-souris`,
-     `pilote-ui` ou `pilote-ordre` fait oublier les onglets de la conversation, dans les branches
+     le classement (le disque du classement est observé au passage) qui lance un vrai geste de
+     `pilote-souris`, `pilote-ui` ou `pilote-ordre` (`verrou_hook::lance_le_pilote` : seules les
+     lectures de `pilote-ui` exclues, comme au point 2(b) ; toute mention de `pilote-ordre` ou de
+     `pilote-souris`, `--sans-action` compris, comme à 0a4bf15) fait oublier les
+     onglets de la conversation, dans les branches
      Libre et Accordé, avant l'engagement ; écriture impossible : `panne()`. Un appel refusé
      n'oublie rien (rien ne part).
    - Fait : `ACTIVATIONS_DU_PILOTE` (`pilote-souris`, `pilote-ordre` sous toute forme :
@@ -806,19 +951,67 @@ Chacun testé seul, suite complète verte à la fin de chaque lot, un commit par
      lecture de la cible (qui peut durer 2 s dans un navigateur endormi) : plus près du geste.
      La mise au premier plan est sautée si la fenêtre, ou une de ses surgissantes, est déjà
      devant : l'activer fermerait le menu ouvert par `droit`.
+   - Écart : fenêtre réduite (`que_faire_si_reduite`). Seuls `clic`, `double` et `droit` par le
+     nom l'affichent (sans l'activer), pour la lire : après un contrôle 3 avancé (le calme, refait
+     ensuite avant la mise au premier plan), et jamais pour une fenêtre sensible
+     (`toujours_demander_apps`, `titres_messagerie` : code 1, l'utilisateur l'affiche), ni pour
+     `survol`, `defiler`, un essai à blanc ou une capture. Si le geste n'a pas lieu (code 1, 2 ou
+     3 : refus, ambiguïté, accord non donné, échec avant l'envoi), elle est réduite de nouveau à la
+     sortie (« fenêtre réduite de nouveau ») : les lignes « Rien n'a été fait » restent vraies.
+     Le premier plan d'avant l'affichage est retenu ; après la remise en réduction
+     (SW_SHOWMINNOACTIVE, qui ne passe pas l'activation à une autre fenêtre), s'il est resté à la
+     fenêtre réduite (activée par le contrôle 5) ou à aucune, il est rendu à la fenêtre d'avant
+     par `arrange::win::activate` (une fenêtre prise entre-temps par l'utilisateur n'est pas
+     reprise), puis relu : « rendue comme avant » seulement s'il est celui d'avant ; sinon la sortie
+     dit qu'elle a encore le premier plan (le clavier peut aller à la fenêtre réduite) ou qu'il est
+     ailleurs ; si le premier plan d'avant n'a pas pu être lu, rien n'est rendu et la sortie le dit.
+     En dernier recours, `arrange::win::activate` émet une frappe synthétique d'une touche sans
+     affectation (0xE8, `SendInput`) pour obtenir le droit de prendre le premier plan : elle peut
+     donc partir sur un chemin qui dit « Rien n'a été fait » (aucune application connue n'y réagit ;
+     ce n'est pas un geste sur la fenêtre visée). **À vérifier en réel** : la sémantique de SW_SHOWMINNOACTIVE sur une fenêtre active,
+     et le retour du focus clavier. Le placement est lu avant l'affichage : une fenêtre réduite depuis
+     l'état agrandi, affichée en taille normale par SW_SHOWNOACTIVATE (aucun affichage agrandi
+     n'existe sans activation), le dit ; remise en réduction, elle reçoit
+     `WPF_RESTORETOMAXIMIZED` (SetWindowPlacement) pour se rouvrir agrandie, puis son placement est
+     relu (`arrange::win::Reduction`) : « elle se rouvrira agrandie » et « rendue comme avant » ne
+     sont dits que si le placement relu le dit ; sinon « attention : … se rouvrira en taille
+     normale » (ou placement illisible). L'affichage ne le promet pas d'avance. Une fenêtre qui n'a
+     pas pu être affichée (ou pas retrouvée ensuite) ne reçoit jamais « affichée le temps de la
+     lecture » : la sortie dit « fenêtre toujours réduite : elle n'a pas pu être affichée pour la
+     lecture ». Si le geste part, elle reste en taille normale (à vérifier en réel aussi). Sur des homonymes, le conseil ne renvoie
+     plus directement à `pilote-ecran --reperes` (qui refuse une fenêtre réduite) : il dit de la
+     faire afficher d'abord par l'utilisateur.
+   - Écart : constat par les pixels (`--point` sans nom) : aucune preuve par les pixels dès qu'une
+     infobulle est à l'écran dans le témoin, l'instantané d'avant ou celui d'après
+     (`ui::infobulle_en_jeu`) : apparue, ou déjà là et fermée par le clic ou son délai. Une
+     surgissante dont la racine est un volet, une fenêtre ou un élément personnalisé avec une
+     infobulle en enfant direct est tenue pour une infobulle (`ui::type_d_infobulle`). Une
+     surgissante dont le type UI Automation est illisible (`type_de_fenetre` en échec : délai,
+     fenêtre fugace) est dite « fenêtre surgissante inconnue » et n'est jamais une preuve, à
+     l'apparition comme à la fermeture (`souris::surgissante_vue`) : dans le doute, pas de preuve.
+     Une fenêtre titrée du programme actionné (hors la fenêtre visée) a aussi son type lu : une
+     infobulle portée par une fenêtre titrée (WinUI « PopupHost », Qt, Java) n'est pas une preuve
+     (`souris::titree_infobulle`). Type illisible pour une fenêtre titrée : jugée par sa classe
+     seule, comme avant ; ce n'est pas un trou de sûreté (une preuve en trop rend « constaté », ne
+     fait aucun geste et n'ouvre aucun verrou), alors que tenir pour infobulle un vrai dialogue au
+     type illisible rendrait « sans effet » et pousserait à refaire un geste déjà fait.
+     Les pixels d'après sont capturés avant la liste des fenêtres de l'instantané d'après : une
+     infobulle qui change la zone est déjà dans cette liste.
    - Écart : `fenetre()` de `ui.rs` n'est pas appelée telle quelle : `pilote-souris` en a sa copie
      (mêmes contrôles) pour imprimer les textes de refus mot pour mot et la ligne « geste : »
      juste après la cible ; la sortie entière est imprimée à la fin de la commande.
    - Écart : voisinage du cadre et du texte voisin : les noms visibles lus à plat sous le plus
      proche ancêtre fenêtre (sinon toute la fenêtre), tous lus (20 000 au plus) puis triés par
-     distance, dont les 80 plus proches du point vont au cadre. Lecture en échec ou trop grande :
+     distance, dont les 80 plus proches du point, tous rôles, sans limite de distance (le cadre de
+     0a4bf15, rétabli), vont au cadre. Lecture en échec ou trop grande :
      code 1, aucun geste (le verrou ne juge pas sur un voisinage vide ou coupé).
    - Écart : la dernière lecture du point (premier plan, point, élément, rectangle exact, à 8 px
      après un oui) est faite après l'instantané d'avant, l'oubli des onglets et une nouvelle
      lecture du témoin Freefall : rien ne sépare plus la lecture jugée du geste. Un geste que
      Windows ne prend qu'en partie après un appui de bouton est dit « geste : fait (en partie) »,
-     code 1. Le témoin Freefall est posé avant le lancement de la tâche ; dossier de données
-     introuvable : tenu pour « Freefall en cours ».
+     code 1. Le témoin Freefall est posé avant le lancement de la tâche ; il est cherché dans le
+     dossier connu de Windows et dans celui de `%LOCALAPPDATA%` s'il diffère (un vivant suffit) ;
+     aucun dossier trouvé : tenu pour « Freefall en cours ».
    - Écart : `--sans-action` rend 0 quand le geste demanderait l'accord (il serait permis après un
      oui), 3 s'il serait refusé. Sans premier plan, si la fenêtre est recouverte au point, le
      verdict est donné sur la cible seule et la sortie le dit.

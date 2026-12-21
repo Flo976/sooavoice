@@ -1191,7 +1191,7 @@ pub fn bench_files_malagasy(refs: &Path, threads: Option<i32>, repeat: usize, qu
             let ms = (samples.len() as u64 * 1000 / SAMPLE_RATE as u64) as u32;
             let letters = raw.chars().filter(|c| c.is_alphabetic()).count();
             rates.push(letters as f32 * 1000.0 / ms.max(1) as f32);
-            let (text, why) = crate::malgache::postprocess(&raw, ms, &[]);
+            let (text, why) = crate::malgache::postprocess(&raw, ms, &[], false, false);
             if why.is_some() {
                 rejected += 1;
             }

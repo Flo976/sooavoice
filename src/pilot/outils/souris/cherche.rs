@@ -62,16 +62,72 @@ pub fn contient(r: &Rect, (x, y): (i32, i32)) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-/// Mot du pré-filtre de la lecture à plat (`CreatePropertyConditionEx`, sans casse, « contient ») :
-/// le plus long morceau de la demande fait de lettres et chiffres sans accent (UI Automation tient
-/// compte des accents, `normalize` non) : « Éditer » donne « diter », que « Éditer » et « Editer »
-/// contiennent tous deux. `None` : aucun morceau sûr (« à », une lettre), lecture sans condition.
-pub fn mot_du_prefiltre(demande: &str) -> Option<String> {
-    demande
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|m| m.chars().count() >= 2)
-        .max_by_key(|m| m.len())
-        .map(str::to_string)
+/// Formes au plus d'un pré-filtre (choix : la condition « ou » reste courte, quelques dizaines de
+/// « nom contient »).
+pub const FORMES_MAX: usize = 50;
+
+/// Formes d'une lettre de la demande repliée (minuscule sans accent) qu'un nom d'élément peut
+/// porter : elle-même et chaque lettre minuscule que `normalize` replie sur elle (« e » : e, è, é,
+/// ê, ë). Tirées de `normalize` lui-même : le repli des deux côtés reste le même. La casse est
+/// laissée à UI Automation (`IgnoreCase`).
+fn formes_de_la_lettre(c: char) -> Vec<char> {
+    let mut v = vec![c];
+    let cible = c.to_string();
+    v.extend(('\u{C0}'..='\u{24F}').filter(|a| a.is_lowercase() && *a != c && normalize(&a.to_string()) == cible));
+    v
+}
+
+/// Pré-filtre de la lecture à plat (`CreatePropertyConditionEx`, sans casse, « contient »), replié
+/// des deux côtés (pur, testé). UI Automation tient compte des accents, `normalize` non : la
+/// demande est repliée (« Créer » comme « Creer » donnent « creer »), puis un morceau d'un de ses
+/// mots est rendu sous toutes les formes accentuées qu'un nom peut porter (« reer », « réer »,
+/// « réér »…), réunies par « ou » : un nom qui correspond à la demande contient toujours l'une
+/// d'elles, avec ou sans accents, des deux côtés. Morceau retenu : le plus long d'au moins deux
+/// lettres dont les formes ne dépassent pas `FORMES_MAX` (à longueur égale, le moins de formes).
+/// Les paires « oe », « ae » n'en font jamais partie (« œ », « æ » d'un nom s'y replient).
+/// `None` : aucun morceau sûr (« à », une lettre), lecture sans condition. Le pré-filtre ne fait
+/// que réduire la lecture : s'il ne trouve rien qui corresponde, la lecture se refait sans
+/// condition de nom.
+pub fn mot_du_prefiltre(demande: &str) -> Option<Vec<String>> {
+    let norm = normalize(demande);
+    // (longueur, formes, lettres) du meilleur morceau.
+    let mut meilleur: Option<(usize, usize, Vec<char>)> = None;
+    for mot in norm.split(' ') {
+        let c: Vec<char> = mot.chars().collect();
+        // Lettres prises dans une paire « oe » ou « ae » : séparateurs.
+        let mut interdit = vec![false; c.len()];
+        for i in 1..c.len() {
+            if c[i] == 'e' && matches!(c[i - 1], 'o' | 'a') {
+                interdit[i] = true;
+                interdit[i - 1] = true;
+            }
+        }
+        let nombres: Vec<usize> = c.iter().map(|l| formes_de_la_lettre(*l).len()).collect();
+        for debut in 0..c.len() {
+            let mut produit = 1usize;
+            for fin in debut..c.len() {
+                if interdit[fin] {
+                    break;
+                }
+                produit = produit.saturating_mul(nombres[fin]);
+                if produit > FORMES_MAX {
+                    break;
+                }
+                let long = fin + 1 - debut;
+                let mieux = meilleur.as_ref().is_none_or(|(l, p, _)| long > *l || (long == *l && produit < *p));
+                if long >= 2 && mieux {
+                    meilleur = Some((long, produit, c[debut..=fin].to_vec()));
+                }
+            }
+        }
+    }
+    let (_, _, lettres) = meilleur?;
+    let mut formes = vec![String::new()];
+    for l in lettres {
+        let f = formes_de_la_lettre(l);
+        formes = formes.iter().flat_map(|debut| f.iter().map(move |x| format!("{debut}{x}"))).collect();
+    }
+    Some(formes)
 }
 
 /// Correspondance d'un nom d'élément avec la demande (normalisés) : exacte, ou la demande en mots
@@ -348,15 +404,24 @@ mod tests {
 
     #[test]
     fn prefiltre_sans_accent() {
-        assert_eq!(mot_du_prefiltre("Exporter le rapport").as_deref(), Some("Exporter"));
-        // « Éditer » a un accent : UI Automation ne le trouverait pas par « editer ».
-        // Le morceau sans accent : « diter », que « Éditer » et « Editer » contiennent.
-        assert_eq!(mot_du_prefiltre("Éditer").as_deref(), Some("diter"));
-        assert_eq!(mot_du_prefiltre("Éditer la fiche").as_deref(), Some("fiche"));
-        assert_eq!(mot_du_prefiltre("Résumé").as_deref(), Some("sum"));
+        // Ce que fait UI Automation : « nom contient » sans casse, accents comptés, une des formes.
+        let garde = |nom: &str, demande: &str| mot_du_prefiltre(demande).is_some_and(|f| f.iter().any(|x| nom.to_lowercase().contains(&x.to_lowercase())));
+        assert_eq!(formes_de_la_lettre('e'), ['e', 'è', 'é', 'ê', 'ë']);
+        assert_eq!(formes_de_la_lettre('r'), ['r']);
+        let f = mot_du_prefiltre("Exporter le rapport").unwrap();
+        assert!(f.len() <= FORMES_MAX && f.contains(&"xporter".to_string()) && f.contains(&"xpörtér".to_string()), "{f:?}");
+        // Défaut F : « Créer » et « Creer », dans un sens comme dans l'autre (avant : « Creer »
+        // demandé ne gardait pas le bouton « Créer »).
+        for (nom, demande) in [("Créer", "Creer"), ("Creer", "Créer"), ("Créer", "Créer"), ("CRÉER un compte", "creer"), ("Éditer", "Editer"), ("Editer", "Éditer")] {
+            assert!(garde(nom, demande), "{nom} / {demande}");
+        }
+        assert!(!garde("Supprimer", "Creer"));
+        // « œ », « æ » d'un nom : les paires « oe », « ae » ne sont jamais dans le morceau.
+        assert!(garde("Œuvre complète", "oeuvre") && garde("Oeuvre", "Œuvre"));
+        assert!(garde("Résumé", "Resume") && garde("Resume", "Résumé"));
         assert_eq!(mot_du_prefiltre("à"), None);
         assert_eq!(mot_du_prefiltre("X"), None);
-        assert_eq!(mot_du_prefiltre("OK").as_deref(), Some("OK"));
+        assert!(garde("OK", "ok") && garde("Bouton ok", "OK"));
     }
 
     #[test]
@@ -499,6 +564,179 @@ mod tests {
         let (_, _, cadre) = contexte_plat(&[m(50006, "")], &beaucoup, (10, 10), "");
         assert_eq!(cadre.len(), VOISINAGE);
         assert_eq!(cadre[0], "t0");
+    }
+
+    /// Calcul du cadre de 0a4bf15, copié tel quel (oracle « ancien » du test de non-régression) :
+    /// le titre, les ancêtres non porteurs, puis les 80 noms du voisinage les plus proches du
+    /// point, tous rôles, sans limite de distance.
+    fn contexte_plat_0a4bf15(chaine: &[Maillon], voisins: &[Voisin], point: (i32, i32), titre: &str) -> (String, Vec<String>, Vec<String>) {
+        let nom = chaine.first().map(|m| m.nom.clone()).unwrap_or_default();
+        let mut porteurs = Vec::new();
+        let mut cadre = Vec::new();
+        if !titre.trim().is_empty() {
+            cadre.push(titre.to_string());
+        }
+        for m in chaine.iter().skip(1) {
+            if m.nom.trim().is_empty() {
+                continue;
+            }
+            // La cible désignée par son nom garde ce nom s'il est verrouillé (un groupe « Envoyer »
+            // avec une icône sans nom à son centre) : sinon le verrou ne le verrait pas.
+            if porteur(m) || (m.est_cible && nom_verrouille(&m.nom)) {
+                porteurs.push(m.nom.clone());
+            } else {
+                cadre.push(m.nom.clone());
+            }
+        }
+        let mut proches: Vec<&Voisin> = voisins.iter().filter(|v| !v.nom.trim().is_empty()).collect();
+        proches.sort_by_key(|v| distance(&v.rect, point));
+        cadre.extend(proches.into_iter().take(VOISINAGE).map(|v| v.nom.clone()));
+        (nom, porteurs, cadre)
+    }
+
+    /// Chaîne d'un bouton passe-partout désigné par son nom (ou d'un élément sans nom).
+    fn bouton_vise(nom: &str) -> Vec<Maillon> {
+        if nom.is_empty() {
+            return vec![m(50006, "")];
+        }
+        let mut b = m(50000, nom);
+        b.est_cible = true;
+        vec![m(50020, nom), b, m(50030, "Console")]
+    }
+
+    #[test]
+    fn cadre_sur_ensemble_de_0a4bf15() {
+        use super::super::super::{categorie_du_cadre, geste_verrouille_dans};
+        // Non-régression : tout ce que le cadre de 0a4bf15 verrouillait l'est encore (déterministe :
+        // rôles × distances × textes graves ou anodins × nombre de voisins × gestes).
+        let roles = [
+            Role::Texte, Role::Entete, Role::Champ, Role::Case, Role::Option, Role::Onglet, Role::Element, Role::Groupe, Role::Document, Role::Image, Role::Bouton, Role::Lien, Role::Menu,
+            Role::Noeud, Role::Decor, Role::Autre,
+        ];
+        let distances = [0, 80, 400, 650, 900, 3000];
+        let textes = [
+            "Cette action est irréversible.",
+            "This action cannot be undone.",
+            "Cette opération est définitive",
+            "Vous êtes sur le point de supprimer définitivement ce projet, ses fichiers, ses membres et tout son historique",
+            "Pay with card",
+            "Total to pay",
+            "Votre commande",
+            "Review your order",
+            "En cliquant sur Confirmer, vous autorisez le paiement de 49,00 € avec votre carte enregistrée",
+            "Supprimer définitivement",
+            "Paiement",
+            "Carte bancaire",
+            "Numéro de carte",
+            "Résultat définitif des élections",
+            "Apple Pay et Google Pay acceptés",
+            "Bienvenue",
+            "Livraison",
+            "Aide",
+        ];
+        let nombres = [0usize, 1, 79, 80, 120];
+        // « » : élément sans nom (jugé par le cadre seul, comme un nom fait de symboles).
+        let gestes = ["OK", "Continuer", "Supprimer", ""];
+        let point = (1500, 900);
+        let (mut cas, mut verrouilles) = (0usize, 0usize);
+        for role in roles {
+            for d in distances {
+                for texte in textes {
+                    for n in nombres {
+                        // Voisins anodins de 0 à 360 px du point, puis le voisin éprouvé à d px.
+                        let mut voisins: Vec<Voisin> = (0..n).map(|i| v(Role::Texte, &format!("Ligne {i}"), point.0 - (i as i32) * 3, point.1)).collect();
+                        voisins.push(v(role, texte, point.0 - d, point.1));
+                        for geste in gestes {
+                            let chaine = bouton_vise(geste);
+                            let (n0, p0, c0) = contexte_plat_0a4bf15(&chaine, &voisins, point, "Console - Chrome");
+                            let (n1, p1, c1) = contexte_plat(&chaine, &voisins, point, "Console - Chrome");
+                            cas += 1;
+                            if geste_verrouille_dans(&n0, "chrome.exe", &p0, &c0).is_some() {
+                                verrouilles += 1;
+                                assert!(
+                                    geste_verrouille_dans(&n1, "chrome.exe", &p1, &c1).is_some(),
+                                    "verrouillé à 0a4bf15, libre maintenant : {geste:?} / {role:?} « {texte} » à {d} px, {n} voisins"
+                                );
+                            }
+                            // Élément sans nom ou fait de symboles : surete::juger décide par le cadre.
+                            if geste.is_empty() && categorie_du_cadre(&c0).is_some() {
+                                assert!(categorie_du_cadre(&c1).is_some(), "cadre grave à 0a4bf15, plus maintenant : {role:?} « {texte} » à {d} px, {n} voisins");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Le test éprouve bien des cas verrouillés et des cas libres.
+        assert!(cas > 10_000 && verrouilles > 1_000 && verrouilles < cas, "{cas} cas, {verrouilles} verrouillés");
+    }
+
+    #[test]
+    fn cadre_garde_ce_que_0a4bf15_verrouillait() {
+        use super::super::super::{Categorie, GesteSouris, geste_verrouille_dans};
+        use super::super::surete::{Situation, Verdict, juger};
+        // Page au titre neutre, bouton passe-partout en bas à droite, le seul texte grave loin du
+        // point (plus de 600 px), parmi les 80 noms les plus proches : l'accord est demandé.
+        let juge = |nom: &str, voisins: &[Voisin]| {
+            let (n, porteurs, cadre) = contexte_plat(&bouton_vise(nom), voisins, (1500, 900), "Console - Chrome");
+            geste_verrouille_dans(&n, "chrome.exe", &porteurs, &cadre).map(|(c, _)| c)
+        };
+        for (bouton, texte, attendu) in [
+            ("OK", "Cette action est irréversible.", Categorie::Suppression),
+            ("OK", "This action cannot be undone.", Categorie::Suppression),
+            ("Supprimer", "Cette opération est définitive", Categorie::Suppression),
+            ("Continuer", "Vous êtes sur le point de supprimer définitivement ce projet, ses fichiers, ses membres et tout son historique", Categorie::Suppression),
+            ("Confirmer", "Pay with card", Categorie::Paiement),
+            ("Confirmer", "Total to pay", Categorie::Paiement),
+            ("Continuer", "Votre commande", Categorie::Paiement),
+            ("Continuer", "Review your order", Categorie::Paiement),
+            ("Confirmer", "En cliquant sur Confirmer, vous autorisez le paiement de 49,00 € avec votre carte enregistrée", Categorie::Paiement),
+            ("Continuer", "Supprimer définitivement le compte", Categorie::Suppression),
+            ("Valider", "Paiement", Categorie::Paiement),
+            ("Continuer", "Numéro de carte", Categorie::Paiement),
+        ] {
+            for role in [Role::Texte, Role::Entete, Role::Champ, Role::Case] {
+                assert_eq!(juge(bouton, &[v(role, texte, 100, 100)]), Some(attendu), "{bouton} / {role:?} « {texte} »");
+            }
+        }
+        // Bouton « Supprimer définitivement » à 80 px d'un « OK » : un voisin comme un autre.
+        let (n, porteurs, cadre) = contexte_plat(&bouton_vise("OK"), &[v(Role::Bouton, "Supprimer définitivement", 100, 20)], (20, 20), "Boutique");
+        assert_eq!(geste_verrouille_dans(&n, "chrome.exe", &porteurs, &cadre).map(|(c, _)| c), Some(Categorie::Suppression));
+        // Étape de paiement dont les mots graves sont sur des boutons ou des liens.
+        for voisins in [
+            vec![v(Role::Bouton, "Carte bancaire", 1400, 700), v(Role::Bouton, "PayPal", 1400, 760)],
+            vec![v(Role::Bouton, "Payer 49 €", 1300, 800)],
+            vec![v(Role::Lien, "Panier", 100, 50), v(Role::Lien, "Livraison", 200, 50), v(Role::Lien, "Paiement", 300, 50)],
+            vec![v(Role::Menu, "Ma commande", 300, 300)],
+            vec![v(Role::Noeud, "Paiement", 300, 300)],
+        ] {
+            assert_eq!(juge("Continuer", &voisins), Some(Categorie::Paiement), "{voisins:?}");
+            assert_eq!(juge("Confirmer", &voisins), Some(Categorie::Paiement), "{voisins:?}");
+        }
+        // 200 textes proches : le plafond de 80 garde les plus proches, comme à 0a4bf15.
+        let mut beaucoup: Vec<Voisin> = (0..200).map(|i| v(Role::Texte, &format!("t{i}"), 1400 + i, 900)).collect();
+        beaucoup.push(v(Role::Texte, "Paiement", 1450, 880));
+        assert_eq!(juge("Continuer", &beaucoup), Some(Categorie::Paiement));
+        // surete::juger sur ce cadre : élément sans nom, nom fait de symboles, double clic.
+        let voisins = [v(Role::Bouton, "Supprimer définitivement", 100, 20)];
+        for nom in ["", "✓", "➤"] {
+            let chaine = if nom.is_empty() { vec![m(50006, "")] } else { vec![m(50020, nom)] };
+            let (n, porteurs, cadre) = contexte_plat(&chaine, &voisins, (20, 20), "Notes");
+            let situation = |geste| Situation {
+                geste,
+                exe: "notes.exe",
+                classe: "",
+                nom: &n,
+                porteurs: &porteurs,
+                cadre: &cadre,
+                mot_de_passe: false,
+                sensible: false,
+                texte_voisin: None,
+                presse_papiers_multiligne: &|| false,
+            };
+            assert!(matches!(juger(&situation(GesteSouris::Clic)), Verdict::Accord { categorie: Categorie::Suppression, sans_nom: true, .. }), "« {nom} »");
+            assert!(matches!(juger(&situation(GesteSouris::Double)), Verdict::Refus(_)), "double clic « {nom} »");
+        }
     }
 
     #[test]

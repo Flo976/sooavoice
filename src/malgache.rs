@@ -234,8 +234,11 @@ fn upper_first_letter(s: &str) -> String {
 
 /// Post-traitement malgache : rejet du bruit, remplacements de l'utilisateur, majuscule
 /// initiale, point final. Renvoie (texte final, raison du rejet). Pas de nettoyage français
-/// (`clean_transcript_ex`, `soften_unfinished_end`), pas de prompt.
-pub fn postprocess(raw: &str, audio_ms: u32, replacements: &[Replacement]) -> (Option<String>, Option<String>) {
+/// (`clean_transcript_ex`, `soften_unfinished_end`), pas de prompt. Coupes forcées en pleine
+/// phrase : `forced_cut` (ce segment est coupé) retire le point final ; `after_cut` (le segment
+/// d'avant l'était) retire la majuscule initiale, la phrase continue (la casse « intelligente »
+/// de l'App est coupée en malgache : c'est ici que la jonction se fait).
+pub fn postprocess(raw: &str, audio_ms: u32, replacements: &[Replacement], forced_cut: bool, after_cut: bool) -> (Option<String>, Option<String>) {
     let raw = normalize_spaces(raw);
     if let Some(why) = reject_reason(&raw, audio_ms) {
         return (None, Some(why));
@@ -244,8 +247,8 @@ pub fn postprocess(raw: &str, audio_ms: u32, replacements: &[Replacement]) -> (O
     if text.is_empty() {
         return (None, Some("vide après remplacements".into()));
     }
-    let mut text = upper_first_letter(&text);
-    if !text.ends_with(['.', '!', '?', '…']) {
+    let mut text = if after_cut { text } else { upper_first_letter(&text) };
+    if !forced_cut && !text.ends_with(['.', '!', '?', '…']) {
         text.push('.');
     }
     (Some(text), None)
@@ -480,6 +483,8 @@ pub fn malagasy_risk(text: &str) -> Option<String> {
 pub const MSG_LOADING: &str = "Chargement du modèle malgache…";
 pub const MSG_MALAGASY: &str = "Dictée en malgache.";
 pub const MSG_FRENCH: &str = "Dictée en français.";
+pub const MSG_PILOT_BUSY: &str =
+    "Tâche ou accord du pilote en cours : la langue de la dictée se change après.";
 pub const MSG_MEETING: &str =
     "Réunion en cours : la langue de la dictée se change après la réunion (la réunion reste en français).";
 
@@ -503,6 +508,12 @@ pub struct MenuSwitch {
 }
 
 impl MenuSwitch {
+    /// Vrai pendant un chargement du modèle malgache (menu ou démarrage), jusqu'à la réponse du
+    /// moteur : config.toml ne doit pas recevoir "mg" pendant ce temps (`App::save_config`).
+    pub fn awaiting_load(&self) -> bool {
+        self.loading
+    }
+
     /// Au lancement : le moteur charge le modèle malgache tout seul si le réglage le demande.
     pub fn at_startup(dictation_language: &str) -> Self {
         Self { loading: wants_malagasy(dictation_language), ..Default::default() }
@@ -637,22 +648,29 @@ mod tests {
     #[test]
     fn post_traitement_majuscule_point_remplacements() {
         let rep = vec![Replacement { from: "madagasikara".into(), to: "Madagasikara".into() }];
-        let (t, r) = postprocess("  tonga  eto  madagasikara izahay ", 2500, &rep);
+        let (t, r) = postprocess("  tonga  eto  madagasikara izahay ", 2500, &rep, false, false);
         assert_eq!(t.as_deref(), Some("Tonga eto Madagasikara izahay."));
         assert!(r.is_none());
-        let (t, _) = postprocess("manao ahoana", 1200, &[]);
+        let (t, _) = postprocess("manao ahoana", 1200, &[], false, false);
         assert_eq!(t.as_deref(), Some("Manao ahoana."));
         // Chiffre en tête : pas de majuscule ; point déjà présent gardé, pas doublé.
-        let (t, _) = postprocess("10 taona", 1500, &[]);
+        let (t, _) = postprocess("10 taona", 1500, &[], false, false);
         assert_eq!(t.as_deref(), Some("10 taona."));
-        let (t, _) = postprocess("veloma.", 900, &[]);
+        let (t, _) = postprocess("veloma.", 900, &[], false, false);
         assert_eq!(t.as_deref(), Some("Veloma."));
         // Pas de nettoyage français : un mot de fin « inachevé » garde son point.
-        let (t, _) = postprocess("hoy aho fa", 1500, &[]);
+        let (t, _) = postprocess("hoy aho fa", 1500, &[], false, false);
+        // Phrase coupée de force en deux segments : pas de point au premier, pas de majuscule au
+        // second (« Hoy aho fa tonga izy. », jamais « Hoy aho fa Tonga izy. ») ; un segment du
+        // milieu (coupé, après une coupe) n'a ni l'un ni l'autre.
+        let un = postprocess("hoy aho fa", 1500, &[], true, false).0.unwrap();
+        let deux = postprocess("tonga izy", 1500, &[], false, true).0.unwrap();
+        assert_eq!(format!("{un} {deux}"), "Hoy aho fa tonga izy.");
+        assert_eq!(postprocess("ary koa", 1500, &[], true, true).0.as_deref(), Some("ary koa"));
         assert_eq!(t.as_deref(), Some("Hoy aho fa."));
         // Un remplacement qui vide le texte : jeté, avec un motif.
         let vide = vec![Replacement { from: "eny".into(), to: " ".into() }];
-        let (t, r) = postprocess("eny", 900, &vide);
+        let (t, r) = postprocess("eny", 900, &vide, false, false);
         assert!(t.is_none() && r.is_some());
     }
 
@@ -669,7 +687,7 @@ mod tests {
         // Trois mots ou plus : jamais jetés pour le débit.
         assert!(reject_reason("a b d", 9000).is_none());
         assert!(reject_reason("tsara ny andro anio", 1800).is_none());
-        let (t, r) = postprocess("a", 3000, &[]);
+        let (t, r) = postprocess("a", 3000, &[], false, false);
         assert!(t.is_none() && r.unwrap().starts_with("pas de parole"));
     }
 
@@ -934,7 +952,7 @@ mod tests {
         let silence = vec![0.0f32; SAMPLE_RATE as usize * 2];
         let raw = m.transcribe(&silence).unwrap();
         eprintln!("silence : « {raw} »");
-        assert!(postprocess(&raw, 2000, &[]).0.is_none(), "silence transcrit : {raw}");
+        assert!(postprocess(&raw, 2000, &[], false, false).0.is_none(), "silence transcrit : {raw}");
         let mut x: u32 = 12345;
         let noise: Vec<f32> = (0..SAMPLE_RATE as usize * 2)
             .map(|_| {
@@ -944,7 +962,7 @@ mod tests {
             .collect();
         let raw = m.transcribe(&noise).unwrap();
         eprintln!("bruit : « {raw} »");
-        assert!(postprocess(&raw, 2000, &[]).0.is_none(), "bruit transcrit : {raw}");
+        assert!(postprocess(&raw, 2000, &[], false, false).0.is_none(), "bruit transcrit : {raw}");
         if let Some(wav) = std::env::var_os("SOOAVOICE_TEST_WAV_MG") {
             let s = crate::audio::load_wav_16k_mono(Path::new(&wav)).unwrap();
             let t = Instant::now();

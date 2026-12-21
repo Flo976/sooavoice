@@ -1916,7 +1916,7 @@ mod tests {
         assert_eq!(repondre(&bash("bash autre.sh"), &m).is_some(), true, "script introuvable : refusé, rien ne part");
         assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
         // Refusé (accord non donné) : rien ne part, rien n'est oublié.
-        let geste_et_suppression = format!("rm -rf C:/Users/u/Documents/projet && {exe} pilote-ui lire active");
+        let geste_et_suppression = format!("rm -rf C:/Users/u/Documents/projet && {exe} pilote-ui cliquer active Valider");
         assert!(motif(&repondre(&bash(&geste_et_suppression), &m)).contains("suppression"));
         assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
         // Accordé : la commande part, les onglets sont oubliés.
@@ -1931,6 +1931,108 @@ mod tests {
         assert!(motif(&repondre(&bash(&lanceurs[0]), &m)).contains("erreur interne"));
         assert_eq!(m.traces.borrow().last().unwrap().verdict, "onglets_non_notes");
         assert_eq!(repondre(&bash("git status"), &m), None, "sans geste de Sooavoice, rien à écrire");
+    }
+
+    /// Comme à 0a4bf15 : toute mention de `pilote-ui`, `pilote-souris` ou `pilote-ordre` fait
+    /// oublier les onglets, lectures (`pilote-ui lire`, `attendre`) et `--sans-action` compris. La
+    /// relecture a montré qu'une dispense lue dans le texte ne tient pas : une liste ou une chaîne
+    /// modifiée avant le lancement change `lire` en `cliquer`, et une commande qui change
+    /// `LOCALAPPDATA` empêche l'exe d'oublier lui-même les onglets.
+    #[test]
+    fn toute_mention_du_pilote_est_un_geste() {
+        let exe = "\"C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe\"";
+        // Chemin sans guillemets, pour une commande entière entre guillemets.
+        let nu = "C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe";
+        for sans_pilote in [format!("{exe} pilote-ecran --fenetre chrome"), format!("{exe} pilote-ecran --reperes --fenetre chrome"), "echo rien de Sooavoice ici".to_string()] {
+            assert!(!lance_le_pilote(&sans_pilote), "{sans_pilote}");
+        }
+        for lecture in [
+            format!("{exe} pilote-ui lire chrome"),
+            format!("{exe} pilote-ui lire chrome --filtre Envoyer --max 50"),
+            format!("{exe} pilote-ui attendre chrome \"Envoyé\" --delai 5"),
+            format!("{exe} pilote-ui lire chrome | Select-String Envoyer"),
+            format!("& {exe} pilote-ui lire 'Boîte de réception'"),
+            format!("cmd /c \"{nu} pilote-ui lire chrome\""),
+            "subprocess.run([exe, \"pilote-ui\", \"lire\", \"chrome\"])".to_string(),
+            "subprocess.run([exe, \"pilote-ui\", \"lire\", \"chrome\"], check=True)".to_string(),
+            // Relecture : la lecture écrite devient un clic avant le lancement, `LOCALAPPDATA` détourné.
+            "a=[exe,\"pilote-ui\",\"lire\",\"chrome\",\"OK\"]\na[1]=\"cliquer\"\nsubprocess.run(a, env={\"LOCALAPPDATA\":\"C:\\\\vide\"})".to_string(),
+            format!("$a='pilote-ui','lire','chrome','OK'; $a[1]='cliquer'; $env:LOCALAPPDATA='C:\\vide'; & {exe} @a"),
+            format!("set -- pilote-ui lire chrome OK; set -- \"$1\" cliquer \"${{@:3}}\"; LOCALAPPDATA=/c/vide {exe} \"$@\""),
+            format!("$c='pilote-ui lire chrome OK' -replace 'lire','cliquer'; & {exe} ($c -split ' ')"),
+        ] {
+            assert!(lance_le_pilote(&lecture), "{lecture}");
+        }
+        for geste in [
+            format!("{exe} pilote-souris clic chrome \"Rechercher\""),
+            format!("{exe} pilote-souris defiler chrome --crans 3"),
+            format!("{exe} pilote-ui cliquer chrome \"Rechercher\""),
+            format!("{exe} pilote-ui pointer chrome \"Adresse\""),
+            format!("{exe} pilote-ui ecrire chrome \"Objet\" \"Bonjour\""),
+            format!("{exe} pilote-ordre --freefall \"clique sur Rechercher\""),
+            format!("{exe} pilote-ordre \"ouvre gmail\""),
+            // `--sans-action` ne dispense plus : ni `pilote-ordre` ni `pilote-souris` (comme à 0a4bf15).
+            format!("{exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("& {exe} pilote-ordre \"ouvre gmail\" --sans-action"),
+            format!("{exe} pilote-ordre \"ChatGPT, résume la page\" --sans-action"),
+            format!("{exe} pilote-ordre --freefall \"clique sur Rechercher\" --sans-action"),
+            format!("{exe} pilote-souris clic chrome \"Envoyer\" --sans-action"),
+            format!("{exe} pilote-souris --sans-action double explorateur \"Rapports\""),
+            format!("{exe} pilote-souris clic chrome \"Article #3\" --sans-action"),
+            format!("powershell -Command \"& '{nu}' pilote-souris clic chrome Envoyer --sans-action\""),
+            format!("{exe} pilote-ui lire chrome ; {exe} pilote-souris survol chrome Menu --sans-action"),
+            // Relecture : sous Windows PowerShell 5.1, un `"` dans une chaîne entre apostrophes recolle
+            // `--sans-action` au texte de l'ordre (un seul argument) : un vrai ordre.
+            format!("& {exe} pilote-ordre 'ouvre l\"été' --sans-action"),
+            format!("& {exe} pilote-ordre 'ChatGPT, dis bonjour\"' --sans-action '\"'"),
+            format!("& {exe} pilote-ordre --sans-action 'clique sur Exporter\" --freefall'"),
+            // Relais qui peut laisser tomber un argument.
+            "./relais.cmd pilote-ordre \"ouvre monsite.example\" --sans-action".to_string(),
+            // Liste modifiée ensuite, découpage, remplacement.
+            "a = [exe, \"pilote-ordre\", \"ouvre gmail\", \"--sans-action\"]\na.pop()\nsubprocess.run(a)".to_string(),
+            "a = [exe, \"pilote-souris\", \"clic\", \"chrome\", \"Envoyer\", \"--sans-action\"]\na.pop()\nsubprocess.run(a)".to_string(),
+            "subprocess.run(\"x pilote-ordre ouvre --sans-action\".replace(\"--sans-action\", \"\"))".to_string(),
+            // Simple mention : comme à 0a4bf15, les onglets sont oubliés (sans refus).
+            "grep -n pilote-ordre src".to_string(),
+            "git commit -m \"doc de pilote-souris\"".to_string(),
+            // Une lecture puis un geste.
+            format!("{exe} pilote-ui lire chrome && {exe} pilote-ui cliquer chrome Envoyer"),
+            format!("cmd /c \"{nu} pilote-ui lire chrome & {nu} pilote-ui cliquer chrome Envoyer\""),
+            // Sous-commande illisible : variable, alternative, nom collé, ou rien après.
+            format!("& {exe} pilote-ui $action chrome Envoyer"),
+            "subprocess.run([exe, \"pilote-ui\", \"lire\" if essai else \"cliquer\", \"chrome\"])".to_string(),
+            format!("{exe} pilote-ui"),
+            format!("{exe} pilote-uicliquer chrome"),
+            format!("{exe} PILOTE-UI CLIQUER chrome Envoyer"),
+            format!("{exe} PILOTE-ORDRE \"ouvre gmail\" --sans-action"),
+        ] {
+            assert!(lance_le_pilote(&geste), "{geste}");
+        }
+        // Limite, identique à 0a4bf15 (contrat) : un nom recomposé par le shell n'est pas vu.
+        assert!(!lance_le_pilote(&format!("{exe} pilote-or''dre \"ouvre gmail\"")));
+        // Le hook : `pilote-ecran` garde l'onglet connu ; toute mention du pilote (une lecture de
+        // `pilote-ui` aussi) le fait oublier.
+        let reponse = |outil: &str, tool_input: Value, texte: &str| {
+            let mut v: Value = serde_json::from_slice(&entree("PostToolUse", &format!("{CHROME}{outil}"), tool_input)).unwrap();
+            v["tool_response"] = json!([{ "type": "text", "text": texte }]);
+            v.to_string().into_bytes()
+        };
+        let releve = reponse("tabs_context_mcp", json!({}), "Tab Context:\n- Available tabs:\n  • tabId 7: \"Page\" (\"https://exemple.test/\")");
+        let m = Faux::absente();
+        assert_eq!(repondre(&releve, &m), None);
+        let ecran = format!("{exe} pilote-ecran --reperes --fenetre chrome");
+        assert_eq!(repondre(&bash(&ecran), &m), None);
+        assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
+        assert_eq!(repondre(&bash(&format!("{exe} pilote-ui lire chrome")), &m), None);
+        assert!(m.onglets.borrow().is_empty(), "une lecture de pilote-ui fait oublier les onglets");
+        assert_eq!(repondre(&releve, &m), None);
+        assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
+        assert_eq!(repondre(&bash(&format!("{exe} pilote-souris clic chrome Envoyer --sans-action")), &m), None);
+        assert!(m.onglets.borrow().is_empty());
+        assert_eq!(repondre(&releve, &m), None);
+        assert_eq!(m.onglets.borrow().hote(7), Some("exemple.test"));
+        assert_eq!(repondre(&bash(&format!("& {exe} pilote-ordre 'ouvre l\"été' --sans-action")), &m), None);
+        assert!(m.onglets.borrow().is_empty());
     }
 
     /// `oublier_les_onglets` (appelé par les outils avant leur geste) : toutes les conversations.

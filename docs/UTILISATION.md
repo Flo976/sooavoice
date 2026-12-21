@@ -287,8 +287,12 @@ mêmes cases du menu et les mêmes garde-fous :
   dans `colle_variants`, `efface_variants`, `efface_tout_variants` et `envoie_variants` (les
   variantes d'Apetaho… ne changent pas).
 - **Pilote** : il reste en français. Une phrase dictée en malgache n'est **jamais** prise pour
-  « Eny », « Tsia » ou « Ajanony » (ce sont des mots courants) ; pendant une tâche, répondez ou
-  arrêtez par le mode pilote (transcrit en français).
+  « Eny » ou « Tsia » (ce sont des mots courants) : pour répondre au pilote, passez par le mode
+  pilote (transcrit en français). Seule exception : pendant une tâche du pilote, « Ajanony » dit
+  **seul** (le mot exact, rien d'autre dans la phrase) l'arrête, comme en français.
+- La case est refusée pendant une réunion, une tâche du pilote ou une question oui/non du pilote.
+  Si Sooavoice s'arrête net pendant le chargement du modèle malgache, il redémarre en français :
+  recochez la case.
 
 #### Apprendre les commandes (votre voix)
 
