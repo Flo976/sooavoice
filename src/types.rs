@@ -146,6 +146,9 @@ pub struct Transcript {
     pub pilot: bool,
     /// Voir `SpeechSegment::ptt`.
     pub ptt: bool,
+    /// Segment de dictée transcrit par le modèle malgache : commandes vocales françaises du mode
+    /// malgache (`malgache::is_colle`…), jamais de mot de contrôle du pilote (Eny, Tsia, Ajanony).
+    pub malagasy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +161,9 @@ pub enum EngineEvent {
     /// Segment jeté (vide, hallucination, trop court) — pour le banc et les logs.
     Discarded { segment_id: u64, reason: String },
     Error(String),
+    /// Langue effective de la dictée après `EngineHandle::set_dictation_mode` (ou au démarrage) ;
+    /// `error` : le modèle malgache n'a pas pu être chargé, la dictée reste en français.
+    DictationMode { malagasy: bool, error: Option<String> },
 }
 
 /// Vocabulaire compilé, partagé en lecture par le moteur.
@@ -578,6 +584,9 @@ pub struct MenuState {
     pub clean_words: u32,
     /// Mode réunion.
     pub meeting: MeetingMenu,
+    /// Dictée en malgache demandée (`[engine] dictation_language = "mg"`) : case du menu, et mots
+    /// des commandes vocales affichés (Colle, Efface… au lieu d'Apetaho, Fafao…).
+    pub dictation_malagasy: bool,
 }
 
 /// Partie « réunion » du menu.
@@ -651,6 +660,8 @@ pub enum MenuAction {
     Voiceprints,
     /// Ouvrir le dossier des transcriptions de réunion.
     OpenMeetingsDir,
+    /// « Dictée en malgache » : bascule de la langue de la dictée (`malgache::MenuSwitch`).
+    ToggleDictationMalagasy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -815,6 +826,9 @@ pub struct EngineSettings {
     pub flash_attn: bool,         // true
     pub use_prompt: bool,         // true
     pub max_prompt_chars: u32,    // 600
+    /// Langue de la DICTÉE seule : "fr" (Whisper) ou "mg" (modèle malgache, voir malgache.rs).
+    /// Réunions et pilote restent en français ; `language` (Whisper) reste "fr".
+    pub dictation_language: String, // "fr"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -906,6 +920,13 @@ pub struct CommandSettings {
     pub enter_min_pause_ms: u32,      // 1200
     /// Accepter « Soit valide » (si `legacy_sooa`), entre deux vraies pauses seulement.
     pub enter_accept_soit: bool,      // true
+    /// Mode malgache : transcriptions supplémentaires (par le modèle malgache) des commandes
+    /// françaises « Colle », « Efface », « Efface tout » et « Envoie », qui y remplacent Apetaho,
+    /// Fafao, Fafao daholo et Alefa. Remplies par le mode apprentissage en mode malgache.
+    pub colle_variants: Vec<String>,  // []
+    pub efface_variants: Vec<String>, // []
+    pub efface_tout_variants: Vec<String>, // []
+    pub envoie_variants: Vec<String>, // []
 }
 
 /// Relais appairé (`[[relays]]` de config.toml) : machine qui tape le texte dicté quand le curseur
@@ -1392,6 +1413,7 @@ impl Default for EngineSettings {
             flash_attn: true,
             use_prompt: true,
             max_prompt_chars: 600,
+            dictation_language: "fr".into(),
         }
     }
 }
@@ -1445,6 +1467,10 @@ impl Default for CommandSettings {
             enter_variants: Vec::new(),
             enter_min_pause_ms: 1_200,
             enter_accept_soit: true,
+            colle_variants: Vec::new(),
+            efface_variants: Vec::new(),
+            efface_tout_variants: Vec::new(),
+            envoie_variants: Vec::new(),
         }
     }
 }
