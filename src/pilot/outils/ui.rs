@@ -432,11 +432,8 @@ fn fin_du_sous_arbre(noeuds: &[Noeud], j: usize) -> usize {
 /// - les porteurs : noms des éléments actionnables qui le contiennent (lien, bouton, élément de
 ///   liste) ; actionner un texte par son action par défaut, c'est actionner son porteur ;
 /// - le cadre : le titre de la fenêtre, les noms de tous les éléments qui le contiennent, et les
-///   textes de son voisinage (textes, en-têtes, champs, cases, options, onglets, éléments) — le plus
-///   grand ensemble qui le contient sans dépasser 80 éléments (un dialogue entier, un encart d'une
-///   page) ; 60 noms au plus, dans l'ordre de l'arbre, sauf ceux qui disent un paiement ou une
-///   suppression définitive : ils entrent tous, hors de ce plafond. Borné par la structure de l'arbre (`pilote-ui` ne lit pas les rectangles), là où
-///   `pilote-souris` borne par la distance au point.
+///   textes de son voisinage — le plus grand ensemble qui le contient sans dépasser 80 éléments
+///   (un dialogue entier, un encart d'une page).
 pub fn contexte_de(noeuds: &[Noeud], i: usize, titre: &str) -> (Vec<String>, Vec<String>) {
     let mut porteurs = Vec::new();
     let mut cadre: Vec<String> = Vec::new();
@@ -468,22 +465,9 @@ pub fn contexte_de(noeuds: &[Noeud], i: usize, titre: &str) -> (Vec<String>, Vec
     let textes = (boite..fin_du_sous_arbre(noeuds, boite))
         .filter(|k| *k != i)
         .map(|k| &noeuds[k])
-        // Textes, en-têtes, champs, et les états de la page (case, option, onglet, élément d'étape) ;
-        // pas un autre bouton ou lien (le cadre de `pilote-souris`, lui, prend tous les rôles).
-        .filter(|n| matches!(n.role, Role::Texte | Role::Entete | Role::Champ | Role::Case | Role::Option | Role::Onglet | Role::Element) && !n.nom.trim().is_empty());
-    // Les noms porteurs d'un mot grave (paiement, suppression définitive, comme le verrou des
-    // gestes les reconnaît) entrent tous, hors du plafond : une liste de 30 fichiers ne doit pas
-    // éjecter « Ces éléments seront supprimés définitivement. ». Le plafond ne borne que le reste.
-    // L'ordre de l'arbre est gardé.
-    let mut autres = 0usize;
-    for n in textes {
-        if super::categorie_du_cadre(std::slice::from_ref(&n.nom)).is_some() {
-            cadre.push(n.nom.clone());
-        } else if autres < TEXTES_VOISINAGE {
-            autres += 1;
-            cadre.push(n.nom.clone());
-        }
-    }
+        .filter(|n| matches!(n.role, Role::Texte | Role::Entete) && !n.nom.trim().is_empty())
+        .take(TEXTES_VOISINAGE);
+    cadre.extend(textes.map(|n| n.nom.clone()));
     (porteurs, cadre)
 }
 
@@ -1995,40 +1979,13 @@ mod tests {
         assert_eq!(cadre, ["Boutique", "Confirmation", "Panier", "Boutique - Navigateur", "Supprimer définitivement cet article ?"]);
         // Indice hors de l'arbre : seulement le titre.
         assert_eq!(contexte_de(&a, 999, "Boutique"), (vec![], vec!["Boutique".to_string()]));
-        // Défaut B, aussi pour `pilote-ui cliquer` : une case ou une option voisine dit ce
-        // qu'engage un « OK » ou un « Continuer » ; un autre bouton, non.
+        // Comme à 0a4bf15 : seuls les textes et les en-têtes du voisinage entrent dans le cadre ; une
+        // case ou une option voisine n'y entre pas (élargissement proposé à l'utilisateur, hors v1 :
+        // contrat, « Proposition à soumettre à l'utilisateur »).
         let dialogue = |etat: Noeud| vec![n(1, 0, Role::Fenetre, "Explorateur"), n(2, 1, Role::Groupe, "Confirmation"), etat, n(4, 2, Role::Bouton, "OK")];
-        assert_eq!(verrou(&dialogue(n(3, 2, Role::Case, "Je comprends que cette suppression est définitive")), 3), Some(Categorie::Suppression));
-        assert_eq!(verrou(&dialogue(n(3, 2, Role::Option, "Carte bancaire")), 3), Some(Categorie::Paiement));
-        assert_eq!(verrou(&dialogue(n(3, 2, Role::Bouton, "Supprimer définitivement")), 3), None);
-    }
-
-    #[test]
-    fn contexte_garde_les_textes_graves_apres_une_longue_liste() {
-        // Relecture B, côté `pilote-ui cliquer` : dialogue de 64 nœuds, une liste de 30 fichiers
-        // (30 éléments et leurs 30 textes : 60 noms), puis l'avertissement, puis « OK » et « Annuler ».
-        use super::super::{Categorie, geste_verrouille_dans};
-        let mut d = vec![n(1, 0, Role::Fenetre, "Explorateur")];
-        for k in 0..30 {
-            d.push(n(2 + 2 * k, 1, Role::Element, &format!("fichier{k}.txt")));
-            d.push(n(3 + 2 * k, 2, Role::Texte, &format!("fichier{k}.txt")));
-        }
-        d.push(n(70, 1, Role::Texte, "Ces éléments seront supprimés définitivement."));
-        d.push(n(71, 1, Role::Bouton, "OK"));
-        d.push(n(72, 1, Role::Bouton, "Annuler"));
-        let ok = d.len() - 2;
-        let (p, c) = contexte_de(&d, ok, "");
-        assert!(c.iter().any(|t| t.contains("définitivement")), "{c:?}");
-        assert_eq!(geste_verrouille_dans("OK", "explorer.exe", &p, &c).map(|(c, _)| c), Some(Categorie::Suppression));
-        // Même chose avec 70 options avant un texte « Paiement » : le plafond ne borne que le reste.
-        let mut e = vec![n(1, 0, Role::Fenetre, "Boutique")];
-        e.extend((0..70).map(|k| n(2 + k, 1, Role::Option, &format!("taille {k}"))));
-        e.push(n(80, 1, Role::Texte, "Paiement"));
-        e.push(n(81, 1, Role::Bouton, "Continuer"));
-        let i = e.len() - 1;
-        let (p, c) = contexte_de(&e, i, "");
-        assert_eq!(c.len(), 1 + 60 + 1, "titre de la fenêtre (ancêtre), 60 options, le texte grave : {c:?}");
-        assert_eq!(geste_verrouille_dans("Continuer", "chrome.exe", &p, &c).map(|(c, _)| c), Some(Categorie::Paiement));
+        assert_eq!(verrou(&dialogue(n(3, 2, Role::Case, "Je comprends que cette suppression est définitive")), 3), None);
+        assert_eq!(verrou(&dialogue(n(3, 2, Role::Option, "Carte bancaire")), 3), None);
+        assert_eq!(verrou(&dialogue(n(3, 2, Role::Texte, "Cette suppression est définitive")), 3), Some(Categorie::Suppression));
     }
 
     #[test]

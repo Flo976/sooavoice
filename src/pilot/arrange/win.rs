@@ -324,12 +324,23 @@ pub fn restaurer_sans_activer(hwnd_i: isize) -> Affichage {
     }
 }
 
+/// Ce qui est relu après une remise en réduction (`reduire_sans_activer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reduction {
+    /// Elle est réduite (relu : `IsIconic`).
+    pub reduite: bool,
+    /// Elle se rouvrira agrandie, d'après son placement relu APRÈS la remise
+    /// (`WPF_RESTORETOMAXIMIZED`) ; `None` : placement illisible.
+    pub rouvrira_agrandie: Option<bool>,
+}
+
 /// Réduit de nouveau une fenêtre sans l'activer (SW_SHOWMINNOACTIVE), après un affichage par
 /// `restaurer_sans_activer` resté sans geste. `agrandie_avant` : elle était agrandie avant sa
 /// réduction ; si elle a été affichée en taille normale, son placement est remis réduit avec
-/// `WPF_RESTORETOMAXIMIZED` (SetWindowPlacement), pour qu'elle se rouvre agrandie comme avant
-/// (à vérifier en réel). Vrai : elle est réduite.
-pub fn reduire_sans_activer(hwnd_i: isize, agrandie_avant: bool) -> bool {
+/// `WPF_RESTORETOMAXIMIZED` (SetWindowPlacement), pour qu'elle se rouvre agrandie comme avant.
+/// Rien n'est supposé : l'état réduit et le placement sont relus ensuite (Windows ne garantit le
+/// drapeau qu'avec SW_SHOWMINIMIZED ; la relecture dit ce qu'il en est).
+pub fn reduire_sans_activer(hwnd_i: isize, agrandie_avant: bool) -> Reduction {
     let hwnd = h(hwnd_i);
     // SAFETY : appels Win32 sur une fenêtre désignée ; sans effet si elle n'existe plus.
     unsafe {
@@ -346,7 +357,7 @@ pub fn reduire_sans_activer(hwnd_i: isize, agrandie_avant: bool) -> bool {
                 let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             }
         }
-        IsIconic(hwnd).as_bool()
+        Reduction { reduite: IsIconic(hwnd).as_bool(), rouvrira_agrandie: placement(hwnd).map(|p| (p.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0) }
     }
 }
 

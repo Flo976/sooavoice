@@ -124,30 +124,46 @@ fn rendre_le_premier_plan(devant: Option<isize>, maintenant: Option<isize>, fene
     devant.is_some_and(|d| d != fenetre) && (maintenant == Some(fenetre) || maintenant.is_none())
 }
 
-/// Ligne dite quand une fenêtre réduite, affichée pour la lecture, est réduite de nouveau faute
-/// de geste (pur, testé). « Rendue comme avant » seulement si elle est réduite et que le premier
-/// plan relu (`apres`) est celui d'avant son affichage (`devant`) ; sinon ce qui est.
-fn ligne_de_remise(reduite: bool, devant: Option<isize>, apres: Option<isize>, fenetre: isize) -> String {
-    if !reduite {
-        return "attention : la fenêtre affichée le temps de la lecture n'a pas pu être réduite de nouveau ; elle reste affichée (sans geste)".to_string();
+/// Ligne dite quand une fenêtre réduite, affichée pour la lecture (`lue`) ou qui n'a pas pu
+/// l'être, est réduite de nouveau faute de geste (pur, testé). « Rendue comme avant » seulement si
+/// elle a été affichée et lue, qu'elle est relue réduite, que le premier plan relu (`apres`) est
+/// celui d'avant son affichage (`devant`) et, si elle était agrandie (`agrandie_avant`), que son
+/// placement relu après la remise dit qu'elle se rouvrira agrandie ; sinon ce qui est.
+fn ligne_de_remise(lue: bool, agrandie_avant: bool, r: arrange::win::Reduction, devant: Option<isize>, apres: Option<isize>, fenetre: isize) -> String {
+    if !r.reduite {
+        let quoi = if lue { "affichée le temps de la lecture" } else { "qui n'a pas pu être affichée pour la lecture" };
+        return format!("attention : la fenêtre {quoi} n'a pas pu être réduite de nouveau ; elle reste affichée (sans geste)");
     }
+    // Jamais « affichée le temps de la lecture » si elle n'a pas pu l'être.
+    let etat = if lue { "fenêtre réduite de nouveau (sans geste)" } else { "fenêtre toujours réduite : elle n'a pas pu être affichée pour la lecture (sans geste)" };
+    // Taille au retour : dite d'après le placement relu après la remise, jamais promise.
+    let taille = match (agrandie_avant, r.rouvrira_agrandie) {
+        (false, _) => "",
+        (true, Some(true)) => " ; elle se rouvrira agrandie (placement relu)",
+        (true, Some(false)) => " ; attention : elle était agrandie, elle se rouvrira en taille normale (placement relu)",
+        (true, None) => " ; attention : elle était agrandie, son placement n'a pas pu être relu : elle peut se rouvrir en taille normale",
+    };
+    let taille_comme_avant = !agrandie_avant || r.rouvrira_agrandie == Some(true);
     if apres == Some(fenetre) {
-        return "attention : fenêtre réduite de nouveau (sans geste), mais elle a encore le premier plan : le clavier peut aller à cette fenêtre réduite ; la fenêtre d'avant n'a pas pu être remise au premier plan".to_string();
+        return format!("attention : {etat}, mais elle a encore le premier plan : le clavier peut aller à cette fenêtre réduite ; la fenêtre d'avant n'a pas pu être remise au premier plan{taille}");
     }
     // Premier plan d'avant illisible : rien à rendre, et rien ne prouve qu'il est « comme avant ».
     if devant.is_none() {
-        return "fenêtre réduite de nouveau (sans geste) ; le premier plan d'avant son affichage n'avait pas pu être lu : il n'a pas été rendu".to_string();
+        return format!("{etat} ; le premier plan d'avant son affichage n'avait pas pu être lu : il n'a pas été rendu{taille}");
     }
     if apres == devant {
-        return "fenêtre réduite de nouveau : affichée le temps de la lecture, sans geste, elle est rendue comme avant (premier plan rendu à la fenêtre d'avant)".to_string();
+        if lue && taille_comme_avant {
+            return format!("fenêtre réduite de nouveau : affichée le temps de la lecture, sans geste, elle est rendue comme avant (premier plan rendu à la fenêtre d'avant){taille}");
+        }
+        return format!("{etat} ; le premier plan relu est celui d'avant{taille}");
     }
-    "fenêtre réduite de nouveau (sans geste) ; attention : le premier plan n'est plus celui d'avant son affichage (autre fenêtre, ou aucune)".to_string()
+    format!("{etat} ; attention : le premier plan n'est plus celui d'avant son affichage (autre fenêtre, ou aucune){taille}")
 }
 
 /// Ligne dite quand la fenêtre réduite est affichée pour la lecture (pur, testé).
 fn ligne_d_affichage(a: arrange::win::Affichage) -> &'static str {
     if a.agrandie_avant && !a.agrandie {
-        "fenêtre réduite : affichée sans changer le premier plan, avant la lecture, mais en taille normale alors qu'elle était agrandie (Windows ne l'agrandit pas sans l'activer) ; réduite de nouveau si le geste n'a pas lieu (elle se rouvrira agrandie), sinon elle reste en taille normale"
+        "fenêtre réduite : affichée sans changer le premier plan, avant la lecture, mais en taille normale alors qu'elle était agrandie (Windows ne l'agrandit pas sans l'activer) ; réduite de nouveau si le geste n'a pas lieu (sa taille au retour sera relue alors), sinon elle reste en taille normale"
     } else {
         "fenêtre réduite : affichée à sa place d'avant, sans changer le premier plan, avant la lecture (réduite de nouveau si le geste n'a pas lieu)"
     }
@@ -255,6 +271,9 @@ struct Remise {
     hwnd: isize,
     /// Elle était agrandie avant sa réduction (son placement le dit).
     agrandie_avant: bool,
+    /// Elle a été affichée et relue pour la lecture (faux : elle n'a pas pu être affichée, ou n'a
+    /// pas été retrouvée ensuite ; la remise en réduction est tentée quand même).
+    lue: bool,
     /// Fenêtre au premier plan juste avant son affichage : rendue au premier plan après la remise
     /// en réduction si le déroulé l'a activée (`derouler`, contrôle 5).
     devant: Option<isize>,
@@ -384,7 +403,7 @@ pub fn executer(a: &SourisArgs) -> i32 {
     let mut s = Sortie { cible: cible_demandee(a), ..Default::default() };
     let code = derouler(a, &mut s);
     if let Some(r) = s.reduite_affichee.take() {
-        let reduite = arrange::win::reduire_sans_activer(r.hwnd, r.agrandie_avant);
+        let reduction = arrange::win::reduire_sans_activer(r.hwnd, r.agrandie_avant);
         // SW_SHOWMINNOACTIVE ne passe pas l'activation à une autre fenêtre (sémantique à vérifier en
         // réel) : si la fenêtre réduite a gardé le premier plan, il est rendu à celle d'avant, par
         // le moyen habituel (`arrange::win::activate`) ; puis le premier plan est relu.
@@ -393,7 +412,7 @@ pub fn executer(a: &SourisArgs) -> i32 {
                 let _ = arrange::win::activate(d);
             }
         }
-        s.dire(ligne_de_remise(reduite, r.devant, arrange::win::foreground_hwnd(), r.hwnd));
+        s.dire(ligne_de_remise(r.lue, r.agrandie_avant, reduction, r.devant, arrange::win::foreground_hwnd(), r.hwnd));
     }
     if code != CODE_FAIT && s.non_fait.is_none() && s.lignes.is_empty() {
         s.non_fait = Some("échec".into());
@@ -846,7 +865,7 @@ fn preparer(a: &SourisArgs, fiche: Option<&capture::Fiche>, out: &mut Sortie) ->
             // Premier plan d'avant l'affichage : rendu après une remise en réduction (`executer`).
             let devant = arrange::win::foreground_hwnd();
             let (affichage, relue) = afficher_la_fenetre_reduite(&w);
-            let remise = Remise { hwnd: w.hwnd, agrandie_avant: affichage.agrandie_avant, devant };
+            let remise = Remise { hwnd: w.hwnd, agrandie_avant: affichage.agrandie_avant, lue: relue.is_some(), devant };
             match relue {
             Some(w) => {
                 // Sans geste au bout (refus, ambiguïté, échec), `executer` la réduit de nouveau.
@@ -2417,7 +2436,8 @@ mod tests {
             }
         }
         assert!(matches!(que_faire_si_reduite(true, false, false, clic, true), Reduite::Refus(l) if l.contains("sensible")));
-        assert!(ligne_de_remise(true, Some(7), Some(7), 3).contains("rendue comme avant") && ligne_de_remise(false, Some(7), Some(7), 3).starts_with("attention"));
+        let r = arrange::win::Reduction { reduite: true, rouvrira_agrandie: Some(false) };
+        assert!(ligne_de_remise(true, false, r, Some(7), Some(7), 3).contains("rendue comme avant") && ligne_de_remise(true, false, arrange::win::Reduction { reduite: false, ..r }, Some(7), Some(7), 3).starts_with("attention"));
         for (sans_action, capture) in [(true, false), (true, true), (false, true)] {
             match que_faire_si_reduite(true, sans_action, capture, clic, false) {
                 Reduite::Refus(l) => {
@@ -2529,19 +2549,39 @@ mod tests {
         assert!(!rendre_le_premier_plan(None, Some(3), 3));
         assert!(!rendre_le_premier_plan(Some(3), Some(3), 3));
         // « Rendue comme avant » seulement si c'est vrai.
-        assert!(ligne_de_remise(true, Some(7), Some(7), 3).contains("rendue comme avant"));
-        let reste = ligne_de_remise(true, Some(7), Some(3), 3);
+        use arrange::win::Reduction;
+        let reduite = Reduction { reduite: true, rouvrira_agrandie: Some(false) };
+        let pas_reduite = Reduction { reduite: false, rouvrira_agrandie: Some(false) };
+        let remise = |devant, apres| ligne_de_remise(true, false, reduite, devant, apres, 3);
+        assert!(remise(Some(7), Some(7)).contains("rendue comme avant"));
+        let reste = remise(Some(7), Some(3));
         assert!(reste.starts_with("attention") && reste.contains("encore le premier plan") && !reste.contains("comme avant"), "{reste}");
-        let autre = ligne_de_remise(true, Some(7), Some(8), 3);
+        let autre = remise(Some(7), Some(8));
         assert!(autre.contains("n'est plus celui d'avant") && !autre.contains("comme avant"), "{autre}");
-        assert!(!ligne_de_remise(true, Some(7), None, 3).contains("comme avant"));
+        assert!(!remise(Some(7), None).contains("comme avant"));
         // Premier plan d'avant illisible, et illisible après : ne pas dire « rendu à la fenêtre d'avant ».
-        let inconnu = ligne_de_remise(true, None, None, 3);
+        let inconnu = remise(None, None);
         assert!(!inconnu.contains("comme avant") && !inconnu.contains("rendu à la fenêtre d'avant") && inconnu.contains("pas pu être lu"), "{inconnu}");
-        assert!(ligne_de_remise(false, Some(7), Some(7), 3).starts_with("attention"));
+        assert!(ligne_de_remise(true, false, pas_reduite, Some(7), Some(7), 3).starts_with("attention"));
+        // Relecture, ligne 142 : agrandie avant sa réduction, « se rouvrira agrandie » et « comme
+        // avant » seulement si le placement relu après la remise le dit.
+        let agrandie = ligne_de_remise(true, true, Reduction { reduite: true, rouvrira_agrandie: Some(true) }, Some(7), Some(7), 3);
+        assert!(agrandie.contains("rendue comme avant") && agrandie.contains("se rouvrira agrandie (placement relu)"), "{agrandie}");
+        for relu in [Some(false), None] {
+            let l = ligne_de_remise(true, true, Reduction { reduite: true, rouvrira_agrandie: relu }, Some(7), Some(7), 3);
+            assert!(!l.contains("comme avant") && !l.contains("se rouvrira agrandie") && l.contains("attention : elle était agrandie"), "{l}");
+        }
+        // Relecture, ligne 859 : jamais affichée, jamais « affichée le temps de la lecture ».
+        for (devant, apres) in [(Some(7), Some(7)), (None, None), (Some(7), Some(8)), (Some(7), Some(3))] {
+            let l = ligne_de_remise(false, false, reduite, devant, apres, 3);
+            assert!(!l.contains("affichée le temps de la lecture") && !l.contains("comme avant") && !l.contains("premier plan rendu") && l.contains("n'a pas pu être affichée"), "{l}");
+        }
+        let l = ligne_de_remise(false, false, pas_reduite, Some(7), Some(7), 3);
+        assert!(l.starts_with("attention") && !l.contains("affichée le temps de la lecture"), "{l}");
         // Affichage : une fenêtre agrandie avant sa réduction, rendue en taille normale, le dit.
         use arrange::win::Affichage;
         assert!(ligne_d_affichage(Affichage { affichee: true, agrandie_avant: true, agrandie: false }).contains("taille normale"));
+        assert!(!ligne_d_affichage(Affichage { affichee: true, agrandie_avant: true, agrandie: false }).contains("se rouvrira agrandie"), "pas de promesse avant d'avoir relu le placement");
         assert!(ligne_d_affichage(Affichage { affichee: true, agrandie_avant: true, agrandie: true }).contains("à sa place d'avant"));
         assert!(ligne_d_affichage(Affichage { affichee: true, agrandie_avant: false, agrandie: false }).contains("à sa place d'avant"));
     }
