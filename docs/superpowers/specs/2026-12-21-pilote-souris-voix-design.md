@@ -145,9 +145,22 @@ clic de souris doit donc rester **dans l'outil**, comme pour `cliquer`.
      l'outil est lancé (script `.py` ou `.ps1`, `cmd /c`, `Start-Process`). Si l'écriture échoue :
      rien n'est fait, code 1 « état du navigateur non mis à jour » ;
    - (b) **en secours, dans le hook** : en `PreToolUse`, toute commande (et tout script lu) qui
-     contient la sous-chaîne `pilote-souris`, `pilote-ui` ou `pilote-ordre` (Freefall, « ouvre … »)
-     fait oublier les onglets de la session, dans les branches Libre et Accordé. S'il ne peut pas
-     écrire, l'appel est refusé, comme `panne()` (`verrou_hook.rs:401`) ;
+     lance un vrai geste de `pilote-souris`, `pilote-ui` ou `pilote-ordre` (Freefall, « ouvre … »)
+     fait oublier les onglets de la session, dans les branches Libre et Accordé. Ne comptent pas
+     comme gestes : `pilote-ui lire` ou `attendre`, `pilote-souris … --sans-action` et
+     `pilote-ordre … --sans-action` sans `--freefall`, l'option étant lue dans la même commande
+     (`commandes()` : un `#` hors guillemets, commentaire de bash, PowerShell ou Python, termine la
+     commande ; une liste Python découpée, `[…][:-1]`, n'est plus sûre). Dans le doute (nom collé,
+     sous-commande dans une variable, alternative, option après `--` ou dans une autre commande),
+     c'est un geste. `pilote-ordre` n'oublie pas lui-même les onglets : le hook est sa seule
+     protection. Son `--sans-action` n'est donc cru que dans une commande écrite en clair
+     (`verrou_hook::ordre_en_clair`) : une seule ligne, sans guillemet échappé (`\"`, `\'`), sans
+     accent grave, crochet, `=` ni parenthèse (une liste modifiée ensuite, `a.pop()`, un
+     `.replace(…)`, un découpage `a[:-1]`), sans tuyau, enchaînement, redirection, variable ni
+     accolade (`|`, `;`, `<`, `>`, `$`, `%`, `{`, `}`, `&` hors de l'appel de PowerShell en tête :
+     `… | sed 's/--sans-action//' | sh`, `"${@:1:3}"`), sans interpréteur nommé hors guillemets
+     (`sh`, `bash`, `iex`, `eval`, `xargs`, `cmd`, `python`…), et `pilote-ordre` en mot nu hors
+     guillemets ; sinon c'est un geste. S'il ne peut pas écrire, l'appel est refusé, comme `panne()` (`verrou_hook.rs:401`) ;
    - tests : `pilote-souris` puis clic par référence étiquetée « Envoyer » → `MOTIF_ONGLET` ;
      après `tabs_context_mcp` → jugé à nouveau ; `read_page` seul ne suffit pas ; même chose
      après `pilote-ui cliquer` et `pilote-ordre --freefall` ; écriture impossible → refus.
@@ -203,9 +216,11 @@ clic de souris doit donc rester **dans l'outil**, comme pour `cliquer`.
   comme `chatgpt.rs:755-756`) pour garder les `div` cliquables des pages web, propriétés en cache
   (`Name`, `ControlType`, `BoundingRectangle`, `IsOffscreen`, `IsEnabled`, `IsPassword`,
   `ProcessId`, motifs disponibles).
-- **Condition** : seulement sur le nom et le rôle. « Nom contient » le plus long mot **sans lettre
-  accentuée** de la demande (`CreatePropertyConditionEx`, `IgnoreCase | MatchSubstring` : UIA tient
-  compte des accents, `normalize` non). Si ce pré-filtre ne trouve rien, ou si
+- **Condition** : seulement sur le nom et le rôle. « Nom contient » un morceau de la demande **replié
+  des deux côtés** : la demande sans accents (`normalize`), puis ce morceau sous chacune des formes
+  accentuées qu'un nom peut porter (« reer », « réer »…, 50 au plus), réunies par « ou »
+  (`CreatePropertyConditionEx`, `IgnoreCase | MatchSubstring` : UIA tient compte des accents,
+  `normalize` non ; « Creer » trouve « Créer » et l'inverse). Si ce pré-filtre ne trouve rien, ou si
   `CreatePropertyConditionEx` échoue (Windows ancien), nouvelle lecture à plat sans condition de
   nom. **Pas de filtre « actionnable »** : on vise justement des éléments sans motif d'action
   (`div`, texte cliquable). Les actionnables passent ensuite devant, comme `candidats`
@@ -431,8 +446,34 @@ changement de ses listes :
 - **porteurs** : l'élément lui-même et ses parents **actionnables** (lien, bouton, élément de
   liste avec motif d'action) : un texte « 12,90 € » dans un lien « Payer » est un paiement ;
 - **cadre** : titre de la fenêtre, noms des simples ancêtres (document, groupe, barre), et noms
-  du voisinage lus à plat dans le plus proche ancêtre fenêtre ou dialogue (80 au plus). Fonction
-  pure `contexte_plat`, testée comme `ui::contexte_de` (`ui.rs:435`).
+  du voisinage lus à plat dans le plus proche ancêtre fenêtre ou dialogue (80 au plus, à 600 px
+  au plus du point à 100 %, rayon agrandi à l'échelle de la fenêtre : 1 200 px physiques à 200 %,
+  `cherche::rayon_du_cadre`, sans les autres gestes voisins : liens, boutons, menus, nœuds
+  d'arbre ; les cases, options, onglets et éléments d'étape restent : ce sont des états de la
+  page, « Je comprends que cette suppression est définitive », « Carte bancaire », « Paiement »).
+  **Sans limite de distance ni plafond** : tout nom du cadre (texte, en-tête, champ, case, option,
+  liste déroulante, onglet, élément d'étape, groupe, document, volet, image…) qui dit à lui seul,
+  en 12 mots au plus, l'étape de paiement ou une suppression (`outils::grave_a_distance`, plus
+  strict que `categorie_du_cadre` : « Paiement », « Numéro de carte », « N° de carte »,
+  « Cryptogramme visuel (CVV) », « Carte bancaire », un groupe ou une barre d'étapes « Paiement »,
+  un cadre de paiement intégré ; « Supprimer définitivement le compte », « Je comprends que la
+  suppression est définitive », « Ces éléments seront supprimés définitivement ») : sur une page
+  au titre neutre, un « Continuer » à plus de 600 px de son formulaire de paiement reste verrouillé,
+  et un élément sans nom hors programme sensible demande l'accord (`cherche::grave_sans_limite`).
+  Le rayon et le plafond de 80 ne bornent que le reste ; les boutons, liens et menus éloignés
+  restent hors du cadre, même graves, et un nom lointain qui ne dit que « définitif » ou
+  « permanent » (« Résultat définitif des élections »), « Apple Pay », « votre commande », ou un
+  paragraphe de plus de 12 mots (conditions générales) n'y entre pas : pas de question en trop sur
+  le « OK » ou le « Continuer sans accepter » d'un bandeau de cookies (proches, ces noms comptent
+  comme avant). Choix assumé : un texte court « Paiement sécurisé » ou « Paiement 100 % sécurisé »
+  de pied de page fait poser la question sur un « Continuer » de la même page. « Règlement »
+  n'est pas un mot de paiement (« règlement intérieur ») : « Règlement de votre achat » éloigné
+  n'est pas reconnu.
+  Fonction pure `contexte_plat_dans`, testée comme `ui::contexte_de` (`ui.rs:435`), qui garde
+  les mêmes rôles mais reste bornée par la structure (80 éléments) : `pilote-ui` ne lit pas les
+  rectangles. Son plafond de 60 noms, dans l'ordre de l'arbre, ne compte pas les noms graves :
+  ceux-ci entrent tous (une liste de 30 fichiers n'éjecte plus « Ces éléments seront supprimés
+  définitivement. »).
 
 Il s'applique à `clic` et `double` (l'accord pour un élément sans nom, à `clic` seul : un
 double clic sans nom en contexte sensible est refusé). `droit`, `survol` et `defiler` ne valident rien (ils ouvrent un menu, montrent ou font défiler) : pas d'accord, sauf
@@ -733,8 +774,10 @@ Chacun testé seul, suite complète verte à la fin de chaque lot, un commit par
      que le constat (au-delà de quelques centaines de millisecondes) et un relevé fait entre la
      fin du constat et son arrivée laissent encore l'ancien hôte noté.
    - Fait (b) : en `PreToolUse`, une commande (`command`, `cmd`, `script`) ou un script lu pour
-     le classement (le disque du classement est observé au passage) qui contient `pilote-souris`,
-     `pilote-ui` ou `pilote-ordre` fait oublier les onglets de la conversation, dans les branches
+     le classement (le disque du classement est observé au passage) qui lance un vrai geste de
+     `pilote-souris`, `pilote-ui` ou `pilote-ordre` (`verrou_hook::lance_le_pilote`, lectures et
+     essais à blanc exclus comme au point 2(b), `#` et listes découpées compris) fait oublier les
+     onglets de la conversation, dans les branches
      Libre et Accordé, avant l'engagement ; écriture impossible : `panne()`. Un appel refusé
      n'oublie rien (rien ne part).
    - Fait : `ACTIVATIONS_DU_PILOTE` (`pilote-souris`, `pilote-ordre` sous toute forme :
@@ -806,12 +849,49 @@ Chacun testé seul, suite complète verte à la fin de chaque lot, un commit par
      lecture de la cible (qui peut durer 2 s dans un navigateur endormi) : plus près du geste.
      La mise au premier plan est sautée si la fenêtre, ou une de ses surgissantes, est déjà
      devant : l'activer fermerait le menu ouvert par `droit`.
+   - Écart : fenêtre réduite (`que_faire_si_reduite`). Seuls `clic`, `double` et `droit` par le
+     nom l'affichent (sans l'activer), pour la lire : après un contrôle 3 avancé (le calme, refait
+     ensuite avant la mise au premier plan), et jamais pour une fenêtre sensible
+     (`toujours_demander_apps`, `titres_messagerie` : code 1, l'utilisateur l'affiche), ni pour
+     `survol`, `defiler`, un essai à blanc ou une capture. Si le geste n'a pas lieu (code 1, 2 ou
+     3 : refus, ambiguïté, accord non donné, échec avant l'envoi), elle est réduite de nouveau à la
+     sortie (« fenêtre réduite de nouveau ») : les lignes « Rien n'a été fait » restent vraies.
+     Le premier plan d'avant l'affichage est retenu ; après la remise en réduction
+     (SW_SHOWMINNOACTIVE, qui ne passe pas l'activation à une autre fenêtre), s'il est resté à la
+     fenêtre réduite (activée par le contrôle 5) ou à aucune, il est rendu à la fenêtre d'avant
+     par `arrange::win::activate` (une fenêtre prise entre-temps par l'utilisateur n'est pas
+     reprise), puis relu : « rendue comme avant » seulement s'il est celui d'avant ; sinon la sortie
+     dit qu'elle a encore le premier plan (le clavier peut aller à la fenêtre réduite) ou qu'il est
+     ailleurs ; si le premier plan d'avant n'a pas pu être lu, rien n'est rendu et la sortie le dit.
+     En dernier recours, `arrange::win::activate` émet une frappe synthétique d'une touche sans
+     affectation (0xE8, `SendInput`) pour obtenir le droit de prendre le premier plan : elle peut
+     donc partir sur un chemin qui dit « Rien n'a été fait » (aucune application connue n'y réagit ;
+     ce n'est pas un geste sur la fenêtre visée). **À vérifier en réel** : la sémantique de SW_SHOWMINNOACTIVE sur une fenêtre active,
+     et le retour du focus clavier. Le placement est lu avant l'affichage : une fenêtre réduite depuis
+     l'état agrandi, affichée en taille normale par SW_SHOWNOACTIVATE (aucun affichage agrandi
+     n'existe sans activation), le dit ; remise en réduction, elle reçoit
+     `WPF_RESTORETOMAXIMIZED` (SetWindowPlacement) pour se rouvrir agrandie ; si le geste part, elle
+     reste en taille normale (à vérifier en réel aussi). Sur des homonymes, le conseil ne renvoie
+     plus directement à `pilote-ecran --reperes` (qui refuse une fenêtre réduite) : il dit de la
+     faire afficher d'abord par l'utilisateur.
+   - Écart : constat par les pixels (`--point` sans nom) : aucune preuve par les pixels dès qu'une
+     infobulle est à l'écran dans le témoin, l'instantané d'avant ou celui d'après
+     (`ui::infobulle_en_jeu`) : apparue, ou déjà là et fermée par le clic ou son délai. Une
+     surgissante dont la racine est un volet, une fenêtre ou un élément personnalisé avec une
+     infobulle en enfant direct est tenue pour une infobulle (`ui::type_d_infobulle`). Une
+     surgissante dont le type UI Automation est illisible (`type_de_fenetre` en échec : délai,
+     fenêtre fugace) est dite « fenêtre surgissante inconnue » et n'est jamais une preuve, à
+     l'apparition comme à la fermeture (`souris::surgissante_vue`) : dans le doute, pas de preuve.
+     Les pixels d'après sont capturés avant la liste des fenêtres de l'instantané d'après : une
+     infobulle qui change la zone est déjà dans cette liste.
    - Écart : `fenetre()` de `ui.rs` n'est pas appelée telle quelle : `pilote-souris` en a sa copie
      (mêmes contrôles) pour imprimer les textes de refus mot pour mot et la ligne « geste : »
      juste après la cible ; la sortie entière est imprimée à la fin de la commande.
    - Écart : voisinage du cadre et du texte voisin : les noms visibles lus à plat sous le plus
      proche ancêtre fenêtre (sinon toute la fenêtre), tous lus (20 000 au plus) puis triés par
-     distance, dont les 80 plus proches du point vont au cadre. Lecture en échec ou trop grande :
+     distance, dont les 80 plus proches du point, à 600 px au plus à 100 % (agrandi à l'échelle,
+     `rayon_du_cadre`) et hors boutons, liens, menus et nœuds (`cherche::du_cadre`), vont au cadre,
+     plus, à toute distance, les noms courts graves de tout rôle du cadre (`grave_sans_limite`). Lecture en échec ou trop grande :
      code 1, aucun geste (le verrou ne juge pas sur un voisinage vide ou coupé).
    - Écart : la dernière lecture du point (premier plan, point, élément, rectangle exact, à 8 px
      après un oui) est faite après l'instantané d'avant, l'oubli des onglets et une nouvelle

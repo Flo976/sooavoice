@@ -66,6 +66,128 @@ const TOLERANCE_PX: i32 = 8;
 const ENTREES_MAX: usize = 30;
 /// Candidats listés au plus.
 const CANDIDATS_MAX: usize = 30;
+/// Attente après l'affichage d'une fenêtre réduite (animation de Windows), avant de la relire.
+const ATTENTE_RESTAURATION: Duration = Duration::from_millis(350);
+/// Fenêtre réduite qui n'a pas pu être affichée.
+const LIGNE_REDUITE_NON_AFFICHEE: &str = "échec : la fenêtre est réduite et n'a pas pu être affichée ; rien n'a été fait. Demande à l'utilisateur de l'afficher, puis relance.";
+
+/// Ce que fait la souris d'une fenêtre réduite.
+#[derive(Debug, PartialEq, Eq)]
+enum Reduite {
+    /// Pas réduite : rien à faire.
+    Non,
+    /// Vrai geste : la fenêtre est affichée (sans l'activer) avant la lecture ; le geste l'aurait
+    /// de toute façon mise au premier plan, et tous les contrôles suivent sur la fenêtre affichée.
+    Afficher,
+    /// Rien n'est fait : la ligne dit pourquoi et ce qui marchera.
+    Refus(String),
+}
+
+/// Fenêtre réduite (pur, testé). L'essai à blanc ne change rien à l'écran (ni premier plan, ni
+/// fenêtre affichée) : il le dit, et dit que le vrai geste l'affichera. Une capture faite avant la
+/// réduction ne vaut plus (fenêtre déplacée) : une nouvelle capture, une fois la fenêtre affichée.
+/// Le survol et le défilement ne prennent pas le premier plan par eux-mêmes : ils n'affichent pas
+/// non plus une fenêtre réduite. Une fenêtre sensible (messagerie, banque : `surete::fenetre_sensible`)
+/// n'est jamais affichée avant l'accord, donc jamais par le pilote : l'utilisateur l'affiche.
+/// Jamais le conseil de faire défiler, qui ne la montrerait pas.
+fn que_faire_si_reduite(reduite: bool, sans_action: bool, par_capture: bool, geste: GesteSouris, sensible: bool) -> Reduite {
+    if !reduite {
+        return Reduite::Non;
+    }
+    if par_capture {
+        return Reduite::Refus(
+            "échec : la fenêtre a été réduite depuis la capture ; rien n'a été fait. Désigne l'élément par son nom (le geste affiche la fenêtre), ou refais la capture une fois la fenêtre affichée.".to_string(),
+        );
+    }
+    if sans_action {
+        return Reduite::Refus(
+            "fenêtre réduite : ses éléments ne sont pas à l'écran, et l'essai à blanc ne l'affiche pas ; rien n'a été fait. Le vrai geste (sans --sans-action) l'affiche d'abord, sans changer le premier plan, puis la relit et fait tous ses contrôles.".to_string(),
+        );
+    }
+    if matches!(geste, GesteSouris::Survol | GesteSouris::Defiler) {
+        return Reduite::Refus(
+            "fenêtre réduite : ce geste ne prend pas le premier plan, et ne l'affiche donc pas ; rien n'a été fait. Un clic par son nom l'affiche d'abord ; ou demande à l'utilisateur de l'afficher, puis relance.".to_string(),
+        );
+    }
+    if sensible {
+        return Reduite::Refus(
+            "fenêtre réduite d'une application sensible (messagerie, banque…) : elle n'est pas affichée avant l'accord de l'utilisateur ; rien n'a été fait. Demande-lui de l'afficher, puis relance.".to_string(),
+        );
+    }
+    Reduite::Afficher
+}
+
+/// Après la remise en réduction, le premier plan est rendu à la fenêtre d'avant (pur, testé)
+/// seulement s'il est resté à la fenêtre réduite, ou à aucune : ce que Sooavoice a changé est
+/// défait, mais une fenêtre que l'utilisateur a prise entre-temps n'est pas reprise.
+fn rendre_le_premier_plan(devant: Option<isize>, maintenant: Option<isize>, fenetre: isize) -> bool {
+    devant.is_some_and(|d| d != fenetre) && (maintenant == Some(fenetre) || maintenant.is_none())
+}
+
+/// Ligne dite quand une fenêtre réduite, affichée pour la lecture, est réduite de nouveau faute
+/// de geste (pur, testé). « Rendue comme avant » seulement si elle est réduite et que le premier
+/// plan relu (`apres`) est celui d'avant son affichage (`devant`) ; sinon ce qui est.
+fn ligne_de_remise(reduite: bool, devant: Option<isize>, apres: Option<isize>, fenetre: isize) -> String {
+    if !reduite {
+        return "attention : la fenêtre affichée le temps de la lecture n'a pas pu être réduite de nouveau ; elle reste affichée (sans geste)".to_string();
+    }
+    if apres == Some(fenetre) {
+        return "attention : fenêtre réduite de nouveau (sans geste), mais elle a encore le premier plan : le clavier peut aller à cette fenêtre réduite ; la fenêtre d'avant n'a pas pu être remise au premier plan".to_string();
+    }
+    // Premier plan d'avant illisible : rien à rendre, et rien ne prouve qu'il est « comme avant ».
+    if devant.is_none() {
+        return "fenêtre réduite de nouveau (sans geste) ; le premier plan d'avant son affichage n'avait pas pu être lu : il n'a pas été rendu".to_string();
+    }
+    if apres == devant {
+        return "fenêtre réduite de nouveau : affichée le temps de la lecture, sans geste, elle est rendue comme avant (premier plan rendu à la fenêtre d'avant)".to_string();
+    }
+    "fenêtre réduite de nouveau (sans geste) ; attention : le premier plan n'est plus celui d'avant son affichage (autre fenêtre, ou aucune)".to_string()
+}
+
+/// Ligne dite quand la fenêtre réduite est affichée pour la lecture (pur, testé).
+fn ligne_d_affichage(a: arrange::win::Affichage) -> &'static str {
+    if a.agrandie_avant && !a.agrandie {
+        "fenêtre réduite : affichée sans changer le premier plan, avant la lecture, mais en taille normale alors qu'elle était agrandie (Windows ne l'agrandit pas sans l'activer) ; réduite de nouveau si le geste n'a pas lieu (elle se rouvrira agrandie), sinon elle reste en taille normale"
+    } else {
+        "fenêtre réduite : affichée à sa place d'avant, sans changer le premier plan, avant la lecture (réduite de nouveau si le geste n'a pas lieu)"
+    }
+}
+
+/// Affiche la fenêtre réduite sans l'activer, puis la relit (position, taille). `None` : toujours
+/// réduite, ou disparue.
+fn afficher_la_fenetre_reduite(w: &WinInfo) -> (arrange::win::Affichage, Option<WinInfo>) {
+    let a = arrange::win::restaurer_sans_activer(w.hwnd);
+    if !a.affichee {
+        return (a, None);
+    }
+    std::thread::sleep(ATTENTE_RESTAURATION);
+    (a, arrange::win::list().into_iter().find(|o| o.hwnd == w.hwnd && o.pid == w.pid && !o.minimized))
+}
+
+/// Conseil quand plusieurs éléments portent le nom demandé (pur, testé) : préciser, ou désigner
+/// le bon sur une capture numérotée de la même fenêtre (contrat : « précise par `--role`, ou
+/// `pilote-ecran --reperes` puis `--numero k` »).
+/// `reduite` : la fenêtre, affichée le temps de la lecture, va être réduite de nouveau ; une capture
+/// numérotée et un geste par `--capture` la refusent tant qu'elle est réduite : le conseil le dit.
+fn conseil_ambigu(geste: GesteSouris, fenetre: &str, reduite: bool) -> String {
+    let (nom, crans) = match geste {
+        GesteSouris::Clic => ("clic", ""),
+        GesteSouris::Double => ("double", ""),
+        GesteSouris::Droit => ("droit", ""),
+        GesteSouris::Survol => ("survol", ""),
+        GesteSouris::Defiler => ("defiler", " --crans <n>"),
+    };
+    let f = argument_dit(fenetre);
+    if reduite {
+        return format!(
+            "Préciser le nom ou --role. La fenêtre est réduite de nouveau : pilote-ecran --reperes et un geste par --capture la refusent tant qu'elle est réduite ; pour désigner le bon sur une capture numérotée, demande d'abord à l'utilisateur de l'afficher, puis pilote-ecran --reperes --fenetre {f}, puis pilote-souris {nom} {f} --capture <image> --numero <k>{crans}."
+        );
+    }
+    format!(
+        "Préciser le nom ou --role, ou désigner le bon sur une capture numérotée : pilote-ecran --reperes --fenetre {f}, puis pilote-souris {nom} {f} --capture <image> --numero <k>{crans} (l'image de la ligne « image : », le numéro [k] du bon élément)."
+    )
+}
+
 /// Conseil « hors de la vue » (pur, testé) : faire défiler la fenêtre, puis relancer.
 fn conseil_hors_vue(fenetre: &str) -> String {
     format!("Fais défiler la fenêtre : pilote-souris defiler {} --crans 3 (négatif : vers le haut), puis relance.", argument_dit(fenetre))
@@ -122,6 +244,20 @@ struct Sortie {
     en_partie: bool,
     lignes: Vec<String>,
     durees: Durees,
+    /// Fenêtre réduite affichée pour la lecture, pas encore engagée dans un geste : réduite de
+    /// nouveau à la sortie (`executer`) si le geste n'a pas lieu (refus, ambiguïté, échec).
+    reduite_affichee: Option<Remise>,
+}
+
+/// Ce qu'il faut pour rendre une fenêtre réduite affichée le temps de la lecture comme avant.
+#[derive(Debug, Clone, Copy)]
+struct Remise {
+    hwnd: isize,
+    /// Elle était agrandie avant sa réduction (son placement le dit).
+    agrandie_avant: bool,
+    /// Fenêtre au premier plan juste avant son affichage : rendue au premier plan après la remise
+    /// en réduction si le déroulé l'a activée (`derouler`, contrôle 5).
+    devant: Option<isize>,
 }
 
 #[derive(Default)]
@@ -247,6 +383,18 @@ pub fn executer(a: &SourisArgs) -> i32 {
     let debut = Instant::now();
     let mut s = Sortie { cible: cible_demandee(a), ..Default::default() };
     let code = derouler(a, &mut s);
+    if let Some(r) = s.reduite_affichee.take() {
+        let reduite = arrange::win::reduire_sans_activer(r.hwnd, r.agrandie_avant);
+        // SW_SHOWMINNOACTIVE ne passe pas l'activation à une autre fenêtre (sémantique à vérifier en
+        // réel) : si la fenêtre réduite a gardé le premier plan, il est rendu à celle d'avant, par
+        // le moyen habituel (`arrange::win::activate`) ; puis le premier plan est relu.
+        if rendre_le_premier_plan(r.devant, arrange::win::foreground_hwnd(), r.hwnd) {
+            if let Some(d) = r.devant {
+                let _ = arrange::win::activate(d);
+            }
+        }
+        s.dire(ligne_de_remise(reduite, r.devant, arrange::win::foreground_hwnd(), r.hwnd));
+    }
     if code != CODE_FAIT && s.non_fait.is_none() && s.lignes.is_empty() {
         s.non_fait = Some("échec".into());
     }
@@ -276,13 +424,64 @@ fn processus_vivant(pid: u32) -> bool {
     }
 }
 
-/// Témoin Freefall de l'application présent et vivant ; dossier introuvable : dans le doute, en
+/// Dossier connu de l'utilisateur, par Windows (`SHGetKnownFolderPath`), jamais par une variable
+/// d'environnement. `None` : introuvable.
+fn dossier_connu(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
+    // SAFETY : la chaîne renvoyée est copiée puis libérée par CoTaskMemFree.
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let s = p.to_string();
+        CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
+        s.ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from)
+    }
+}
+
+/// Dossier dit par la variable `var` de CETTE commande (repli sur `%USERPROFILE%\<repli>`), comme
+/// `config` le calcule, sans rien créer.
+fn dossier_de_la_variable(var: &str, repli: &[&str]) -> Option<std::path::PathBuf> {
+    if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+        return Some(v.into());
+    }
+    let mut p = std::path::PathBuf::from(std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())?);
+    p.extend(repli);
+    Some(p)
+}
+
+/// Dossiers de base où lire les réglages et le témoin (pur, testé). L'application calcule les
+/// siens par `%APPDATA%` et `%LOCALAPPDATA%` (`config::data_dir`, `config::local_data_dir`) ; lancée
+/// par Windows, ces variables valent ses dossiers connus. La commande, elle, est lancée par la
+/// conversation, qui peut changer ses variables (`LOCALAPPDATA=C:\vide sooavoice pilote-souris …`) :
+/// un dossier choisi ainsi ne doit jamais faire oublier le témoin Freefall ni les fenêtres
+/// sensibles. D'où : le dossier connu de Windows d'abord (celui de l'application), puis celui de
+/// la variable s'il diffère (l'application aurait été lancée avec la même), les deux lus. Vide :
+/// aucun dossier sûr.
+fn dossiers_a_lire(connu: Option<std::path::PathBuf>, variable: Option<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let cle = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let mut v: Vec<std::path::PathBuf> = connu.into_iter().collect();
+    if let Some(d) = variable
+        && !v.iter().any(|c| cle(c) == cle(&d))
+    {
+        v.push(d);
+    }
+    v
+}
+
+/// Freefall en cours d'après les témoins de ces dossiers de travail (`…\Sooavoice\pilote`) : un
+/// seul vivant suffit ; aucun dossier sûr : dans le doute, en cours (aucun geste).
+fn freefall_dans(dossiers: &[std::path::PathBuf], vivant: impl Fn(u32) -> bool) -> bool {
+    dossiers.is_empty() || dossiers.iter().any(|d| crate::pilot::freefall::freefall_en_cours(d, &vivant))
+}
+
+/// Témoin Freefall de l'application présent et vivant, dans son dossier de travail
+/// (`%LOCALAPPDATA%\Sooavoice\pilote`, `dossiers_a_lire`) ; dossier introuvable : dans le doute, en
 /// cours (aucun geste).
 fn freefall_en_cours() -> bool {
-    match crate::config::local_data_dir() {
-        Ok(d) => crate::pilot::freefall::freefall_en_cours(&d.join("pilote"), processus_vivant),
-        Err(_) => true,
-    }
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+    let bases = dossiers_a_lire(dossier_connu(&FOLDERID_LocalAppData), dossier_de_la_variable("LOCALAPPDATA", &["AppData", "Local"]));
+    let travail: Vec<std::path::PathBuf> = bases.iter().map(|b| b.join(crate::config::APP_DIR_NAME).join("pilote")).collect();
+    freefall_dans(&travail, processus_vivant)
 }
 
 /// Temps depuis la dernière saisie (clavier ou souris) de la session.
@@ -357,10 +556,35 @@ pub(super) fn surgissantes(w: &WinInfo, wins: &[WinInfo]) -> Vec<WinInfo> {
 }
 
 /// Réglages du verrou qui disent une fenêtre sensible (`toujours_demander_apps`,
-/// `titres_messagerie`) ; configuration absente : les valeurs par défaut.
+/// `titres_messagerie`) : ceux de la configuration de l'utilisateur (`%APPDATA%\Sooavoice\config.toml`,
+/// dossier connu de Windows), réunis à ceux du dossier de la variable s'il diffère
+/// (`dossiers_a_lire`) : une configuration choisie par la commande ne peut qu'en ajouter.
+/// Configuration absente : les valeurs par défaut.
 fn reglages_sensibles() -> (Vec<String>, Vec<String>) {
-    let p = crate::config::config_path().map(|p| crate::config::Config::load_or_default(&p).0.pilot).unwrap_or_default();
-    (p.toujours_demander_apps, p.titres_messagerie)
+    use windows::Win32::UI::Shell::FOLDERID_RoamingAppData;
+    let bases = dossiers_a_lire(dossier_connu(&FOLDERID_RoamingAppData), dossier_de_la_variable("APPDATA", &["AppData", "Roaming"]));
+    let lus: Vec<crate::types::PilotSettings> = bases
+        .iter()
+        .map(|b| crate::config::Config::load_or_default(&b.join(crate::config::APP_DIR_NAME).join(crate::config::CONFIG_FILE_NAME)).0.pilot)
+        .collect();
+    unir_reglages(&lus)
+}
+
+/// Réunion des fenêtres sensibles de plusieurs configurations (pur, testé), sans doublon (casse
+/// ignorée) ; aucune : les valeurs par défaut.
+fn unir_reglages(lus: &[crate::types::PilotSettings]) -> (Vec<String>, Vec<String>) {
+    let defaut = [crate::types::PilotSettings::default()];
+    let lus = if lus.is_empty() { &defaut[..] } else { lus };
+    let unir = |liste: &dyn Fn(&crate::types::PilotSettings) -> &Vec<String>| {
+        let mut v: Vec<String> = Vec::new();
+        for s in lus.iter().flat_map(|p| liste(p).iter()) {
+            if !v.iter().any(|x| x.to_lowercase() == s.to_lowercase()) {
+                v.push(s.clone());
+            }
+        }
+        v
+    };
+    (unir(&|p| &p.toujours_demander_apps), unir(&|p| &p.titres_messagerie))
 }
 
 // ------------------------------------------------------------------ fenêtre
@@ -445,13 +669,13 @@ fn controler_fenetre(w: &WinInfo, s: &mut Sortie) -> Result<(), i32> {
 
 /// Lecture à plat de la fenêtre et de ses surgissantes ; un navigateur endormi (page encore vide)
 /// est relu pendant 2 s au plus.
-fn lire(s: &uia::Session, w: &WinInfo, hwnds: &[isize], mot: Option<&str>, demande: &str) -> Result<Plat, String> {
+fn lire(s: &uia::Session, w: &WinInfo, hwnds: &[isize], mot: Option<&[String]>, demande: &str) -> Result<Plat, String> {
     let fin = Instant::now() + REVEIL_NAVIGATEUR;
     loop {
         let mut p = s.lire_a_plat(hwnds, mot)?;
         let a_la_demande = |p: &Plat| p.lus.iter().any(|l| cherche::correspondance(&l.noeud.nom, demande).is_some());
-        // Le pré-filtre tient compte des accents, la correspondance non (« editer » et « Éditer ») :
-        // s'il a lu d'autres éléments mais aucun qui corresponde, lecture sans condition de nom.
+        // Le pré-filtre est replié des deux côtés (`cherche::mot_du_prefiltre`) ; s'il a lu d'autres
+        // éléments mais aucun qui corresponde, lecture sans condition de nom, par sûreté.
         if mot.is_some() && !a_la_demande(&p) {
             p = s.lire_a_plat(hwnds, None)?;
         }
@@ -471,6 +695,22 @@ fn ligne_candidat(l: &Lu, porteur: Option<&str>) -> String {
     format!("  {}{dans} écran ({x}, {y})", l.noeud.ligne(false))
 }
 
+/// Fenêtre surgissante vue au constat (pur, testé) : son libellé, et vrai si elle ne compte jamais
+/// comme preuve (champ `FenetreVue::infobulle`). Une infobulle par sa classe ou par le type lu de
+/// sa racine ; un type illisible (`type_de_fenetre` en échec : délai, fenêtre fugace, application
+/// occupée) laisse la fenêtre « inconnue » : dans le doute, pas de preuve (elle n'est pas un menu
+/// prouvé). Seul un type lu qui n'est pas celui d'une infobulle fait un « menu ou liste ».
+fn surgissante_vue(classe: &str, type_lu: Option<i32>, exe: &str) -> (String, bool) {
+    let exe = if exe.is_empty() { "?" } else { exe };
+    if ui::est_infobulle(classe, None) || ui::est_infobulle("", type_lu) {
+        return (format!("infobulle de {exe}"), true);
+    }
+    match type_lu {
+        None => (format!("fenêtre surgissante inconnue de {exe} (type illisible)"), true),
+        Some(_) => (format!("menu ou liste de {exe}"), false),
+    }
+}
+
 /// Ce qui est vu aujourd'hui de la fenêtre et de la cible (instantané limité).
 fn instantane(s: &uia::Session, w: &WinInfo, plat: Option<&Plat>, cible: &Lu, el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> (Instantane, bool) {
     let wins = arrange::win::list();
@@ -480,9 +720,16 @@ fn instantane(s: &uia::Session, w: &WinInfo, plat: Option<&Plat>, cible: &Lu, el
     let mut fenetres: Vec<FenetreVue> = wins
         .iter()
         .filter(|o| o.visible && !o.cloaked && !o.title.trim().is_empty() && !super::fenetre_de_sooavoice(o, &propre))
-        .map(|o| FenetreVue { hwnd: o.hwnd, pid: o.pid, libelle: super::libelle(o) })
+        .map(|o| FenetreVue { hwnd: o.hwnd, pid: o.pid, libelle: super::libelle(o), infobulle: ui::est_infobulle(&o.class, None) })
         .collect();
-    fenetres.extend(menus.iter().map(|m| FenetreVue { hwnd: m.hwnd, pid: m.pid, libelle: format!("menu ou liste de {}", if m.exe.is_empty() { "?" } else { &m.exe }) }));
+    // Surgissante : menu, liste, ou infobulle (sa classe, sinon le type UI Automation de sa racine,
+    // seul moyen de la distinguer d'un menu dans Chrome) ; l'infobulle n'est jamais une preuve.
+    fenetres.extend(menus.iter().map(|m| {
+        // Le type n'est lu que si la classe ne suffit pas ; illisible : fenêtre « inconnue », jamais une preuve.
+        let type_lu = if ui::est_infobulle(&m.class, None) { None } else { s.type_de_fenetre(m.hwnd) };
+        let (libelle, infobulle) = surgissante_vue(&m.class, type_lu, &m.exe);
+        FenetreVue { hwnd: m.hwnd, pid: m.pid, libelle, infobulle }
+    }));
     let relu = s.relire(el);
     let meme = |l: &Lu| l.noeud.role == cible.noeud.role && normalize(&l.noeud.nom) == normalize(&cible.noeud.nom);
     let homonymes = plat.map(|p| p.lus.iter().filter(|l| meme(l)).count()).unwrap_or(usize::from(relu.is_some()));
@@ -560,6 +807,44 @@ fn preparer(a: &SourisArgs, fiche: Option<&capture::Fiche>, out: &mut Sortie) ->
         out.non_fait(r, [format!("échec : {r} ; rien n'a été fait")]);
         return Err(CODE_ECHEC);
     }
+    // Fenêtre réduite : ses éléments ne sont pas à l'écran (tous « hors de la vue »).
+    let sensible = w.minimized && {
+        let (toujours, titres) = reglages_sensibles();
+        surete::fenetre_sensible(&w.exe, &w.title, &toujours, &titres)
+    };
+    let w = match que_faire_si_reduite(w.minimized, a.sans_action, fiche.is_some(), a.geste, sensible) {
+        Reduite::Non => w,
+        Reduite::Refus(l) => {
+            out.non_fait("fenêtre réduite", [l]);
+            return Err(CODE_ECHEC);
+        }
+        Reduite::Afficher => {
+            // Contrôle 3 avancé : l'affichage change l'écran, il attend le calme comme la mise au
+            // premier plan (refait ensuite avant elle).
+            if let Err(r) = attendre_le_calme() {
+                out.non_fait(r, [format!("échec : {r} : rien n'a été fait (fenêtre réduite laissée telle quelle). Relance quand l'utilisateur ne s'en sert plus.")]);
+                return Err(CODE_ECHEC);
+            }
+            // Premier plan d'avant l'affichage : rendu après une remise en réduction (`executer`).
+            let devant = arrange::win::foreground_hwnd();
+            let (affichage, relue) = afficher_la_fenetre_reduite(&w);
+            let remise = Remise { hwnd: w.hwnd, agrandie_avant: affichage.agrandie_avant, devant };
+            match relue {
+            Some(w) => {
+                // Sans geste au bout (refus, ambiguïté, échec), `executer` la réduit de nouveau.
+                out.reduite_affichee = Some(remise);
+                out.dire(ligne_d_affichage(affichage));
+                w
+            }
+            None => {
+                // Peut-être affichée à moitié : la remise en réduction est tentée.
+                out.reduite_affichee = Some(remise);
+                out.non_fait("fenêtre réduite", [LIGNE_REDUITE_NON_AFFICHEE.to_string()]);
+                return Err(CODE_ECHEC);
+            }
+            }
+        }
+    };
     let session = match uia::Session::ouvrir_bornee() {
         Ok(s) => s,
         Err(e) => {
@@ -572,15 +857,16 @@ fn preparer(a: &SourisArgs, fiche: Option<&capture::Fiche>, out: &mut Sortie) ->
 
 /// Contrôle 4, par le nom : l'élément unique et visible de la lecture qui porte ce nom (et ce rôle).
 /// `Err(code)` : ambigu, hors de la vue, introuvable (code 2, candidats listés).
-fn cible_par_nom(session: &uia::Session, plat: &Plat, nom: &str, role: Option<Role>, zones: &[arrange::Rect], fenetre_dite: &str, out: &mut Sortie) -> Result<usize, i32> {
+fn cible_par_nom(session: &uia::Session, plat: &Plat, nom: &str, role: Option<Role>, zones: &[arrange::Rect], fenetre_dite: &str, geste: GesteSouris, out: &mut Sortie) -> Result<usize, i32> {
     let est_visible = |l: &Lu| cherche::visible(l, zones, &dans_un_ecran);
+    let reduite = out.reduite_affichee.is_some();
     match cherche::trouver(&plat.lus, nom, role, &est_visible) {
         Trouve::Unique(i) if !plat.coupe => Ok(i),
         Trouve::Unique(i) => {
             out.non_fait("ambigu", [
                 format!("ambigu : la fenêtre n'a pas été lue en entier ({} éléments au plus) : l'unicité de ce candidat n'est pas garantie. Rien n'a été fait.", cherche::MAX_ELEMENTS),
                 ligne_candidat(&plat.lus[i], session.porteur_nomme(&plat.elements[i]).as_deref()),
-                "Préciser le nom ou --role.".to_string(),
+                conseil_ambigu(geste, fenetre_dite, reduite),
             ]);
             Err(CODE_AMBIGU)
         }
@@ -590,7 +876,7 @@ fn cible_par_nom(session: &uia::Session, plat: &Plat, nom: &str, role: Option<Ro
             if v.len() > CANDIDATS_MAX {
                 l.push(format!("  … et {} autres", v.len() - CANDIDATS_MAX));
             }
-            l.push("Préciser le nom ou --role.".to_string());
+            l.push(conseil_ambigu(geste, fenetre_dite, reduite));
             out.non_fait("ambigu", l);
             Err(CODE_AMBIGU)
         }
@@ -681,7 +967,7 @@ fn derouler(a: &SourisArgs, out: &mut Sortie) -> i32 {
         };
         let mut zones = vec![w.visible_rect()];
         zones.extend(menus.iter().map(|m| m.visible_rect()));
-        let i = match cible_par_nom(&session, &plat, nom, role, &zones, &a.fenetre, out) {
+        let i = match cible_par_nom(&session, &plat, nom, role, &zones, &a.fenetre, a.geste, out) {
             Ok(i) => i,
             Err(c) => {
                 out.durees.lecture = t0.elapsed();
@@ -721,7 +1007,11 @@ fn derouler(a: &SourisArgs, out: &mut Sortie) -> i32 {
     }
     // Jugement complet sur ce qui est sous le point (voisinage lu en entier, sinon pas de geste).
     let par_point = vise.as_ref().is_some_and(Vise::par_point);
-    let jugee = FenetreJugee { geste: a.geste, exe: &w.exe, classe: &w.class, titre: &w.title, sensible, presse_papiers_multiligne: &presse_papiers_multiligne, par_point };
+    // Rayon du cadre à l'échelle de la fenêtre (le plus grand des deux DPI : un cadre plus large
+    // demande l'accord plus souvent, jamais moins).
+    let (_, dpi_fenetre, dpi_ecran) = super::reperes::dpi_de(w.hwnd);
+    let rayon_cadre = cherche::rayon_du_cadre(dpi_fenetre.max(dpi_ecran));
+    let jugee = FenetreJugee { geste: a.geste, exe: &w.exe, classe: &w.class, titre: &w.title, sensible, presse_papiers_multiligne: &presse_papiers_multiligne, par_point, rayon_cadre };
     let juger_au_point = |chaine: &[Maillon], rang: usize, fenetre_ancetre: Option<&windows::Win32::UI::Accessibility::IUIAutomationElement>| -> Result<Verdict, String> {
         verdict_au_point(&jugee, chaine, rang, session.voisins(fenetre_ancetre, w.hwnd), point)
     };
@@ -834,6 +1124,9 @@ fn derouler(a: &SourisArgs, out: &mut Sortie) -> i32 {
         out.non_fait(r, [l]);
         return CODE_ECHEC;
     }
+    // Le geste part (calme, verdict, accord et dernière lecture passés) : la fenêtre réduite
+    // affichée pour la lecture reste affichée.
+    out.reduite_affichee = None;
     let t3 = Instant::now();
     let envoye = match crate::win::souris::geste(point.0, point.1, geste_windows(a.geste, 0), false) {
         Ok(e) => e,
@@ -865,13 +1158,18 @@ fn derouler(a: &SourisArgs, out: &mut Sortie) -> i32 {
         if second {
             std::thread::sleep(SECOND_REGARD);
         }
+        // Pixels d'après pris AVANT la liste des fenêtres de l'instantané : une infobulle qui change
+        // la zone est déjà à l'écran à la capture, donc dans la liste (`infobulle_en_jeu`).
+        let pixels_apres = if second { None } else { pixels(pixels_comptent) };
         let apres_plat = session.lire_a_plat(&hwnds, mot.as_deref()).ok();
         let (apres, focus_apres) = instantane(&session, &w, apres_plat.as_ref(), &cible, &el);
         vu = surete::constat_souris(&temoin, &avant, &apres, w.pid, second, (focus_avant, focus_apres));
         // Premier regard seulement (jamais les pixels au second) : la zone du point a changé alors
         // qu'elle était stable entre les témoins et juste avant le geste.
-        if !second && vu.preuves.is_empty() && pixels_comptent {
-            if let (Some(t1), Some(t2), Some(av), Some(ap)) = (&pixels_temoin1, &pixels_temoin2, &pixels_avant, &pixels(true)) {
+        // Une infobulle apparue, ou déjà là et fermée (par le clic ou son délai), change aussi la
+        // zone : les pixels ne prouvent plus rien.
+        if !second && vu.preuves.is_empty() && pixels_comptent && !ui::infobulle_en_jeu(&[&temoin, &avant, &apres]) {
+            if let (Some(t1), Some(t2), Some(av), Some(ap)) = (&pixels_temoin1, &pixels_temoin2, &pixels_avant, &pixels_apres) {
                 if capture::preuve_par_les_pixels(t1, t2, av, ap) {
                     vu.preuves.push("la zone autour du point a changé à l'écran (preuve faible : un simple effet de survol donne le même constat)".to_string());
                 }
@@ -1268,7 +1566,7 @@ fn defiler(a: &SourisArgs, w: &WinInfo, session: &uia::Session, role: Option<Rol
                     return CODE_ECHEC;
                 }
             };
-            match cible_par_nom(session, &plat, nom, role, &vues, &a.fenetre, out) {
+            match cible_par_nom(session, &plat, nom, role, &vues, &a.fenetre, a.geste, out) {
                 Ok(i) => Some((plat.lus[i].clone(), plat.elements[i].clone())),
                 Err(c) => {
                     out.durees.lecture = t0.elapsed();
@@ -1557,6 +1855,8 @@ struct FenetreJugee<'a> {
     presse_papiers_multiligne: &'a dyn Fn() -> bool,
     /// La cible est un point de capture (`--point`) : un conteneur sous le point ne prête pas son nom.
     par_point: bool,
+    /// Rayon du voisinage gardé dans le cadre du verrou (`cherche::rayon_du_cadre`).
+    rayon_cadre: i32,
 }
 
 /// Verdict sur ce qui est sous le point (pur, testé sur un bureau fictif) : nom, porteurs et cadre
@@ -1564,7 +1864,7 @@ struct FenetreJugee<'a> {
 /// `Err` (code 1, aucun geste) : un dialogue de suppression manqué laisserait passer un « OK ».
 fn verdict_au_point(f: &FenetreJugee, chaine: &[Maillon], rang: usize, voisins: Result<Vec<Voisin>, String>, point: (i32, i32)) -> Result<Verdict, String> {
     let voisins = voisins.map_err(|e| format!("voisinage illisible ({e})"))?;
-    let (nom, porteurs, cadre) = if f.par_point { cherche::contexte_d_un_point(chaine, &voisins, point, f.titre) } else { cherche::contexte_plat(chaine, &voisins, point, f.titre) };
+    let (nom, porteurs, cadre) = if f.par_point { cherche::contexte_d_un_point_dans(chaine, &voisins, point, f.titre, f.rayon_cadre) } else { cherche::contexte_plat_dans(chaine, &voisins, point, f.titre, f.rayon_cadre) };
     let voisin = cherche::texte_voisin(&voisins, point);
     Ok(surete::juger(&surete::Situation {
         geste: f.geste,
@@ -1833,7 +2133,7 @@ mod tests {
     }
 
     fn jugee<'a>(geste: GesteSouris, exe: &'a str, sensible: bool) -> FenetreJugee<'a> {
-        FenetreJugee { geste, exe, classe: "Chrome_WidgetWin_1", titre: "Boîte de réception - Gmail", sensible, presse_papiers_multiligne: &|| false, par_point: false }
+        FenetreJugee { geste, exe, classe: "Chrome_WidgetWin_1", titre: "Boîte de réception - Gmail", sensible, presse_papiers_multiligne: &|| false, par_point: false, rayon_cadre: cherche::CADRE_MAX_PX }
     }
 
     #[test]
@@ -2056,7 +2356,77 @@ mod tests {
     }
 
     #[test]
+    fn dossiers_de_l_utilisateur_fiables() {
+        // Défaut G : réglages et témoin Freefall lus dans le dossier de l'utilisateur (dossier connu
+        // de Windows), et aussi dans celui de la variable s'il diffère.
+        use crate::types::PilotSettings;
+        use std::path::PathBuf;
+        let connu = PathBuf::from(r"C:\Users\u\AppData\Local");
+        assert_eq!(dossiers_a_lire(Some(connu.clone()), Some(PathBuf::from("c:/users/U/AppData/Local/"))), [connu.clone()]);
+        assert_eq!(dossiers_a_lire(Some(connu.clone()), Some(PathBuf::from(r"C:\vide"))), [connu.clone(), PathBuf::from(r"C:\vide")]);
+        assert_eq!(dossiers_a_lire(None, Some(PathBuf::from(r"C:\x"))), [PathBuf::from(r"C:\x")]);
+        assert!(dossiers_a_lire(None, None).is_empty());
+        // Témoin dans le dossier de l'application seul : une variable détournée ne le cache pas.
+        let racine = std::env::temp_dir().join(format!("sooavoice-souris-g-{}", std::process::id()));
+        let (app, vide) = (racine.join("app"), racine.join("vide"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&vide).unwrap();
+        std::fs::write(app.join(crate::pilot::freefall::FICHIER_TEMOIN), "12 34 5\n").unwrap();
+        assert!(freefall_dans(&[app.clone(), vide.clone()], |p| p == 34));
+        assert!(freefall_dans(&[vide.clone(), app.clone()], |p| p == 34));
+        assert!(!freefall_dans(std::slice::from_ref(&vide), |_| true));
+        assert!(!freefall_dans(&[app.clone(), vide.clone()], |_| false));
+        assert!(freefall_dans(&[], |_| false), "aucun dossier sûr : en cours");
+        let _ = std::fs::remove_dir_all(&racine);
+        // Réglages : une configuration choisie par la commande peut en ajouter, jamais en retirer.
+        let vraie = PilotSettings { toujours_demander_apps: vec!["banque.exe".into()], titres_messagerie: vec!["Gmail".into()], ..PilotSettings::default() };
+        let choisie = PilotSettings { toujours_demander_apps: Vec::new(), titres_messagerie: vec!["gmail".into(), "Signal".into()], ..PilotSettings::default() };
+        let (apps, titres) = unir_reglages(&[vraie, choisie]);
+        assert_eq!((apps, titres), (vec!["banque.exe".to_string()], vec!["Gmail".to_string(), "Signal".to_string()]));
+        let d = PilotSettings::default();
+        assert_eq!(unir_reglages(&[]), (d.toujours_demander_apps, d.titres_messagerie));
+    }
+
+    #[test]
     fn conseil_hors_de_la_vue() {
+        // Défaut D : une fenêtre réduite n'a jamais le conseil de défiler.
+        let clic = GesteSouris::Clic;
+        assert_eq!(que_faire_si_reduite(false, false, false, clic, false), Reduite::Non);
+        assert_eq!(que_faire_si_reduite(false, true, true, clic, true), Reduite::Non);
+        assert_eq!(que_faire_si_reduite(true, false, false, clic, false), Reduite::Afficher, "le vrai geste l'affiche");
+        assert_eq!(que_faire_si_reduite(true, false, false, GesteSouris::Double, false), Reduite::Afficher);
+        assert_eq!(que_faire_si_reduite(true, false, false, GesteSouris::Droit, false), Reduite::Afficher);
+        // Défaut D, suite : ni survol ni défilement (pas de premier plan), ni fenêtre sensible
+        // (jamais affichée avant l'accord) : rien n'est affiché.
+        for (geste, sensible) in [(GesteSouris::Survol, false), (GesteSouris::Defiler, false), (clic, true), (GesteSouris::Survol, true)] {
+            match que_faire_si_reduite(true, false, false, geste, sensible) {
+                Reduite::Refus(l) => assert!(l.contains("réduite") && l.contains("rien n'a été fait") && !l.to_lowercase().contains("défiler"), "{l}"),
+                autre => panic!("{autre:?}"),
+            }
+        }
+        assert!(matches!(que_faire_si_reduite(true, false, false, clic, true), Reduite::Refus(l) if l.contains("sensible")));
+        assert!(ligne_de_remise(true, Some(7), Some(7), 3).contains("rendue comme avant") && ligne_de_remise(false, Some(7), Some(7), 3).starts_with("attention"));
+        for (sans_action, capture) in [(true, false), (true, true), (false, true)] {
+            match que_faire_si_reduite(true, sans_action, capture, clic, false) {
+                Reduite::Refus(l) => {
+                    assert!(l.contains("réduite") && l.contains("rien n'a été fait") && !l.to_lowercase().contains("défiler"), "{l}");
+                    assert!(if capture { l.contains("capture") } else { l.contains("sans --sans-action") }, "{l}");
+                }
+                autre => panic!("{autre:?}"),
+            }
+        }
+        assert!(LIGNE_REDUITE_NON_AFFICHEE.contains("rien n'a été fait") && !LIGNE_REDUITE_NON_AFFICHEE.contains("défiler"));
+        // Défaut E : plusieurs homonymes, conseil de la capture numérotée puis --numero.
+        assert_eq!(
+            conseil_ambigu(GesteSouris::Clic, "chrome", false),
+            "Préciser le nom ou --role, ou désigner le bon sur une capture numérotée : pilote-ecran --reperes --fenetre chrome, puis pilote-souris clic chrome --capture <image> --numero <k> (l'image de la ligne « image : », le numéro [k] du bon élément)."
+        );
+        let d = conseil_ambigu(GesteSouris::Defiler, "Boîte de réception", false);
+        assert!(d.contains("--fenetre \"Boîte de réception\", puis pilote-souris defiler \"Boîte de réception\" --capture <image> --numero <k> --crans <n>"), "{d}");
+        assert!(conseil_ambigu(GesteSouris::Droit, "x", false).contains("pilote-souris droit x --capture"));
+        // Fenêtre réduite de nouveau : le conseil dit d'abord de la faire afficher.
+        let r = conseil_ambigu(GesteSouris::Clic, "excel", true);
+        assert!(r.contains("réduite de nouveau") && r.contains("demande d'abord à l'utilisateur de l'afficher") && r.contains("pilote-ecran --reperes --fenetre excel"), "{r}");
         assert_eq!(conseil_hors_vue("chrome"), "Fais défiler la fenêtre : pilote-souris defiler chrome --crans 3 (négatif : vers le haut), puis relance.");
         assert!(conseil_hors_vue("Boîte de réception").contains("defiler \"Boîte de réception\" --crans 3"));
     }
@@ -2093,5 +2463,55 @@ mod tests {
         let m = |t: i32, n: &str| Maillon { type_id: t, nom: n.into(), ..Default::default() };
         let c = [m(50006, ""), m(50000, ""), m(50005, "Exporter le rapport"), m(50030, "Page")];
         assert_eq!(decrire_chaine(&c, 2), "Image « » dans Bouton « » dans Lien « Exporter le rapport »");
+    }
+
+    #[test]
+    fn surgissante_au_type_illisible_sans_preuve() {
+        // Relecture A : infobulle de Chromium sans titre (classe des menus), type UI Automation
+        // illisible (délai, fenêtre fugace) : « inconnue », jamais une preuve.
+        let (l, sans_preuve) = surgissante_vue("Chrome_WidgetWin_1", None, "chrome.exe");
+        assert!(sans_preuve && l.contains("inconnue") && !l.contains("menu"), "{l}");
+        assert_eq!(surgissante_vue("Chrome_WidgetWin_1", Some(ui::TYPE_INFOBULLE), "chrome.exe"), ("infobulle de chrome.exe".to_string(), true));
+        assert_eq!(surgissante_vue("tooltips_class32", None, ""), ("infobulle de ?".to_string(), true));
+        // Un type lu qui n'est pas celui d'une infobulle (menu 50009) : un menu, qui prouve.
+        assert_eq!(surgissante_vue("Chrome_WidgetWin_1", Some(50009), "chrome.exe"), ("menu ou liste de chrome.exe".to_string(), false));
+        // Au constat : apparue ou fermée, elle ne compte pas en preuve.
+        let (libelle, infobulle) = surgissante_vue("Chrome_WidgetWin_1", None, "chrome.exe");
+        let vue = ui::FenetreVue { hwnd: 9, pid: 5, libelle, infobulle };
+        let base = ui::Instantane { titre: Some("Page".into()), ..Default::default() };
+        let avec = ui::Instantane { fenetres: vec![vue], ..base.clone() };
+        for (avant, apres) in [(&base, &avec), (&avec, &base)] {
+            let e = ui::constat(avant, avant, apres, 5);
+            assert!(e.preuves.is_empty(), "{e:?}");
+            assert!(e.autres.iter().any(|a| a.contains("inconnue") && a.contains("dans le doute")), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn remise_en_reduction_et_premier_plan() {
+        // Relecture D : le premier plan n'est rendu que s'il est resté à la fenêtre réduite (3) ou à
+        // aucune ; une fenêtre prise entre-temps par l'utilisateur (8) n'est pas reprise.
+        assert!(rendre_le_premier_plan(Some(7), Some(3), 3));
+        assert!(rendre_le_premier_plan(Some(7), None, 3));
+        assert!(!rendre_le_premier_plan(Some(7), Some(7), 3));
+        assert!(!rendre_le_premier_plan(Some(7), Some(8), 3));
+        assert!(!rendre_le_premier_plan(None, Some(3), 3));
+        assert!(!rendre_le_premier_plan(Some(3), Some(3), 3));
+        // « Rendue comme avant » seulement si c'est vrai.
+        assert!(ligne_de_remise(true, Some(7), Some(7), 3).contains("rendue comme avant"));
+        let reste = ligne_de_remise(true, Some(7), Some(3), 3);
+        assert!(reste.starts_with("attention") && reste.contains("encore le premier plan") && !reste.contains("comme avant"), "{reste}");
+        let autre = ligne_de_remise(true, Some(7), Some(8), 3);
+        assert!(autre.contains("n'est plus celui d'avant") && !autre.contains("comme avant"), "{autre}");
+        assert!(!ligne_de_remise(true, Some(7), None, 3).contains("comme avant"));
+        // Premier plan d'avant illisible, et illisible après : ne pas dire « rendu à la fenêtre d'avant ».
+        let inconnu = ligne_de_remise(true, None, None, 3);
+        assert!(!inconnu.contains("comme avant") && !inconnu.contains("rendu à la fenêtre d'avant") && inconnu.contains("pas pu être lu"), "{inconnu}");
+        assert!(ligne_de_remise(false, Some(7), Some(7), 3).starts_with("attention"));
+        // Affichage : une fenêtre agrandie avant sa réduction, rendue en taille normale, le dit.
+        use arrange::win::Affichage;
+        assert!(ligne_d_affichage(Affichage { affichee: true, agrandie_avant: true, agrandie: false }).contains("taille normale"));
+        assert!(ligne_d_affichage(Affichage { affichee: true, agrandie_avant: true, agrandie: true }).contains("à sa place d'avant"));
+        assert!(ligne_d_affichage(Affichage { affichee: true, agrandie_avant: false, agrandie: false }).contains("à sa place d'avant"));
     }
 }

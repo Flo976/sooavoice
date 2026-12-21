@@ -6,7 +6,7 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationCacheRequest, IUIAutomationScrollPattern, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ScrollPatternId, IUIAutomationCondition, IUIAutomationElement, PropertyConditionFlags, PropertyConditionFlags_IgnoreCase,
-    PropertyConditionFlags_MatchSubstring, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
+    PropertyConditionFlags_MatchSubstring, TreeScope_Children, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
     UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId, UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId, UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
     UIA_IsScrollPatternAvailablePropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ScrollVerticallyScrollablePropertyId, UIA_SelectionItemIsSelectedPropertyId,
@@ -109,17 +109,26 @@ impl Session {
         }
     }
 
-    /// Condition « nom contient `mot` » (sans casse) ; `None` si Windows ne la sait pas faire.
-    fn nom_contient(&self, mot: &str) -> Option<IUIAutomationCondition> {
+    /// Condition « nom contient l'une des `formes` » (sans casse ; formes de
+    /// `cherche::mot_du_prefiltre`) ; `None` si Windows ne la sait pas faire.
+    fn nom_contient(&self, formes: &[String]) -> Option<IUIAutomationCondition> {
         let drapeaux = PropertyConditionFlags(PropertyConditionFlags_IgnoreCase.0 | PropertyConditionFlags_MatchSubstring.0);
-        // SAFETY : appel COM du système.
-        unsafe { self.auto.CreatePropertyConditionEx(UIA_NamePropertyId, &VARIANT::from(mot), drapeaux) }.ok()
+        // SAFETY : appels COM du système.
+        unsafe {
+            let conds: Vec<Option<IUIAutomationCondition>> =
+                formes.iter().map(|f| self.auto.CreatePropertyConditionEx(UIA_NamePropertyId, &VARIANT::from(f.as_str()), drapeaux).ok().map(Some)).collect::<Option<_>>()?;
+            match conds.as_slice() {
+                [] => None,
+                [seule] => seule.clone(),
+                _ => self.auto.CreateOrConditionFromNativeArray(&conds).ok(),
+            }
+        }
     }
 
     /// Lecture à plat des descendants des fenêtres `hwnds` (la fenêtre puis ses surgissantes), en un
-    /// appel par fenêtre. `mot` : pré-filtre « nom contient » ; s'il ne trouve rien, ou si la
-    /// condition n'existe pas, nouvelle lecture sans condition de nom.
-    pub fn lire_a_plat(&self, hwnds: &[isize], mot: Option<&str>) -> Result<Plat, String> {
+    /// appel par fenêtre. `mot` : pré-filtre « nom contient l'une des formes » ; s'il ne trouve
+    /// rien, ou si la condition n'existe pas, nouvelle lecture sans condition de nom.
+    pub fn lire_a_plat(&self, hwnds: &[isize], mot: Option<&[String]>) -> Result<Plat, String> {
         let req = self.requete_souris()?;
         // SAFETY : appel COM du système.
         let tout = unsafe { self.auto.CreateTrueCondition() }.map_err(err)?;
@@ -353,6 +362,28 @@ impl Session {
             })();
             let _ = SafeArrayDestroy(sa);
             lu.filter(|v| !v.is_empty())
+        }
+    }
+
+    /// Type de contrôle UI Automation de la racine de la fenêtre `hwnd` (une infobulle : 50022),
+    /// ou celui de l'infobulle qu'une racine d'enveloppe (volet, fenêtre, élément personnalisé)
+    /// porte en enfant direct (`super::super::ui::type_d_infobulle`) ; `None` : illisible.
+    pub fn type_de_fenetre(&self, hwnd: isize) -> Option<i32> {
+        let req = self.requete_souris().ok()?;
+        // SAFETY : appels COM ; un échec rend `None` (racine) ou aucun enfant.
+        unsafe {
+            let el = self.auto.ElementFromHandleBuildCache(arrange::win_handle(hwnd), &req).ok()?;
+            let racine = lu_de(&el).type_id;
+            let enfants: Vec<i32> = if super::super::ui::enveloppe_d_infobulle(racine) {
+                self.auto
+                    .CreateTrueCondition()
+                    .and_then(|vrai| el.FindAllBuildCache(TreeScope_Children, &vrai, &req))
+                    .map(|tous| (0..tous.Length().unwrap_or(0).clamp(0, 50)).filter_map(|i| tous.GetElement(i).ok()).map(|e| lu_de(&e).type_id).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            super::super::ui::type_d_infobulle(Some(racine), &enfants)
         }
     }
 

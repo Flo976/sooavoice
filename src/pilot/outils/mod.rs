@@ -417,11 +417,22 @@ const MOTS_CONFIRMATION: usize = 4;
 
 /// Mots du cadre qui disent une étape de paiement (les verbes d'achat n'y sont pas : le titre
 /// d'une page de boutique les porte sans qu'on y paie).
-const CADRE_PAIEMENT: &[&str] = &["paiement", "payment", "checkout", "payer", "payez", "pay"];
+const CADRE_PAIEMENT: &[&str] = &["paiement", "paiements", "payment", "payments", "checkout", "payer", "payez", "pay", "cryptogramme", "cvv", "cvc"];
 const LOCUTIONS_CADRE_PAIEMENT: &[&str] = &[
     "ma commande", "votre commande", "la commande", "cette commande", "your order", "my order", "place order", "carte bancaire", "carte de credit", "credit card", "card number",
-    "numero de carte", "check out",
+    "numero de carte", "numero de la carte", "n de carte", "no de carte", "check out",
 ];
+
+/// Mots d'un nom gardé dans le cadre À TOUTE DISTANCE (`grave_a_distance`) : plus stricts que
+/// `CADRE_PAIEMENT`, sans « pay » seul (« Apple Pay et Google Pay acceptés ») ni les locutions de
+/// commande (« Suivre votre commande ») : un nom lointain doit dire l'étape de paiement elle-même.
+const PAIEMENT_A_DISTANCE: &[&str] = &["paiement", "paiements", "payment", "payments", "checkout", "payer", "payez", "cryptogramme", "cvv", "cvc"];
+const LOCUTIONS_PAIEMENT_A_DISTANCE: &[&str] =
+    &["carte bancaire", "carte de credit", "credit card", "card number", "numero de carte", "numero de la carte", "n de carte", "no de carte", "check out"];
+
+/// Participes des verbes de suppression (« Ces éléments seront supprimés définitivement »), pour
+/// un nom lointain : il doit dire une suppression, pas seulement « définitif ».
+const SUPPRIMES: &[&str] = &["supprimes", "supprimee", "supprimees", "effaces", "effacee", "effacees", "deleted", "erased", "removed"];
 
 /// Programme sans « .exe », normalisé.
 fn programme_nu(programme: &str) -> String {
@@ -556,6 +567,31 @@ pub(crate) fn categorie_du_cadre(cadre: &[String]) -> Option<Categorie> {
         }
     }
     vue
+}
+
+/// Catégorie d'un nom du voisinage gardé dans le cadre SANS limite de distance (pur, testé) : plus
+/// strict que `categorie_du_cadre`, pour ne pas poser la question en trop sur « OK » ou
+/// « Continuer » à cause d'un texte lointain. Un nom court (`MOTS_NOM_COURT_GRAVE` mots au plus :
+/// un paragraphe de conditions générales qui cite « le paiement » n'en est pas un) qui dit l'étape
+/// de paiement elle-même (`PAIEMENT_A_DISTANCE`, « Numéro de carte », « Carte bancaire »), ou une
+/// suppression : un verbe de suppression avec « définitif » ou « compte », ou une locution
+/// (« Vider la corbeille »). « Définitif » ou « permanent » seuls (« Résultat définitif des
+/// élections », « Permanent address ») ne suffisent pas.
+pub(crate) fn grave_a_distance(nom: &str) -> Option<Categorie> {
+    let n = normalize(nom);
+    let mots: Vec<&str> = n.split(' ').filter(|m| !m.is_empty()).collect();
+    if mots.is_empty() || mots.len() > MOTS_NOM_COURT_GRAVE {
+        return None;
+    }
+    if rang_mot(&mots, PAIEMENT_A_DISTANCE).is_some() || rang_locution(&mots, LOCUTIONS_PAIEMENT_A_DISTANCE).is_some() || rang_locution(&mots, LOCUTIONS_PAIEMENT).is_some() {
+        return Some(Categorie::Paiement);
+    }
+    let verbe = rang_mot(&mots, VERBES_SUPPRESSION).is_some() || rang_mot(&mots, SUPPRIMES).is_some();
+    let definitif = rang_mot(&mots, DEFINITIF).is_some() || rang_locution(&mots, SANS_RETOUR).is_some() || rang_mot(&mots, COMPTES).is_some();
+    if (verbe && definitif) || rang_locution(&mots, LOCUTIONS_SUPPRESSION).is_some() {
+        return Some(Categorie::Suppression);
+    }
+    None
 }
 
 /// Geste verrouillé, en tenant compte de ce qui entoure l'élément :

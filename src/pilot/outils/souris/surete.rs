@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn constat_limite() {
-        let f = |h: isize, pid: u32| FenetreVue { hwnd: h, pid, libelle: format!("p « {h} »") };
+        let f = |h: isize, pid: u32| FenetreVue { hwnd: h, pid, libelle: format!("p « {h} »"), infobulle: false };
         let t = inst("Page", Some(noeud("Exporter")), 1, vec![f(1, 5)]);
         // Titre stable puis changé : preuve au premier regard, jamais au second.
         let apres = inst("Rapport exporté", Some(noeud("Exporter")), 2, vec![f(1, 5)]);
@@ -541,6 +541,11 @@ mod tests {
         coche.coche = true;
         let etat = inst("Page", Some(coche), 1, vec![f(1, 5)]);
         assert!(!constat_souris(&t, &t, &etat, 5, true, (false, false)).preuves.is_empty());
+        // Infobulle du programme apparue au survol : pas une preuve, ni au premier ni au second regard.
+        let bulle = inst("Page", Some(noeud("Exporter")), 1, vec![f(1, 5), FenetreVue { hwnd: 9, pid: 5, libelle: "infobulle de p".into(), infobulle: true }]);
+        for second in [false, true] {
+            assert!(constat_souris(&t, &t, &bulle, 5, second, (false, false)).preuves.is_empty(), "second : {second}");
+        }
         // Titre qui changeait déjà avant : pas une preuve.
         let avant = inst("Page 2", Some(noeud("Exporter")), 1, vec![f(1, 5)]);
         assert!(constat_souris(&t, &avant, &apres, 5, false, (false, false)).preuves.is_empty());
