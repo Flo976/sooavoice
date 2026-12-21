@@ -172,6 +172,35 @@ terminal comme ailleurs, avec ces règles :
 Le terminal intégré d'un éditeur (VS Code) n'est pas reconnu comme terminal : il reçoit le texte
 comme un éditeur (tapé), retours à la ligne compris.
 
+### Dictée en malgache
+
+Menu de l'icône > **Dictée en malgache** (case à cocher, gardée dans `config.toml` :
+`[engine] dictation_language = "mg"`, `"fr"` par défaut).
+
+- **Cochée** : la dictée passe en malgache tout de suite, sans relancer. La première fois, bulle
+  « Chargement du modèle malgache… » (environ 2 s), puis « Dictée en malgache. » ; le modèle reste
+  ensuite en mémoire (environ 1,1 Go). Si le modèle est absent ou abîmé (taille et empreinte
+  SHA-256 vérifiées avant le chargement), une bulle d'erreur le dit, la case se décoche et la
+  dictée reste en français.
+- **Décochée** : retour immédiat au français (bulle « Dictée en français. »).
+- **Au lancement**, si la case était cochée, le modèle malgache se charge juste après celui de
+  Whisper ; s'il manque, la dictée française marche normalement (bulle d'erreur, case décochée).
+- **Texte** : minuscules sans accents (le modèle n'en a pas) ; Sooavoice ajoute la majuscule
+  initiale et le point final. Pas de vocabulaire (ce modèle n'a pas de prompt) ; les
+  **remplacements** (§ 5) s'appliquent ; la casse « intelligente » française
+  (`continuation_case`) est coupée.
+- **Commandes vocales** : en français, « Colle », « Efface », « Efface tout », « Envoie » (voir
+  « En mode malgache » ci-dessous) ; les libellés du menu suivent.
+- **Reste en français** : le mode pilote (et ses mots Ajanony, Eny, Tsia) et les réunions
+  (transcription en direct et finale). Pendant une réunion, la case ne peut pas être changée
+  (bulle) : changez-la après.
+- **Modèle** : `%LOCALAPPDATA%\Sooavoice\models\w2v-bert-malagasy-int8\` (`model.int8.onnx`,
+  876 Mo, et `tokens.txt`) : w2v-BERT 2.0 malgache (Flo976/w2v-bert-malagasy, CC-BY-4.0), sur le
+  processeur. Il n'est **pas** dans l'installateur ni dans `fetch-models.ps1`.
+- **Mesurer** : `sooavoice.exe bench-fichiers <refs.tsv> --moteur malgache [--threads N]` (fichiers
+  WAV et références, sans micro) ; `sooavoice.exe bench --moteur malgache --textes <phrases.txt>`
+  (phrases malgaches lues au micro, comme le banc français) ou `--replay <session>`.
+
 ### Commandes vocales : les mots-clés malgaches
 
 Les commandes sont des **mots malgaches**, un verbe par action, choisis parce qu'ils n'ont pas
@@ -214,6 +243,29 @@ tout effacer, Alefa = Entrée ».
 - **Si Whisper les écrit autrement chez vous** : lancez l'apprentissage (ci-dessous), ou ajoutez
   la transcription vue dans l'historique à `apetaho_variants`, `fafao_variants`,
   `fafao_daholo_variants` ou `alefa_variants` (§ 8, relancer l'appli).
+
+#### En mode malgache (dictée en malgache)
+
+Apetaho, Fafao, Fafao daholo et Alefa sont alors du malgache ordinaire : ils sont **tapés comme du
+texte**. Les commandes deviennent des mots **français**, dits seuls entre deux pauses, avec les
+mêmes cases du menu et les mêmes garde-fous :
+
+| Dire | Action |
+|---|---|
+| **Colle** | Ctrl+V (comme Apetaho) |
+| **Efface** | efface les 5 derniers mots dictés (comme Fafao) |
+| **Efface tout** | efface tout ce que Sooavoice a tapé ici (comme Fafao daholo) |
+| **Envoie** | touche Entrée, après une pause (comme Alefa) ; refusée si la phrase précédente finit par un mot de liaison malgache (« sy », « ary », « fa », « ka », « ny »…) il y a moins de 3 s |
+
+- Le modèle malgache écrit ces mots à sa façon (« kaola », « efasa », « efa stoa », « aovoa »…) ;
+  les formes qui sont du malgache courant (« kala », « efa », « efa asa », « avoay ») ne sont
+  **jamais** des commandes. Il en rate donc une partie (environ une sur deux avec les voix de
+  synthèse ; docs/MESURES.md) : lancez l'apprentissage **en mode malgache**, il range vos formes
+  dans `colle_variants`, `efface_variants`, `efface_tout_variants` et `envoie_variants` (les
+  variantes d'Apetaho… ne changent pas).
+- **Pilote** : il reste en français. Une phrase dictée en malgache n'est **jamais** prise pour
+  « Eny », « Tsia » ou « Ajanony » (ce sont des mots courants) ; pendant une tâche, répondez ou
+  arrêtez par le mode pilote (transcrit en français).
 
 #### Apprendre les commandes (votre voix)
 
@@ -416,6 +468,9 @@ applications de texte simple (Bloc-notes, navigateurs, VS Code, terminaux) ne fo
   la fait entendre (§ 7 bis).
 - **Démarrer une réunion** / **Arrêter la réunion**, **Mettre la réunion en pause**,
   **Empreintes vocales…**, **Ouvrir le dossier des réunions** : voir § 7.
+- **Dictée en malgache** : la dictée en malgache, commandes en français (voir « Dictée en
+  malgache »). Les libellés des commandes ci-dessous deviennent alors « Colle », « Efface »,
+  « Efface tout », « Envoie ».
 - **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
   un mot (voir § 4).
 - **Remplacements…** : corrige automatiquement une transcription récurrente (voir § 5).
@@ -1569,6 +1624,7 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[engine]` | `prefer_gpu` | true | false = toujours le CPU |
 | `[engine]` | `min_free_vram_mb` | 3000 | VRAM libre exigée pour le GPU |
 | `[engine]` | `language` | `fr` | **toujours `fr`** : toute autre valeur est ramenée à `fr` |
+| `[engine]` | `dictation_language` | `fr` | `mg` = dictée en malgache (case du menu) ; toute autre valeur est ramenée à `fr` |
 | `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères (voir ci-dessous) |
 | `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
 | `[injection]` | `allow_terminals` | false | true = taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL…), jamais de touche Entrée, collage par Maj+Inser ; sinon presse-papiers + bulle |

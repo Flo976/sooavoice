@@ -469,6 +469,35 @@ ne relaie pas les frappes simulées. Correctifs :
   arrêtée. Limite : pas d'objet Job, un plantage de Sooavoice laisse Freefall finir seul sa tâche
   (bornée par `--max-turns`).
 
+### 2.17 Mode malgache (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-mode-malgache-design.md`)
+
+Case « Dictée en malgache » du menu : la DICTÉE (et elle seule) passe par le modèle w2v-BERT
+malgache (`src/malgache.rs`, sherpa-onnx 2.0.4, CPU), sans relancer. Points à respecter lors d'une
+fusion (`coach-en-direct` réécrit `enum Cmd`, `apply` et `run_job` ; `souris-voix` et
+`pilote-0.1.3` touchent `app.rs`) :
+
+- **Choix explicite du moteur par l'appelant** : chaque appel à `Core::transcribe` passe une
+  `engine::Voie`. Seule la dictée prend `Voie::Dictee` (malgache si le mode est actif) ; les
+  segments de réunion et du pilote (`seg.meeting || seg.pilot`), la passe finale des réunions,
+  `OfflineEngine` et le banc passent `Voie::Whisper`. Un nouvel appel à `transcribe` doit
+  choisir sa voie ; en cas de doute, `Voie::Whisper`.
+- **Emplacement à part** : `Core::mg` (`Option<malgache::Malagasy>`), distinct de `cpu` (le
+  repli du Whisper français). Chargé au premier passage en malgache, gardé en mémoire ensuite.
+- **Bascule** : `Cmd::SetDictationMode(bool)` (sur le modèle de `SetSlowMs`), réponse
+  `EngineEvent::DictationMode { malagasy, error }` ; un échec de chargement ramène
+  `[engine] dictation_language` à "fr" (`malgache::MenuSwitch`). Au démarrage, le moteur charge
+  le malgache tout seul si le réglage vaut "mg".
+- **Drapeau `Transcript::malagasy`** : vrai pour un segment transcrit par le modèle malgache. Les
+  commandes vocales (`voicecmd::*::matches_in(texte, malagasy)`) prennent alors les mots français
+  « Colle », « Efface », « Efface tout », « Envoie » et coupent Apetaho, Fafao, Alefa ; le pilote
+  ne reçoit rien de ces segments (Eny, Tsia, Ajanony sont du malgache ordinaire) ; la casse
+  « intelligente » française est coupée. **Toute nouvelle branche de `app::deliver` qui oriente
+  un segment vers le pilote doit tester `!t.malagasy`** (voir §8 du contrat : la branche
+  « accord vocal en attente » de `souris-voix` / `pilote-0.1.3` en a besoin à la fusion).
+- **Sûreté de sherpa** : il termine le processus sur un modèle invalide ou une DLL d'une autre
+  version. `Malagasy::load` vérifie taille et SHA-256 des fichiers, appelle `sherpa_status`,
+  puis compare `sherpa_onnx::version()` à `malgache::SHERPA_VERSION` avant tout appel.
+
 ## 3. Arborescence et répartition
 
 ```
@@ -505,6 +534,7 @@ src/pilot/freefall.rs      mode pilote — processus Freefall et lecture de sa s
 src/pilot/claude.rs        mode pilote — conversation Claude permanente, reprise des tâches de Freefall
 src/pilot/parole.rs        mode pilote — ce qui est dit à voix haute d'une réponse de Claude
 src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
+src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), empreintes, rejet du bruit, commandes françaises, case du menu
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/ui/mod.rs              agent 4
 src/ui/msgloop.rs          agent 4
@@ -1467,7 +1497,8 @@ a été suivie ; ce qui a été réellement fait :
   morceau ; faisceau propre, pas de bascule « GPU trop occupé » pendant la tâche, annulation à
   l'arrêt. Diarisation sherpa-onnx (CPU) lancée en premier, en parallèle du VAD et de la
   transcription micro ; morceaux d'un seul intervenant ≤ 25 s.
-- **sherpa-onnx** : crate officiel `sherpa-onnx 2.0.1`, variante DLL (l'archive statique est en
+- **sherpa-onnx** : crate officiel `sherpa-onnx 2.0.4` (2.0.1 jusqu'au mode malgache, qui a besoin de
+  `OfflineW2vBertCtcModelConfig` ; mêmes DLL livrées, onnxruntime 1.28.2), variante DLL (l'archive statique est en
   /MT, incompatible avec whisper.cpp en /MD), `/DELAYLOAD`, onnxruntime chargé par chemin complet
   avant sherpa (`diarize::sherpa_status`).
 - **Empreintes** (`meeting/voiceprint.rs`) : DPAPI utilisateur + entropie applicative, un fichier

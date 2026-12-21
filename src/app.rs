@@ -136,13 +136,13 @@ impl PasteCtx {
         if t.forced_cut || after_cut {
             return None;
         }
-        if self.enabled.load(Ordering::Relaxed) && self.matcher.matches(&t.text) {
+        if self.enabled.load(Ordering::Relaxed) && self.matcher.matches_in(&t.text, t.malagasy) {
             return Some(Ok(Command::Paste));
         }
         if !self.enter_enabled.load(Ordering::Relaxed) {
             return None;
         }
-        let form = self.enter_matcher.form(&t.text)?;
+        let form = self.enter_matcher.form_in(&t.text, t.malagasy)?;
         let mut c = EnterContext {
             form,
             min_pause_ms: self.enter_min_pause_ms,
@@ -241,7 +241,7 @@ impl CleanCtx {
         if t.forced_cut || after_cut {
             return None;
         }
-        match self.matcher.matches(&t.text)? {
+        match self.matcher.matches_in(&t.text, t.malagasy)? {
             CleanKind::Words if self.enabled.load(Ordering::Relaxed) => {
                 Some(Command::Clean { words: self.words.load(Ordering::Relaxed).clamp(1, 10) })
             }
@@ -316,8 +316,11 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     }
     // Tâche du pilote en cours hors du mode pilote (sortie pendant la tâche) : « Ajanony »,
     // « Eny », « Tsia » dits seuls vont au pilote, jamais tapés.
+    // Dictée en malgache : jamais (« Eny », « Tsia » y sont des mots ordinaires ; le pilote reste
+    // en français, ses mots de contrôle passent par le mode pilote).
     if let Some(p) = ctx.pilot.as_ref().filter(|p| p.task_active())
         && !t.forced_cut
+        && !t.malagasy
         && p.is_control_word(&t.text)
     {
         info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
@@ -367,7 +370,8 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
                 // Jamais tapé non plus (« Soit valide » au milieu du texte serait du bruit).
                 info!(segment = t.segment_id, motif = %r.describe(), "commande Entrée ignorée (pause insuffisante)");
                 ctx.events.send(AppEvent::Notify {
-                    text: "Dites « Alefa » seul, après une pause.".into(),
+                    text: if t.malagasy { "Dites « Envoie » seul, après une pause." } else { "Dites « Alefa » seul, après une pause." }
+                        .into(),
                     kind: ToastKind::Info,
                 });
                 return String::new();
@@ -402,7 +406,8 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
     let app = fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default();
     let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
-    let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
+    let smart = !t.malagasy && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     // Jonction (espace, casse) seulement si le curseur n'a pas pu bouger : même fenêtre, même
     // contrôle avec le focus, et aucune frappe ni aucun clic de l'utilisateur depuis.
     let input_seq = userinput::seq();
@@ -506,7 +511,8 @@ fn deliver_remote(t: &Transcript, ctx: &OutputCtx, screen: &str, source: synergy
     // Le curseur de ce PC n'a pas bougé, mais la phrase suivante ici ne continue pas celle-ci.
     *last = None;
     let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
-    let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
+    let smart = !t.malagasy && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     let window = Duration::from_secs(ctx.injection.join_window_s as u64);
     let epoch = ctx.clean.as_ref().map(|c| c.epoch.load(Ordering::Relaxed));
     let result = match ctx.relays.as_ref() {
@@ -1005,6 +1011,8 @@ struct App {
     listen_epoch: Arc<AtomicU64>,
     /// Mode réunion.
     meeting: MeetingState,
+    /// Case « Dictée en malgache » : bascule en cours, bulles.
+    mg_menu: crate::malgache::MenuSwitch,
 }
 
 /// Lance l'application (mode normal). Renvoie le code de sortie.
@@ -1214,6 +1222,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         .spawn(move || output_loop(tr_rx, ctx))
         .context("création du thread sv-output")?;
 
+    let mg_menu = crate::malgache::MenuSwitch::at_startup(&cfg.engine.dictation_language);
     let mut app = App {
         cfg,
         cfg_path,
@@ -1261,6 +1270,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         clean_words,
         listen_epoch,
         meeting: MeetingState::default(),
+        mg_menu,
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -1568,6 +1578,7 @@ impl App {
                 hotkey_toggle: self.meeting.hotkey_toggle.clone(),
                 hotkey_pause: self.meeting.hotkey_pause.clone(),
             },
+            dictation_malagasy: crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language),
         }
     }
 
@@ -2122,6 +2133,7 @@ impl App {
                 }
             }
             MenuAction::LearnCommands => self.learn_commands(),
+            MenuAction::ToggleDictationMalagasy => self.toggle_dictation_malagasy(),
             MenuAction::Quit => msgloop::quit(),
         }
     }
@@ -2139,6 +2151,27 @@ impl App {
             Ok(_) => info!("apprentissage des commandes lancé"),
             Err(e) => toast::show(&format!("Apprentissage des commandes impossible : {e}"), ToastKind::Error),
         }
+    }
+
+    /// Case « Dictée en malgache » (logique : `malgache::MenuSwitch`). Refusée pendant une réunion :
+    /// le moteur la transcrit en français et ne doit pas charger 1 Go à ce moment ; la case revient
+    /// à son état au rafraîchissement du menu.
+    fn toggle_dictation_malagasy(&mut self) {
+        if self.meeting.live.is_some() || self.meeting.finishing() {
+            toast::show(crate::malgache::MSG_MEETING, ToastKind::Warning);
+        } else {
+            let on = !crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
+            let bubble = self.mg_menu.request(on, &mut self.cfg.engine.dictation_language);
+            self.save_config();
+            if let Some(e) = self.engine.as_ref() {
+                e.set_dictation_mode(on);
+            }
+            info!(malagasy = on, "langue de la dictée demandée");
+            if let Some((msg, kind)) = bubble {
+                toast::show(msg, kind);
+            }
+        }
+        userinput::restore_foreground_after_menu();
     }
 
     fn on_audio(&mut self, a: AudioEvent) {
@@ -2175,6 +2208,8 @@ impl App {
     fn on_engine(&mut self, e: EngineEvent) {
         match e {
             EngineEvent::Backend(s) => {
+                // Pas de bulle répétée pour l'état renvoyé après le chargement du modèle malgache.
+                let bubble = self.mg_menu.backend_toast(&self.backend, &s);
                 match &s {
                     BackendState::Loading => info!("chargement du modèle"),
                     BackendState::Gpu { device_name } => {
@@ -2185,7 +2220,9 @@ impl App {
                     }
                     BackendState::CpuFallback { reason } => {
                         warn!("mode CPU de secours : {reason}");
-                        toast::show(&format!("Mode CPU de secours : {reason}"), ToastKind::Warning);
+                        if bubble {
+                            toast::show(&format!("Mode CPU de secours : {reason}"), ToastKind::Warning);
+                        }
                     }
                     BackendState::Unavailable { reason } => {
                         error!("transcription indisponible : {reason}");
@@ -2194,13 +2231,15 @@ impl App {
                             // Sinon chaque phrase finirait en erreur, avec une bulle à chaque fois.
                             self.set_mode(Mode::Coupe);
                         }
-                        toast::show(
-                            &format!(
-                                "Transcription indisponible : {reason}.{} Menu > Réessayer le GPU.",
-                                if stopped { " Écoute coupée." } else { "" }
-                            ),
-                            ToastKind::Error,
-                        );
+                        if bubble || stopped {
+                            toast::show(
+                                &format!(
+                                    "Transcription indisponible : {reason}.{} Menu > Réessayer le GPU.",
+                                    if stopped { " Écoute coupée." } else { "" }
+                                ),
+                                ToastKind::Error,
+                            );
+                        }
                     }
                 }
                 self.backend = s;
@@ -2211,6 +2250,22 @@ impl App {
             EngineEvent::Error(e) => {
                 error!("moteur : {e}");
                 toast::show(&format!("Erreur de transcription : {e}"), ToastKind::Error);
+            }
+            // Langue effective de la dictée (mode malgache) ; échec : la dictée reste en français.
+            EngineEvent::DictationMode { malagasy, error } => {
+                info!(malagasy, "langue de la dictée");
+                if let Some(e) = &error {
+                    error!("mode malgache : {e}");
+                }
+                let (bubble, changed) =
+                    self.mg_menu.on_engine(malagasy, error.as_deref(), &mut self.cfg.engine.dictation_language);
+                if changed {
+                    // Échec : la case se décoche, le réglage revient au français.
+                    self.save_config();
+                }
+                if let Some((msg, kind)) = bubble {
+                    toast::show(&msg, kind);
+                }
             }
         }
     }
@@ -3182,6 +3237,7 @@ mod tests {
             meeting: false,
             pilot: false,
             ptt: false,
+            malagasy: false,
         }
     }
 
@@ -3427,14 +3483,53 @@ mod tests {
         assert_eq!(h[0].dest.as_deref(), Some("→ non tapée (tâche du pilote en cours)"));
         assert!(!h[0].delivered);
         assert!(rx.try_iter().any(|e| matches!(e, AppEvent::Notify { .. })));
+        // Dictée en malgache : « Ajanony », « Eny » y sont des mots ordinaires, jamais transmis au
+        // pilote (le pilote reste en français) ; non tapés non plus, la tâche continue.
+        let mg = |text: &str, id: u64| Transcript { malagasy: true, ..seg(text, id, false) };
+        assert_eq!(deliver(&mg("Ajanony.", 5), &ctx, &mut last), "");
+        assert_eq!(deliver(&mg("Eny.", 6), &ctx, &mut last), "");
+        assert!(pilot.task_active());
+        assert_eq!(history.recent(10).unwrap().len(), 3, "phrases malgaches « non tapées »");
         // « Ajanony » dit en dictée pendant la tâche : transmis au pilote (arrêt), pas tapé.
         assert_eq!(deliver(&seg("Ajanony !", 4, false), &ctx, &mut last), "");
         wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::TaskEnded { .. })));
         assert!(!pilot.task_active());
-        assert_eq!(history.recent(10).unwrap().len(), 1, "le mot de contrôle n'est pas « non tapé »");
+        assert_eq!(history.recent(10).unwrap().len(), 3, "le mot de contrôle n'est pas « non tapé »");
         pilot.shutdown();
         assert!(!pilot.task_active());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Mode malgache (segments transcrits par le modèle malgache) : « Colle », « Efface », « Efface
+    /// tout », « Envoie » ; les mots malgaches et les anciennes commandes y sont du texte. Mêmes
+    /// règles (coupes forcées, cases du menu) ; le français ne change pas.
+    #[test]
+    fn mode_malgache_commandes_francaises() {
+        let mg = |text: &str, forced: bool| Transcript { malagasy: true, ..transcript(text, forced) };
+        let on = Arc::new(AtomicBool::new(true));
+        let pc = PasteCtx::new(&legacy(), on.clone());
+        assert_eq!(pc.command(&mg("Kaola.", false)), Some(Command::Paste));
+        for t in ["Apetaho.", "Alefa.", "Alpha.", "Sooa colle.", "Sooa valide.", "Kala."] {
+            assert_eq!(pc.command(&mg(t, false)), None, "{t:?}");
+        }
+        assert_eq!(pc.command(&mg("Aovoa.", false)), Some(Command::Enter));
+        assert_eq!(pc.command(&mg("Tena lava be ity fehezanteny ity", true)), None);
+        assert_eq!(pc.command(&mg("Kaola.", false)), None, "suite d'un segment coupé de force");
+        assert_eq!(pc.command(&mg("Kaola.", false)), Some(Command::Paste));
+        on.store(false, Ordering::Relaxed);
+        assert_eq!(pc.command(&mg("Kaola.", false)), None, "désactivée dans le menu");
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("Kaola.", false)), None);
+        assert_eq!(pc.command(&transcript("Apetaho.", false)), Some(Command::Paste));
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        assert_eq!(cc.command(&mg("Efasa.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&mg("Efa stoa.", false)), Some(Command::CleanAll));
+        assert_eq!(cc.command(&mg("Fafao.", false)), None);
+        assert_eq!(cc.command(&mg("Fafao daholo.", false)), None);
+        assert_eq!(cc.command(&transcript("Fafao.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&transcript("Efasa.", false)), None);
+        cc.all_enabled.store(false, Ordering::Relaxed);
+        assert_eq!(cc.command(&mg("Efa stoa.", false)), None, "désactivée dans le menu");
     }
 
     /// Commande seulement si prononcée seule : pas dans un segment coupé de force, ni juste après
@@ -3633,6 +3728,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             let mut last = None;
             let sent = deliver(&tr("Apetaho.", 1), &ctx, &mut last);
@@ -3743,6 +3839,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             let mut last = None;
             let mut sent = Vec::new();
@@ -3939,6 +4036,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             // Livraison sur un autre thread pendant que celui-ci pompe les messages (le collage attend
             // que la zone de texte lise le presse-papiers).

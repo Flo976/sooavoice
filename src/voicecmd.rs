@@ -8,6 +8,14 @@
 //! Pourquoi le malgache : l'ancien préfixe « Sooa » était transcrit « Soit », « So », « sous »…
 //! (mots français courants) ; ces mots n'ont pas d'équivalent français plausible.
 //!
+//! MODE MALGACHE (segment transcrit par le modèle malgache, `Transcript::malagasy`) : ces mots
+//! malgaches y sont du texte ordinaire, ils sont coupés (anciennes commandes « Sooa » aussi) et
+//! remplacés par des mots FRANÇAIS : « Colle », « Efface », « Efface tout », « Envoie » (mêmes
+//! règles, mêmes cases du menu, mêmes garde-fous de pauses pour « Envoie », mots de liaison
+//! malgaches). Formes et contrôles dans `malgache.rs` ; variantes `colle_variants`,
+//! `efface_variants`, `efface_tout_variants`, `envoie_variants`. Les méthodes `*_in(texte,
+//! malagasy)` choisissent ; avec `malagasy = false` elles valent exactement les méthodes françaises.
+//!
 //! Un segment n'est une commande que s'il ne contient QUE la commande (prononcée seule, entre deux
 //! pauses ; ponctuation, casse et accents ignorés). Une phrase normale n'est jamais une commande :
 //! on préfère rater une commande (elle est alors tapée telle quelle, visible et effaçable) que
@@ -324,18 +332,32 @@ pub struct PasteCommand {
     extra: Vec<String>,
     /// Variantes « Apetaho » (`apetaho_variants`).
     extra_mg: Vec<String>,
+    /// Mode malgache : variantes « Colle » (`colle_variants`).
+    extra_fr: Vec<String>,
 }
 
 impl PasteCommand {
     /// Depuis la section `[commands]`.
     pub fn from_settings(s: &CommandSettings) -> Self {
-        Self { legacy: s.legacy_sooa, extra: prep_variants(&s.paste_variants), extra_mg: prep_variants(&s.apetaho_variants) }
+        Self {
+            legacy: s.legacy_sooa,
+            extra: prep_variants(&s.paste_variants),
+            extra_mg: prep_variants(&s.apetaho_variants),
+            extra_fr: prep_variants(&s.colle_variants),
+        }
     }
 
     /// Anciennes commandes actives, avec ces variantes « Sooa colle » (tests).
     #[cfg(test)]
     pub fn new(extra_variants: &[String]) -> Self {
-        Self { legacy: true, extra: prep_variants(extra_variants), extra_mg: Vec::new() }
+        Self { legacy: true, extra: prep_variants(extra_variants), ..Default::default() }
+    }
+
+    /// Commande « coller » dans la langue du segment : en malgache, « Colle » seulement
+    /// (`malgache::is_colle` ; Apetaho et les anciennes commandes sont coupés) ; en français,
+    /// exactement [`Self::matches`].
+    pub fn matches_in(&self, text: &str, malagasy: bool) -> bool {
+        if malagasy { crate::malgache::is_colle(text, &self.extra_fr) } else { self.matches(text) }
     }
 
     /// Vrai si le segment entier est la commande « coller ».
@@ -378,6 +400,9 @@ pub struct CleanCommand {
     extra_all: Vec<String>,
     extra_mg_words: Vec<String>,
     extra_mg_all: Vec<String>,
+    /// Mode malgache : variantes « Efface » et « Efface tout ».
+    extra_fr_words: Vec<String>,
+    extra_fr_all: Vec<String>,
 }
 
 impl CleanCommand {
@@ -389,6 +414,19 @@ impl CleanCommand {
             extra_all: prep_variants(&s.clean_all_variants),
             extra_mg_words: prep_variants(&s.fafao_variants),
             extra_mg_all: prep_variants(&s.fafao_daholo_variants),
+            extra_fr_words: prep_variants(&s.efface_variants),
+            extra_fr_all: prep_variants(&s.efface_tout_variants),
+        }
+    }
+
+    /// Commande « effacer » dans la langue du segment : en malgache, « Efface » et « Efface
+    /// tout » seulement (Fafao et les anciennes commandes sont coupés) ; en français, exactement
+    /// [`Self::matches`].
+    pub fn matches_in(&self, text: &str, malagasy: bool) -> Option<CleanKind> {
+        if malagasy {
+            crate::malgache::efface_kind(text, &self.extra_fr_words, &self.extra_fr_all)
+        } else {
+            self.matches(text)
         }
     }
 
@@ -456,18 +494,35 @@ pub struct EnterCommand {
     legacy: bool,
     extra: Vec<String>,
     extra_mg: Vec<String>,
+    /// Mode malgache : variantes « Envoie » (`envoie_variants`).
+    extra_fr: Vec<String>,
 }
 
 impl EnterCommand {
     /// Depuis la section `[commands]`.
     pub fn from_settings(s: &CommandSettings) -> Self {
-        Self { legacy: s.legacy_sooa, extra: prep_variants(&s.enter_variants), extra_mg: prep_variants(&s.alefa_variants) }
+        Self {
+            legacy: s.legacy_sooa,
+            extra: prep_variants(&s.enter_variants),
+            extra_mg: prep_variants(&s.alefa_variants),
+            extra_fr: prep_variants(&s.envoie_variants),
+        }
     }
 
     /// Anciennes commandes actives, avec ces variantes « Sooa valide » (tests).
     #[cfg(test)]
     pub fn new(extra_variants: &[String]) -> Self {
-        Self { legacy: true, extra: prep_variants(extra_variants), extra_mg: Vec::new() }
+        Self { legacy: true, extra: prep_variants(extra_variants), ..Default::default() }
+    }
+
+    /// Forme de la commande Entrée dans la langue du segment : en malgache, `Envoie` seulement
+    /// (Alefa et les anciennes commandes sont coupés) ; en français, exactement [`Self::form`].
+    pub fn form_in(&self, text: &str, malagasy: bool) -> Option<EnterForm> {
+        if malagasy {
+            crate::malgache::is_envoie(text, &self.extra_fr).then_some(EnterForm::Envoie)
+        } else {
+            self.form(text)
+        }
     }
 
     /// Vrai si le segment entier est la commande Entrée (quelle que soit sa forme).
@@ -551,12 +606,15 @@ pub enum EnterForm {
     /// « Soit / Sois / Soie / Soi valide » : du français courant (« il faut que ce | soit
     /// valide »), accepté seulement entre deux vraies pauses.
     Soit,
+    /// « Envoie » du mode malgache (`envoie_variants` comprises) : garde-fous complets, mots de
+    /// liaison malgaches (`malgache::LINKING_WORDS`) pour la phrase précédente.
+    Envoie,
 }
 
 impl EnterForm {
     /// Garde-fous complets : pause avant mesurée par la détection de voix et vraie pause après.
     pub fn strict(self) -> bool {
-        matches!(self, Self::Alefa | Self::Soit)
+        matches!(self, Self::Alefa | Self::Soit | Self::Envoie)
     }
 }
 
@@ -623,11 +681,12 @@ fn ends_with_final_punctuation(text: &str) -> bool {
         .ends_with(['.', '!', '?', '…'])
 }
 
-/// Dernier mot (normalisé) de la phrase s'il s'agit d'un mot de liaison.
-fn trailing_linking_word(text: &str) -> Option<String> {
+/// Dernier mot (normalisé) de la phrase s'il s'agit d'un mot de liaison (malgache pour « Envoie »).
+fn trailing_linking_word(text: &str, form: EnterForm) -> Option<String> {
     let norm = normalize(text);
     let last = norm.rsplit(' ').next().filter(|w| !w.is_empty())?;
-    LINKING_WORDS.contains(&last).then(|| last.to_string())
+    let list = if form == EnterForm::Envoie { crate::malgache::LINKING_WORDS } else { LINKING_WORDS };
+    list.contains(&last).then(|| last.to_string())
 }
 
 /// Garde-fous de la touche Entrée (elle exécute la ligne dans un terminal) :
@@ -653,7 +712,7 @@ pub fn check_enter(c: &EnterContext<'_>) -> Result<(), EnterRefusal> {
             });
         }
         if ms < ENTER_LINKING_WORD_MS
-            && let Some(word) = trailing_linking_word(text)
+            && let Some(word) = trailing_linking_word(text, c.form)
         {
             return Err(EnterRefusal::LinkingWord { word, ms });
         }
@@ -740,7 +799,7 @@ fn fold_accent(c: char) -> std::borrow::Cow<'static, str> {
 }
 
 /// Distance d'édition (Levenshtein) sur les caractères ; chaînes courtes uniquement.
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -1472,6 +1531,101 @@ mod tests {
         assert!(check_enter(&x).is_err());
         // accept_soit = false ne concerne pas « Alefa ».
         assert_eq!(check_enter(&c("Alefa", Some(("C'est bon.", 2_000)), 2_000)), Ok(()));
+    }
+
+    /// Mode français strictement inchangé : `*_in(…, false)` donne exactement la même réponse que
+    /// les méthodes d'avant, réglages par défaut, anciennes commandes et variantes comprises.
+    #[test]
+    fn mode_francais_inchange_par_le_mode_malgache() {
+        let base = CommandSettings {
+            apetaho_variants: vec!["Pétaou".into()],
+            alefa_variants: vec!["Halefa".into()],
+            // Variantes du mode malgache : sans effet en français.
+            colle_variants: vec!["Apéro".into()],
+            envoie_variants: vec!["Allez".into()],
+            efface_variants: vec!["Fafa".into()],
+            ..Default::default()
+        };
+        let textes = [
+            "Apetaho.", "Pétaou !", "Fafao.", "Fafao daholo.", "Alefa.", "Alpha.", "Halefa.", "Sooa colle.", "Soit valide.",
+            "Sooaclean full.", "Colle.", "Efface.", "Efface tout.", "Envoie.", "Kaola.", "Efasa.", "Efa stoa.", "Aovoa.",
+            "Apéro.", "Allez.", "Fafa.", "Bonjour à tous.", "", "Je colle le texte ici.",
+        ];
+        for s in [base.clone(), CommandSettings { legacy_sooa: true, ..base }] {
+            let (p, c, e) = (PasteCommand::from_settings(&s), CleanCommand::from_settings(&s), EnterCommand::from_settings(&s));
+            for t in textes {
+                assert_eq!(p.matches_in(t, false), p.matches(t), "{t:?}");
+                assert_eq!(c.matches_in(t, false), c.matches(t), "{t:?}");
+                assert_eq!(e.form_in(t, false), e.form(t), "{t:?}");
+            }
+            // Les formes du mode malgache ne sont pas des commandes en français.
+            for t in ["Kaola.", "Efasa.", "Efa stoa.", "Aovoa.", "Apéro.", "Allez."] {
+                assert!(!p.matches(t) && c.matches(t).is_none() && e.form(t).is_none(), "{t:?}");
+            }
+        }
+    }
+
+    /// Mode malgache : mots malgaches et anciennes commandes coupés, commandes françaises actives.
+    #[test]
+    fn mode_malgache_commandes_francaises() {
+        let s = CommandSettings { legacy_sooa: true, ..Default::default() };
+        let (p, c, e) = (PasteCommand::from_settings(&s), CleanCommand::from_settings(&s), EnterCommand::from_settings(&s));
+        for t in ["Apetaho.", "Fafao.", "Fafao daholo.", "Alefa.", "Alpha.", "Sooa colle.", "Sooaclean.", "Sooa valide.", "Soit valide."] {
+            assert!(!p.matches_in(t, true), "{t:?}");
+            assert_eq!(c.matches_in(t, true), None, "{t:?}");
+            assert_eq!(e.form_in(t, true), None, "{t:?}");
+        }
+        assert!(p.matches_in("Kaola.", true));
+        assert_eq!(c.matches_in("Efasa.", true), Some(CleanKind::Words));
+        assert_eq!(c.matches_in("Efa stoa.", true), Some(CleanKind::All));
+        assert_eq!(e.form_in("Aovoa.", true), Some(EnterForm::Envoie));
+        assert!(EnterForm::Envoie.strict());
+        // Variantes apprises en mode malgache, à part des variantes malgaches.
+        let s = CommandSettings {
+            colle_variants: vec!["Kala".into()],
+            efface_variants: vec!["Efa sa".into()],
+            efface_tout_variants: vec!["Efa so".into()],
+            envoie_variants: vec!["Avoy".into()],
+            apetaho_variants: vec!["Petahou".into()],
+            ..Default::default()
+        };
+        let (p, c, e) = (PasteCommand::from_settings(&s), CleanCommand::from_settings(&s), EnterCommand::from_settings(&s));
+        assert!(p.matches_in("Kala.", true) && !p.matches_in("Kala.", false));
+        assert!(!p.matches_in("Petahou.", true) && p.matches_in("Petahou.", false));
+        assert_eq!(c.matches_in("Efa sa.", true), Some(CleanKind::Words));
+        assert_eq!(c.matches_in("Efa so.", true), Some(CleanKind::All));
+        assert_eq!(e.form_in("Avoy.", true), Some(EnterForm::Envoie));
+        assert_eq!(e.form_in("Avoy.", false), None);
+    }
+
+    /// « Envoie » : mêmes garde-fous que « Alefa », mots de liaison malgaches.
+    #[test]
+    fn envoie_garde_fous_et_mots_de_liaison_malgaches() {
+        let c = |previous: Option<(&'static str, u32)>, pause: u32, after: u32| EnterContext {
+            form: EnterForm::Envoie,
+            min_pause_ms: 1_200,
+            accept_soit: false,
+            vad_pause_before_ms: pause,
+            previous,
+            forced_cut: false,
+            silence_after_ms: Some(after),
+        };
+        assert_eq!(check_enter(&c(None, 1_500, 800)), Ok(()));
+        assert_eq!(check_enter(&c(None, 300, 800)), Err(EnterRefusal::PauseBefore { ms: 300 }));
+        assert_eq!(check_enter(&c(None, 1_500, 200)), Err(EnterRefusal::PauseAfter { ms: 200 }));
+        assert_eq!(check_enter(&c(Some(("Tonga eto izahay.", 600)), 600, 800)), Err(EnterRefusal::PauseBefore { ms: 600 }));
+        // « … sy. » (le modèle malgache ajoute toujours le point) : la phrase continuait.
+        assert_eq!(
+            check_enter(&c(Some(("Nividy mofo sy.", 2_000)), 2_000, 800)),
+            Err(EnterRefusal::LinkingWord { word: "sy".into(), ms: 2_000 })
+        );
+        assert!(matches!(check_enter(&c(Some(("Mandeha any amin'ny.", 1_500)), 1_500, 800)), Err(EnterRefusal::LinkingWord { .. })));
+        assert_eq!(check_enter(&c(Some(("Nividy mofo sy.", 3_500)), 3_500, 800)), Ok(()));
+        // Les mots de liaison français ne valent pas pour « Envoie » (« la » n'est pas malgache), et
+        // inversement pour « Alefa ».
+        assert_eq!(check_enter(&c(Some(("Tsara la.", 2_000)), 2_000, 800)), Ok(()));
+        let alefa = EnterContext { form: EnterForm::Alefa, ..c(Some(("Nividy mofo sy.", 2_000)), 2_000, 800) };
+        assert_eq!(check_enter(&alefa), Ok(()));
     }
 
     #[test]

@@ -44,7 +44,7 @@ tray-icon = "0.24.2"
 # Mode réunion : diarisation et empreintes vocales (sherpa-onnx, crate officiel k2-fsa).
 # Variante DLL (« shared ») : l'archive statique est compilée en /MT, incompatible avec
 # whisper.cpp (/MD). La DLL est chargée en différé (build.rs) : sans elle, la dictée marche.
-sherpa-onnx = { version = "=2.0.1", default-features = false, features = ["shared"] }
+sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["shared"] }
 # Intégration (journaux)
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "chrono"] }

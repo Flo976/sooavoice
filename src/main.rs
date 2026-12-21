@@ -15,6 +15,7 @@ mod engine;
 mod erase;
 mod history;
 mod logging;
+mod malgache;
 mod relay;
 mod meeting;
 mod pilot;
@@ -145,6 +146,10 @@ enum Cmd {
         /// N'afficher que le résumé
         #[arg(long)]
         quiet: bool,
+        /// Moteur : whisper (défaut), malgache (modèle w2v-bert ; --threads pris en compte) ou
+        /// whisper-mg (Whisper forcé en malgache, pour comparer)
+        #[arg(long, default_value = "whisper", value_parser = ["whisper", "malgache", "whisper-mg"])]
+        moteur: String,
     },
     /// Liste les périphériques de calcul vus par ggml (CPU, GPU CUDA, VRAM libre)
     Devices,
@@ -336,6 +341,10 @@ struct BenchArgs {
     /// Attente (secondes) entre le chargement du modèle et le rejeu : latence après inactivité
     #[arg(long)]
     attente: Option<u64>,
+    /// Moteur de la dictée : whisper (défaut) ou malgache (modèle w2v-bert ; textes à donner par
+    /// --textes ou --replay, ceux du banc intégré sont en français)
+    #[arg(long, default_value = "whisper", value_parser = ["whisper", "malgache"])]
+    moteur: String,
 }
 
 impl BenchArgs {
@@ -351,6 +360,7 @@ impl BenchArgs {
             model: self.model.clone(),
             limite: self.limite,
             attente_s: self.attente,
+            malgache: self.moteur == "malgache",
         }
     }
 }
@@ -564,12 +574,20 @@ fn real_main() -> Result<i32> {
             engine,
             repeat,
             quiet,
-        }) => bench_files(&refs, &engine, repeat, quiet)?,
+            moteur,
+        }) if moteur == "malgache" => bench::bench_files_malagasy(&refs, engine.threads, repeat, quiet)?,
+        Some(Cmd::BenchFichiers {
+            refs,
+            engine,
+            repeat,
+            quiet,
+            moteur,
+        }) => bench_files(&refs, &engine, repeat, quiet, if moteur == "whisper-mg" { "mg" } else { "fr" })?,
     }
     Ok(0)
 }
 
-fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) -> Result<()> {
+fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool, language: &str) -> Result<()> {
     let content = std::fs::read_to_string(refs)
         .with_context(|| format!("lecture de {}", refs.display()))?;
     let base = refs.parent().map(PathBuf::from).unwrap_or_default();
@@ -593,7 +611,7 @@ fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) ->
     let (eng, opts) = args.load()?;
     // Échauffement (premier appel CUDA plus lent : allocation, compilation des noyaux)
     let t0 = Instant::now();
-    eng.transcribe(&items[0].2, &opts)?;
+    eng.transcribe_raw_lang(&items[0].2, &opts, language)?;
     eprintln!("Échauffement : {} ms", t0.elapsed().as_millis());
 
     let mut latencies: Vec<Duration> = Vec::new();
@@ -602,7 +620,7 @@ fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) ->
     for pass in 0..repeat {
         for (file, reference, samples) in &items {
             let t = Instant::now();
-            let hyp = eng.transcribe(samples, &opts)?;
+            let hyp = eng.transcribe_raw_lang(samples, &opts, language)?.0;
             let dt = t.elapsed();
             latencies.push(dt);
             if pass == 0 {

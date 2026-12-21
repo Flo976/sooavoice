@@ -52,6 +52,9 @@ pub struct BenchOpts {
     pub limite: Option<usize>,
     /// Attente (s) après le chargement du modèle, avant le rejeu : mesure après inactivité du GPU.
     pub attente_s: Option<u64>,
+    /// Dictée par le modèle malgache (`bench --moteur malgache`, mode apprentissage en mode
+    /// malgache) ; sinon Whisper français.
+    pub malgache: bool,
 }
 
 // ======================================================================= session sur disque
@@ -119,6 +122,9 @@ pub(crate) struct Pipeline {
 
 fn engine_settings(cfg: &Config, opts: &BenchOpts) -> EngineSettings {
     let mut s = cfg.engine.clone();
+    // Le banc mesure le Whisper français, même si la dictée est réglée en malgache (sauf demande
+    // explicite : apprentissage des commandes du mode malgache).
+    s.dictation_language = if opts.malgache { crate::malgache::LANG_CODE } else { "fr" }.into();
     if opts.cpu {
         s.prefer_gpu = false;
     }
@@ -203,7 +209,8 @@ impl Pipeline {
             vram_free_before_mb,
             vram_free_after_mb,
             load_ms,
-            smart_case: cfg.injection.continuation_case.eq_ignore_ascii_case("smart"),
+            // Casse « intelligente » française coupée en malgache (comme `app::deliver`).
+            smart_case: !opts.malgache && cfg.injection.continuation_case.eq_ignore_ascii_case("smart"),
         })
     }
 
@@ -233,6 +240,35 @@ impl Pipeline {
             BackendState::Gpu { .. } => self.settings.gpu_beam_size.max(1),
             _ => 1,
         }
+    }
+
+    /// Langue effective de la dictée au démarrage (`EngineEvent::DictationMode`, émis après le
+    /// chargement du modèle malgache) : à appeler juste après `new` avec `BenchOpts::malgache`.
+    /// Échec du chargement : erreur (la dictée serait restée en Whisper français).
+    pub(crate) fn wait_dictation_mode(&mut self, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(AppEvent::Engine(EngineEvent::DictationMode { error: Some(e), .. })) => bail!("modèle malgache : {e}"),
+                Ok(AppEvent::Engine(EngineEvent::DictationMode { malagasy, .. })) => return Ok(malagasy),
+                Ok(AppEvent::Engine(EngineEvent::Backend(s))) if s != BackendState::Loading => self.backend = s,
+                Ok(_) => {}
+                Err(_) => bail!("le modèle malgache ne s'est pas chargé en {} s", timeout.as_secs()),
+            }
+        }
+    }
+
+    /// `bench --moteur malgache` : attend le modèle malgache (erreur s'il ne se charge pas, la
+    /// mesure porterait sinon sur le Whisper français). Rien à faire sans l'option.
+    fn wait_malagasy_if_asked(&mut self, opts: &BenchOpts) -> Result<()> {
+        if !opts.malgache {
+            return Ok(());
+        }
+        if !self.wait_dictation_mode(Duration::from_secs(120))? {
+            bail!("le modèle malgache n'est pas actif");
+        }
+        println!("Moteur de la dictée : malgache (w2v-bert CTC int8, sherpa-onnx, CPU) ; Whisper chargé à côté.");
+        Ok(())
     }
 
     /// Vide les événements et la copie audio laissés par un passage précédent.
@@ -734,6 +770,7 @@ fn record(cfg: &Config, opts: &BenchOpts) -> Result<()> {
     println!("Banc de mesure Sooavoice — {} phrases ({source})", lines.len());
     println!("Chargement du modèle…");
     let mut p = Pipeline::new(cfg, opts, true)?;
+    p.wait_malagasy_if_asked(opts)?;
     println!(
         "Moteur : {} — modèle {}, faisceau {}, prompt : {}",
         p.backend_label(),
@@ -853,12 +890,16 @@ fn replay(cfg: &Config, opts: &BenchOpts, dir: &Path) -> Result<()> {
     if opts.rapide {
         tag.push("rapide".into());
     }
+    if opts.malgache {
+        tag.push("malgache".into());
+    }
     if let Some(s) = opts.attente_s {
         tag.push(format!("apres-{s}s"));
     }
     let out = dir.join(format!("rejeu-{}", tag.join("-")));
     println!("Rejeu de {} ({} passages, {})", dir.display(), items.len(), if opts.rapide { "au plus vite" } else { "au rythme réel" });
     let mut p = Pipeline::new(cfg, opts, false)?;
+    p.wait_malagasy_if_asked(opts)?;
     if let Some(s) = opts.attente_s {
         // Mesure après inactivité : la carte redescend en fréquence de repos (P-state).
         println!("Attente de {s} s avant le rejeu (GPU inactif)…");
@@ -1093,6 +1134,120 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, colla
     Ok(exact)
 }
 
+// ------------------------------------------------------------------ banc du moteur malgache
+
+/// `bench-fichiers --moteur malgache` : transcrit les fichiers d'un TSV (fichier<TAB>référence)
+/// avec le modèle malgache (malgache.rs), sans VAD. WER normalisé SANS la règle française des
+/// nombres (`wer::normalize`, qui sépare aussi aux tirets et apostrophes) et WER « mots
+/// séparés par les espaces » (comme jiwer, pour comparer aux mesures Python). Texte mesuré = texte
+/// final de la dictée (rejet du bruit et post-traitement compris ; phrase jetée = hypothèse vide).
+pub fn bench_files_malagasy(refs: &Path, threads: Option<i32>, repeat: usize, quiet: bool) -> Result<()> {
+    let content = std::fs::read_to_string(refs).with_context(|| format!("lecture de {}", refs.display()))?;
+    let base = refs.parent().map(PathBuf::from).unwrap_or_default();
+    let mut items = Vec::new();
+    for line in content.lines() {
+        let line = line.trim_start_matches('\u{feff}');
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((file, text)) = line.split_once('\t') else {
+            bail!("ligne TSV invalide : {line}");
+        };
+        let samples = audio::load_wav_16k_mono(&base.join(file))?;
+        items.push((file.to_string(), text.to_string(), samples));
+    }
+    if items.is_empty() {
+        bail!("aucune entrée dans {}", refs.display());
+    }
+    let threads = threads.unwrap_or_else(crate::malgache::default_threads);
+    let m = crate::malgache::Malagasy::load(&engine::models_dir(), threads)?;
+    eprintln!(
+        "Modèle : {} | {} fils | chargement : {:.2} s (dont empreintes : {:.2} s)",
+        m.dir.display(),
+        m.threads,
+        m.load_time.as_secs_f64(),
+        m.verify_time.as_secs_f64()
+    );
+    let t0 = Instant::now();
+    m.transcribe(&items[0].2)?;
+    eprintln!("Échauffement : {} ms", t0.elapsed().as_millis());
+
+    let spaces = |s: &str| -> Vec<String> { s.to_lowercase().split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-').to_string()).filter(|w| !w.is_empty()).collect() };
+    let mut latencies: Vec<Duration> = Vec::new();
+    let (mut errors, mut words, mut errors_sp, mut words_sp, mut rejected) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut audio_secs = 0.0;
+    // Débit de lettres par seconde de chaque sortie brute (réglage du rejet du bruit).
+    let mut rates: Vec<f32> = Vec::new();
+    for pass in 0..repeat.max(1) {
+        for (file, reference, samples) in &items {
+            let t = Instant::now();
+            let raw = m.transcribe(samples)?;
+            let dt = t.elapsed();
+            latencies.push(dt);
+            if pass > 0 {
+                continue;
+            }
+            let ms = (samples.len() as u64 * 1000 / SAMPLE_RATE as u64) as u32;
+            let letters = raw.chars().filter(|c| c.is_alphabetic()).count();
+            rates.push(letters as f32 * 1000.0 / ms.max(1) as f32);
+            let (text, why) = crate::malgache::postprocess(&raw, ms, &[]);
+            if why.is_some() {
+                rejected += 1;
+            }
+            let hyp = text.unwrap_or_default();
+            let (r, h) = (wer::normalize(reference), wer::normalize(&hyp));
+            let e = wer::word_errors(&r, &h);
+            errors += e;
+            words += r.len();
+            let (rs, hs) = (spaces(reference), spaces(&hyp));
+            errors_sp += wer::word_errors(&rs, &hs);
+            words_sp += rs.len();
+            audio_secs += ms as f64 / 1000.0;
+            if !quiet || e > 0 || why.is_some() {
+                println!(
+                    "{file}\t{} ms\t{e} err\t{hyp}{}{}",
+                    dt.as_millis(),
+                    why.map(|w| format!("\t[jeté : {w}]")).unwrap_or_default(),
+                    if e > 0 { format!("\t[réf : {reference}]") } else { String::new() }
+                );
+            }
+        }
+    }
+    latencies.sort();
+    let pct = |p: f64| latencies[((latencies.len() - 1) as f64 * p).round() as usize];
+    let mean = latencies.iter().sum::<Duration>() / latencies.len() as u32;
+    rates.sort_by(|a, b| a.total_cmp(b));
+    let rate_pct = |p: f64| rates[((rates.len() - 1) as f64 * p).round() as usize];
+    println!("---");
+    println!("Moteur : malgache (w2v-bert CTC int8, sherpa-onnx, CPU) | fils : {}", m.threads);
+    println!(
+        "Phrases : {} ({audio_secs:.1} s d'audio) | WER : {:.2} % ({errors} erreurs / {words} mots) | WER mots séparés par les espaces : {:.2} % ({errors_sp} / {words_sp}) | jetées : {rejected}",
+        items.len(),
+        100.0 * errors as f64 / words.max(1) as f64,
+        100.0 * errors_sp as f64 / words_sp.max(1) as f64,
+    );
+    println!(
+        "Latence par phrase : médiane {} ms | p90 {} ms | p95 {} ms | max {} ms | moyenne {} ms ({} mesures) | RTF {:.3}",
+        pct(0.5).as_millis(),
+        pct(0.9).as_millis(),
+        pct(0.95).as_millis(),
+        latencies.last().unwrap().as_millis(),
+        mean.as_millis(),
+        latencies.len(),
+        mean.as_secs_f64() * items.len() as f64 / audio_secs.max(0.001)
+    );
+    println!(
+        "Débit des sorties brutes (lettres/s) : min {:.1} | p1 {:.1} | p5 {:.1} | médiane {:.1} (seuil de rejet : {:.1} sous {} mots)",
+        rates[0],
+        rate_pct(0.01),
+        rate_pct(0.05),
+        rate_pct(0.5),
+        crate::malgache::MIN_LETTERS_PER_S,
+        crate::malgache::NOISE_MAX_WORDS
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,6 +1289,7 @@ mod tests {
             meeting: false,
             pilot: false,
             ptt: false,
+            malagasy: false,
         };
         let c = Collected { transcripts: vec![t(1, "Bonjour à tous."), t(2, "On commence ?")], ..Default::default() };
         let r = item_report(1, "Bonjour à tous, on commence ?", &c, true, &[]);

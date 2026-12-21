@@ -9,6 +9,123 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
+## Mode malgache : moteur seul (21 décembre 2026)
+
+`sooavoice.exe bench-fichiers <refs.tsv> --moteur malgache [--threads N]`, build release sans CUDA
+(`--no-default-features` : le moteur malgache tourne sur CPU dans tous les cas), sherpa-onnx 2.0.4,
+modèle `w2v-bert-malagasy-int8` (export sherpa int8). Corpus : 200 phrases courtes du test de
+`badrex/malagasy-speech-full` (978 s, locuteurs jamais vus). Texte mesuré = texte final de la
+dictée (rejet du bruit et post-traitement compris). Mémoire : pic de l'ensemble de travail du
+processus, relevé de l'extérieur toutes les 200 ms.
+
+| Corpus | Fils | WER `wer::normalize` | WER mots/espaces | Médiane | p95 | Max | Pic mémoire |
+|---|---|---|---|---|---|---|---|
+| 200 phrases (moy. 4,9 s) | 8 | 15,19 % (273/1797) | 15,70 % | 343 ms | 436 ms | 552 ms | 1,10 Go |
+| 200 phrases | 4 | 15,19 % | 15,70 % | 530 ms | 638 ms | 763 ms | 1,10 Go |
+| 200 phrases | 2 | 15,19 % | 15,70 % | 918 ms | 1 100 ms | 1 293 ms | 1,10 Go |
+| 43 segments de 15 à 18 s (phrases mises bout à bout, 0,3 s de silence) | 8 | 18,91 % | 19,93 % | 1 980 ms | 2 241 ms | 2 483 ms | 1,98 Go |
+
+- Référence Python (WSL, même modèle) : 15,4 % sur 958 phrases, 0,36 s par phrase de 4,8 s sur
+  8 fils, 0,65 s sur 4 : l'extraction de caractéristiques et le décodage de sherpa sont conformes.
+- Relancé après le contrôle de version de la DLL (`malgache::SHERPA_VERSION`) : mêmes résultats
+  (15,19 %, 273/1797 ; 15,70 %, 261/1662 ; 0 jetée), médiane 337 ms, p95 417 ms, max 576 ms sur 8 fils.
+
+**Contrôle de la quantification (contrat § 2)** : les mêmes 200 phrases passées dans
+`infer_int8.py` (int8 publié par canal, `hf_release/w2v-bert-malagasy-onnx-int8/model.onnx`,
+onnxruntime 1.32.0, glouton, 8 fils, WSL), WER recalculé avec les deux normalisations du banc :
+
+| Export | WER `wer::normalize` | WER mots/espaces (comme jiwer) | Médiane |
+|---|---|---|---|
+| int8 publié (`infer_int8.py`) | 14,58 % (262/1797) | 15,28 % (254/1662) | 364 ms |
+| export sherpa (`bench-fichiers --moteur malgache`) | 15,19 % (273/1797) | 15,70 % (261/1662) | 337 ms |
+| **écart** | **+0,61 point** | **+0,42 point** | |
+
+Phrase par phrase : l'export sherpa fait mieux sur 11 phrases, moins bien sur 17 (172 égales) :
+écart non significatif (test du signe, p ≈ 0,34). Au seuil du contrat (0,5 point), le contrôle
+**passe** avec la normalisation des mesures Python (jiwer, celle du tableau du § 1 du contrat) et
+**dépasse** de 0,11 point avec `wer::normalize` (qui coupe aussi aux tirets et apostrophes).
+Décision laissée à l'utilisateur : garder l'export int8 de sherpa (876 Mo) ou réexporter en fp32
+(2,4 Go, plus lent, non mesuré dans Sooavoice).
+- Chargement : 1,6 à 1,75 s, dont 0,32 s de vérification SHA-256 (876 Mo).
+- Rejet du bruit (`malgache::reject_reason`) : débit des sorties brutes sur les 200 phrases,
+  min 3,6 lettres/s, 1er centile 4,2, médiane 9,7 ; seuil 2,0 lettres/s sous 3 mots : aucune
+  phrase jetée. Silence et bruit blanc faible (2 s) : sortie vide (test ignoré
+  `malgache_vrai_modele`). **Non mesuré** : souffle, clics, toux, bruit de fond réels.
+- Segments longs : délai médian au-dessus du seuil de 1,5 s du contrat, WER en hausse (jonctions
+  artificielles entre locuteurs différents : la hausse réelle est sans doute plus faible).
+- Comment : fichiers WAV 16 kHz mono et texte de référence normalisé (`refs.tsv`), passés un par un
+  dans `malgache::Malagasy` (pas de micro, pas de VAD) ; délai = transcription seule, chargement
+  exclu. Mémoire : processus `bench-fichiers` seul (sans Whisper chargé).
+- **Non mesuré** (contrat § 6) : WER de phrases dictées par l'utilisateur (`sooavoice.exe bench
+  --moteur malgache --textes <phrases malgaches>`, ou `--replay <session>`, existe mais n'a pas
+  tourné : il faut le micro) ; comparaison avec le Whisper actuel forcé en `mg` ; mémoire de l'appli
+  complète (Whisper + modèle malgache) ; build CUDA ; délai et rejet du bruit en dictée réelle au
+  micro (l'appli n'a pas été lancée) ; passe finale des réunions AVEC transcription sous 2.0.4
+  (seule la diarisation est remesurée, ci-dessous) ; voix de synthèse : seulement au travers du
+  test `malgache_commandes_tts`, pas d'écoute.
+
+**Réunions après la montée de sherpa-onnx 2.0.1 → 2.0.4** (contrat § 2, § 6.5) : jeu dégradé
+(§ « Jeu d'essai dégradé » ci-dessous), `reunion-fichier --diarisation-seule --seuil-diarisation
+0.6 --seuil-fusion 0.65`, build release CPU de la branche, empreintes vides. Comparé aux chiffres
+2.0.1 du tableau « Exactitude d'attribution » (mode auto, 0,65) :
+
+| Réunion | Intervenants 2.0.1 → 2.0.4 | Juste (système) 2.0.1 → 2.0.4 |
+|---|---|---|
+| d1-julie, d1-paul, d1-hortense | 1, 1, 1 → 1, 1, 1 | 100 % → 100 % |
+| d1-julie-forte / d1-paul-forte | 2 / 2 → 2 / 2 | 58,2 / 60,1 % → 58,5 / 57,8 % |
+| d2-julie-hortense | 2 → 2 | 99,5 % → 99,5 % |
+| d2-julie-paul | 2 → 2 | 100 % → 100 % |
+| d2-julie-paul-forte | 3 → 3 | 82,2 % → 82,2 % |
+| d3-a / d3-b | 3 / 3 → 3 / 3 | 100 % → 100 % |
+| d3-a-forte | 4 → 4 | 89,6 % → 93,0 % |
+
+Même nombre d'intervenants sur les 11 jeux ; l'attribution ne bouge que sur les variantes fortes
+(−2,3 à +3,4 points). Pas de régression de la diarisation. Durée : 13 à 38 s de diarisation
+pour 10 à 30 min d'audio.
+- Case du menu « Dictée en malgache » (bascule, bulles, retour au français sur échec) : vérifiée
+  par les tests unitaires (`malgache::tests::case_du_menu_*`, `ui::tray::tests`), pas à l'écran.
+
+## Mode malgache : commandes vocales françaises (21 décembre 2026)
+
+En mode malgache, Apetaho, Fafao, Fafao daholo et Alefa sont coupés et remplacés par « Colle »,
+« Efface », « Efface tout », « Envoie » (contrat, D2). Formes connues : `malgache.rs` (`COLLE`,
+`EFFACE`, `EFFACE_TOUT`, `ENVOIE`).
+
+**Formes relevées** (test ignoré `malgache_commandes_tts`, rien n'est joué) : chaque commande
+synthétisée par Supertonic (F1 à M5) et la voix de Windows, vitesses 0,8 / 1 / 1,25, 0,3 s de
+silence de part et d'autre, passée dans le vrai modèle malgache. Supertonic n'est pas déterministe :
+trois passages de 130 synthèses. Formes les plus fréquentes : « kaola », « kala » (Colle) ;
+« efasa », « efa sa », « efa asa », « efa » (Efface) ; « efa stoa », « efa sydoa », « efa sitoa »
+(Efface tout) ; « aovoa », « avoa », « avoay », « avoahy » (Envoie).
+
+**Contrôle sur du malgache** (corpus de WSL `milo-stt/lm/v2/corpus`, fréquences sur 50 millions
+de mots de lorenzo, wiki, train et cc100) : sont exclues les formes qui sont des mots malgaches
+(« kala », « kalo », « kaly » : chanson, repas ; « efa » : déjà ; « avoay » : fais sortir ;
+« avoaka »), celles qui s'écrivent comme une suite de mots courants (« ao voa » = « aovoa »,
+« efa toa » = « efatoa ») et les voisins à une lettre fréquents. Test ignoré
+`commandes_francaises_corpus_malgache` (`SOOAVOICE_TEST_REFS_MG`), chaque morceau de 1 à 4 mots
+de chaque phrase passé aux reconnaisseurs :
+
+| Corpus | Phrases | Morceaux | Commandes reconnues |
+|---|---|---|---|
+| corpus-mg/refs.tsv (test de badrex, dictée) | 200 | 5 451 | 0 |
+| train.txt (transcriptions) | 28 048 | 3,5 M | 0 |
+| bible.txt | 21 442 | 1,8 M | 0 |
+| lorenzo.txt (presse, forums) | 138 454 | 31,9 M | 61, toutes du français cité (« envoy », « en voie », « envoi ») |
+| wiki.txt | 109 245 | 65,1 M | 11 : « envoy » ×5, « kolle » ×3, « en voie », « envoie », « envoies » |
+
+Une tolérance d'une lettre sur des formes de 5 lettres prenait encore des mots rares (« kaoba »,
+« efana », « angoa », « raona »…, 1 à 3 fois sur 32 M) : elle ne vaut qu'à partir de 6 lettres (7
+pour Efface tout), sur un seul mot (ou derrière « efa s », « efa z » pour Efface tout).
+
+**Taux de reconnaissance** des voix de synthèse (dernier passage, formes fixées sur les deux
+premiers) : Colle 16/33, Efface 16/33, Efface tout 17/33, Envoie 13/32 ; aucune synthèse prise pour
+une autre commande. Prudent par construction : une commande ratée est tapée comme texte (visible,
+effaçable). **Non mesuré** : la voix de l'utilisateur ; le mode apprentissage
+(`apprendre-commandes` en mode malgache) range ses formes dans `colle_variants`,
+`efface_variants`, `efface_tout_variants`, `envoie_variants`, avec un avertissement si une forme
+n'est faite que de malgache courant (« kala », « efa asa »).
+
 ## Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 
 **Le cas réel** : 02/11/2026 08:09-09:03, Google Meet, 54 min, **un seul** interlocuteur
@@ -454,3 +571,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test-interactive.ps1
 ```
 
 Chaque rejeu écrit `rapport.md` et `rapport.json` dans `testdata\banc-tts\rejeu-<date>-<réglages>\`.
+
+
+### Comparaison : Whisper actuel forcé en malgache (21/12/2026)
+
+Mêmes 200 phrases (`corpus-mg/refs.tsv`, test court de `badrex/malagasy-speech-full`), même normalisation
+(`wer::normalize`), `bench-fichiers --moteur whisper-mg --cpu --model ggml-large-v3-turbo-q8_0.bin --threads 8`
+(build sans CUDA : le délai n'est pas celui du GPU, la justesse si).
+
+| Moteur | WER | Délai médian |
+|---|---|---|
+| w2v-bert malgache (int8, sherpa, 8 fils) | **15,19 %** | 337 ms |
+| Whisper large-v3-turbo q8_0 forcé en `mg` (CPU) | 114,52 % (2058 erreurs / 1797 mots) | 1 432 ms |
+
+Whisper invente une orthographe phonétique (« Apoog tel samnyaf aytana… » pour « boky telo samihafa ahitana… ») :
+inutilisable comme moteur malgache.
+
+### Quantification de l'export sherpa : décision
+
+Sur 958 phrases courtes (Python, WSL, appariées) : export sherpa int8 15,44 %, int8 publié 15,41 %, fp32 15,11 % ;
+écart sherpa − publié +0,04 point, IC95 [−0,33 ; +0,42]. Sur 200 phrases : +0,42 à +0,61 point selon la normalisation,
+non significatif (11 phrases meilleures, 17 moins bonnes). L'échantillon de 958 est le plus fiable : l'export int8
+est gardé (seuil du contrat : 0,5 point).
