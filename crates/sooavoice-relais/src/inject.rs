@@ -283,6 +283,7 @@ impl Injector {
             Request::Ping { .. } => (Outcome::Simulated, String::new()),
             Request::Erase { words, epoch, .. } => self.erase(EraseScope::Words((*words).clamp(1, 50) as usize), *epoch),
             Request::EraseAll { epoch, .. } => self.erase(EraseScope::All, *epoch),
+            Request::Son { .. } | Request::Transcrire { .. } => (Outcome::Refused, "ce relais ne transcrit pas".into()),
         }
     }
 

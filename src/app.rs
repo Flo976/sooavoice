@@ -2182,6 +2182,8 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 5. Moteur (chargement en arrière-plan) et audio (inactif).
     let models_dir = config::models_dir()?;
     let engine = EngineHandle::spawn(cfg.engine.clone(), models_dir.clone(), snap, seg_rx, tr_tx, sink.clone())?;
+    // Dictée à distance : ce PC transcrit pour les appareils autorisés (aucun port ouvert sinon).
+    crate::distant::lancer_service(engine.job_sender());
     let vad_path = model_path(&models_dir, &cfg.engine.vad_model);
     let (audio, audio_unavailable) = match AudioHandle::spawn(vad_path.clone(), cfg.vad.clone(), seg_tx.clone(), sink.clone(), None) {
         Ok(a) => (Some(a), None),
@@ -3595,6 +3597,7 @@ impl App {
                             toast::show(&format!("Mode CPU de secours : {reason}"), ToastKind::Warning);
                         }
                     }
+                    BackendState::Distant { nom } => info!(serveur = %nom, "phrases transcrites par un autre PC"),
                     BackendState::Unavailable { reason } => {
                         error!("transcription indisponible : {reason}");
                         let stopped = self.mode.listening();

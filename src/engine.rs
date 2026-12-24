@@ -844,7 +844,7 @@ impl Core {
         let model = match self.active() {
             Some(BackendKind::Gpu) => self.gpu.as_ref().map(|m| m.path.clone()),
             Some(BackendKind::Cpu) => self.cpu.as_ref().map(|m| m.path.clone()),
-            None => None,
+            Some(BackendKind::Distant) | None => None,
         };
         let name = model.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
         format!("{name}, {}", self.state.label())
@@ -904,6 +904,7 @@ impl Core {
         let model = match kind {
             BackendKind::Gpu => self.gpu.as_mut(),
             BackendKind::Cpu => self.cpu.as_mut(),
+            BackendKind::Distant => None,
         }
         .context("aucun modèle chargé")?;
         if let Some(m) = &marker {
@@ -967,6 +968,23 @@ impl Core {
             *self.discards.entry(motive).or_default() += 1;
         }
         Ok(CoreOutput { text, raw_text: raw.text, discard_reason, inference_ms, backend: kind })
+    }
+
+    /// Transcrit une phrase venue d'un autre PC (`distant`), avec le vocabulaire de celui-ci. Sa
+    /// durée ne compte pas dans la surveillance « GPU trop lent » de la dictée locale.
+    fn repondre(&mut self, d: crate::distant::Demande, vocab: &VocabSnapshot) {
+        if Instant::now() >= d.avant {
+            return; // le client l'a déjà transcrite chez lui
+        }
+        let busy = Transcribing::start();
+        self.job_beam = Some(self.settings.gpu_beam_size as i32);
+        let r = self.transcribe(&d.samples, vocab, d.coupe, d.pilote, Voie::Whisper);
+        self.job_beam = None;
+        drop(busy);
+        let _ = d.reponse.send(match r {
+            Ok(o) => Ok(sooavoice_proto::msg::Dictee { texte: o.text, brut: o.raw_text, motif: o.discard_reason, ms: o.inference_ms }),
+            Err(e) => Err(format!("{e:#}")),
+        });
     }
 }
 
@@ -1046,6 +1064,7 @@ impl OfflineEngine {
         match self.core.active()? {
             BackendKind::Gpu => self.core.gpu.as_ref().map(|m| m.path.as_path()),
             BackendKind::Cpu => self.core.cpu.as_ref().map(|m| m.path.as_path()),
+            BackendKind::Distant => None,
         }
     }
 
@@ -1054,6 +1073,7 @@ impl OfflineEngine {
         match self.core.active()? {
             BackendKind::Gpu => self.core.gpu.as_ref().map(|m| m.load_time),
             BackendKind::Cpu => self.core.cpu.as_ref().map(|m| m.load_time),
+            BackendKind::Distant => None,
         }
     }
 
@@ -1065,7 +1085,7 @@ impl OfflineEngine {
         let model = match self.core.active() {
             Some(BackendKind::Gpu) => self.core.gpu.as_mut(),
             Some(BackendKind::Cpu) => self.core.cpu.as_mut(),
-            None => None,
+            Some(BackendKind::Distant) | None => None,
         };
         model.map(|m| m.prompt_for(&vocab.prompt)).unwrap_or_default()
     }
@@ -1077,6 +1097,11 @@ impl OfflineEngine {
         let r = self.core.transcribe(samples_16k, vocab, false, false, Voie::Whisper).map(|o| o.text);
         self.core.job_beam = None;
         r
+    }
+
+    /// Transcrit une phrase d'un autre PC (`sooavoice distant servir`).
+    pub fn repondre(&mut self, d: crate::distant::Demande, vocab: &VocabSnapshot) {
+        self.core.repondre(d, vocab);
     }
 
     /// Modèle et backend actifs (« ggml-large-v3-turbo.bin, GPU (…) »).
@@ -1153,6 +1178,8 @@ pub type EngineJob = Box<dyn FnOnce(&mut PieceFn<'_>, String) + Send>;
 
 enum Cmd {
     Job(EngineJob),
+    /// Phrase d'un autre PC à transcrire.
+    Distant(crate::distant::Demande),
     UpdateVocab(Arc<VocabSnapshot>),
     RetryGpu,
     ForceCpu(bool),
@@ -1183,11 +1210,24 @@ impl EngineHandle {
         out: Sender<Transcript>,
         events: EventSink,
     ) -> Result<Self> {
+        Self::spawn_avec(settings, models_dir, vocab, segments, out, events, crate::distant::Distant::nouveau())
+    }
+
+    /// `distant` : PC qui transcrit à la place de celui-ci quand il répond.
+    pub fn spawn_avec(
+        settings: EngineSettings,
+        models_dir: PathBuf,
+        vocab: Arc<VocabSnapshot>,
+        segments: Receiver<SpeechSegment>,
+        out: Sender<Transcript>,
+        events: EventSink,
+        distant: Option<crate::distant::Distant>,
+    ) -> Result<Self> {
         JOB_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Cmd>();
         let thread = std::thread::Builder::new()
             .name("sv-engine".into())
-            .spawn(move || engine_thread(settings, models_dir, vocab, segments, out, events, cmd_rx))
+            .spawn(move || engine_thread(settings, models_dir, vocab, segments, out, events, cmd_rx, distant))
             .context("création du thread sv-engine")?;
         Ok(Self { cmd: cmd_tx, thread: Some(thread) })
     }
@@ -1250,6 +1290,11 @@ impl JobSender {
     pub fn submit(&self, job: EngineJob) -> bool {
         self.cmd.send(Cmd::Job(job)).is_ok()
     }
+
+    /// Phrase d'un autre PC ; faux si le moteur est arrêté.
+    pub fn transcrire_distant(&self, d: crate::distant::Demande) -> bool {
+        self.cmd.send(Cmd::Distant(d)).is_ok()
+    }
 }
 
 impl Drop for EngineHandle {
@@ -1258,6 +1303,7 @@ impl Drop for EngineHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn engine_thread(
     settings: EngineSettings,
     models_dir: PathBuf,
@@ -1266,6 +1312,7 @@ fn engine_thread(
     out: Sender<Transcript>,
     events: EventSink,
     cmd_rx: Receiver<Cmd>,
+    distant: Option<crate::distant::Distant>,
 ) {
     let emit = |e: EngineEvent| events.send(AppEvent::Engine(e));
     let flush = |core: &mut Core| {
@@ -1316,10 +1363,51 @@ fn engine_thread(
             Cmd::SetListening(on) => core.listening = on,
             Cmd::SetDictationMode(on) => switch_dictation(core, on),
             // Traitée dans la boucle (elle a besoin de la file des segments).
-            Cmd::Job(_) => {}
+            Cmd::Job(_) | Cmd::Distant(_) => {}
             Cmd::Shutdown => return false,
         }
         true
+    };
+
+    // Dictée à distance : un autre PC transcrit quand il répond, le modèle local sinon. L'état
+    // affiché ne change que quand on passe de l'un à l'autre.
+    let distant = std::cell::RefCell::new(distant);
+    let montre = std::cell::Cell::new(None::<bool>);
+    let montrer = |core: &Core, nom: Option<&str>, loin: bool| {
+        let nouveau = nom.map(|_| loin);
+        if montre.replace(nouveau) == nouveau {
+            return;
+        }
+        emit(EngineEvent::Backend(match (nom, &core.state) {
+            (Some(n), _) if loin => BackendState::Distant { nom: n.into() },
+            (Some(n), BackendState::CpuFallback { .. }) => {
+                BackendState::CpuFallback { reason: format!("{n} ne répond pas, transcription sur ce PC") }
+            }
+            (_, s) => s.clone(),
+        }));
+    };
+    let ecouter = |core: &mut Core, on: bool| {
+        core.listening = on;
+        if on && let Some(d) = distant.borrow_mut().as_mut() {
+            let loin = d.preparer();
+            montrer(core, d.nom(), loin);
+        }
+    };
+    let a_distance = |core: &Core, vocab: &VocabSnapshot, seg: &SpeechSegment| -> Option<CoreOutput> {
+        let mut d = distant.borrow_mut();
+        let d = d.as_mut()?;
+        d.nom()?;
+        let r = d.transcrire(&seg.samples, seg.forced_cut, seg.pilot);
+        montrer(core, d.nom(), r.is_some());
+        let r = r?;
+        Some(CoreOutput {
+            // Remplacements de ce PC, en plus de ceux du PC qui a transcrit.
+            text: r.texte.map(|t| vocab::apply_replacements(&t, &vocab.replacements)),
+            raw_text: r.brut,
+            discard_reason: r.motif,
+            inference_ms: r.ms,
+            backend: BackendKind::Distant,
+        })
     };
 
     // Transcrit un segment et envoie le résultat à la sortie.
@@ -1334,7 +1422,12 @@ fn engine_thread(
         // Langue de CE segment (la bascule n'a lieu qu'entre deux segments, dans ce thread).
         let malagasy = voie == Voie::Dictee && core.mg_on;
         let busy = Transcribing::start();
-        let result = core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot, voie);
+        // Réunion et malgache : toujours sur ce PC.
+        let loin = if seg.meeting || malagasy { None } else { a_distance(core, vocab, &seg) };
+        let result = match loin {
+            Some(o) => Ok(o),
+            None => core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot, voie),
+        };
         drop(busy);
         match result {
             Ok(o) => {
@@ -1412,11 +1505,30 @@ fn engine_thread(
         emit(EngineEvent::Idle);
     };
 
+    // Phrase d'un autre PC : celles dictées ici passent d'abord.
+    let servir = |core: &mut Core, vocab: &Arc<VocabSnapshot>, d: crate::distant::Demande| {
+        let mut ici = false;
+        while let Ok(seg) = segments.try_recv() {
+            process(&mut *core, vocab, seg);
+            ici = true;
+        }
+        core.repondre(d, vocab);
+        flush(core);
+        if ici {
+            emit(EngineEvent::Idle);
+        }
+    };
+
     loop {
         // Les commandes passent avant le segment suivant (vocabulaire à jour, arrêt).
         while let Ok(cmd) = cmd_rx.try_recv() {
             if let Cmd::SetListening(on) = cmd {
-                core.listening = on;
+                ecouter(&mut core, on);
+                continue;
+            }
+            if let Cmd::Distant(d) = cmd {
+                servir(&mut core, &vocab, d);
+                last_activity = Instant::now();
                 continue;
             }
             if let Cmd::Job(job) = cmd {
@@ -1433,7 +1545,11 @@ fn engine_thread(
 
         crossbeam_channel::select! {
             recv(cmd_rx) -> cmd => match cmd {
-                Ok(Cmd::SetListening(on)) => core.listening = on,
+                Ok(Cmd::SetListening(on)) => ecouter(&mut core, on),
+                Ok(Cmd::Distant(d)) => {
+                    servir(&mut core, &vocab, d);
+                    last_activity = Instant::now();
+                }
                 Ok(Cmd::Job(job)) => {
                     run_job(&mut core, &vocab, job);
                     last_activity = Instant::now();

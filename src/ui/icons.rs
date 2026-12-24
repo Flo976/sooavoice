@@ -223,6 +223,7 @@ pub fn tooltip(status: &UiStatus) -> String {
         BackendState::Gpu { .. } => "GPU".to_string(),
         BackendState::CpuFallback { reason } if reason.trim().is_empty() => "CPU de secours".to_string(),
         BackendState::CpuFallback { reason } => format!("CPU de secours : {}", reason.trim()),
+        BackendState::Distant { nom } => format!("transcription par {nom}"),
         BackendState::Unavailable { reason } => format!("moteur indisponible : {}", reason.trim()),
     };
     let s = match &status.error {

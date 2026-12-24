@@ -2421,3 +2421,26 @@ ni raccourcis. Pour les essais automatisés, `scripts\run-interactive.ps1` et
   seulement sur la sortie par défaut ; pas d'écho géré (casque requis).
 - **Couper l'écoute ne jette pas** la phrase en cours : elle est tapée (comportement voulu). Pour
   que rien de ce qui vient d'être dit ne soit tapé, verrouiller la session (Win+L) le garantit.
+
+## Dictée à distance (un PC puissant transcrit pour un autre)
+
+Un PC sans carte graphique peut faire transcrire ses phrases par un PC puissant, à travers
+Tailscale ou le réseau local. S'il ne répond pas, la phrase est transcrite sur place : rien n'est
+perdu, c'est seulement plus lent.
+
+1. Sur le PC puissant, Sooavoice ouvert : `sooavoice.exe distant autoriser PORTABLE`. Un code
+   s'affiche (il vaut un mot de passe). À la première ouverture du port 27330, le pare-feu de
+   Windows demande l'accord.
+2. Sur l'autre PC : `sooavoice.exe distant connecter <adresse Tailscale> <code>`.
+3. Couper puis remettre l'écoute : l'infobulle de l'icône indique « transcription par … ».
+
+- `distant etat` : ce qui est en place, et si le PC puissant répond.
+- `distant essai fichier.wav` : durée totale et durée du calcul.
+- `distant deconnecter` (portable) ou `distant retirer PORTABLE` (PC puissant) : arrêter. Une
+  connexion déjà ouverte reste valable jusqu'à sa fermeture : relancer Sooavoice pour la couper.
+
+La dictée faite sur le PC puissant passe en premier. Après un échec, l'autre PC transcrit seul
+pendant 20 s avant de réessayer. Réunions et dictée en malgache restent toujours locales. Le
+vocabulaire du PC puissant s'applique, puis les remplacements de l'autre PC. Le son est chiffré,
+n'est écrit sur aucun disque, et le texte n'apparaît pas dans le journal. Les deux PC doivent avoir une
+version de Sooavoice qui comprend cette fonction.

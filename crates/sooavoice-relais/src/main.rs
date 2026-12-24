@@ -264,6 +264,7 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
                 Request::Ping { .. } => "ping".into(),
                 Request::Erase { words, .. } => format!("effacer {words} mots"),
                 Request::EraseAll { .. } => "tout effacer".into(),
+                Request::Son { .. } | Request::Transcrire { .. } => "dictée à distance".into(),
             };
             log!(
                 "{kind} : {}{}{} en {} ms",

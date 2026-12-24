@@ -42,6 +42,33 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<u64>,
     },
+    /// Dictée à distance : un morceau du son d'une phrase ([`crate::son`]).
+    Son { id: u64, voix: u64, rang: u32, pcm: String },
+    /// Dictée à distance : la phrase est complète, la transcrire. `coupe` : coupée de force au
+    /// milieu ; `pilote` : ordre du mode pilote. Réponse : `Outcome::Transcribed`, [`Dictee`] en JSON.
+    Transcrire {
+        id: u64,
+        voix: u64,
+        echantillons: u32,
+        #[serde(default)]
+        coupe: bool,
+        #[serde(default)]
+        pilote: bool,
+    },
+}
+
+/// Texte rendu par le PC qui transcrit (`detail` de la réponse à `Request::Transcrire`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Dictee {
+    /// Texte final ; None : phrase jetée (silence, hallucination), pour le motif `motif`.
+    pub texte: Option<String>,
+    #[serde(default)]
+    pub brut: String,
+    #[serde(default)]
+    pub motif: Option<String>,
+    /// Durée du calcul sur ce PC, en millisecondes.
+    #[serde(default)]
+    pub ms: u32,
 }
 
 impl Request {
@@ -52,7 +79,9 @@ impl Request {
             | Request::Ping { id }
             | Request::Key { id, .. }
             | Request::Erase { id, .. }
-            | Request::EraseAll { id, .. } => *id,
+            | Request::EraseAll { id, .. }
+            | Request::Son { id, .. }
+            | Request::Transcrire { id, .. } => *id,
         }
     }
 }
@@ -90,6 +119,8 @@ pub enum Outcome {
     Simulated,
     /// « Sooaclean » : texte du relais effacé (détail : mots effacés).
     Erased,
+    /// Dictée à distance : morceau reçu, ou phrase transcrite.
+    Transcribed,
 }
 
 impl Outcome {
@@ -104,6 +135,7 @@ impl Outcome {
             Outcome::Refused => "refusé",
             Outcome::Simulated => "simulé (essai)",
             Outcome::Erased => "effacé",
+            Outcome::Transcribed => "transcrit",
         }
     }
 }

@@ -13,6 +13,7 @@ mod bench;
 mod config;
 mod correct;
 mod correction_auto;
+mod distant;
 mod engine;
 mod erase;
 mod history;
@@ -65,6 +66,11 @@ enum Cmd {
         /// Lancé depuis le menu de l'application (qui est alors arrêtée sans confirmation)
         #[arg(long, hide = true)]
         depuis_menu: bool,
+    },
+    /// Dictée à distance : un PC puissant transcrit pour un autre, qui garde son modèle en secours
+    Distant {
+        #[command(subcommand)]
+        action: distant::Action,
     },
     /// Liste les micros vus par Windows
     Micros,
@@ -549,6 +555,7 @@ fn real_main() -> Result<i32> {
                 return Ok(1);
             }
         }
+        Some(Cmd::Distant { action }) => return distant::executer(action),
         Some(Cmd::Devices) => {
             for d in engine::list_devices() {
                 println!(

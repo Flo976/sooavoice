@@ -142,6 +142,7 @@ pub fn info_text(menu: &MenuState) -> String {
             BackendState::Gpu { device_name } => format!("GPU : {}", device_name.trim()),
             BackendState::CpuFallback { reason } if reason.trim().is_empty() => "CPU de secours".to_string(),
             BackendState::CpuFallback { reason } => format!("CPU de secours : {}", reason.trim()),
+            BackendState::Distant { nom } => format!("Transcription par {nom}"),
             BackendState::Unavailable { reason } => format!("Moteur indisponible : {}", reason.trim()),
         }
     };

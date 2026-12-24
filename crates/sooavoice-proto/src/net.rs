@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::code::{hex, unhex, Secret};
 use crate::crypto::{self, Frame, Session};
-use crate::msg::{Outcome, PeerInfo, Plain, Reply, Request};
-use crate::{MAX_LINE, MAX_TEXT_CHARS, PROTO_VERSION};
+use crate::msg::{Dictee, Outcome, PeerInfo, Plain, Reply, Request};
+use crate::{son, MAX_LINE, MAX_TEXT_CHARS, PROTO_VERSION};
 
 #[derive(Debug)]
 pub enum ProtoError {
@@ -231,6 +231,30 @@ impl Client {
     pub fn send_paste(&mut self, ack: Duration, done: Duration) -> Result<(Outcome, String), ProtoError> {
         let id = self.take_id();
         self.call(Request::Paste { id }, ack, done)
+    }
+
+    /// Fait transcrire une phrase (16 kHz mono) par le PC distant. `ack` vaut pour chaque morceau ;
+    /// `done` : délai pour le texte, une fois la phrase envoyée.
+    pub fn dicter(&mut self, samples: &[f32], coupe: bool, pilote: bool, ack: Duration, done: Duration) -> Result<Dictee, ProtoError> {
+        if samples.is_empty() || samples.len() > son::MAX_ECHANTILLONS {
+            return Err(ProtoError::Refused("phrase vide ou trop longue".into()));
+        }
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&crypto::random_nonce()[..8]);
+        let voix = u64::from_le_bytes(b);
+        for (rang, m) in samples.chunks(son::MORCEAU).enumerate() {
+            let id = self.take_id();
+            let (o, d) = self.call(Request::Son { id, voix, rang: rang as u32, pcm: son::ecrire(m) }, ack, ack)?;
+            if o != Outcome::Transcribed {
+                return Err(ProtoError::Refused(d));
+            }
+        }
+        let id = self.take_id();
+        let req = Request::Transcrire { id, voix, echantillons: samples.len() as u32, coupe, pilote };
+        match self.call(req, ack, done)? {
+            (Outcome::Transcribed, d) => parse(&d),
+            (_, d) => Err(ProtoError::Refused(d)),
+        }
     }
 
     /// Aller-retour chiffré complet ; renvoie sa durée.

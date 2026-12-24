@@ -223,6 +223,7 @@ impl Pipeline {
             BackendState::Gpu { device_name } => format!("GPU ({device_name})"),
             BackendState::CpuFallback { reason } => format!("CPU ({reason})"),
             BackendState::Loading => "chargement".into(),
+            BackendState::Distant { nom } => format!("distant ({nom})"),
             BackendState::Unavailable { reason } => format!("indisponible ({reason})"),
         }
     }

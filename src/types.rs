@@ -96,6 +96,8 @@ pub enum AudioEvent {
 pub enum BackendKind {
     Gpu,
     Cpu,
+    /// Transcrit par un autre PC de l'utilisateur (`distant`).
+    Distant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +105,8 @@ pub enum BackendState {
     Loading,
     Gpu { device_name: String },
     CpuFallback { reason: String },
+    /// Les phrases sont transcrites par cet autre PC ; le modèle local reste prêt.
+    Distant { nom: String },
     Unavailable { reason: String },
 }
 
@@ -113,6 +117,7 @@ impl BackendState {
             BackendState::Loading => "chargement du modèle en cours".into(),
             BackendState::Gpu { device_name } => format!("GPU ({})", device_name.trim()),
             BackendState::CpuFallback { reason } => format!("CPU de secours ({})", reason.trim()),
+            BackendState::Distant { nom } => format!("transcription par {nom}"),
             BackendState::Unavailable { reason } => format!("moteur indisponible ({})", reason.trim()),
         }
     }
