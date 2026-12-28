@@ -6,6 +6,7 @@
 // Pas de console en mode application ; les sous-commandes s'attachent à celle du terminal.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod apercu;
 mod app;
 mod apprendre;
 mod audio;

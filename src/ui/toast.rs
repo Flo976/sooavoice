@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-const TOAST_CLASS: PCWSTR = w!("SooavoiceToast");
+pub const TOAST_CLASS: PCWSTR = w!("SooavoiceToast");
 /// Durée d'affichage.
 pub const TOAST_MS: u32 = 2_500;
 
@@ -249,7 +249,7 @@ fn show_window(text: &str, kind: ToastKind, sticky: bool, action: Option<ToastAc
 }
 
 /// Coins arrondis (Windows 11 ; sans effet ailleurs) et bordure DWM au filet de la charte.
-fn round_corners(hwnd: HWND) {
+pub fn round_corners(hwnd: HWND) {
     use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute};
     // SAFETY : valeurs locales de la taille annoncée.
     unsafe {
@@ -260,7 +260,7 @@ fn round_corners(hwnd: HWND) {
     }
 }
 
-fn border_color(p: &Palette) -> Rgb {
+pub fn border_color(p: &Palette) -> Rgb {
     if p.dark { p.line_strong.mix(p.surface, 0.4) } else { p.line_strong.mix(p.surface, 0.35) }
 }
 
@@ -300,7 +300,7 @@ pub fn close() {
     }
 }
 
-fn work_area() -> (i32, i32, i32, i32) {
+pub fn work_area() -> (i32, i32, i32, i32) {
     let mut r = RECT::default();
     let ok = unsafe {
         SystemParametersInfoW(

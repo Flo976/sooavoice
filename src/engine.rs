@@ -15,6 +15,7 @@ use crate::types::{
 };
 use crate::vocab;
 use anyhow::{Context, Result, anyhow, bail};
+use crate::apercu::{Apercu, Demande};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::VecDeque;
 use std::ffi::CStr;
@@ -285,9 +286,33 @@ struct RawOutput {
     no_speech: f32,
 }
 
-fn run_full(state: &mut WhisperState, samples: &[f32], opts: &DecodeOptions, language: &str) -> Result<RawOutput> {
+/// Interrompt l'inférence dès qu'elle répond vrai (consultée après l'encodeur et à chaque jeton).
+type Interruption<'a> = &'a dyn Fn() -> bool;
+
+/// Rappel C de whisper.cpp. (`FullParams::set_abort_callback_safe` de whisper-rs 0.16 relit son
+/// pointeur sous un autre type que celui enregistré : inutilisable.)
+unsafe extern "C" fn interrompre(data: *mut std::ffi::c_void) -> bool {
+    // SAFETY : `run_full` passe l'adresse d'une `Interruption` vivante pendant tout l'appel.
+    let stop = unsafe { &*(data as *const Interruption<'_>) };
+    stop()
+}
+
+fn run_full(
+    state: &mut WhisperState,
+    samples: &[f32],
+    opts: &DecodeOptions,
+    language: &str,
+    stop: Option<Interruption<'_>>,
+) -> Result<RawOutput> {
     let input = pad_min(samples);
-    let fp = full_params(opts, language, input.len());
+    let mut fp = full_params(opts, language, input.len());
+    if let Some(s) = &stop {
+        // SAFETY : `stop` vit jusqu'à la fin de cette fonction, donc après `state.full`.
+        unsafe {
+            fp.set_abort_callback(Some(interrompre));
+            fp.set_abort_callback_user_data(s as *const Interruption<'_> as *mut std::ffi::c_void);
+        }
+    }
     state.full(fp, &input).map_err(|e| anyhow!("whisper_full : {e:?}"))?;
     let mut text = String::new();
     let mut no_speech = 0.0f32;
@@ -421,7 +446,7 @@ impl Engine {
     ) -> Result<(String, f32)> {
         // Un état par appel : simple, le coût de création est inclus dans les mesures du socle.
         let mut state = self.ctx.create_state().map_err(|e| anyhow!("create_state : {e:?}"))?;
-        let out = run_full(&mut state, samples, opts, language)?;
+        let out = run_full(&mut state, samples, opts, language, None)?;
         Ok((out.text, out.no_speech))
     }
 }
@@ -536,10 +561,10 @@ impl Model {
         }
     }
 
-    fn run(&mut self, samples: &[f32], prompt: &str, language: &str) -> Result<(RawOutput, String)> {
+    fn run(&mut self, samples: &[f32], prompt: &str, language: &str, stop: Option<Interruption<'_>>) -> Result<(RawOutput, String)> {
         let fitted = self.prompt_for(prompt);
         self.opts.prompt = (!fitted.is_empty()).then(|| fitted.clone());
-        let out = run_full(&mut self.state, samples, &self.opts, language)?;
+        let out = run_full(&mut self.state, samples, &self.opts, language, stop)?;
         Ok((out, fitted))
     }
 }
@@ -795,7 +820,7 @@ impl Core {
         if let Some(m) = &marker {
             let _ = std::fs::write(m, std::process::id().to_string());
         }
-        let r = model.run(&silence, "", &lang);
+        let r = model.run(&silence, "", &lang, None);
         if let Some(m) = &marker {
             let _ = std::fs::remove_file(m);
         }
@@ -806,7 +831,7 @@ impl Core {
         let limit = self.settings.gpu_slow_ms as u128;
         if probe.integrated && limit > 0 {
             let t = std::time::Instant::now();
-            let r = model.run(&silence, "", &lang);
+            let r = model.run(&silence, "", &lang, None);
             let ms = t.elapsed().as_millis();
             if r.is_err() || ms > limit {
                 return Err((
@@ -898,7 +923,13 @@ impl Core {
         }
     }
 
-    fn run_model(&mut self, kind: BackendKind, samples: &[f32], prompt: &str) -> Result<(RawOutput, String)> {
+    fn run_model(
+        &mut self,
+        kind: BackendKind,
+        samples: &[f32],
+        prompt: &str,
+        stop: Option<Interruption<'_>>,
+    ) -> Result<(RawOutput, String)> {
         let lang = self.settings.language.clone();
         let marker = (kind == BackendKind::Gpu).then(|| self.marker_path()).flatten();
         let model = match kind {
@@ -914,7 +945,7 @@ impl Core {
         if let (Some(b), BackendKind::Gpu) = (self.job_beam, kind) {
             model.opts.beam_size = b;
         }
-        let r = model.run(samples, prompt, &lang);
+        let r = model.run(samples, prompt, &lang, stop);
         model.opts.beam_size = saved;
         if let Some(m) = &marker {
             let _ = std::fs::remove_file(m);
@@ -941,14 +972,14 @@ impl Core {
             bail!("{}", self.state.label());
         };
         let t0 = Instant::now();
-        let mut res = self.run_model(kind, samples, &prompt);
+        let mut res = self.run_model(kind, samples, &prompt, None);
         if let Err(e) = &res
             && kind == BackendKind::Gpu
         {
             let msg = format!("erreur GPU pendant la transcription : {e:#}");
             self.to_cpu(msg, FallbackKind::Other);
             kind = BackendKind::Cpu;
-            res = self.run_model(kind, samples, &prompt);
+            res = self.run_model(kind, samples, &prompt, None);
         }
         let inference_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let (raw, fitted) = res?;
@@ -968,6 +999,22 @@ impl Core {
             *self.discards.entry(motive).or_default() += 1;
         }
         Ok(CoreOutput { text, raw_text: raw.text, discard_reason, inference_ms, backend: kind })
+    }
+
+    /// Texte provisoire de la phrase en cours, pour l'affichage seul : glouton, interrompu dès que
+    /// la demande est périmée. None : rien à montrer, passe interrompue ou en échec. N'a aucun
+    /// effet sur la dictée (ni bascule sur le processeur, ni surveillance « GPU trop lent »).
+    fn apercu(&mut self, d: &Demande, vocab: &VocabSnapshot, a: &Apercu) -> Option<String> {
+        if self.mg_on || self.active() != Some(BackendKind::Gpu) {
+            return None;
+        }
+        let prompt = if self.settings.use_prompt { vocab.prompt.as_str() } else { "" };
+        self.job_beam = Some(1);
+        let r = self.run_model(BackendKind::Gpu, &d.samples, prompt, Some(&|| a.perimee(d)));
+        self.job_beam = None;
+        let (raw, fitted) = r.ok()?;
+        // Même nettoyage que la phrase finale ; la phrase n'est pas finie, comme une coupe forcée.
+        postprocess(&raw.text, raw.no_speech, &fitted, vocab, raw.no_speech >= NO_SPEECH_SUSPECT, true).0
     }
 
     /// Transcrit une phrase venue d'un autre PC (`distant`), avec le vocabulaire de celui-ci. Sa
@@ -1188,6 +1235,8 @@ enum Cmd {
     Shutdown,
     /// Dictée en malgache (true) ou en français (false).
     SetDictationMode(bool),
+    /// Aperçu en direct : source des phrases en cours.
+    BrancherApercu(Apercu),
 }
 
 /// À l'arrêt, délai maximal pour transcrire les phrases encore en file (la dernière phrase dictée
@@ -1261,6 +1310,11 @@ impl EngineHandle {
     /// modèle malgache, puis l'état final et `EngineEvent::DictationMode` (avec l'erreur éventuelle).
     pub fn set_dictation_mode(&self, malagasy: bool) {
         let _ = self.cmd.send(Cmd::SetDictationMode(malagasy));
+    }
+
+    /// Aperçu en direct : le moteur transcrit aussi les phrases en cours que l'audio propose à `a`.
+    pub fn brancher_apercu(&self, a: Apercu) {
+        let _ = self.cmd.send(Cmd::BrancherApercu(a));
     }
 
     /// Envoi de tâches au thread moteur depuis un autre thread (passe finale de la réunion).
@@ -1348,6 +1402,8 @@ fn engine_thread(
         flush(&mut core);
     }
 
+    let apercu = std::cell::RefCell::new(None::<Apercu>);
+
     // Applique une commande ; false = arrêt demandé.
     let apply = |core: &mut Core, vocab: &mut Arc<VocabSnapshot>, cmd: Cmd| -> bool {
         match cmd {
@@ -1362,6 +1418,7 @@ fn engine_thread(
             Cmd::SetSlowMs(ms) => core.set_slow_ms(ms),
             Cmd::SetListening(on) => core.listening = on,
             Cmd::SetDictationMode(on) => switch_dictation(core, on),
+            Cmd::BrancherApercu(a) => *apercu.borrow_mut() = Some(a),
             // Traitée dans la boucle (elle a besoin de la file des segments).
             Cmd::Job(_) | Cmd::Distant(_) => {}
             Cmd::Shutdown => return false,
@@ -1519,6 +1576,21 @@ fn engine_thread(
         }
     };
 
+    // Phrase en cours, pour l'affichage : seulement si rien de définitif n'attend, et sur ce PC.
+    let montrer_apercu = |core: &mut Core, vocab: &VocabSnapshot, d: Demande| {
+        let a = apercu.borrow();
+        let Some(a) = a.as_ref() else { return };
+        let ici = distant.borrow().as_ref().is_none_or(|d| d.nom().is_none());
+        let t0 = Instant::now();
+        let text = if ici && segments.is_empty() && !a.perimee(&d) { core.apercu(&d, vocab, a) } else { None };
+        a.finie(text.is_some().then(|| t0.elapsed()));
+        if let Some(text) = text
+            && !a.perimee(&d)
+        {
+            emit(EngineEvent::Apercu { phrase: d.phrase, text });
+        }
+    };
+
     loop {
         // Les commandes passent avant le segment suivant (vocabulaire à jour, arrêt).
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1543,7 +1615,11 @@ fn engine_thread(
             flush(&mut core);
         }
 
+        let phrases_en_cours = apercu.borrow().as_ref().map_or_else(crossbeam_channel::never, Apercu::demandes);
         crossbeam_channel::select! {
+            recv(phrases_en_cours) -> d => if let Ok(d) = d {
+                montrer_apercu(&mut core, &vocab, d);
+            },
             recv(cmd_rx) -> cmd => match cmd {
                 Ok(Cmd::SetListening(on)) => ecouter(&mut core, on),
                 Ok(Cmd::Distant(d)) => {
@@ -1797,6 +1873,44 @@ mod tests {
 
     /// Test d'intégration avec les vrais modèles (%LOCALAPPDATA%\Sooavoice\models) et un WAV
     /// de test : `cargo test --release -- --ignored engine_real`.
+    /// Une passe d'aperçu périmée s'arrête vite et ne change rien à la transcription suivante.
+    #[test]
+    #[ignore = "nécessite les modèles et une carte graphique"]
+    fn apercu_interrompu_puis_phrase_finale_identique() {
+        let wav = std::env::var_os("SOOAVOICE_TEST_WAV").map(PathBuf::from).expect("SOOAVOICE_TEST_WAV");
+        let samples = crate::audio::load_wav_16k_mono(&wav).unwrap();
+        let samples = samples[..samples.len().min(SAMPLE_RATE as usize * 18)].to_vec();
+        let vocab = VocabSnapshot::default();
+        let mut core = Core::new(EngineSettings::default(), models_dir(), false);
+        core.init();
+        assert_eq!(core.active(), Some(BackendKind::Gpu), "{}", core.state.label());
+        core.transcribe(&samples, &vocab, false, false, Voie::Dictee).unwrap(); // échauffement
+        let avant = core.transcribe(&samples, &vocab, false, false, Voie::Dictee).unwrap();
+
+        let a = Apercu::new(true);
+        let demande = |a: &Apercu| Demande { phrase: a.phrase(), samples: samples.clone() };
+        let t0 = Instant::now();
+        let entier = core.apercu(&demande(&a), &vocab, &a).expect("aperçu");
+        let complet = t0.elapsed();
+        assert!(!entier.is_empty());
+
+        let d = demande(&a);
+        let b = a.clone();
+        let fin = std::thread::spawn(move || {
+            std::thread::sleep(complet / 3);
+            b.phrase_close();
+            Instant::now()
+        });
+        assert_eq!(core.apercu(&d, &vocab, &a), None, "passe interrompue");
+        let retard = fin.join().unwrap().elapsed();
+        eprintln!("passe complète {complet:?}, arrêt {retard:?} après la fin de la phrase");
+        assert!(retard < complet / 2, "{retard:?} pour une passe de {complet:?}");
+
+        let apres = core.transcribe(&samples, &vocab, false, false, Voie::Dictee).unwrap();
+        assert_eq!(avant.text, apres.text);
+        assert_eq!(core.active(), Some(BackendKind::Gpu), "une interruption n'est pas une panne");
+    }
+
     #[test]
     #[ignore]
     fn engine_real_models() {

@@ -895,6 +895,21 @@ mod tests {
         assert_eq!(c.ui.float_size, 40);
     }
 
+    #[test]
+    fn apercu_direct_eteint_par_defaut_et_garde() {
+        assert!(!Config::default().ui.apercu_direct);
+        // Fichier d'une version antérieure : le réglage absent reste éteint.
+        let (c, _) = Config::from_toml_str("[ui]\nfloat_visible = true\n").unwrap();
+        assert!(!c.ui.apercu_direct);
+        let d = temp_dir("apercu-direct");
+        let p = d.join("config.toml");
+        let mut c = Config::default();
+        c.ui.apercu_direct = true;
+        c.save(&p).unwrap();
+        assert!(Config::load_or_default(&p).0.ui.apercu_direct);
+        std::fs::remove_dir_all(d).ok();
+    }
+
     /// Mode « correction auto » : éteint et 2 s par défaut, délai borné de 1 à 10 s, gardé.
     #[test]
     fn correction_auto_reglages_et_persistance() {

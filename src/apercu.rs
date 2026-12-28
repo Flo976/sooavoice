@@ -1,0 +1,230 @@
+//! Aperçu en direct de la dictée : passage de la phrase en cours entre le thread audio, qui propose
+//! son audio, et le thread moteur, qui le transcrit pour l'affichage seul. La phrase finale suit son
+//! chemin habituel et passe toujours avant.
+//!
+//! Chaque phrase close (tapée, jetée, coupée) fait avancer un numéro : une demande d'un numéro
+//! précédent est périmée, ce qui interrompt aussi la passe en cours (`engine::Core::apercu`).
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Temps entre deux passes, et avant la première.
+const INTERVALLE: Duration = Duration::from_millis(600);
+
+/// Phrase en cours à transcrire pour l'affichage (16 kHz mono).
+pub struct Demande {
+    pub phrase: u64,
+    pub samples: Vec<f32>,
+}
+
+#[derive(Default)]
+struct Rythme {
+    /// Une demande est en file ou en transcription.
+    occupe: bool,
+    derniere: Option<Instant>,
+    duree: Duration,
+}
+
+struct Partage {
+    actif: AtomicBool,
+    phrase: AtomicU64,
+    rythme: Mutex<Rythme>,
+    tx: Sender<Demande>,
+    rx: Receiver<Demande>,
+}
+
+/// Lien partagé entre l'App (réglage), l'audio et le moteur.
+#[derive(Clone)]
+pub struct Apercu(Arc<Partage>);
+
+impl Apercu {
+    pub fn new(actif: bool) -> Self {
+        let (tx, rx) = unbounded();
+        Self(Arc::new(Partage {
+            actif: AtomicBool::new(actif),
+            phrase: AtomicU64::new(1),
+            rythme: Mutex::default(),
+            tx,
+            rx,
+        }))
+    }
+
+    pub fn set_actif(&self, on: bool) {
+        self.0.actif.store(on, Ordering::SeqCst);
+    }
+
+    pub fn actif(&self) -> bool {
+        self.0.actif.load(Ordering::SeqCst)
+    }
+
+    /// Numéro de la phrase en cours.
+    pub fn phrase(&self) -> u64 {
+        self.0.phrase.load(Ordering::SeqCst)
+    }
+
+    /// La phrase en cours est finie ou abandonnée : ses demandes sont périmées.
+    pub fn phrase_close(&self) {
+        self.0.phrase.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn perimee(&self, d: &Demande) -> bool {
+        !self.actif() || d.phrase != self.phrase()
+    }
+
+    /// Thread audio : propose la phrase commencée à `debut`. `samples` n'est appelé que si une
+    /// passe est due. Vrai si une demande est partie.
+    pub fn proposer(&self, debut: Instant, now: Instant, samples: impl FnOnce() -> Vec<f32>) -> bool {
+        if !self.actif() {
+            return false;
+        }
+        let mut r = self.0.rythme.lock().unwrap_or_else(|e| e.into_inner());
+        let depuis = r.derniere.map_or(debut, |d| d.max(debut));
+        // Carte lente : au plus la moitié de son temps pour l'aperçu.
+        if r.occupe || now.saturating_duration_since(depuis) < INTERVALLE.max(r.duree * 2) {
+            return false;
+        }
+        r.occupe = true;
+        r.derniere = Some(now);
+        drop(r);
+        self.0.tx.send(Demande { phrase: self.phrase(), samples: samples() }).is_ok()
+    }
+
+    /// Thread moteur : demandes à transcrire. Chacune doit être suivie de [`Apercu::finie`].
+    pub fn demandes(&self) -> Receiver<Demande> {
+        self.0.rx.clone()
+    }
+
+    /// Demande traitée ; `duree` d'une passe menée à son terme (None : sautée ou interrompue).
+    pub fn finie(&self, duree: Option<Duration>) {
+        let mut r = self.0.rythme.lock().unwrap_or_else(|e| e.into_inner());
+        r.occupe = false;
+        if let Some(d) = duree {
+            r.duree = d;
+        }
+    }
+}
+
+/// La bulle, qui montre la phrase `montree`, doit-elle partir quand une phrase finale est tapée ?
+/// Non si elle montre déjà la suite (parole continue coupée au bout de 18 s).
+pub fn a_retirer(montree: u64, courante: u64) -> bool {
+    montree < courante
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn une_passe_toutes_les_600_ms_et_une_seule_a_la_fois() {
+        let a = Apercu::new(true);
+        let t = Instant::now();
+        assert!(!a.proposer(t, t + ms(599), || panic!("audio copié pour rien")));
+        assert!(a.proposer(t, t + ms(600), || vec![1.0]));
+        assert!(!a.proposer(t, t + ms(5_000), Vec::new), "une demande est déjà en cours");
+        let d = a.demandes().try_recv().unwrap();
+        assert_eq!((d.phrase, d.samples.len()), (a.phrase(), 1));
+        a.finie(Some(ms(80)));
+        assert!(!a.proposer(t, t + ms(1_199), Vec::new));
+        assert!(a.proposer(t, t + ms(1_200), Vec::new));
+    }
+
+    #[test]
+    fn carte_lente_intervalle_double_de_la_passe() {
+        let a = Apercu::new(true);
+        let t = Instant::now();
+        assert!(a.proposer(t, t + ms(600), Vec::new));
+        a.finie(Some(ms(500)));
+        assert!(!a.proposer(t, t + ms(1_599), Vec::new));
+        assert!(a.proposer(t, t + ms(1_600), Vec::new));
+        // Une passe interrompue ne dit rien de la vitesse de la carte.
+        a.finie(None);
+        assert!(!a.proposer(t, t + ms(2_599), Vec::new));
+    }
+
+    #[test]
+    fn perimee_apres_la_phrase_ou_reglage_eteint() {
+        let a = Apercu::new(true);
+        let t = Instant::now();
+        a.proposer(t, t + ms(600), Vec::new);
+        let d = a.demandes().try_recv().unwrap();
+        assert!(!a.perimee(&d));
+        a.set_actif(false);
+        assert!(a.perimee(&d));
+        a.set_actif(true);
+        a.phrase_close();
+        assert!(a.perimee(&d));
+    }
+
+    #[test]
+    fn eteint_ne_demande_rien() {
+        let a = Apercu::new(false);
+        let t = Instant::now();
+        assert!(!a.proposer(t, t + ms(60_000), || panic!("audio copié pour rien")));
+        assert!(a.demandes().is_empty());
+    }
+
+    #[test]
+    fn la_suite_d_une_phrase_coupee_reste_affichee() {
+        assert!(a_retirer(1, 2));
+        assert!(!a_retirer(2, 2));
+    }
+
+    /// Chaîne réelle (audio, VAD, moteur) au rythme réel, avec puis sans aperçu : des aperçus
+    /// arrivent pour la phrase en cours et les phrases finales sont les mêmes.
+    #[test]
+    #[ignore = "nécessite les modèles et une carte graphique ; dure deux fois le WAV"]
+    fn chaine_reelle_avec_et_sans_apercu() {
+        use crate::types::{AppEvent, BackendState, CaptureSource, EngineEvent, EventSink, Transcript};
+        let wav = std::path::PathBuf::from(std::env::var_os("SOOAVOICE_TEST_WAV").expect("SOOAVOICE_TEST_WAV"));
+        let duree = ms(crate::audio::load_wav_16k_mono(&wav).unwrap().len() as u64 / 16);
+        let modeles = crate::engine::models_dir();
+        let cfg = crate::config::Config::default();
+        let passe = |actif: bool| {
+            let (ev_tx, ev) = unbounded();
+            let sink = EventSink::detached(ev_tx);
+            let (seg_tx, seg_rx) = crossbeam_channel::bounded(16);
+            let (out_tx, out) = unbounded();
+            let a = Apercu::new(actif);
+            let e = crate::engine::EngineHandle::spawn_avec(cfg.engine.clone(), modeles.clone(), Default::default(), seg_rx, out_tx, sink.clone(), None).unwrap();
+            e.brancher_apercu(a.clone());
+            loop {
+                match ev.recv_timeout(Duration::from_secs(30)).unwrap() {
+                    AppEvent::Engine(EngineEvent::Backend(BackendState::Loading)) => {}
+                    AppEvent::Engine(EngineEvent::Backend(BackendState::Gpu { .. })) => break,
+                    x => panic!("{x:?}"),
+                }
+            }
+            let opts = crate::audio::AudioOptions { apercu: Some(a.clone()), ..Default::default() };
+            let audio = crate::audio::AudioHandle::spawn_with(modeles.join(&cfg.engine.vad_model), cfg.vad.clone(), seg_tx, sink, None, opts).unwrap();
+            audio.start(CaptureSource::WavFile { path: wav.clone(), realtime: true });
+            std::thread::sleep(duree + ms(2_500));
+            audio.shutdown();
+            e.shutdown();
+            let apercus: Vec<(u64, String)> = ev
+                .try_iter()
+                .filter_map(|x| match x {
+                    AppEvent::Engine(EngineEvent::Apercu { phrase, text }) => Some((phrase, text)),
+                    _ => None,
+                })
+                .collect();
+            let finales: Vec<(String, u128)> =
+                out.try_iter().map(|t: Transcript| (t.text, (t.transcribed_at - t.detected_at).as_millis())).collect();
+            eprintln!("aperçu {actif} : {} aperçus, finales {finales:?}", apercus.len());
+            (apercus, finales)
+        };
+        let (apercus, avec) = passe(true);
+        let (rien, sans) = passe(false);
+        assert!(rien.is_empty(), "réglage éteint");
+        assert!(apercus.len() >= avec.len(), "au moins un aperçu par phrase");
+        assert!(apercus.windows(2).all(|p| p[0].0 <= p[1].0), "phrases dans l'ordre");
+        let textes = |v: &[(String, u128)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        assert!(!avec.is_empty());
+        assert_eq!(textes(&avec), textes(&sans), "texte final inchangé");
+    }
+}

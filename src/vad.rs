@@ -443,6 +443,17 @@ impl Segmenter {
         self.triggered
     }
 
+    /// Aperçu en direct : début de la phrase de dictée en cours. None au repos, en réunion, et pour
+    /// ce qui s'adresse au pilote.
+    pub fn apercu_debut(&self) -> Option<Instant> {
+        if self.triggered && !self.meeting && !self.pilot && !self.ptt { self.speech_start_at } else { None }
+    }
+
+    /// Audio de la phrase en cours, marge avant comprise.
+    pub fn apercu_samples(&self) -> Vec<f32> {
+        concat(&self.seg)
+    }
+
     /// Réglages courants.
     pub fn config(&self) -> &VadSettings {
         &self.cfg
@@ -836,6 +847,36 @@ pub(crate) mod tests {
 
     fn frame_ids(s: &SpeechSegment) -> (usize, usize) {
         (s.samples[0] as usize, *s.samples.last().unwrap() as usize)
+    }
+
+    #[test]
+    fn apercu_seulement_pour_une_dictee_en_cours() {
+        static PILOTE: AtomicBool = AtomicBool::new(false);
+        let neuf = || {
+            let mut s = Segmenter::new(cfg(), Box::new(Scripted::new(script(&[(10, 0.0), (20, 0.9), (30, 0.0)])).0), AudioOrigin::Microphone);
+            s.set_pilot_source(&PILOTE);
+            s
+        };
+        let t0 = Instant::now();
+        let mut s = neuf();
+        feed(&mut s, 0, 10, t0);
+        assert_eq!(s.apercu_debut(), None, "au repos");
+        feed(&mut s, 10, 20, t0);
+        assert_eq!(s.apercu_debut(), Some(t0 + Duration::from_millis(320)));
+        let a = s.apercu_samples();
+        assert_eq!((a[0] as usize, *a.last().unwrap() as usize), (3, 29), "7 trames de marge, puis la parole");
+        assert_eq!(feed(&mut s, 30, 30, t0).len(), 1);
+        assert_eq!(s.apercu_debut(), None, "phrase close");
+
+        let mut s = neuf();
+        s.set_meeting(true);
+        feed(&mut s, 0, 20, t0);
+        assert!(s.in_speech() && s.apercu_debut().is_none(), "réunion");
+
+        PILOTE.store(true, Ordering::SeqCst);
+        let mut s = neuf();
+        feed(&mut s, 0, 20, t0);
+        assert!(s.in_speech() && s.apercu_debut().is_none(), "pilote");
     }
 
     #[test]

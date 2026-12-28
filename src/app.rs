@@ -16,6 +16,7 @@ use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
 use crate::correct::{Annulation, CorrectHandle, CorrectService, Moteur, Reponse};
+use crate::apercu::Apercu;
 use crate::correction_auto::{self, Action as AutoAction, Minuterie, Observation};
 use crate::reecriture::{self, Demande};
 use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
@@ -1215,6 +1216,29 @@ fn texte_restaure(nom: &str, quoi: &str, raison: &NotTypedReason, presse_papiers
     format!("{nom} : {quoi} ({}), texte d'origine rétabli.{pp}", raison.describe())
 }
 
+/// Bulle affichée quand l'aperçu en direct change d'état.
+fn texte_apercu(on: bool, backend: &BackendState) -> &'static str {
+    match (on, backend) {
+        (false, _) => "Aperçu en direct éteint.",
+        (true, BackendState::CpuFallback { .. } | BackendState::Distant { .. }) => {
+            "Aperçu en direct allumé. Il ne s'affiche que quand la carte graphique de ce PC transcrit, ce qui n'est pas le cas en ce moment."
+        }
+        (true, _) => "Aperçu en direct allumé : vos mots s'affichent pendant que vous parlez.",
+    }
+}
+
+/// Audio de la dictée, relié à l'aperçu en direct.
+fn ouvrir_audio(
+    vad_path: PathBuf,
+    cfg: &Config,
+    segments: Sender<SpeechSegment>,
+    sink: EventSink,
+    apercu: &Apercu,
+) -> Result<AudioHandle> {
+    let opts = audio::AudioOptions { apercu: Some(apercu.clone()), ..Default::default() };
+    AudioHandle::spawn_with(vad_path, cfg.vad.clone(), segments, sink, None, opts)
+}
+
 /// Bulle au changement d'état du mode « correction auto ».
 fn texte_correction_auto(on: bool, delai_s: u32) -> String {
     if on {
@@ -2081,6 +2105,9 @@ struct App {
     correct_service: Option<CorrectService>,
     /// Mode « correction auto », partagé avec le thread de sortie.
     correction_auto: AutoPartage,
+    /// Aperçu en direct (partagé avec l'audio et le moteur), et phrase que montre la bulle.
+    apercu: Apercu,
+    apercu_montre: u64,
     /// Incrémenté à chaque mise en route de l'écoute : ce qui a été tapé avant n'est plus effaçable.
     listen_epoch: Arc<AtomicU64>,
     /// Mode réunion.
@@ -2182,10 +2209,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 5. Moteur (chargement en arrière-plan) et audio (inactif).
     let models_dir = config::models_dir()?;
     let engine = EngineHandle::spawn(cfg.engine.clone(), models_dir.clone(), snap, seg_rx, tr_tx, sink.clone())?;
+    let apercu = Apercu::new(cfg.ui.apercu_direct);
+    engine.brancher_apercu(apercu.clone());
     // Dictée à distance : ce PC transcrit pour les appareils autorisés (aucun port ouvert sinon).
     crate::distant::lancer_service(engine.job_sender());
     let vad_path = model_path(&models_dir, &cfg.engine.vad_model);
-    let (audio, audio_unavailable) = match AudioHandle::spawn(vad_path.clone(), cfg.vad.clone(), seg_tx.clone(), sink.clone(), None) {
+    let (audio, audio_unavailable) = match ouvrir_audio(vad_path.clone(), &cfg, seg_tx.clone(), sink.clone(), &apercu) {
         Ok(a) => (Some(a), None),
         Err(e) => {
             let msg = format!(
@@ -2378,6 +2407,8 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         correct_enabled,
         correct_service,
         correction_auto,
+        apercu,
+        apercu_montre: 0,
         listen_epoch,
         meeting: MeetingState::default(),
         mg_menu,
@@ -2778,6 +2809,7 @@ impl App {
             enter_command: self.cfg.commands.enter_enabled,
             correct_command: self.cfg.commands.correct_enabled,
             correction_auto: self.cfg.correcteur.correction_auto,
+            apercu_direct: self.cfg.ui.apercu_direct,
             delai_silence_s: self.cfg.correcteur.delai_silence_s,
             enter_accept_soit: self.cfg.commands.enter_accept_soit,
             legacy_sooa: self.cfg.commands.legacy_sooa,
@@ -3215,7 +3247,7 @@ impl App {
     /// Le modèle VAD manquait au lancement : nouvel essai (après scripts\fetch-models.ps1).
     fn retry_audio(&mut self) {
         let Some(tx) = self.seg_tx.clone() else { return };
-        match AudioHandle::spawn(self.vad_path.clone(), self.cfg.vad.clone(), tx, self.sink.clone(), None) {
+        match ouvrir_audio(self.vad_path.clone(), &self.cfg, tx, self.sink.clone(), &self.apercu) {
             Ok(a) => {
                 info!("audio disponible (modèle VAD chargé)");
                 self.audio = Some(a);
@@ -3238,6 +3270,7 @@ impl App {
     fn on_session_lock(&mut self, locked: bool) {
         self.locked = locked;
         if locked {
+            crate::ui::apercu::fermer();
             crate::voix::poignee().couper();
             // Une tâche du pilote s'arrête aussi (rien ne doit agir sur une session verrouillée).
             self.pilot_stop("session verrouillée");
@@ -3463,6 +3496,18 @@ impl App {
                 self.push_vocab();
                 userinput::restore_foreground_after_menu();
             }
+            MenuAction::ToggleApercu => {
+                let on = !self.cfg.ui.apercu_direct;
+                self.cfg.ui.apercu_direct = on;
+                self.apercu.set_actif(on);
+                if !on {
+                    crate::ui::apercu::fermer();
+                }
+                info!(actif = on, "aperçu en direct");
+                self.save_config();
+                toast::show(texte_apercu(on, &self.backend), ToastKind::Info);
+                userinput::restore_foreground_after_menu();
+            }
             MenuAction::ToggleCorrectionAuto => {
                 self.toggle_correction_auto();
                 userinput::restore_foreground_after_menu();
@@ -3619,9 +3664,25 @@ impl App {
                 self.backend = s;
             }
             EngineEvent::Busy { .. } => self.busy = true,
-            EngineEvent::Idle => self.busy = false,
-            EngineEvent::Discarded { segment_id, reason } => debug!(segment = segment_id, "segment jeté : {reason}"),
+            EngineEvent::Idle => {
+                self.busy = false;
+                if crate::apercu::a_retirer(self.apercu_montre, self.apercu.phrase()) {
+                    crate::ui::apercu::fermer_bientot();
+                }
+            }
+            EngineEvent::Apercu { phrase, text } => {
+                // Phrase finie depuis, ou réglage éteint : trop tard pour l'afficher.
+                if self.apercu.actif() && !self.locked && phrase == self.apercu.phrase() {
+                    self.apercu_montre = phrase;
+                    crate::ui::apercu::montrer(&text);
+                }
+            }
+            EngineEvent::Discarded { segment_id, reason } => {
+                debug!(segment = segment_id, "segment jeté : {reason}");
+                self.retirer_apercu();
+            }
             EngineEvent::Error(e) => {
+                self.retirer_apercu();
                 error!("moteur : {e}");
                 toast::show(&format!("Erreur de transcription : {e}"), ToastKind::Error);
             }
@@ -3645,7 +3706,15 @@ impl App {
         }
     }
 
+    /// Phrase finale rendue : son aperçu disparaît (pas celui de la phrase suivante).
+    fn retirer_apercu(&self) {
+        if crate::apercu::a_retirer(self.apercu_montre, self.apercu.phrase()) {
+            crate::ui::apercu::fermer();
+        }
+    }
+
     fn on_output(&mut self, o: OutputEvent) {
+        self.retirer_apercu();
         let OutputEvent::Injected { outcome, .. } = o;
         if let InjectOutcome::NotTyped(n) = outcome {
             // Le message dépend de ce qui s'est réellement passé (partiel, presse-papiers ou non).
@@ -4955,6 +5024,13 @@ mod tests {
 
     /// Mode auto : seulement allumé, hors pilote et réunion, avec un service ; sinon la minuterie
     /// ne s'arme pas et rien n'est sondé.
+    #[test]
+    fn textes_de_l_apercu() {
+        assert_eq!(texte_apercu(false, &BackendState::Loading), "Aperçu en direct éteint.");
+        assert!(texte_apercu(true, &BackendState::CpuFallback { reason: "x".into() }).contains("pas le cas"));
+        assert!(!texte_apercu(true, &BackendState::Gpu { device_name: "x".into() }).contains("pas le cas"));
+    }
+
     #[test]
     fn correction_auto_conditions() {
         let mut k = CorrectCtx::for_tests(&CommandSettings::default());

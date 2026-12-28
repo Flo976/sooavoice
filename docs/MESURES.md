@@ -9,6 +9,24 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
+## Aperçu en direct : maquette (28 décembre 2026)
+
+RTX 5070 Ti, turbo f16 + flash attention, voix de synthèse au rythme réel, une passe gloutonne toutes
+les 600 ms sur toute la phrase en cours. **Petit échantillon** : 6 phrases courtes et une phrase
+continue de 25 s (coupée en deux). Ni vraie voix, ni bruit, ni Radeon / Arc.
+
+| Mesure | Phrases courtes | Phrase continue |
+|---|---|---|
+| Premiers mots après le début de la parole | 682-705 ms | 655-694 ms |
+| Une passe : médiane / p95 / max | 77 / 96 / 97 ms | 97 / 182 / 189 ms |
+| Mots changés à la passe suivante | 9 sur 472 (1,9 %) | 9 sur 993 (0,9 %) |
+| … dernier mot mis à part | 1 sur 424 (0,2 %) | 0 sur 953 |
+| Phrase finale, médiane (sans aperçu : 147 ms) | 129 ms | — |
+| GPU moyen (sans aperçu : 9 %) | 15 % | 17 % |
+
+Dans la maquette, une passe en cours a retardé d'environ 0,1 s la phrase finale coupée à 18 s ;
+l'application interrompt cette passe.
+
 ## Mode pilote : délais (18 décembre 2026)
 
 **Aucune mesure n'a encore été faite** sur le pilote fusionné (cerveau Claude, ouvertures et

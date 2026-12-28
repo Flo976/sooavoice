@@ -147,6 +147,21 @@ Bon à savoir :
   **« Fafao daholo »** (efface tout ce qui vient d'être dicté ici), **« Alefa »** (touche
   Entrée) et **« Amboary »** (corrige ce qui vient d'être dicté), voir ci-dessous. Les autres (« point à la ligne »…) sont tapées telles quelles.
 
+### Aperçu en direct : voir ses mots en parlant
+
+Menu › **Aperçu en direct** (éteint par défaut ; le choix est retenu et prend effet tout de suite).
+Une bulle près du bouton flottant montre la phrase en cours, mise à jour environ toutes les 0,6 s.
+À la pause, la phrase est tapée comme d'habitude et la bulle disparaît.
+
+- L'aperçu est **provisoire** : le dernier mot, en gris, change souvent. Le texte tapé vient toujours
+  de la transcription complète de la phrase, la même que sans aperçu.
+- Deux lignes au plus : au-delà, le début est remplacé par « … ».
+- La bulle ne prend jamais le focus, laisse passer les clics et n'apparaît **ni dans les captures ni
+  dans les partages d'écran**. Son texte n'est ni journalisé ni gardé dans l'historique.
+- La carte graphique travaille pendant que vous parlez, et plus seulement aux pauses.
+- Pas d'aperçu quand le processeur transcrit, quand un autre PC est réglé pour transcrire, en
+  malgache, en mode pilote et en réunion.
+
 ### Quand le texte n'est pas tapé
 
 Dans certains cas Sooavoice ne peut pas taper, ou s'arrête en cours de phrase :
@@ -785,6 +800,7 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
 - **Micro** : par défaut celui de Windows (suivi s'il change), ou un micro précis.
 - **Raccourcis…** : changer les deux raccourcis.
 - **Bouton flottant** : l'afficher ou le masquer.
+- **Aperçu en direct** : la phrase en cours s'affiche pendant que vous parlez (voir plus haut).
 - **Correction automatique (après N s de silence)** et **Correction automatique après** : le mode
   « correction auto » et son silence (voir « Amboary » ci-dessus).
 - **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
@@ -2289,6 +2305,7 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[commands]` | `enter_enabled` | true | commande vocale « Alefa » = touche Entrée (aussi dans le menu) |
 | `[commands]` | `correct_enabled` | true | commande vocale « Amboary » = corriger (aussi dans le menu) |
 | `[commands]` | `amboary_variants` | `[]` | transcriptions supplémentaires de « Amboary » (3 mots au plus ; remplies par l'apprentissage) |
+| `[ui]` | `apercu_direct` | false | aperçu de la phrase en cours pendant la dictée (aussi dans le menu) |
 | `[correcteur]` | `correction_auto` | false | mode « correction auto » (carré du bouton flottant, case du menu) |
 | `[correcteur]` | `delai_silence_s` | 2 | silence (1 à 10 s) avant la correction auto |
 | `[commands]` | `enter_min_pause_ms` | 1200 | silence minimal avant « Alefa » (0 à 10 000 ms) ; voir ses garde-fous |

@@ -726,6 +726,8 @@ src/voicecmd.rs            ajout « Sooa colle » / « Sooaclean » — reconnai
 src/erase.rs               ajout « Sooaclean » — tampon de ce qui a été tapé, calcul de l'effacement
 src/correct.rs             correcteur — fil sv-correct, palier, llama-server, intégrité du modèle
 src/reecriture.rs          correcteur — réécriture sûre dans le champ et « Annuler »
+src/apercu.rs              aperçu en direct — lien audio → moteur : rythme, demandes périmées
+src/ui/apercu.rs           aperçu en direct — bulle (exclue des captures, sans focus)
 src/correction_auto.rs     correcteur — minuterie du mode « correction auto »
 crates/sooavoice-correcteur correcteur — gardien du sens, passe sans modèle, client llama-server
 scripts/paquet-llama.ps1   correcteur — llama-server dans le paquet (archives vérifiées)
@@ -1178,6 +1180,7 @@ pub struct UiSettings {
     pub float_visible: bool,              // true
     pub float_pos: Option<(i32, i32)>,    // None = bas droite
     pub float_size: u32,                  // 48 (px à 100 %)
+    pub apercu_direct: bool,              // false
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

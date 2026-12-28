@@ -41,6 +41,7 @@ pub const ID_ENTER_CMD: &str = "enter_cmd";
 pub const ID_ENTER_SOIT: &str = "enter_soit";
 pub const ID_CORRECT_CMD: &str = "correct_cmd";
 pub const ID_CORRECTION_AUTO: &str = "correction_auto";
+pub const ID_APERCU: &str = "apercu_direct";
 /// Préfixe du sous-menu « Correction automatique après » (`delai_silence:2`).
 pub const ID_DELAI_SILENCE_PREFIX: &str = "delai_silence:";
 /// Silences proposés dans le menu (config.toml accepte 1 à 10 s).
@@ -74,6 +75,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_HISTORY => MenuAction::History,
         ID_HOTKEYS => MenuAction::Hotkeys,
         ID_FLOAT => MenuAction::ToggleFloat,
+        ID_APERCU => MenuAction::ToggleApercu,
         ID_AUTOSTART => MenuAction::ToggleAutostart,
         ID_CPU_ONLY => MenuAction::ToggleCpuOnly,
         ID_QUALITY => MenuAction::ToggleQualityFirst,
@@ -315,6 +317,7 @@ struct Built {
     enter_soit: CheckMenuItem,
     correct_cmd: CheckMenuItem,
     correction_auto: CheckMenuItem,
+    apercu: CheckMenuItem,
     delai_silence: Vec<(u32, CheckMenuItem)>,
     clean_words: Vec<(u32, CheckMenuItem)>,
     device_default: CheckMenuItem,
@@ -450,6 +453,7 @@ fn update_in_place(b: &Built, menu: &MenuState) {
     b.correct_cmd.set_checked(menu.correct_command);
     b.correction_auto.set_text(correction_auto_text(menu));
     b.correction_auto.set_checked(menu.correction_auto);
+    b.apercu.set_checked(menu.apercu_direct);
     for (n, item) in &b.delai_silence {
         item.set_checked(menu.delai_silence_s == *n);
     }
@@ -535,6 +539,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         CheckMenuItem::with_id(ID_CORRECT_CMD, "Commande « Amboary » (corriger)", true, menu.correct_command, None);
     let correction_auto =
         CheckMenuItem::with_id(ID_CORRECTION_AUTO, correction_auto_text(menu), true, menu.correction_auto, None);
+    let apercu = CheckMenuItem::with_id(ID_APERCU, "Aperçu en direct", true, menu.apercu_direct, None);
     let delai_sub = Submenu::new("Correction automatique après", true);
     let mut delai_silence = Vec::new();
     for n in DELAI_SILENCE_CHOICES {
@@ -572,7 +577,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
     m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&dictation_mg, &add_word, &repl, &hist, &mic, &hotkeys, &float, &autostart, &cpu_only, &quality])?;
+    m.append_items(&[&dictation_mg, &add_word, &repl, &hist, &mic, &hotkeys, &float, &apercu, &autostart, &cpu_only, &quality])?;
     m.append(&PredefinedMenuItem::separator())?;
     m.append_items(&[&keywords, &paste_cmd, &clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd])?;
     if menu.legacy_sooa {
@@ -610,6 +615,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         enter_soit,
         correct_cmd,
         correction_auto,
+        apercu,
         delai_silence,
         clean_words,
         device_default,
@@ -653,6 +659,7 @@ mod tests {
             enter_command: true,
             correct_command: true,
             correction_auto: false,
+            apercu_direct: false,
             delai_silence_s: 2,
             enter_accept_soit: true,
             legacy_sooa: false,
@@ -677,6 +684,7 @@ mod tests {
             (ID_HISTORY, MenuAction::History),
             (ID_HOTKEYS, MenuAction::Hotkeys),
             (ID_FLOAT, MenuAction::ToggleFloat),
+            (ID_APERCU, MenuAction::ToggleApercu),
             (ID_AUTOSTART, MenuAction::ToggleAutostart),
             (ID_CPU_ONLY, MenuAction::ToggleCpuOnly),
             (ID_QUALITY, MenuAction::ToggleQualityFirst),
