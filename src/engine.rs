@@ -307,6 +307,9 @@ fn run_full(
     let input = pad_min(samples);
     let mut fp = full_params(opts, language, input.len());
     if let Some(s) = &stop {
+        // Aperçu : un seul essai. Les suivants (température plus haute) tirent au sort dans le
+        // générateur de l'état, que partage le faisceau de la phrase finale.
+        fp.set_temperature_inc(0.0);
         // SAFETY : `stop` vit jusqu'à la fin de cette fonction, donc après `state.full`.
         unsafe {
             fp.set_abort_callback(Some(interrompre));
@@ -1002,19 +1005,19 @@ impl Core {
     }
 
     /// Texte provisoire de la phrase en cours, pour l'affichage seul : glouton, interrompu dès que
-    /// la demande est périmée. None : rien à montrer, passe interrompue ou en échec. N'a aucun
-    /// effet sur la dictée (ni bascule sur le processeur, ni surveillance « GPU trop lent »).
-    fn apercu(&mut self, d: &Demande, vocab: &VocabSnapshot, a: &Apercu) -> Option<String> {
+    /// la demande est périmée. Ok(None) : rien à montrer ; Err : passe sautée, interrompue ou en
+    /// échec. N'a aucun effet sur la dictée (ni bascule sur le processeur, ni surveillance « GPU trop lent »).
+    fn apercu(&mut self, d: &Demande, vocab: &VocabSnapshot, a: &Apercu) -> Result<Option<String>> {
         if self.mg_on || self.active() != Some(BackendKind::Gpu) {
-            return None;
+            bail!("pas d'aperçu sans carte graphique ni en malgache");
         }
         let prompt = if self.settings.use_prompt { vocab.prompt.as_str() } else { "" };
         self.job_beam = Some(1);
         let r = self.run_model(BackendKind::Gpu, &d.samples, prompt, Some(&|| a.perimee(d)));
         self.job_beam = None;
-        let (raw, fitted) = r.ok()?;
+        let (raw, fitted) = r?;
         // Même nettoyage que la phrase finale ; la phrase n'est pas finie, comme une coupe forcée.
-        postprocess(&raw.text, raw.no_speech, &fitted, vocab, raw.no_speech >= NO_SPEECH_SUSPECT, true).0
+        Ok(postprocess(&raw.text, raw.no_speech, &fitted, vocab, raw.no_speech >= NO_SPEECH_SUSPECT, true).0)
     }
 
     /// Transcrit une phrase venue d'un autre PC (`distant`), avec le vocabulaire de celui-ci. Sa
@@ -1582,9 +1585,9 @@ fn engine_thread(
         let Some(a) = a.as_ref() else { return };
         let ici = distant.borrow().as_ref().is_none_or(|d| d.nom().is_none());
         let t0 = Instant::now();
-        let text = if ici && segments.is_empty() && !a.perimee(&d) { core.apercu(&d, vocab, a) } else { None };
-        a.finie(t0.elapsed(), text.is_some());
-        if let Some(text) = text
+        let passe = (ici && segments.is_empty() && !a.perimee(&d) && !d.trop_vieille()).then(|| core.apercu(&d, vocab, a));
+        a.finie(t0.elapsed(), matches!(passe, Some(Ok(_))));
+        if let Some(Ok(Some(text))) = passe
             && !a.perimee(&d)
         {
             emit(EngineEvent::Apercu { phrase: d.phrase, text });
@@ -1871,8 +1874,6 @@ mod tests {
         assert!(!core.mg_on && core.mg.is_none());
     }
 
-    /// Test d'intégration avec les vrais modèles (%LOCALAPPDATA%\Sooavoice\models) et un WAV
-    /// de test : `cargo test --release -- --ignored engine_real`.
     /// Une passe d'aperçu périmée s'arrête vite et ne change rien à la transcription suivante.
     #[test]
     #[ignore = "nécessite les modèles et une carte graphique"]
@@ -1888,9 +1889,9 @@ mod tests {
         let avant = core.transcribe(&samples, &vocab, false, false, Voie::Dictee).unwrap();
 
         let a = Apercu::new(true);
-        let demande = |a: &Apercu| Demande { phrase: a.phrase(), samples: samples.clone() };
+        let demande = |a: &Apercu| Demande { phrase: a.phrase(), samples: samples.clone(), prise: Instant::now() };
         let t0 = Instant::now();
-        let entier = core.apercu(&demande(&a), &vocab, &a).expect("aperçu");
+        let entier = core.apercu(&demande(&a), &vocab, &a).unwrap().expect("aperçu");
         let complet = t0.elapsed();
         assert!(!entier.is_empty());
 
@@ -1901,7 +1902,7 @@ mod tests {
             b.phrase_close();
             Instant::now()
         });
-        assert_eq!(core.apercu(&d, &vocab, &a), None, "passe interrompue");
+        assert!(core.apercu(&d, &vocab, &a).is_err(), "passe interrompue");
         let retard = fin.join().unwrap().elapsed();
         eprintln!("passe complète {complet:?}, arrêt {retard:?} après la fin de la phrase");
         assert!(retard < complet / 2, "{retard:?} pour une passe de {complet:?}");
@@ -1911,6 +1912,8 @@ mod tests {
         assert_eq!(core.active(), Some(BackendKind::Gpu), "une interruption n'est pas une panne");
     }
 
+    /// Test d'intégration avec les vrais modèles (%LOCALAPPDATA%\Sooavoice\models) et un WAV
+    /// de test : `cargo test --release -- --ignored engine_real`.
     #[test]
     #[ignore]
     fn engine_real_models() {

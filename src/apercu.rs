@@ -16,11 +16,22 @@ const INTERVALLE: Duration = Duration::from_millis(600);
 /// phrase finale (le calcul déjà confié à la carte ne s'interrompt pas). Aperçu suspendu.
 const PASSE_TROP_LENTE: Duration = Duration::from_millis(300);
 const SUSPENSION: Duration = Duration::from_secs(10);
+/// La suspension double à chaque nouvel essai trop lent, jusqu'à cette durée.
+const SUSPENSION_MAX: Duration = Duration::from_secs(320);
+/// Une demande restée en file au-delà tomberait dans le silence qui suit la phrase.
+const AGE_MAX: Duration = Duration::from_millis(200);
 
 /// Phrase en cours à transcrire pour l'affichage (16 kHz mono).
 pub struct Demande {
     pub phrase: u64,
     pub samples: Vec<f32>,
+    pub prise: Instant,
+}
+
+impl Demande {
+    pub fn trop_vieille(&self) -> bool {
+        self.prise.elapsed() > AGE_MAX
+    }
 }
 
 #[derive(Default)]
@@ -28,7 +39,8 @@ struct Rythme {
     /// Une demande est en file ou en transcription.
     occupe: bool,
     derniere: Option<Instant>,
-    duree: Duration,
+    /// Nulle au rythme normal.
+    suspension: Duration,
 }
 
 struct Partage {
@@ -86,14 +98,14 @@ impl Apercu {
         let mut r = self.0.rythme.lock().unwrap_or_else(|e| e.into_inner());
         let depuis = r.derniere.map_or(debut, |d| d.max(debut));
         // Suspension comptée depuis la dernière passe, même si une autre phrase a commencé depuis.
-        let suspendu = r.duree > PASSE_TROP_LENTE && r.derniere.is_some_and(|d| now.saturating_duration_since(d) < SUSPENSION);
+        let suspendu = r.derniere.is_some_and(|d| now.saturating_duration_since(d) < r.suspension);
         if r.occupe || suspendu || now.saturating_duration_since(depuis) < INTERVALLE {
             return false;
         }
         r.occupe = true;
         r.derniere = Some(now);
         drop(r);
-        self.0.tx.send(Demande { phrase: self.phrase(), samples: samples() }).is_ok()
+        self.0.tx.send(Demande { phrase: self.phrase(), samples: samples(), prise: Instant::now() }).is_ok()
     }
 
     /// Thread moteur : demandes à transcrire. Chacune doit être suivie de [`Apercu::finie`].
@@ -101,13 +113,15 @@ impl Apercu {
         self.0.rx.clone()
     }
 
-    /// Demande traitée en `duree`. Passe sautée ou interrompue (`complete` faux) : sa durée ne
-    /// compte que si elle allonge la dernière connue.
+    /// Demande traitée en `duree`. Trop lente : aperçu suspendu. Rapide et menée à son terme
+    /// (`complete`) : rythme normal. Sautée ou vite interrompue : ne dit rien de la carte.
     pub fn finie(&self, duree: Duration, complete: bool) {
         let mut r = self.0.rythme.lock().unwrap_or_else(|e| e.into_inner());
         r.occupe = false;
-        if complete || duree > r.duree {
-            r.duree = duree;
+        if duree > PASSE_TROP_LENTE {
+            r.suspension = (r.suspension * 2).clamp(SUSPENSION, SUSPENSION_MAX);
+        } else if complete {
+            r.suspension = Duration::ZERO;
         }
     }
 }
@@ -157,6 +171,26 @@ mod tests {
         assert!(a.proposer(suite, t + ms(20_600), Vec::new));
         a.finie(ms(80), true);
         assert!(a.proposer(suite, t + ms(21_200), Vec::new), "carte libre : rythme normal");
+    }
+
+    #[test]
+    fn carte_toujours_lente_essais_de_plus_en_plus_rares() {
+        let a = Apercu::new(true);
+        let t = Instant::now();
+        let mut quand = ms(600);
+        for attente in [10, 20, 40, 80, 160, 320, 320] {
+            assert!(a.proposer(t, t + quand, Vec::new));
+            a.finie(ms(400), true);
+            quand += Duration::from_secs(attente);
+            assert!(!a.proposer(t, t + quand - ms(1), Vec::new));
+        }
+    }
+
+    #[test]
+    fn demande_restee_en_file_trop_longtemps() {
+        let d = |age| Demande { phrase: 1, samples: vec![], prise: Instant::now() - age };
+        assert!(!d(ms(0)).trop_vieille());
+        assert!(d(ms(250)).trop_vieille());
     }
 
     #[test]
@@ -233,7 +267,7 @@ mod tests {
         let (apercus, avec) = passe(true);
         let (rien, sans) = passe(false);
         assert!(rien.is_empty(), "réglage éteint");
-        assert!(apercus.len() >= avec.len(), "au moins un aperçu par phrase");
+        assert!(!apercus.is_empty(), "au moins un aperçu, même sur une carte occupée");
         assert!(apercus.windows(2).all(|p| p[0].0 <= p[1].0), "phrases dans l'ordre");
         let textes = |v: &[(String, u128)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
         assert!(!avec.is_empty());

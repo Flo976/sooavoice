@@ -134,7 +134,13 @@ unsafe fn creer() -> Option<HWND> {
             CreateWindowExW(ex, CLASSE, w!("Sooavoice"), WS_POPUP, 0, 0, 1, 1, None, None, Some(hinst.into()), None).ok()?;
         if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
             static DIT: std::sync::Once = std::sync::Once::new();
-            DIT.call_once(|| tracing::warn!("aperçu en direct non affiché : exclusion des captures refusée ({e})"));
+            DIT.call_once(|| {
+                tracing::warn!("aperçu en direct non affiché : exclusion des captures refusée ({e})");
+                toast::show(
+                    "Aperçu en direct non affiché : Windows refuse de le masquer dans les partages d'écran.",
+                    crate::types::ToastKind::Warning,
+                );
+            });
             let _ = DestroyWindow(hwnd);
             return None;
         }

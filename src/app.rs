@@ -1217,9 +1217,11 @@ fn texte_restaure(nom: &str, quoi: &str, raison: &NotTypedReason, presse_papiers
 }
 
 /// Bulle affichée quand l'aperçu en direct change d'état.
-fn texte_apercu(on: bool, backend: &BackendState) -> &'static str {
+fn texte_apercu(on: bool, backend: &BackendState, malgache: bool, autre_pc: bool) -> &'static str {
     match (on, backend) {
         (false, _) => "Aperçu en direct éteint.",
+        (true, _) if malgache => "Aperçu en direct allumé. Il s'affichera en français : la dictée en malgache n'en a pas.",
+        (true, _) if autre_pc => "Aperçu en direct allumé. Il ne s'affiche pas tant qu'un autre PC est réglé pour transcrire vos phrases.",
         (true, BackendState::CpuFallback { .. } | BackendState::Distant { .. }) => {
             "Aperçu en direct allumé. Il ne s'affiche que quand la carte graphique de ce PC transcrit, ce qui n'est pas le cas en ce moment."
         }
@@ -3505,7 +3507,9 @@ impl App {
                 }
                 info!(actif = on, "aperçu en direct");
                 self.save_config();
-                toast::show(texte_apercu(on, &self.backend), ToastKind::Info);
+                let malgache = crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
+                let autre_pc = on && crate::distant::Distant::nouveau().is_some_and(|d| d.nom().is_some());
+                toast::show(texte_apercu(on, &self.backend, malgache, autre_pc), ToastKind::Info);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCorrectionAuto => {
@@ -5022,15 +5026,18 @@ mod tests {
         assert_eq!(CorrectCtx::for_tests(&s).command(&transcript("En bois, rit !", false)), Some(Command::Correct));
     }
 
-    /// Mode auto : seulement allumé, hors pilote et réunion, avec un service ; sinon la minuterie
-    /// ne s'arme pas et rien n'est sondé.
     #[test]
     fn textes_de_l_apercu() {
-        assert_eq!(texte_apercu(false, &BackendState::Loading), "Aperçu en direct éteint.");
-        assert!(texte_apercu(true, &BackendState::CpuFallback { reason: "x".into() }).contains("pas le cas"));
-        assert!(!texte_apercu(true, &BackendState::Gpu { device_name: "x".into() }).contains("pas le cas"));
+        assert_eq!(texte_apercu(false, &BackendState::Loading, true, true), "Aperçu en direct éteint.");
+        assert!(texte_apercu(true, &BackendState::CpuFallback { reason: "x".into() }, false, false).contains("pas le cas"));
+        let gpu = BackendState::Gpu { device_name: "x".into() };
+        assert!(texte_apercu(true, &gpu, false, false).contains("pendant que vous parlez"));
+        assert!(texte_apercu(true, &gpu, true, false).contains("malgache"));
+        assert!(texte_apercu(true, &gpu, false, true).contains("autre PC"));
     }
 
+    /// Mode auto : seulement allumé, hors pilote et réunion, avec un service ; sinon la minuterie
+    /// ne s'arme pas et rien n'est sondé.
     #[test]
     fn correction_auto_conditions() {
         let mut k = CorrectCtx::for_tests(&CommandSettings::default());

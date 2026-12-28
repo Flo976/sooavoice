@@ -30,7 +30,8 @@ finale de ~0,1 s. Ni la vraie voix de Florent, ni Radeon / Arc n'ont été mesur
   est éteint, et d'elle-même après 3 s sans nouvelle passe.
 - La phrase finale passe toujours avant : une passe en cours est interrompue à la fin de la phrase.
 - Aucune passe ne commence pendant un silence.
-- Carte lente ou occupée : après une passe de plus de 300 ms, l'aperçu est suspendu 10 s. (Ajouts après essai avec une carte occupée à 100 % par un
+- Carte lente ou occupée : après une passe de plus de 300 ms, l'aperçu est suspendu 10 s, puis deux fois
+  plus longtemps à chaque nouvel essai trop lent (320 s au plus). (Ajouts après essai avec une carte occupée à 100 % par un
   autre programme : des phrases finales étaient retardées jusqu'à 0,8 s.)
 - Une passe en échec est ignorée ; elle ne fait jamais basculer la dictée sur le processeur et ne
   compte pas dans la surveillance « GPU trop lent ».
