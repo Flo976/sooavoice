@@ -8,6 +8,7 @@
 
 pub mod autostart;
 pub mod clipboard;
+pub mod admin;
 pub mod foreground;
 pub mod hotkeys;
 pub mod inject;

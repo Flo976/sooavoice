@@ -166,13 +166,23 @@ transcription complète de la phrase corrige ce qui diffère : c'est le même te
   le processeur ou un autre PC transcrit, en malgache, en mode pilote, en réunion, et quand la saisie
   est réglée sur le presse-papiers.
 
+### Dicter dans une fenêtre administrateur
+
+Windows interdit à un programme normal de taper dans une fenêtre administrateur. Pour lever ce
+blocage, lancer une fois `scripts\admin.ps1` dans un PowerShell administrateur : Sooavoice démarre
+ensuite toujours en administrateur, sans invite. `scripts\admin.ps1 -Retirer` annule ce choix.
+
+**Risque** : le mode pilote (Claude) et les applications que Sooavoice ouvre sont alors administrateur
+aussi, et un programme malveillant qui remplacerait `sooavoice.exe` le deviendrait. L'invite de
+Windows (contrôle de compte) et l'écran verrouillé restent toujours hors d'atteinte.
+
 ### Quand le texte n'est pas tapé
 
 Dans certains cas Sooavoice ne peut pas taper, ou s'arrête en cours de phrase :
 
 | Cas | Ce qui se passe |
 |---|---|
-| Fenêtre lancée « en tant qu'administrateur » (ou fenêtre protégée) | Windows jetterait les frappes : rien n'est tapé |
+| Fenêtre lancée « en tant qu'administrateur » (ou fenêtre protégée) | Windows jetterait les frappes : rien n'est tapé, sauf si Sooavoice est lui-même en administrateur (voir ci-dessus) |
 | Ctrl, Alt, Maj ou Win tenu quand la phrase arrive | attente de 1,5 s, puis rien n'est tapé |
 | Ctrl, Alt ou Win enfoncé **pendant** la frappe d'une longue phrase, ou changement de fenêtre | la frappe s'arrête proprement |
 | Barre des tâches, fenêtre de Sooavoice, menu ouvert | rien n'est tapé |

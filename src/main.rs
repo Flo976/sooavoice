@@ -463,6 +463,9 @@ fn main() -> std::process::ExitCode {
     // Mode application : ce processus surveille une copie de lui-même (relance après un abort CUDA).
     // Le surveillant ne crée aucune fenêtre : pas d'entrée séparée dans la barre des tâches.
     if app_mode && supervisor::should_supervise() {
+        if win::admin::relayer(&args) {
+            return std::process::ExitCode::SUCCESS;
+        }
         let code = supervisor::run(&args);
         return std::process::ExitCode::from((code as u32).min(255) as u8);
     }

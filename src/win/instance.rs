@@ -76,6 +76,21 @@ pub fn is_running() -> bool {
     unsafe { FindWindowExW(Some(HWND_MESSAGE), None, PCWSTR(class.as_ptr()), PCWSTR::null()).is_ok_and(|h| !h.is_invalid()) }
 }
 
+/// Prévient l'instance en cours de ce lancement.
+pub fn prevenir_la_premiere() -> bool {
+    notify_first(MSG_WINDOW_CLASS)
+}
+
+/// Sooavoice en administrateur : laisse un lancement normal le prévenir ou lui demander de quitter
+/// (Windows jetterait ces deux messages). Aucun autre message n'est ouvert.
+pub fn accepter_les_lancements_normaux(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, MSGFLT_ALLOW};
+    for m in [WM_APP_SECOND_INSTANCE, WM_APP_QUIT] {
+        // SAFETY : fenêtre de ce processus.
+        let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None) };
+    }
+}
+
 /// Prévient la 1re instance ; elle peut être en train de démarrer : jusqu'à 2 s d'essais.
 /// Renvoie vrai si le message a été posté.
 fn notify_first(class: &str) -> bool {
