@@ -27,6 +27,14 @@ continue de 25 s (coupée en deux). Ni vraie voix, ni bruit, ni Radeon / Arc.
 Dans la maquette, une passe en cours a retardé d'environ 0,1 s la phrase finale coupée à 18 s ;
 l'application interrompt cette passe.
 
+**Application réelle** (audio, VAD, moteur ; `chaine_reelle_avec_et_sans_apercu`, 3 phrases, une seule
+série) : 23 aperçus ; phrases finales en 249, 222 et 263 ms avec aperçu, 262, 238 et 217 ms sans ; même
+texte. Une passe s'arrête 1 à 18 ms après la fin de la phrase.
+
+Carte saturée par un autre programme : avant la suspension automatique, des phrases finales étaient
+retardées jusqu'à 0,8 s. Avec elle, l'aperçu devient rare ; les délais varient trop dans ce cas, même
+sans aperçu, pour chiffrer le retard restant.
+
 ## Mode pilote : délais (18 décembre 2026)
 
 **Aucune mesure n'a encore été faite** sur le pilote fusionné (cerveau Claude, ouvertures et
