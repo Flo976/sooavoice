@@ -1583,7 +1583,7 @@ fn engine_thread(
         let ici = distant.borrow().as_ref().is_none_or(|d| d.nom().is_none());
         let t0 = Instant::now();
         let text = if ici && segments.is_empty() && !a.perimee(&d) { core.apercu(&d, vocab, a) } else { None };
-        a.finie(text.is_some().then(|| t0.elapsed()));
+        a.finie(t0.elapsed(), text.is_some());
         if let Some(text) = text
             && !a.perimee(&d)
         {

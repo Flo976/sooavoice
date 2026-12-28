@@ -159,6 +159,8 @@ Une bulle près du bouton flottant montre la phrase en cours, mise à jour envir
 - La bulle ne prend jamais le focus, laisse passer les clics et n'apparaît **ni dans les captures ni
   dans les partages d'écran**. Son texte n'est ni journalisé ni gardé dans l'historique.
 - La carte graphique travaille pendant que vous parlez, et plus seulement aux pauses.
+- Carte graphique lente, ou occupée par un autre programme : l'aperçu se suspend de lui-même et
+  réessaie toutes les 10 s, pour ne pas retarder vos phrases.
 - Pas d'aperçu quand le processeur transcrit, quand un autre PC est réglé pour transcrire, en
   malgache, en mode pilote et en réunion.
 

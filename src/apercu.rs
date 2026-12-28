@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 /// Temps entre deux passes, et avant la première.
 const INTERVALLE: Duration = Duration::from_millis(600);
+/// Au-delà, la carte est trop lente ou prise par un autre programme : une passe déborderait sur la
+/// phrase finale (le calcul déjà confié à la carte ne s'interrompt pas). Aperçu suspendu.
+const PASSE_TROP_LENTE: Duration = Duration::from_millis(300);
+const SUSPENSION: Duration = Duration::from_secs(10);
 
 /// Phrase en cours à transcrire pour l'affichage (16 kHz mono).
 pub struct Demande {
@@ -81,8 +85,9 @@ impl Apercu {
         }
         let mut r = self.0.rythme.lock().unwrap_or_else(|e| e.into_inner());
         let depuis = r.derniere.map_or(debut, |d| d.max(debut));
-        // Carte lente : au plus la moitié de son temps pour l'aperçu.
-        if r.occupe || now.saturating_duration_since(depuis) < INTERVALLE.max(r.duree * 2) {
+        // Suspension comptée depuis la dernière passe, même si une autre phrase a commencé depuis.
+        let suspendu = r.duree > PASSE_TROP_LENTE && r.derniere.is_some_and(|d| now.saturating_duration_since(d) < SUSPENSION);
+        if r.occupe || suspendu || now.saturating_duration_since(depuis) < INTERVALLE {
             return false;
         }
         r.occupe = true;
@@ -96,12 +101,13 @@ impl Apercu {
         self.0.rx.clone()
     }
 
-    /// Demande traitée ; `duree` d'une passe menée à son terme (None : sautée ou interrompue).
-    pub fn finie(&self, duree: Option<Duration>) {
+    /// Demande traitée en `duree`. Passe sautée ou interrompue (`complete` faux) : sa durée ne
+    /// compte que si elle allonge la dernière connue.
+    pub fn finie(&self, duree: Duration, complete: bool) {
         let mut r = self.0.rythme.lock().unwrap_or_else(|e| e.into_inner());
         r.occupe = false;
-        if let Some(d) = duree {
-            r.duree = d;
+        if complete || duree > r.duree {
+            r.duree = duree;
         }
     }
 }
@@ -129,22 +135,28 @@ mod tests {
         assert!(!a.proposer(t, t + ms(5_000), Vec::new), "une demande est déjà en cours");
         let d = a.demandes().try_recv().unwrap();
         assert_eq!((d.phrase, d.samples.len()), (a.phrase(), 1));
-        a.finie(Some(ms(80)));
+        a.finie(ms(80), true);
         assert!(!a.proposer(t, t + ms(1_199), Vec::new));
         assert!(a.proposer(t, t + ms(1_200), Vec::new));
     }
 
     #[test]
-    fn carte_lente_intervalle_double_de_la_passe() {
+    fn carte_occupee_apercu_suspendu_dix_secondes() {
         let a = Apercu::new(true);
         let t = Instant::now();
         assert!(a.proposer(t, t + ms(600), Vec::new));
-        a.finie(Some(ms(500)));
-        assert!(!a.proposer(t, t + ms(1_599), Vec::new));
-        assert!(a.proposer(t, t + ms(1_600), Vec::new));
-        // Une passe interrompue ne dit rien de la vitesse de la carte.
-        a.finie(None);
-        assert!(!a.proposer(t, t + ms(2_599), Vec::new));
+        // Même interrompue, une passe de plus de 300 ms compte.
+        a.finie(ms(301), false);
+        a.phrase_close();
+        let suite = t + ms(5_000);
+        assert!(!a.proposer(suite, t + ms(10_599), Vec::new), "autre phrase, toujours suspendu");
+        assert!(a.proposer(suite, t + ms(10_600), Vec::new), "nouvel essai");
+        // Interrompue tôt : ne dit pas que la carte est redevenue rapide.
+        a.finie(ms(20), false);
+        assert!(!a.proposer(suite, t + ms(20_599), Vec::new));
+        assert!(a.proposer(suite, t + ms(20_600), Vec::new));
+        a.finie(ms(80), true);
+        assert!(a.proposer(suite, t + ms(21_200), Vec::new), "carte libre : rythme normal");
     }
 
     #[test]

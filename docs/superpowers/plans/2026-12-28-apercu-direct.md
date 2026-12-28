@@ -15,7 +15,7 @@ augmente à chaque phrase close : il périme les demandes et interrompt la passe
 
 ## Global Constraints
 
-- Intervalle 600 ms ; double de la dernière passe si elle dépasse 300 ms. Extinction seule : 3 s.
+- Intervalle 600 ms ; suspension de 10 s après une passe de plus de 300 ms. Extinction seule : 3 s.
 - `apercu_direct` = false par défaut. Libellé du menu : « Aperçu en direct ».
 - Jamais de texte provisoire dans le journal. Aucune nouvelle dépendance.
 - `set_abort_callback_safe` de whisper-rs 0.16 est incorrecte (pointeur relu sous un autre type) :
@@ -33,9 +33,9 @@ augmente à chaque phrase close : il périme les demandes et interrompt la passe
 ### Task 1: `src/apercu.rs`
 **Produces:** `Apercu::new(actif: bool) -> Apercu` (Clone) ; `set_actif(bool)`, `actif()`,
 `phrase() -> u64`, `phrase_close()`, `proposer(debut: Instant, now: Instant, f: impl FnOnce() -> Vec<f32>) -> bool`,
-`demandes() -> Receiver<Demande>`, `perimee(&Demande) -> bool`, `finie(Duration)` ;
+`demandes() -> Receiver<Demande>`, `perimee(&Demande) -> bool`, `finie(Duration, complete: bool)` ;
 `Demande { phrase: u64, samples: Vec<f32> }`.
-- [ ] Tests : pas avant 600 ms ; une seule demande à la fois ; intervalle allongé ; phrase close ou réglage éteint → périmée ; éteint → rien.
+- [ ] Tests : pas avant 600 ms ; une seule demande à la fois ; suspension ; phrase close ou réglage éteint → périmée ; éteint → rien.
 - [ ] Code, tests verts.
 
 ### Task 2: moteur (`src/engine.rs`, `src/types.rs`)

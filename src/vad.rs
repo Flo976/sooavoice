@@ -444,9 +444,9 @@ impl Segmenter {
     }
 
     /// Aperçu en direct : début de la phrase de dictée en cours. None au repos, en réunion, et pour
-    /// ce qui s'adresse au pilote.
+    /// ce qui s'adresse au pilote ; ni dans un silence : la phrase finale va peut-être partir.
     pub fn apercu_debut(&self) -> Option<Instant> {
-        if self.triggered && !self.meeting && !self.pilot && !self.ptt { self.speech_start_at } else { None }
+        if self.triggered && self.silence_run == 0 && !self.meeting && !self.pilot && !self.ptt { self.speech_start_at } else { None }
     }
 
     /// Audio de la phrase en cours, marge avant comprise.
@@ -865,7 +865,9 @@ pub(crate) mod tests {
         assert_eq!(s.apercu_debut(), Some(t0 + Duration::from_millis(320)));
         let a = s.apercu_samples();
         assert_eq!((a[0] as usize, *a.last().unwrap() as usize), (3, 29), "7 trames de marge, puis la parole");
-        assert_eq!(feed(&mut s, 30, 30, t0).len(), 1);
+        feed(&mut s, 30, 1, t0);
+        assert!(s.in_speech() && s.apercu_debut().is_none(), "silence");
+        assert_eq!(feed(&mut s, 31, 29, t0).len(), 1);
         assert_eq!(s.apercu_debut(), None, "phrase close");
 
         let mut s = neuf();
