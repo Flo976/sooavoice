@@ -2,6 +2,15 @@
 
 Validée par Florent le 28 décembre 2026.
 
+> **Remplacée le jour même.** Après installation, Florent a demandé que le texte s'écrive dans la
+> fenêtre concernée, pas dans une bulle : l'approche 2 est retenue et la bulle supprimée. Restent
+> valables ici : le rythme, la suspension, l'interruption et le hors périmètre. Le risque de
+> l'approche 2 est tenu ainsi (`src/en_direct.rs`) : dernier mot retenu ; rien n'est effacé que
+> Sooavoice n'ait tapé, dans le même champ, sans saisie de l'utilisateur depuis ; champ relu avant
+> d'effacer quand il est lisible (pas dans un terminal) ; au moindre doute, la suite est ajoutée sans
+> correction ; début à partir de quatre mots reconnus, pour les commandes vocales ; presse-papiers
+> jamais touché par un texte provisoire.
+
 **But.** Voir ses mots s'afficher pendant qu'on parle, sans attendre la pause. Le texte tapé au
 curseur ne change pas : même transcription finale, même frappe.
 

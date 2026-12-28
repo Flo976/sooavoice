@@ -539,7 +539,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
         CheckMenuItem::with_id(ID_CORRECT_CMD, "Commande « Amboary » (corriger)", true, menu.correct_command, None);
     let correction_auto =
         CheckMenuItem::with_id(ID_CORRECTION_AUTO, correction_auto_text(menu), true, menu.correction_auto, None);
-    let apercu = CheckMenuItem::with_id(ID_APERCU, "Aperçu en direct", true, menu.apercu_direct, None);
+    let apercu = CheckMenuItem::with_id(ID_APERCU, "Frappe en direct", true, menu.apercu_direct, None);
     let delai_sub = Submenu::new("Correction automatique après", true);
     let mut delai_silence = Vec::new();
     for n in DELAI_SILENCE_CHOICES {

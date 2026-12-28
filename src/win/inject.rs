@@ -390,41 +390,16 @@ pub(crate) fn send(inputs: &[INPUT]) -> u32 {
     unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
 }
 
+/// Frappe interrompue : ce qui n'est pas parti commence à l'octet `debut`.
+struct Interrompue {
+    debut: usize,
+    tapes: usize,
+    raison: NotTypedReason,
+}
+
 fn type_unicode(text: &str, settings: &InjectionSettings, target_hwnd: isize) -> InjectOutcome {
-    let chunks = plan_chunks_pos(text, settings.chunk_chars as usize);
-    let total = chunks.len();
-    let total_chars = text.chars().count();
-    let mut typed = 0usize;
-    for (i, chunk) in chunks.iter().enumerate() {
-        if i > 0 {
-            // Entre deux paquets : l'utilisateur a pu appuyer sur Ctrl/Alt (les lettres suivantes
-            // deviendraient des raccourcis) ou changer de fenêtre. On s'arrête proprement.
-            if foreground::modifiers_down() {
-                return leave_in_clipboard(&text[chunk.start..], NotTypedReason::ModifiersHeld, typed, total_chars);
-            }
-            let fg = foreground::foreground_window().map(|w| w.hwnd);
-            if fg != Some(target_hwnd) {
-                return leave_in_clipboard(
-                    &text[chunk.start..],
-                    NotTypedReason::SendInputRefused("la fenêtre active a changé pendant la frappe".into()),
-                    typed,
-                    total_chars,
-                );
-            }
-        }
-        let sent = send(&chunk.inputs);
-        if sent as usize != chunk.inputs.len() {
-            // SendInput renvoie 0 si l'entrée est bloquée (écran verrouillé, bureau sécurisé).
-            let err = windows::core::Error::from_thread();
-            let why = format!("{sent}/{} frappes acceptées, paquet {}/{total} : {}", chunk.inputs.len(), i + 1, err.message());
-            // Un paquet accepté en partie : on ne sait pas exactement où la frappe s'est arrêtée,
-            // on remet tout le paquet dans le presse-papiers.
-            return leave_in_clipboard(&text[chunk.start..], NotTypedReason::SendInputRefused(why), typed, total_chars);
-        }
-        typed += chunk.chars;
-        if i + 1 < total && settings.chunk_delay_ms > 0 {
-            std::thread::sleep(ms(settings.chunk_delay_ms));
-        }
+    if let Err(i) = frapper(text, settings, target_hwnd) {
+        return leave_in_clipboard(&text[i.debut..], i.raison, i.tapes, text.chars().count());
     }
     let utf16_units = text
         .chars()
@@ -432,6 +407,56 @@ fn type_unicode(text: &str, settings: &InjectionSettings, target_hwnd: isize) ->
         .map(char::len_utf16)
         .sum();
     InjectOutcome::Typed { utf16_units }
+}
+
+/// Texte provisoire (frappe en direct) : tapé sans jamais toucher au presse-papiers ni attendre.
+/// L'appelant a vérifié la fenêtre. Erreur : (caractères tapés, raison).
+pub fn taper_provisoire(text: &str, settings: &InjectionSettings, target_hwnd: isize) -> Result<(), (usize, NotTypedReason)> {
+    frapper(text, settings, target_hwnd).map_err(|i| (i.tapes, i.raison))
+}
+
+/// Un texte provisoire peut-il être tapé dans cette fenêtre, là, sans attendre ? Mêmes refus que la
+/// dictée, sans message : la phrase finale les dira.
+pub fn provisoire_possible(settings: &InjectionSettings, target: &WindowInfo, details: &foreground::TargetDetails) -> bool {
+    settings.mode != InjectMode::Clipboard
+        && foreground::input_desktop_is_default()
+        && !foreground::modifiers_down()
+        && foreground::refuse_reason(target, details, std::process::id(), foreground::current_process_elevated()).is_none()
+        && terminal_refusal(settings, target, details).is_none()
+}
+
+fn frapper(text: &str, settings: &InjectionSettings, target_hwnd: isize) -> Result<(), Interrompue> {
+    let chunks = plan_chunks_pos(text, settings.chunk_chars as usize);
+    let total = chunks.len();
+    let mut typed = 0usize;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let arret = |raison| Err(Interrompue { debut: chunk.start, tapes: typed, raison });
+        if i > 0 {
+            // Entre deux paquets : l'utilisateur a pu appuyer sur Ctrl/Alt (les lettres suivantes
+            // deviendraient des raccourcis) ou changer de fenêtre. On s'arrête proprement.
+            if foreground::modifiers_down() {
+                return arret(NotTypedReason::ModifiersHeld);
+            }
+            let fg = foreground::foreground_window().map(|w| w.hwnd);
+            if fg != Some(target_hwnd) {
+                return arret(NotTypedReason::SendInputRefused("la fenêtre active a changé pendant la frappe".into()));
+            }
+        }
+        let sent = send(&chunk.inputs);
+        if sent as usize != chunk.inputs.len() {
+            // SendInput renvoie 0 si l'entrée est bloquée (écran verrouillé, bureau sécurisé).
+            // Un paquet accepté en partie : on ne sait pas exactement où la frappe s'est arrêtée,
+            // tout le paquet compte comme non tapé.
+            let err = windows::core::Error::from_thread();
+            let why = format!("{sent}/{} frappes acceptées, paquet {}/{total} : {}", chunk.inputs.len(), i + 1, err.message());
+            return arret(NotTypedReason::SendInputRefused(why));
+        }
+        typed += chunk.chars;
+        if i + 1 < total && settings.chunk_delay_ms > 0 {
+            std::thread::sleep(ms(settings.chunk_delay_ms));
+        }
+    }
+    Ok(())
 }
 
 /// Collage : le texte est proposé en « rendu différé » (WM_RENDERFORMAT), ce qui prouve que la
@@ -490,7 +515,7 @@ fn paste(text: &str, settings: &InjectionSettings, terminal: bool) -> InjectOutc
 
 /// Laisse `text` (la phrase, ou ce qui n'a pas été tapé) dans le presse-papiers, sans
 /// restauration : le contenu précédent est remplacé, ce que dit le message de la bulle.
-fn leave_in_clipboard(text: &str, reason: NotTypedReason, typed_chars: usize, total_chars: usize) -> InjectOutcome {
+pub fn leave_in_clipboard(text: &str, reason: NotTypedReason, typed_chars: usize, total_chars: usize) -> InjectOutcome {
     let in_clipboard = clipboard::set_text_private(text).is_ok();
     let total_chars = if total_chars == 0 { text.chars().count() } else { total_chars };
     InjectOutcome::NotTyped(NotTyped { reason, typed_chars, total_chars, in_clipboard })

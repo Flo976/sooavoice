@@ -30,6 +30,8 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Comme `SEQ`, mais compte AUSSI les combinaisons avec Ctrl / Alt / Win (Ctrl+Z, Ctrl+←, Ctrl+V,
 /// Alt+Tab…) : tout ce qui a pu déplacer le curseur ou changer le texte. Sert à « Sooaclean ».
 static STRICT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Clics seuls : ils peuvent changer de champ sans changer de fenêtre.
+static CLICS: AtomicU64 = AtomicU64::new(0);
 /// Dernière fenêtre au premier plan qui n'est ni à Sooavoice ni au shell (HWND en entier).
 static LAST_REAL_FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -46,6 +48,11 @@ pub fn seq() -> u64 {
 /// exclues). Tant qu'il ne change pas, l'utilisateur n'a rien tapé ni cliqué.
 pub fn strict_seq() -> u64 {
     STRICT_SEQ.load(Ordering::Relaxed)
+}
+
+/// Nombre de clics réels de l'utilisateur.
+pub fn clics() -> u64 {
+    CLICS.load(Ordering::Relaxed)
 }
 
 /// Vrai si le compteur fonctionne.
@@ -173,6 +180,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         // SAFETY : lparam pointe sur un MSLLHOOKSTRUCT pour WH_MOUSE_LL.
         let s = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if s.flags & LLMHF_INJECTED == 0 && !own_window_at(s.pt) {
+            CLICS.fetch_add(1, Ordering::Relaxed);
             SEQ.fetch_add(1, Ordering::Relaxed);
             STRICT_SEQ.fetch_add(1, Ordering::Relaxed);
         }

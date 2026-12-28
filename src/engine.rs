@@ -15,7 +15,7 @@ use crate::types::{
 };
 use crate::vocab;
 use anyhow::{Context, Result, anyhow, bail};
-use crate::apercu::{Apercu, Demande};
+use crate::apercu::{Apercu, Demande, Provisoire};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::VecDeque;
 use std::ffi::CStr;
@@ -1004,7 +1004,7 @@ impl Core {
         Ok(CoreOutput { text, raw_text: raw.text, discard_reason, inference_ms, backend: kind })
     }
 
-    /// Texte provisoire de la phrase en cours, pour l'affichage seul : glouton, interrompu dès que
+    /// Texte provisoire de la phrase en cours, pour la frappe en direct : glouton, interrompu dès que
     /// la demande est périmée. Ok(None) : rien à montrer ; Err : passe sautée, interrompue ou en
     /// échec. N'a aucun effet sur la dictée (ni bascule sur le processeur, ni surveillance « GPU trop lent »).
     fn apercu(&mut self, d: &Demande, vocab: &VocabSnapshot, a: &Apercu) -> Result<Option<String>> {
@@ -1518,6 +1518,9 @@ fn engine_thread(
                         let reason = o.discard_reason.unwrap_or_default();
                         tracing::info!(segment = seg.id, audio_ms = audio_ms(seg.samples.len()), motif = %reason, "segment jeté");
                         emit(EngineEvent::Discarded { segment_id: seg.id, reason });
+                        if let Some(a) = apercu.borrow().as_ref().filter(|_| !seg.meeting && !seg.pilot) {
+                            a.publier(Provisoire::Rejetee { debut: seg.speech_start_at, fin: seg.detected_at });
+                        }
                     }
                 }
             }
@@ -1579,7 +1582,7 @@ fn engine_thread(
         }
     };
 
-    // Phrase en cours, pour l'affichage : seulement si rien de définitif n'attend, et sur ce PC.
+    // Phrase en cours, pour la frappe en direct : seulement si rien de définitif n'attend, et sur ce PC.
     let montrer_apercu = |core: &mut Core, vocab: &VocabSnapshot, d: Demande| {
         let a = apercu.borrow();
         let Some(a) = a.as_ref() else { return };
@@ -1590,7 +1593,7 @@ fn engine_thread(
         if let Some(Ok(Some(text))) = passe
             && !a.perimee(&d)
         {
-            emit(EngineEvent::Apercu { phrase: d.phrase, text });
+            a.publier(Provisoire::Texte { phrase: d.phrase, prise: d.prise, text });
         }
     };
 

@@ -2,7 +2,6 @@
 //! Tout ce module s'exécute sur le thread principal (fenêtres Win32 liées à leur thread).
 //! Dépendances : `types` uniquement (plus `config`/`history` pour « Ouvrir le dossier »).
 
-pub mod apercu;
 pub mod dialogs;
 pub mod float;
 pub mod forms;

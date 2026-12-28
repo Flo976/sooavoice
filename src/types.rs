@@ -166,8 +166,6 @@ pub enum EngineEvent {
     /// Segment jeté (vide, hallucination, trop court) — pour le banc et les logs.
     Discarded { segment_id: u64, reason: String },
     Error(String),
-    /// Aperçu en direct : texte provisoire de la phrase en cours (jamais journalisé).
-    Apercu { phrase: u64, text: String },
     /// Langue effective de la dictée après `EngineHandle::set_dictation_mode` (ou au démarrage) ;
     /// `error` : le modèle malgache n'a pas pu être chargé, la dictée reste en français.
     DictationMode { malagasy: bool, error: Option<String> },
@@ -592,7 +590,7 @@ pub struct MenuState {
     pub correct_command: bool,
     /// Mode « correction auto » (`[correcteur] correction_auto`).
     pub correction_auto: bool,
-    /// Aperçu de la phrase en cours (`[ui] apercu_direct`).
+    /// Frappe en direct de la phrase en cours (`[ui] apercu_direct`).
     pub apercu_direct: bool,
     /// Silence (s) avant la correction auto (`[correcteur] delai_silence_s`).
     pub delai_silence_s: u32,
@@ -648,7 +646,7 @@ pub enum MenuAction {
     History,
     Hotkeys,
     ToggleFloat,
-    /// « Aperçu en direct ».
+    /// « Frappe en direct ».
     ToggleApercu,
     ToggleAutostart,
     /// « Utiliser le processeur (sans carte graphique) ».
@@ -909,7 +907,7 @@ pub struct UiSettings {
     pub float_visible: bool,              // true
     pub float_pos: Option<(i32, i32)>,    // None = bas droite
     pub float_size: u32,                  // 48 (px à 100 %)
-    /// Phrase en cours affichée dans une bulle pendant qu'elle est dite.
+    /// Phrase en cours tapée au curseur pendant qu'elle est dite.
     pub apercu_direct: bool,              // false
 }
 

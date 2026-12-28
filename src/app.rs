@@ -16,7 +16,8 @@ use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
 use crate::correct::{Annulation, CorrectHandle, CorrectService, Moteur, Reponse};
-use crate::apercu::Apercu;
+use crate::apercu::{Apercu, Provisoire};
+use crate::en_direct::{self, EnDirect, Suite};
 use crate::correction_auto::{self, Action as AutoAction, Minuterie, Observation};
 use crate::reecriture::{self, Demande};
 use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
@@ -207,6 +208,8 @@ pub struct CleanCtx {
     /// Gestes injectés des sous-commandes du pilote (voir [`Gestes`]), sur le même epoch.
     gestes: Arc<Gestes>,
     typed: Mutex<TypedBuffer>,
+    /// Phrase en cours de frappe en direct (thread de sortie seul, sous `INPUT_LOCK`).
+    direct: Mutex<Option<EnDirect>>,
     prev_forced_cut: AtomicBool,
     /// Jonction après une réécriture de « Amboary » (autre thread) : reprise par `deliver`, sous
     /// `INPUT_LOCK`, dans le `*last` de `sv-output`.
@@ -230,6 +233,7 @@ impl CleanCtx {
             gestes: Arc::new(Gestes::new(epoch.clone())),
             epoch,
             typed: Mutex::new(TypedBuffer::default()),
+            direct: Mutex::new(None),
             prev_forced_cut: AtomicBool::new(false),
             last_pending: Mutex::new(None),
         }
@@ -285,6 +289,10 @@ impl CleanCtx {
 
     fn buffer(&self) -> std::sync::MutexGuard<'_, TypedBuffer> {
         self.typed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn direct(&self) -> std::sync::MutexGuard<'_, Option<EnDirect>> {
+        self.direct.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Plus rien d'effaçable (le curseur a bougé : collage, frappe interrompue…).
@@ -845,6 +853,38 @@ impl reecriture::Clavier for ClavierReel<'_> {
     }
 }
 
+/// Le clavier de la frappe en direct : frappe sans presse-papiers, terminal jamais relu (UI
+/// Automation y donne l'écran entier, pas la ligne de saisie).
+struct ClavierDirect<'a> {
+    reel: ClavierReel<'a>,
+    terminal: bool,
+}
+
+impl<'a> ClavierDirect<'a> {
+    fn nouveau(cc: &'a CleanCtx, injection: &'a InjectionSettings, cible: WindowInfo, details: foreground::TargetDetails) -> Self {
+        let terminal = foreground::is_terminal(&cible.process_name, &details.class);
+        Self { reel: ClavierReel { cc, injection, cible: Some(cible), details, presse_papiers: false }, terminal }
+    }
+}
+
+impl reecriture::Clavier for ClavierDirect<'_> {
+    fn contexte(&self) -> TypingContext {
+        self.reel.contexte()
+    }
+    fn modificateurs_relaches(&mut self) -> bool {
+        self.reel.modificateurs_relaches()
+    }
+    fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)> {
+        self.reel.effacer(n)
+    }
+    fn taper(&mut self, texte: &str) -> Result<(), (usize, NotTypedReason)> {
+        inject::taper_provisoire(texte, self.reel.injection, self.reel.cible.as_ref().map_or(0, |w| w.hwnd))
+    }
+    fn lire_champ(&mut self, n: usize) -> Option<reecriture::Champ> {
+        if self.terminal { None } else { champ_uia(n) }
+    }
+}
+
 /// Le champ qui a le focus selon UI Automation (délais bornés) : par TextPattern, les `n`
 /// caractères qui précèdent le curseur et s'il y a une sélection ; sinon (ou sans curseur lisible)
 /// la valeur entière par ValuePattern, comme `pilot/chatgpt.rs`. None : illisible.
@@ -1216,20 +1256,20 @@ fn texte_restaure(nom: &str, quoi: &str, raison: &NotTypedReason, presse_papiers
     format!("{nom} : {quoi} ({}), texte d'origine rétabli.{pp}", raison.describe())
 }
 
-/// Bulle affichée quand l'aperçu en direct change d'état.
+/// Bulle affichée quand la frappe en direct change d'état.
 fn texte_apercu(on: bool, backend: &BackendState, malgache: bool, autre_pc: bool) -> &'static str {
     match (on, backend) {
-        (false, _) => "Aperçu en direct éteint.",
-        (true, _) if malgache => "Aperçu en direct allumé. Il s'affichera en français : la dictée en malgache n'en a pas.",
-        (true, _) if autre_pc => "Aperçu en direct allumé. Il ne s'affiche pas tant qu'un autre PC est réglé pour transcrire vos phrases.",
+        (false, _) => "Frappe en direct éteinte.",
+        (true, _) if malgache => "Frappe en direct allumée. Elle marche en français seulement, pas en malgache.",
+        (true, _) if autre_pc => "Frappe en direct allumée. Elle ne marche pas tant qu'un autre PC est réglé pour transcrire vos phrases.",
         (true, BackendState::CpuFallback { .. } | BackendState::Distant { .. }) => {
-            "Aperçu en direct allumé. Il ne s'affiche que quand la carte graphique de ce PC transcrit, ce qui n'est pas le cas en ce moment."
+            "Frappe en direct allumée. Elle ne marche que quand la carte graphique de ce PC transcrit, ce qui n'est pas le cas en ce moment."
         }
-        (true, _) => "Aperçu en direct allumé : vos mots s'affichent pendant que vous parlez.",
+        (true, _) => "Frappe en direct allumée : vos mots s'écrivent pendant que vous parlez.",
     }
 }
 
-/// Audio de la dictée, relié à l'aperçu en direct.
+/// Audio de la dictée, relié à la frappe en direct.
 fn ouvrir_audio(
     vad_path: PathBuf,
     cfg: &Config,
@@ -1269,25 +1309,130 @@ fn resultat_label(r: &reecriture::Resultat) -> String {
 
 /// Boucle du thread `sv-output` : se termine quand le moteur ferme son canal.
 /// Entre deux phrases, la minuterie du mode « correction auto » est sondée (`AutoCorrection`).
-pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx) {
+/// Les textes provisoires de la frappe en direct passent après les phrases finales en attente, qui
+/// sont toujours celles d'avant.
+pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx, apercu: Apercu) {
     let mut last: Option<LastInjection> = None;
     let mut auto = AutoCorrection::default();
+    let textes = apercu.textes();
+    let livrer = |t: Transcript, last: &mut Option<LastInjection>, auto: &mut AutoCorrection| {
+        let envoye = deliver(&t, &ctx, last);
+        auto.apres_phrase(&t, &envoye, &ctx);
+    };
     loop {
-        let t = match auto.tic(&ctx) {
-            None => match rx.recv() {
-                Ok(t) => t,
+        let attente = auto.tic(&ctx).map_or_else(crossbeam_channel::never, crossbeam_channel::after);
+        crossbeam_channel::select! {
+            recv(rx) -> t => match t {
+                Ok(t) => livrer(t, &mut last, &mut auto),
                 Err(_) => break,
             },
-            Some(d) => match rx.recv_timeout(d) {
-                Ok(t) => t,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            recv(textes) -> p => {
+                while let Ok(t) = rx.try_recv() {
+                    livrer(t, &mut last, &mut auto);
+                }
+                match p {
+                    Ok(Provisoire::Texte { phrase, prise, text }) => {
+                        taper_en_direct(&ctx, &mut last, phrase, prise, &text, &|| apercu.actif() && apercu.phrase() == phrase);
+                    }
+                    Ok(Provisoire::Rejetee { debut, fin }) => {
+                        let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        oublier_autre_phrase(&ctx, debut, fin);
+                        retirer_direct(&ctx);
+                    }
+                    Err(_) => {}
+                }
             },
-        };
-        let envoye = deliver(&t, &ctx, &mut last);
-        auto.apres_phrase(&t, &envoye, &ctx);
+            recv(attente) -> _ => {}
+        }
     }
     debug!("sv-output terminé");
+}
+
+/// Frappe en direct : tape les mots sûrs de la phrase en cours. Sans effet, et sans message, là où
+/// la dictée ne taperait pas ; la phrase finale s'en charge.
+pub fn taper_en_direct(
+    ctx: &OutputCtx,
+    last: &mut Option<LastInjection>,
+    phrase: u64,
+    prise: Instant,
+    texte: &str,
+    en_cours: &dyn Fn() -> bool,
+) {
+    let Some(cc) = ctx.clean.as_ref() else { return };
+    // Saisie en cours ailleurs (correction, pilote) : ce texte est sauté, le suivant le remplacera.
+    let Ok(_guard) = INPUT_LOCK.try_lock() else { return };
+    if !en_cours() || !userinput::active() {
+        return;
+    }
+    if ctx.pilot.as_ref().is_some_and(|p| p.task_active() || p.accord_ouvert_avant(Instant::now())) {
+        return;
+    }
+    if route(&synergy::active_screen().screen, ctx.relays.as_deref()) != Route::Local {
+        return;
+    }
+    let Some(fg) = foreground::foreground_window() else { return };
+    let details = foreground::target_details(&fg);
+    if ctx.only_into.is_some_and(|h| h != fg.hwnd) || !inject::provisoire_possible(&ctx.injection, &fg, &details) {
+        return;
+    }
+    let mut direct = cc.direct();
+    let commence = direct.as_ref().is_some_and(|e| e.phrase == phrase);
+    let Some(sur) = en_direct::mots_surs(texte, commence) else { return };
+    if !commence {
+        // « Amboary » a réécrit la fin du texte depuis la dernière phrase : la jonction suit.
+        if let Some(l) = cc.take_last() {
+            *last = l;
+        }
+        annuler_corrections(ctx);
+        let prev = last.as_ref().filter(|l| l.hwnd == fg.hwnd && l.focus == details.focus && l.input_seq == userinput::seq());
+        *direct = Some(EnDirect::nouveau(phrase, cc.context(fg.hwnd, details.focus), prev.cloned(), prise));
+        direct.as_mut().unwrap().clics = userinput::clics();
+    }
+    let Some(e) = direct.as_mut() else { return };
+    let cible = joindre(ctx, sur, e.prev.as_ref(), fg.hwnd, e.debut, false);
+    e.avancer(&mut ClavierDirect::nouveau(cc, &ctx.injection, fg, details), &mut cc.buffer(), &cible);
+}
+
+/// Frappe en direct d'une autre phrase que celle dite de `debut` à `fin`, jamais conclue (erreur de
+/// transcription, session verrouillée) : elle reste comme elle est dans le champ.
+fn oublier_autre_phrase(ctx: &OutputCtx, debut: Instant, fin: Instant) {
+    if let Some(cc) = ctx.clean.as_ref() {
+        cc.direct().take_if(|e| !e.est(debut, fin));
+    }
+}
+
+/// Retire ce que la frappe en direct a tapé pour la phrase en cours. Faux : c'est resté dans le
+/// champ (l'utilisateur a tapé, cliqué ou changé de fenêtre). À appeler sous `INPUT_LOCK`.
+fn retirer_direct(ctx: &OutputCtx) -> bool {
+    let Some(cc) = ctx.clean.as_ref() else { return true };
+    let Some(mut e) = cc.direct().take() else { return true };
+    let Some(fg) = foreground::foreground_window() else { return e.tape.is_empty() };
+    let details = foreground::target_details(&fg);
+    if ctx.only_into.is_some_and(|h| h != fg.hwnd) {
+        return e.tape.is_empty();
+    }
+    e.retirer(&mut ClavierDirect::nouveau(cc, &ctx.injection, fg, details), &mut cc.buffer())
+}
+
+/// Comme [`retirer_direct`], avant une commande vocale : faux, et une bulle, si le texte est resté
+/// (la commande agirait sur un champ qui n'est pas celui que l'utilisateur croit).
+fn place_a_la_commande(ctx: &OutputCtx) -> bool {
+    let fait = retirer_direct(ctx);
+    if !fait {
+        ctx.events.send(AppEvent::Notify {
+            text: "Commande non exécutée : elle a été écrite dans le texte et n'a pas pu en être retirée.".into(),
+            kind: ToastKind::Warning,
+        });
+    }
+    fait
+}
+
+/// Jonction d'une phrase avec la précédente (espace, casse).
+fn joindre(ctx: &OutputCtx, texte: &str, prev: Option<&LastInjection>, hwnd: isize, quand: Instant, malgache: bool) -> String {
+    let mots = ctx.vocab.lock().map(|v| v.words.clone()).unwrap_or_default();
+    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
+    let smart = !malgache && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    vocab::join_with_previous(texte, prev, hwnd, quand, Duration::from_secs(ctx.injection.join_window_s as u64), smart, &mots)
 }
 
 /// Début de la parole d'une phrase : sa fin réelle moins la durée de son son.
@@ -1313,6 +1458,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         debug!(segment = t.segment_id, "phrase annulée (session verrouillée)");
         return String::new();
     }
+    oublier_autre_phrase(ctx, t.speech_start_at, t.detected_at);
     // Mode pilote (marqué au début de la parole) : un ordre, JAMAIS tapé. Il abandonne une
     // correction en cours et invalide le tampon : l'ordre (Ctrl+V, Ctrl+Z, Entrée…) changera le
     // champ par des frappes injectées, que ni le contexte ni le tampon ne voient.
@@ -1348,6 +1494,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         && p.mot_d_accord(&t.text)
     {
         info!(segment = t.segment_id, "réponse transmise au pilote (accord en attente)");
+        retirer_direct(ctx);
         ordre_du_pilote(ctx);
         p.utterance(Utterance {
             segment_id: t.segment_id,
@@ -1373,6 +1520,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         && if t.malagasy { p.is_stop_word(&t.text) } else { p.is_control_word(&t.text) }
     {
         info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
+        retirer_direct(ctx);
         ordre_du_pilote(ctx);
         p.utterance(Utterance {
             segment_id: t.segment_id,
@@ -1426,6 +1574,9 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     if let Some(pc) = ctx.paste.as_ref()
         && let Some(cmd) = pc.key_command(t)
     {
+        if !place_a_la_commande(ctx) {
+            return String::new();
+        }
         let cmd = match cmd {
             Ok(cmd) => cmd,
             Err(r) => {
@@ -1450,10 +1601,15 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         return String::new();
     }
     if let (Some(cc), Some(cmd)) = (ctx.clean.as_ref(), clean_cmd) {
-        run_clean_command(t, ctx, cc, cmd, last);
+        if place_a_la_commande(ctx) {
+            run_clean_command(t, ctx, cc, cmd, last);
+        }
         return String::new();
     }
     if correct_cmd == Some(Command::Correct) {
+        if !place_a_la_commande(ctx) {
+            return String::new();
+        }
         correction_demandee(t, ctx);
         return String::new();
     }
@@ -1475,43 +1631,64 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     let details = fg.as_ref().map(foreground::target_details).unwrap_or_default();
     let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
     let app = fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default();
-    let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
-    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
-    let smart = !t.malagasy && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     // Jonction (espace, casse) seulement si le curseur n'a pas pu bouger : même fenêtre, même
     // contrôle avec le focus, et aucune frappe ni aucun clic de l'utilisateur depuis.
     let input_seq = userinput::seq();
     let typing_ctx = ctx.clean.as_ref().map(|cc| cc.context(hwnd, details.focus));
     let prev = last.as_ref().filter(|l| l.focus == details.focus && l.input_seq == input_seq);
     let prev_owned = prev.cloned();
-    let text = vocab::join_with_previous(
-        &t.text,
-        prev,
-        hwnd,
-        Instant::now(),
-        Duration::from_secs(ctx.injection.join_window_s as u64),
-        smart,
-        &snap.words,
-    );
+    let text = joindre(ctx, &t.text, prev, hwnd, Instant::now(), t.malagasy);
     // Terminal (autorisé par allow_terminals) : jamais d'Entrée ni de Tab, le texte dicté ne
     // s'exécute pas tout seul. Le tampon de « Sooaclean » garde le texte réellement envoyé.
     let terminal = fg.as_ref().is_some_and(|w| foreground::is_terminal(&w.process_name, &details.class));
     let text = if terminal { inject::terminal_safe(&text).into_owned() } else { text };
-    let outcome = match (ctx.only_into, fg.as_ref()) {
-        (Some(h), _) if h != hwnd => InjectOutcome::not_typed(NotTypedReason::TestWindowLost, false),
-        (_, Some(w)) => inject::inject_into(&text, &ctx.injection, w, &details),
-        (_, None) => inject::inject_text(&text, &ctx.injection),
+    // Frappe en direct : le début est déjà dans le champ ; la fin qui diffère vient d'être effacée,
+    // il reste `a_taper`.
+    let mut direct = ctx.clean.as_ref().and_then(|cc| cc.direct().take()).filter(|e| !e.tape.is_empty());
+    let suite = match (direct.as_mut(), ctx.clean.as_ref(), fg.as_ref()) {
+        (Some(e), Some(cc), Some(w)) if ctx.only_into.is_none_or(|h| h == hwnd) => {
+            let finale = joindre(ctx, &t.text, e.prev.as_ref(), e.ctx.hwnd, e.debut, t.malagasy);
+            let finale = if terminal { inject::terminal_safe(&finale).into_owned() } else { finale };
+            let mut cl = ClavierDirect::nouveau(cc, &ctx.injection, w.clone(), details.clone());
+            let s = e.conclure(&mut cl, &mut cc.buffer(), &finale, userinput::clics() != e.clics);
+            Some((s, finale))
+        }
+        _ => None,
+    };
+    let suite_label = suite.as_ref().map_or("non", |(s, _)| match s {
+        Suite::Corrige(_) => "oui",
+        Suite::Reste(_) => "fin ajoutée sans correction",
+        Suite::Entier => "commencée dans une autre fenêtre",
+        Suite::Perdu(_) => "correction interrompue",
+    });
+    // Même si rien n'est ajouté, la phrase suivante se joint à la fin de celle-ci.
+    let dernier = suite.as_ref().map_or(text.as_str(), |(_, finale)| finale).chars().last();
+    // `text` : ce que le champ montre pour cette phrase ; `a_taper` : ce qu'il y manque.
+    let (text, a_taper, corrige) = match suite {
+        Some((Suite::Corrige(r), finale)) => (finale, Ok(r), true),
+        Some((Suite::Reste(r), _)) => (r.clone(), Ok(r), false),
+        Some((Suite::Perdu(r), finale)) => (finale, Err(r), false),
+        Some((Suite::Entier, _)) | None => (text.clone(), Ok(text), false),
+    };
+    let outcome = match (ctx.only_into, fg.as_ref(), &a_taper) {
+        (Some(h), _, _) if h != hwnd => InjectOutcome::not_typed(NotTypedReason::TestWindowLost, false),
+        (_, _, Err(r)) => inject::leave_in_clipboard(&t.text, r.clone(), 0, 0),
+        (_, Some(w), Ok(s)) => inject::inject_into(s, &ctx.injection, w, &details),
+        (_, None, Ok(s)) => inject::inject_text(s, &ctx.injection),
     };
     let done = Instant::now();
     let latency_ms = ms_between(t.detected_at, done);
     let delivered = outcome.delivered();
     if let (Some(cc), Some(before)) = (ctx.clean.as_ref(), typing_ctx) {
-        cc.after_delivery(&text, delivered, before, prev_owned.as_ref(), t.malagasy);
+        match direct.as_ref().filter(|_| corrige && delivered && userinput::strict_seq() == before.input_seq) {
+            Some(e) => e.finie(&mut cc.buffer(), &text),
+            None => cc.after_delivery(&text, delivered && !corrige, before, prev_owned.as_ref(), t.malagasy),
+        }
     }
     *last = delivered.then(|| LastInjection {
         hwnd,
         at: done,
-        last_char: text.chars().last(),
+        last_char: dernier,
         focus: details.focus,
         input_seq: userinput::seq(),
     });
@@ -1524,6 +1701,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         latence_totale_ms = latency_ms,
         backend = ?t.backend,
         resultat = %outcome_label(&outcome),
+        en_direct = suite_label,
         "phrase livrée"
     );
     // L'application cible est une trace d'activité : seulement au niveau debug.
@@ -2107,9 +2285,8 @@ struct App {
     correct_service: Option<CorrectService>,
     /// Mode « correction auto », partagé avec le thread de sortie.
     correction_auto: AutoPartage,
-    /// Aperçu en direct (partagé avec l'audio et le moteur), et phrase que montre la bulle.
+    /// Frappe en direct (partagée avec l'audio, le moteur et la sortie).
     apercu: Apercu,
-    apercu_montre: u64,
     /// Incrémenté à chaque mise en route de l'écoute : ce qui a été tapé avant n'est plus effaçable.
     listen_epoch: Arc<AtomicU64>,
     /// Mode réunion.
@@ -2352,9 +2529,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             correction_auto.clone(),
         ))),
     };
+    let textes = apercu.clone();
     let output = std::thread::Builder::new()
         .name("sv-output".into())
-        .spawn(move || output_loop(tr_rx, ctx))
+        .spawn(move || output_loop(tr_rx, ctx, textes))
         .context("création du thread sv-output")?;
 
     let mg_menu = crate::malgache::MenuSwitch::at_startup(&cfg.engine.dictation_language);
@@ -2410,7 +2588,6 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         correct_service,
         correction_auto,
         apercu,
-        apercu_montre: 0,
         listen_epoch,
         meeting: MeetingState::default(),
         mg_menu,
@@ -3272,7 +3449,6 @@ impl App {
     fn on_session_lock(&mut self, locked: bool) {
         self.locked = locked;
         if locked {
-            crate::ui::apercu::fermer();
             crate::voix::poignee().couper();
             // Une tâche du pilote s'arrête aussi (rien ne doit agir sur une session verrouillée).
             self.pilot_stop("session verrouillée");
@@ -3502,10 +3678,7 @@ impl App {
                 let on = !self.cfg.ui.apercu_direct;
                 self.cfg.ui.apercu_direct = on;
                 self.apercu.set_actif(on);
-                if !on {
-                    crate::ui::apercu::fermer();
-                }
-                info!(actif = on, "aperçu en direct");
+                info!(actif = on, "frappe en direct");
                 self.save_config();
                 let malgache = crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
                 let autre_pc = on && crate::distant::Distant::nouveau().is_some_and(|d| d.nom().is_some());
@@ -3668,25 +3841,11 @@ impl App {
                 self.backend = s;
             }
             EngineEvent::Busy { .. } => self.busy = true,
-            EngineEvent::Idle => {
-                self.busy = false;
-                if crate::apercu::a_retirer(self.apercu_montre, self.apercu.phrase()) {
-                    crate::ui::apercu::fermer_bientot();
-                }
-            }
-            EngineEvent::Apercu { phrase, text } => {
-                // Phrase finie depuis, ou réglage éteint : trop tard pour l'afficher.
-                if self.apercu.actif() && !self.locked && phrase == self.apercu.phrase() {
-                    self.apercu_montre = phrase;
-                    crate::ui::apercu::montrer(&text);
-                }
-            }
+            EngineEvent::Idle => self.busy = false,
             EngineEvent::Discarded { segment_id, reason } => {
                 debug!(segment = segment_id, "segment jeté : {reason}");
-                self.retirer_apercu();
             }
             EngineEvent::Error(e) => {
-                self.retirer_apercu();
                 error!("moteur : {e}");
                 toast::show(&format!("Erreur de transcription : {e}"), ToastKind::Error);
             }
@@ -3710,15 +3869,7 @@ impl App {
         }
     }
 
-    /// Phrase finale rendue : son aperçu disparaît (pas celui de la phrase suivante).
-    fn retirer_apercu(&self) {
-        if crate::apercu::a_retirer(self.apercu_montre, self.apercu.phrase()) {
-            crate::ui::apercu::fermer();
-        }
-    }
-
     fn on_output(&mut self, o: OutputEvent) {
-        self.retirer_apercu();
         let OutputEvent::Injected { outcome, .. } = o;
         if let InjectOutcome::NotTyped(n) = outcome {
             // Le message dépend de ce qui s'est réellement passé (partiel, presse-papiers ou non).
@@ -5028,7 +5179,7 @@ mod tests {
 
     #[test]
     fn textes_de_l_apercu() {
-        assert_eq!(texte_apercu(false, &BackendState::Loading, true, true), "Aperçu en direct éteint.");
+        assert_eq!(texte_apercu(false, &BackendState::Loading, true, true), "Frappe en direct éteinte.");
         assert!(texte_apercu(true, &BackendState::CpuFallback { reason: "x".into() }, false, false).contains("pas le cas"));
         let gpu = BackendState::Gpu { device_name: "x".into() };
         assert!(texte_apercu(true, &gpu, false, false).contains("pendant que vous parlez"));
@@ -6111,6 +6262,123 @@ mod tests {
                 notes_after.iter().any(|n| n.contains("rien à effacer")),
                 "bulle attendue quand il n'y a rien à effacer : {notes_after:?}"
             );
+        }
+    }
+
+    /// Frappe en direct dans une vraie zone de texte : mots tapés pendant la parole, fin corrigée,
+    /// commande jamais laissée, texte de l'utilisateur intact.
+    #[test]
+    #[ignore = "ouvre une zone de texte au premier plan (~3 s) et y tape"]
+    fn frappe_en_direct_reelle() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        userinput::start();
+        let t0 = Instant::now();
+        while !userinput::active() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(userinput::active(), "crochets clavier/souris non posés");
+        // SAFETY : fenêtre créée et détruite par ce test, messages pompés sur ce thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST, w!("EDIT"), w!("Texte de l'utilisateur."),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(0x0004 /* ES_MULTILINE */),
+                0, 0, 700, 240, None, None, None, None,
+            )
+            .unwrap();
+            let ours = || foreground::foreground_window().map(|f| f.hwnd) == Some(hwnd.0 as isize);
+            let _ = SetForegroundWindow(hwnd);
+            if !ours() {
+                use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                let _ = AttachThreadInput(GetCurrentThreadId(), fg_tid, true);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(GetCurrentThreadId(), fg_tid, false);
+            }
+            if !ours() {
+                let _ = DestroyWindow(hwnd);
+                panic!("Windows a refusé le premier plan à la fenêtre de test : rien n'est envoyé");
+            }
+            let pump = |d: Duration| {
+                let t = Instant::now();
+                let mut msg = MSG::default();
+                while t.elapsed() < d {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let len = "Texte de l'utilisateur.".encode_utf16().count();
+            let _ = SendMessageW(hwnd, 0x00B1 /* EM_SETSEL */, Some(WPARAM(len)), Some(LPARAM(len as isize)));
+            pump(Duration::from_millis(100));
+            let (tx, rx) = unbounded();
+            let ctx = OutputCtx {
+                pilot: None,
+                injection: InjectionSettings::default(),
+                history: None,
+                vocab: SharedVocab::default(),
+                log_text: false,
+                events: EventSink::detached(tx),
+                only_into: Some(hwnd.0 as isize),
+                paste: None,
+                relays: None,
+                remote_copy: Mutex::new(None),
+                clean: Some(Arc::new(CleanCtx::for_tests(&CommandSettings::default()))),
+                correct: None,
+            };
+            let mut last: Option<LastInjection> = None;
+            // Une phrase : textes provisoires, puis finale. Rend le champ avant et après la finale.
+            let mut dire = |phrase: u64, provisoires: &[&str], finale: &str| -> (String, String) {
+                let debut = Instant::now();
+                let sur_un_fil = |f: &mut (dyn FnMut() + Send)| std::thread::scope(|sc| {
+                    let h = sc.spawn(f);
+                    while !h.is_finished() {
+                        pump(Duration::from_millis(5));
+                    }
+                    h.join().unwrap();
+                });
+                let lire = || {
+                    pump(Duration::from_millis(60));
+                    let mut buf = vec![0u16; 4096];
+                    let n = SendMessageW(hwnd, WM_GETTEXT, Some(WPARAM(buf.len())), Some(LPARAM(buf.as_mut_ptr() as isize))).0;
+                    String::from_utf16_lossy(&buf[..n as usize])
+                };
+                for p in provisoires {
+                    sur_un_fil(&mut || taper_en_direct(&ctx, &mut last, phrase, Instant::now(), p, &|| true));
+                    pump(Duration::from_millis(30));
+                }
+                let avant = lire();
+                let now = Instant::now();
+                let t = Transcript {
+                    segment_id: u64::MAX / 2 + phrase,
+                    speech_start_at: debut,
+                    speech_end_at: now,
+                    detected_at: now,
+                    transcribed_at: now,
+                    pause_before_ms: 10_000,
+                    ..transcript(finale, false)
+                };
+                sur_un_fil(&mut || drop(deliver(&t, &ctx, &mut last)));
+                (avant, lire())
+            };
+            let a = dire(1, &["Je suis", "Je suis aller au marché", "Je suis allé au marché ce matin"], "Je suis allé au marché ce matin.");
+            let b = dire(2, &["Il y avait beaucoup de monde devant"], "Il y avait beaucoup de monde, devant l'étal.");
+            let c = dire(3, &["Fafao daholo tout de suite là"], "Fafao.");
+            let ok = ours();
+            let _ = DestroyWindow(hwnd);
+            eprintln!("{a:?}\n{b:?}\n{c:?}");
+            assert!(ok, "premier plan perdu pendant le test");
+            let user = "Texte de l'utilisateur.";
+            assert_eq!(a.0, format!("{user}Je suis allé au marché ce"));
+            assert_eq!(a.1, format!("{user}Je suis allé au marché ce matin."));
+            assert_eq!(b.0, format!("{} Il y avait beaucoup de monde", a.1));
+            assert_eq!(b.1, format!("{} Il y avait beaucoup de monde, devant l'étal.", a.1));
+            assert_eq!(c.0, format!("{} Fafao daholo tout de suite", b.1));
+            assert_eq!(c.1, format!("{} Il y avait", a.1), "commande retirée, puis 5 mots effacés");
+            assert!(rx.try_iter().all(|e| !matches!(e, AppEvent::Notify { .. })), "aucune bulle");
         }
     }
 }

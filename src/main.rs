@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod apercu;
+mod en_direct;
 mod app;
 mod apprendre;
 mod audio;

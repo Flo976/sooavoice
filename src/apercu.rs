@@ -1,6 +1,6 @@
-//! Aperçu en direct de la dictée : passage de la phrase en cours entre le thread audio, qui propose
-//! son audio, et le thread moteur, qui le transcrit pour l'affichage seul. La phrase finale suit son
-//! chemin habituel et passe toujours avant.
+//! Textes provisoires de la frappe en direct : le thread audio propose l'audio de la phrase en cours,
+//! le moteur le transcrit, le thread de sortie le tape (`en_direct`). La phrase finale suit son chemin
+//! habituel et passe toujours avant.
 //!
 //! Chaque phrase close (tapée, jetée, coupée) fait avancer un numéro : une demande d'un numéro
 //! précédent est périmée, ce qui interrompt aussi la passe en cours (`engine::Core::apercu`).
@@ -13,15 +13,26 @@ use std::time::{Duration, Instant};
 /// Temps entre deux passes, et avant la première.
 const INTERVALLE: Duration = Duration::from_millis(600);
 /// Au-delà, la carte est trop lente ou prise par un autre programme : une passe déborderait sur la
-/// phrase finale (le calcul déjà confié à la carte ne s'interrompt pas). Aperçu suspendu.
-const PASSE_TROP_LENTE: Duration = Duration::from_millis(300);
-const SUSPENSION: Duration = Duration::from_secs(10);
+/// phrase finale (le calcul déjà confié à la carte ne s'interrompt pas). Suspension. Seuil large :
+/// à la pause, l'essentiel de la phrase est déjà écrit, un petit retard de sa fin se voit peu.
+const PASSE_TROP_LENTE: Duration = Duration::from_millis(800);
+const SUSPENSION: Duration = Duration::from_secs(5);
 /// La suspension double à chaque nouvel essai trop lent, jusqu'à cette durée.
-const SUSPENSION_MAX: Duration = Duration::from_secs(320);
+const SUSPENSION_MAX: Duration = Duration::from_secs(40);
 /// Une demande restée en file au-delà tomberait dans le silence qui suit la phrase.
 const AGE_MAX: Duration = Duration::from_millis(200);
 
-/// Phrase en cours à transcrire pour l'affichage (16 kHz mono).
+/// Du moteur vers la sortie, dans l'ordre des phrases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Provisoire {
+    /// Texte de la phrase en cours (jamais journalisé) ; `prise` : instant de son audio.
+    Texte { phrase: u64, prise: Instant, text: String },
+    /// La phrase dite de `debut` à `fin` n'est pas de la parole (bruit, texte inventé) : son texte
+    /// provisoire part.
+    Rejetee { debut: Instant, fin: Instant },
+}
+
+/// Phrase en cours à transcrire (16 kHz mono).
 pub struct Demande {
     pub phrase: u64,
     pub samples: Vec<f32>,
@@ -49,6 +60,8 @@ struct Partage {
     rythme: Mutex<Rythme>,
     tx: Sender<Demande>,
     rx: Receiver<Demande>,
+    textes_tx: Sender<Provisoire>,
+    textes_rx: Receiver<Provisoire>,
 }
 
 /// Lien partagé entre l'App (réglage), l'audio et le moteur.
@@ -58,12 +71,15 @@ pub struct Apercu(Arc<Partage>);
 impl Apercu {
     pub fn new(actif: bool) -> Self {
         let (tx, rx) = unbounded();
+        let (textes_tx, textes_rx) = unbounded();
         Self(Arc::new(Partage {
             actif: AtomicBool::new(actif),
             phrase: AtomicU64::new(1),
             rythme: Mutex::default(),
             tx,
             rx,
+            textes_tx,
+            textes_rx,
         }))
     }
 
@@ -113,6 +129,16 @@ impl Apercu {
         self.0.rx.clone()
     }
 
+    /// Thread moteur : vers la sortie.
+    pub fn publier(&self, p: Provisoire) {
+        let _ = self.0.textes_tx.send(p);
+    }
+
+    /// Thread de sortie : textes provisoires.
+    pub fn textes(&self) -> Receiver<Provisoire> {
+        self.0.textes_rx.clone()
+    }
+
     /// Demande traitée en `duree`. Trop lente : aperçu suspendu. Rapide et menée à son terme
     /// (`complete`) : rythme normal. Sautée ou vite interrompue : ne dit rien de la carte.
     pub fn finie(&self, duree: Duration, complete: bool) {
@@ -124,12 +150,6 @@ impl Apercu {
             r.suspension = Duration::ZERO;
         }
     }
-}
-
-/// La bulle, qui montre la phrase `montree`, doit-elle partir quand une phrase finale est tapée ?
-/// Non si elle montre déjà la suite (parole continue coupée au bout de 18 s).
-pub fn a_retirer(montree: u64, courante: u64) -> bool {
-    montree < courante
 }
 
 #[cfg(test)]
@@ -155,22 +175,22 @@ mod tests {
     }
 
     #[test]
-    fn carte_occupee_apercu_suspendu_dix_secondes() {
+    fn carte_trop_lente_suspendu_cinq_secondes() {
         let a = Apercu::new(true);
         let t = Instant::now();
         assert!(a.proposer(t, t + ms(600), Vec::new));
-        // Même interrompue, une passe de plus de 300 ms compte.
-        a.finie(ms(301), false);
+        // Même interrompue, une passe de plus de 800 ms compte.
+        a.finie(ms(801), false);
         a.phrase_close();
-        let suite = t + ms(5_000);
-        assert!(!a.proposer(suite, t + ms(10_599), Vec::new), "autre phrase, toujours suspendu");
-        assert!(a.proposer(suite, t + ms(10_600), Vec::new), "nouvel essai");
+        let suite = t + ms(2_000);
+        assert!(!a.proposer(suite, t + ms(5_599), Vec::new), "autre phrase, toujours suspendu");
+        assert!(a.proposer(suite, t + ms(5_600), Vec::new), "nouvel essai");
         // Interrompue tôt : ne dit pas que la carte est redevenue rapide.
         a.finie(ms(20), false);
-        assert!(!a.proposer(suite, t + ms(20_599), Vec::new));
-        assert!(a.proposer(suite, t + ms(20_600), Vec::new));
+        assert!(!a.proposer(suite, t + ms(10_599), Vec::new));
+        assert!(a.proposer(suite, t + ms(10_600), Vec::new));
         a.finie(ms(80), true);
-        assert!(a.proposer(suite, t + ms(21_200), Vec::new), "carte libre : rythme normal");
+        assert!(a.proposer(suite, t + ms(11_200), Vec::new), "carte libre : rythme normal");
     }
 
     #[test]
@@ -178,9 +198,9 @@ mod tests {
         let a = Apercu::new(true);
         let t = Instant::now();
         let mut quand = ms(600);
-        for attente in [10, 20, 40, 80, 160, 320, 320] {
+        for attente in [5, 10, 20, 40, 40] {
             assert!(a.proposer(t, t + quand, Vec::new));
-            a.finie(ms(400), true);
+            a.finie(ms(900), true);
             quand += Duration::from_secs(attente);
             assert!(!a.proposer(t, t + quand - ms(1), Vec::new));
         }
@@ -215,10 +235,33 @@ mod tests {
         assert!(a.demandes().is_empty());
     }
 
-    #[test]
-    fn la_suite_d_une_phrase_coupee_reste_affichee() {
-        assert!(a_retirer(1, 2));
-        assert!(!a_retirer(2, 2));
+    /// Rejoue dans un champ simulé les textes provisoires puis la phrase finale : le champ doit
+    /// finir exactement par la phrase finale. Dit ce qu'il a fallu effacer.
+    fn frappe_simulee(apercus: &[(u64, Instant, String)], finales: &[crate::types::Transcript]) {
+        use crate::en_direct::{EnDirect, Suite, mots_surs, tests::Faux};
+        use crate::reecriture::Clavier;
+        for t in finales {
+            let (mut cl, mut buf) = (Faux::default(), crate::erase::TypedBuffer::default());
+            let mut e: Option<EnDirect> = None;
+            for (phrase, prise, text) in apercus {
+                let mut essai = EnDirect::nouveau(*phrase, cl.contexte(), None, *prise);
+                if !essai.est(t.speech_start_at, t.detected_at) {
+                    continue;
+                }
+                let Some(sur) = mots_surs(text, e.is_some()) else { continue };
+                if e.is_none() {
+                    eprintln!("premiers mots {} ms après le début", (*prise - t.speech_start_at).as_millis());
+                    e = Some(std::mem::replace(&mut essai, EnDirect::nouveau(0, cl.contexte(), None, *prise)));
+                }
+                e.as_mut().unwrap().avancer(&mut cl, &mut buf, sur);
+            }
+            let Some(mut e) = e else { continue };
+            let (pendant, tape) = (cl.effaces, e.tape.chars().count());
+            let Suite::Corrige(reste) = e.conclure(&mut cl, &mut buf, &t.text, false) else { panic!("champ jamais touché") };
+            cl.champ.push_str(&reste);
+            assert_eq!(cl.champ, t.text);
+            eprintln!("{} caractères : {tape} tapés en parlant, {pendant} effacés en parlant, {} à la fin", t.text.chars().count(), cl.effaces - pendant);
+        }
     }
 
     /// Chaîne réelle (audio, VAD, moteur) au rythme réel, avec puis sans aperçu : des aperçus
@@ -252,15 +295,20 @@ mod tests {
             std::thread::sleep(duree + ms(2_500));
             audio.shutdown();
             e.shutdown();
-            let apercus: Vec<(u64, String)> = ev
+            let apercus: Vec<(u64, Instant, String)> = a
+                .textes()
                 .try_iter()
                 .filter_map(|x| match x {
-                    AppEvent::Engine(EngineEvent::Apercu { phrase, text }) => Some((phrase, text)),
-                    _ => None,
+                    Provisoire::Texte { phrase, prise, text } => Some((phrase, prise, text)),
+                    Provisoire::Rejetee { .. } => None,
                 })
                 .collect();
+            let ts: Vec<Transcript> = out.try_iter().collect();
+            if actif {
+                frappe_simulee(&apercus, &ts);
+            }
             let finales: Vec<(String, u128)> =
-                out.try_iter().map(|t: Transcript| (t.text, (t.transcribed_at - t.detected_at).as_millis())).collect();
+                ts.into_iter().map(|t| (t.text, (t.transcribed_at - t.detected_at).as_millis())).collect();
             eprintln!("aperçu {actif} : {} aperçus, finales {finales:?}", apercus.len());
             (apercus, finales)
         };

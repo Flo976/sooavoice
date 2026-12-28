@@ -35,6 +35,12 @@ Carte saturée par un autre programme : avant la suspension automatique, des phr
 retardées jusqu'à 0,8 s. Avec elle, l'aperçu devient rare ; les délais varient trop dans ce cas, même
 sans aperçu, pour chiffrer le retard restant.
 
+**Frappe en direct** (remplace la bulle le même jour ; voix de synthèse, champ simulé, 88 % de charge
+par un autre programme) : premiers mots 1,2 s après le début de la phrase ; phrases de 96 et 100
+caractères : 88 et 94 déjà tapés à la pause, aucun effacé ; phrases finales en 813 et 641 ms avec,
+619 et 511 ms sans ; même texte. Seuil de suspension porté de 300 à 800 ms : à 300 ms, elle s'arrêtait
+après la première phrase sous cette charge. Vraie voix non mesurée.
+
 ## Mode pilote : délais (18 décembre 2026)
 
 **Aucune mesure n'a encore été faite** sur le pilote fusionné (cerveau Claude, ouvertures et
