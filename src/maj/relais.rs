@@ -293,6 +293,16 @@ mod tests {
         assert!(c.get_envs().any(|(k, v)| k == crate::supervisor::ENV_SUPERVISED && v.is_none()));
     }
 
+    /// Dossier « C:\Users\D'Essai » : l'apostrophe est doublée, sinon l'installateur n'arrête pas Sooavoice et
+    /// échoue sur ses fichiers occupés.
+    #[test]
+    fn arret_malgre_une_apostrophe_dans_le_dossier() {
+        let iss = include_str!("../../installer/sooavoice.iss");
+        let arret = iss.split("procedure StopRunning").nth(1).unwrap().split("end;").next().unwrap();
+        let double = arret.find("StringChangeEx(Dir, '''', '''''', True);").expect("apostrophe non doublée");
+        assert!(double < arret.find("Cmd := ").unwrap());
+    }
+
     fn paquet(b: &Banc) -> Paquet {
         let dossier = Dossier::essai(&b.0);
         std::fs::write(dossier.chemin().join(INSTALLATEUR), "MZ").unwrap();

@@ -136,7 +136,7 @@ fn telecharger_dans(dossier: Dossier, r: &Reseau, p: &Publication, annule: &Annu
     if place_libre(dossier.chemin()).is_some_and(|l| l < taille.saturating_add(MARGE)) {
         return Err(Echec::DisquePlein);
     }
-    let attendue = r.empreinte(p)?;
+    let attendue = r.empreinte(p, annule)?;
     let chemin = dossier.chemin().join(INSTALLATEUR);
     let mut f = OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ.0).open(&chemin)?;
     let (mut recu, mut dit) = (0u64, std::time::Instant::now());
@@ -282,6 +282,20 @@ pub(crate) mod tests {
         oui.demander();
         assert_eq!(essayer(&b, b"MZ bon", b"MZ bon", 6, &oui).unwrap_err(), Echec::Annule);
         assert_eq!(b.contenu(), 0, "rien ne reste");
+    }
+
+    /// Réglage éteint (ou « Annuler ») pendant la première lecture : même sa redirection n'est pas suivie.
+    #[test]
+    fn annule_pendant_l_empreinte_plus_aucune_requete() {
+        let b = Banc::nouveau("eteint");
+        let (p, annule) = (Publication::essai("9.2.0", Some(4)), Annule::default());
+        let a = annule.clone();
+        let s = serveur(move |_, _| {
+            a.demander();
+            vide(302, "Location: https://release-assets.githubusercontent.com/x?sig=1\r\n")
+        });
+        let e = telecharger_dans(Dossier::dans(&b.0, false).unwrap(), &Reseau::vers_ce_pc(s.port), &p, &annule, &|_| ()).unwrap_err();
+        assert_eq!((e, s.demandes.lock().unwrap().len()), (Echec::Annule, 1));
     }
 
     #[test]

@@ -127,7 +127,7 @@ impl Reseau {
     /// Dernière version publiée. None : aucune qui convienne.
     pub fn derniere_publication(&self) -> Result<Option<Publication>, Echec> {
         let url = format!("https://api.github.com/repos/{DEPOT}/releases/latest");
-        match self.petite(&url, Lecture::Api, REPONSE_MAX) {
+        match self.petite(&url, Lecture::Api, REPONSE_MAX, &Annule::default()) {
             Ok(json) => Publication::lire(&json),
             // Aucune version publiée.
             Err(Echec::Serveur(404)) => Ok(None),
@@ -135,15 +135,15 @@ impl Reseau {
         }
     }
 
-    pub fn empreinte(&self, p: &Publication) -> Result<[u8; 32], Echec> {
-        let t = self.petite(&p.adresse_empreinte(), Lecture::Fichier, EMPREINTE_MAX)?;
+    pub fn empreinte(&self, p: &Publication, annule: &Annule) -> Result<[u8; 32], Echec> {
+        let t = self.petite(&p.adresse_empreinte(), Lecture::Fichier, EMPREINTE_MAX, annule)?;
         std::str::from_utf8(&t).ok().and_then(|t| super::publication::empreinte(t, &p.nom())).ok_or(Echec::Illisible)
     }
 
-    fn petite(&self, url: &str, l: Lecture, max: u64) -> Result<Vec<u8>, Echec> {
+    fn petite(&self, url: &str, l: Lecture, max: u64, annule: &Annule) -> Result<Vec<u8>, Echec> {
         let mut r = Vec::new();
         let debut = Instant::now();
-        self.lire(url, l, &Annule::default(), &mut |m| {
+        self.lire(url, l, annule, &mut |m| {
             if debut.elapsed() > PETITE_LECTURE {
                 return Err(Echec::HorsLigne);
             }

@@ -135,8 +135,8 @@ impl Suivi {
                     Some(p) => format!("Sooavoice {} est disponible.", p.version),
                     None => format!("Sooavoice est à jour. Vérifié à {heure}."),
                 };
-                // Une autre version : l'ancien échec ne la concerne pas.
-                if self.publication.is_some() && p.as_ref().map(|p| &p.version) != self.publication.as_ref().map(|p| &p.version) {
+                // À jour, ou une autre version : l'ancien échec ne compte plus.
+                if p.is_none() || self.publication.is_some() && p.as_ref().map(|p| &p.version) != self.publication.as_ref().map(|p| &p.version) {
                     self.erreur.clear();
                 }
                 // Un jour après « Plus tard », elle est proposée à nouveau.
@@ -251,12 +251,12 @@ impl Suivi {
 
     /// Réglage éteint : plus aucune requête, en cours comprise ; rien n'est plus proposé.
     pub fn eteindre(&mut self) -> Option<u64> {
-        if self.en_installation() {
-            return None;
+        // Une installation commencée va au bout ; si elle échoue, rien ne sera retéléchargé.
+        if !self.en_installation() {
+            self.annuler();
+            self.op += 1;
+            self.etape = Etape::Repos;
         }
-        self.annuler();
-        self.op += 1;
-        self.etape = Etape::Repos;
         self.publication = None;
         self.resultat.clear();
         self.erreur.clear();
@@ -477,6 +477,32 @@ mod tests {
         b.s.fini(op, 5);
         assert_eq!(r.dit(), "installer\nvu\n");
         assert!(b.etat().etape.is_empty() && b.etat().erreur.contains("code 5"));
+    }
+
+    /// Réglage éteint pendant une installation qui échoue ensuite : « Réessayer » ferait des requêtes.
+    #[test]
+    fn eteint_pendant_l_installation_rien_a_reessayer() {
+        let mut b = Banc::disponible();
+        let (op, _) = b.telecharger();
+        b.s.prete(op, Attente::essai(Relais::default()));
+        assert!(b.s.installer());
+        b.s.eteindre();
+        b.s.fini(op, 5);
+        assert!(!b.etat().installable && b.etat().erreur.contains("code 5"));
+        assert!(b.s.mettre_a_jour("").is_err());
+    }
+
+    /// Après un échec, plus rien à installer : le bandeau ne propose pas de réessayer pour toujours.
+    #[test]
+    fn echec_oublie_si_a_jour() {
+        let mut b = Banc::nouveau();
+        b.s.noter_echec(5);
+        let op = b.apres(APRES_DEMARRAGE).unwrap();
+        b.s.trouve(op, Err(Echec::HorsLigne), "", b.t);
+        assert!(!b.etat().erreur.is_empty());
+        let op = b.apres(NOUVEL_ESSAI).unwrap();
+        b.s.trouve(op, Ok(None), "14:05", b.t);
+        assert_eq!(b.etat().erreur, "");
     }
 
     #[test]

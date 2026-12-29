@@ -78,6 +78,8 @@ var
   Code: Integer;
   Cmd: String;
 begin
+  // Dossier d'un compte comme « D'Essai » : apostrophe doublée pour PowerShell.
+  StringChangeEx(Dir, '''', '''''', True);
   // llama-server (correcteur) meurt avec Sooavoice (job Windows) ; il est compté par sûreté.
   Cmd := '$d=''' + Dir + '\''; ' +
     '$p={ Get-Process sooavoice,llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($d,[StringComparison]::OrdinalIgnoreCase) } }; ' +
