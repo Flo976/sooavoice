@@ -1841,6 +1841,37 @@ classes de fenêtre chargent cette ressource (`paint::exe_hicon`, tailles systè
 en mode appli, `SetCurrentProcessExplicitAppUserModelID("Sooatek.Sooavoice")` (surveillant
 compris, qui ne crée aucune fenêtre).
 
+### 6.4 Mise à jour en un clic (`src/maj/`, `app/maj.rs`)
+
+`maj::suivi` tient l'état, sans fenêtre, réseau ni horloge ; `app/maj.rs` le relie à l'App (`tic_maj`
+chaque minute, `installer_maj` à chaque `refresh_ui`). Réseau, disque et relais vivent sur des fils à
+part et répondent par `AppEvent::Maj`, avec un numéro d'opération : la réponse d'une opération annulée
+est ignorée.
+
+- **Rien du réseau n'est cru.** De la réponse de GitHub on garde le numéro (`X.Y.Z` strict), la taille
+  et les nouveautés en texte brut. Nom et adresse de l'installateur sont refaits par `publication`.
+  WinHTTP sans cookie, sans identification, redirections suivies à la main : `github.com/Flo976/sooavoice`
+  puis les dépôts de fichiers de GitHub, et rien d'autre. L'empreinte vient du même endroit que le
+  fichier : elle protège d'un fichier abîmé ou remplacé en route, pas d'un compte GitHub volé
+  (l'installateur n'est pas signé).
+- **Le fichier vérifié est le fichier lancé.** Dossier neuf au nom tiré au hasard ; fichier rouvert sans
+  partage en écriture, puis SHA-256 calculé sur cette poignée, gardée jusqu'à ce que le relais ait la
+  sienne, elle-même gardée jusqu'à la fin de l'installateur. En administrateur, le dossier est dans
+  `ProgramData` (demandé à Windows, pas aux variables d'environnement), réservé à SYSTEM et aux
+  administrateurs : un programme normal ne peut ni y poser une DLL, ni le remplacer.
+- **Relais** (`sooavoice.exe maj-relais <installateur> <exe>`, traité avant tout le reste de `main`) :
+  l'installateur arrête tout ce qui tourne depuis le dossier d'installation, donc le relais est une copie
+  de l'exe rangée à côté de lui, avec les bibliothèques Visual C++. Dialogue par tubes : `pret`,
+  `installer`, `fini <code>`, `vu`. Un tube fermé avant `installer` annule ; après, l'application est
+  relancée, installation réussie ou non, avec `--apres-maj=<code>` (**à garder d'une version à l'autre** :
+  c'est l'ancienne version qui le passe à la nouvelle).
+- **Droits.** Relais, installateur et application relancée héritent du jeton de l'application. C'est
+  nécessaire : `StopRunning` filtre par chemin, et Windows cache à un programme normal le chemin d'un
+  programme en administrateur, qui ne serait donc pas arrêté.
+- **Options** : toutes les tâches de l'assistant sont décochées. Une tâche décochée ne retire rien :
+  l'icône du bureau et le démarrage avec Windows restent dans l'état voulu par l'utilisateur. Le test
+  `options_de_l_installateur` échoue si `sooavoice.iss` gagne une tâche.
+
 ## 7. Dépendances Cargo (compatibles rustc 1.89)
 
 Relevé crates.io du 01/11/2026. Les versions les plus récentes de `tray-icon` (0.26.1), `muda` (0.21.2),

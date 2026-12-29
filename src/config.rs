@@ -45,6 +45,8 @@ pub struct Config {
     pub pilot: PilotSettings,
     /// Correcteur local (« Amboary »).
     pub correcteur: CorrectorSettings,
+    /// Mises à jour de Sooavoice.
+    pub maj: MajSettings,
     /// Relais appairés (machines Linux atteintes par Synergy). Dernier champ : tableaux `[[relays]]`.
     pub relays: Vec<RelaySettings>,
     /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
@@ -68,6 +70,7 @@ impl Default for Config {
             meeting: Default::default(),
             pilot: Default::default(),
             correcteur: Default::default(),
+            maj: Default::default(),
             relays: Vec::new(),
             migrated: false,
         }

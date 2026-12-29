@@ -434,7 +434,7 @@ impl App {
         if r.is_ok() { None } else { Some(refus("Copie impossible.")) }
     }
 
-    fn repondre(&self, id: u64, (ok, texte): Reponse) {
+    pub(super) fn repondre(&self, id: u64, (ok, texte): Reponse) {
         if let Some(f) = &self.fenetre {
             f.repondre(id, ok, &texte);
         }
@@ -540,6 +540,7 @@ impl App {
                 enregistre(ok)
             }
             ReglagePage::Malgache(on) if on == crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language) => fait(""),
+            ReglagePage::Maj(on) => enregistre(self.regler_maj(on)),
             // Le chargement se voit dans l'état (« Chargement… ») : rien n'est encore enregistré.
             ReglagePage::Malgache(on) => match self.regler_malgache(on) {
                 Ok(_) => fait(if self.mg_menu.awaiting_load() { "" } else { ENREGISTRE }),
@@ -582,6 +583,7 @@ impl App {
             },
             Action::OublierInterrompue(d) if self.oublier_interrompue(&d) => fait("Enregistrement supprimé"),
             Action::OublierInterrompue(_) => refus("Cette réunion n'est plus disponible."),
+            Action::Maj(a) => return self.agir_maj(id, a),
             Action::AjouterMot { mot, regle: Some(r) } => return self.demander_remplacement(Some(id), Some(mot), r),
             Action::AjouterMot { mot, regle: None } => match self.ajouter_mot(&mot) {
                 Ok(AddOutcome::Added) => fait("Ajouté au vocabulaire"),
@@ -792,6 +794,7 @@ impl App {
                 titre: i.fiche.titre.trim().to_string(),
                 detail: format!("{}, {} enregistrées", i.fiche.debut.format("%d/%m/%Y à %H:%M"), crate::meeting::doc::format_duration(i.recorded.seconds)),
             }),
+            maj: self.maj.etat(c.maj.chercher, self.maj_empechee()),
             bouton_visible: c.ui.float_visible,
             bouton_taille: c.ui.float_size,
             demarrage: self.autostart,

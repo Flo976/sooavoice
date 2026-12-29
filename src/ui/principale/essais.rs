@@ -374,6 +374,13 @@ fn apercu_principale() {
                         ..e.clone()
                     },
                 ),
+                ("maj", Etat { maj: maj(""), ..e.clone() }),
+                ("maj-page", Etat { maj: super::etat::Maj { installable: false, ..maj("") }, ..e.clone() }),
+                ("maj-telechargement", Etat { maj: super::etat::Maj { pourcent: 42, ..maj("telechargement") }, ..e.clone() }),
+                ("maj-installation", Etat { maj: maj("installation"), ..e.clone() }),
+                ("maj-prete", Etat { maj: super::etat::Maj { empeche: "Une réunion est en cours. Vous pourrez mettre à jour après.", ..maj("prete") }, reunion: Reunion { etat: "en_cours", titre: "Point hebdo produit".into() }, ..e.clone() }),
+                ("maj-erreur", Etat { maj: super::etat::Maj { erreur: crate::maj::Echec::Empreinte.to_string(), ..maj("") }, ..e.clone() }),
+                ("maj-longue", Etat { maj: super::etat::Maj { nouveautes: vec![long.chars().take(110).collect(); 3], ..maj("") }, ..e.clone() }),
                 ("reunion", Etat { mode: "coupe", reunion: Reunion { etat: "en_cours", titre: long.clone() }, ..e.clone() }),
                 (
                     "textes-longs",
@@ -416,6 +423,67 @@ fn apercu_principale() {
         }
     }
     assert!(fautes.is_empty(), "débordements :\n{}", fautes.join("\n"));
+}
+
+/// Version proposée, à cette étape. Nouveautés inventées, avec du HTML qui doit rester du texte.
+fn maj(etape: &'static str) -> super::etat::Maj {
+    super::etat::Maj {
+        active: true,
+        etape,
+        version: "9.2.0".into(),
+        nouveautes: vec!["Recherche dans toutes les réunions".into(), "<b>Résumé</b> à la fin de chaque réunion".into()],
+        taille: 580,
+        installable: true,
+        resultat: "Sooavoice 9.2.0 est disponible.".into(),
+        ..Default::default()
+    }
+}
+
+/// Bandeau de mise à jour : boutons, raison du refus, et nouveautés du réseau en texte brut.
+#[test]
+#[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+fn page_mise_a_jour() {
+    use super::etat::Maj;
+    use super::pont::ActionMaj;
+    if crate::win::in_service_session() {
+        return;
+    }
+    let _seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
+    let e = exemple();
+    let f = Essai::ouvrir("maj", TAILLES[0], &e);
+    let montrer = |m: Maj| f.montrer(&Etat { maj: m, ..e.clone() });
+    let vu = || f.js("(document.querySelector('.maj') || {}).textContent || ''").as_str().unwrap().to_string();
+    let clic = |t: &str| f.agir(&format!("[...document.querySelectorAll('#page button')].find((b) => b.textContent === '{t}').click()"));
+    let demande = |a| Demande::Agir(Action::Maj(a));
+    assert_eq!(vu(), "", "rien à proposer");
+    montrer(maj(""));
+    let t = vu();
+    assert!(t.contains("Sooavoice 9.2.0 est disponible") && t.contains("<b>Résumé</b>") && t.contains("580 Mo"), "{t}");
+    assert_eq!(f.js("document.querySelectorAll('.maj ul li').length + ' ' + document.querySelectorAll('.maj li b').length"), "2 0", "du texte, jamais du HTML");
+    assert_eq!(clic("Mettre à jour"), demande(ActionMaj::MettreAJour));
+    assert_eq!(clic("Plus tard"), demande(ActionMaj::PlusTard));
+    montrer(Maj { empeche: "Une réunion est en cours.", ..maj("") });
+    assert_eq!(f.js("document.querySelector('.maj .pr').disabled"), true);
+    assert!(vu().contains("Une réunion est en cours."));
+    montrer(Maj { installable: false, ..maj("") });
+    assert_eq!(clic("Voir la page"), demande(ActionMaj::Page));
+    montrer(Maj { pourcent: 42, ..maj("telechargement") });
+    assert!(vu().contains(": 42 %"));
+    montrer(Maj { pourcent: 57, ..maj("telechargement") });
+    assert_eq!(f.js("document.querySelector('.maj progress').value"), 57, "la barre avance");
+    assert_eq!(clic("Annuler"), demande(ActionMaj::Annuler));
+    montrer(maj("installation"));
+    assert_eq!(f.js("document.querySelectorAll('.maj button').length"), 0, "plus rien à annuler");
+    montrer(Maj { plus_tard: true, ..maj("") });
+    assert_eq!(vu(), "");
+    // Réglages : l'information reste, et ramène au bandeau.
+    f.js("aller('reglages')");
+    assert_eq!(clic("Chercher maintenant"), demande(ActionMaj::Chercher));
+    assert_eq!(clic("Voir"), demande(ActionMaj::Montrer));
+    assert_eq!(f.js("document.querySelector('.hero') !== null"), true);
+    montrer(Maj::default());
+    f.js("aller('reglages')");
+    assert_eq!(f.js("[...document.querySelectorAll('#page button')].find((b) => b.textContent === 'Chercher maintenant').disabled"), true, "réglage éteint");
 }
 
 fn mots_douteux() -> Vec<crate::meeting::mots::Mot> {
@@ -909,7 +977,7 @@ fn toutes_les_commandes(f: &Essai) {
     let genre = |t: String| t.split(['(', ' ', '{']).next().unwrap_or_default().to_string();
     let vus: std::collections::BTreeSet<String> = reglages.iter().map(|r| genre(format!("{r:?}"))).collect();
     // `MonNom` part d'un champ de texte, essayé à part.
-    assert_eq!(vus.len(), 29 - 1, "réglages jamais envoyés ? {vus:?}");
+    assert_eq!(vus.len(), 30 - 1, "réglages jamais envoyés ? {vus:?}");
     for c in [Commande::Colle, Commande::Efface, Commande::EffaceTout, Commande::Entree, Commande::Corrige] {
         assert!(reglages.iter().any(|r| matches!(r, Reglage::Commande(x, _) if *x == c)), "{c:?}");
     }

@@ -75,6 +75,8 @@ pub enum Reglage {
     Connaissance(bool),
     HistoriqueActif(bool),
     HistoriqueJours(u32),
+    /// Chercher les mises à jour.
+    Maj(bool),
 }
 
 /// Les cinq commandes vocales.
@@ -118,6 +120,7 @@ pub enum Action {
     /// Réunion interrompue (nom de son dossier) : compte rendu, ou enregistrement supprimé.
     ReprendreInterrompue(String),
     OublierInterrompue(String),
+    Maj(ActionMaj),
     /// Un mot du vocabulaire, et le remplacement de sa forme mal écrite s'il est donné.
     AjouterMot { mot: String, regle: Option<Replacement> },
     RetirerMot(String),
@@ -146,6 +149,19 @@ pub enum Action {
     /// Rouvre la liste de mots d'une réunion (nom de son dossier).
     ReprendreMots(String),
     Fin(ActionFin),
+}
+
+/// Mise à jour de Sooavoice. Aucun argument : la page ne choisit ni version, ni adresse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionMaj {
+    Chercher,
+    MettreAJour,
+    Annuler,
+    PlusTard,
+    /// Montre de nouveau le bandeau (« Voir », dans Réglages).
+    Montrer,
+    /// Page de la version, dans le navigateur.
+    Page,
 }
 
 /// Boutons de la fenêtre de fin de réunion.
@@ -369,6 +385,7 @@ fn reglage(cle: &str, v: &Value) -> Option<Reglage> {
         "connaissance" => Reglage::Connaissance(v.as_bool()?),
         "historique_actif" => Reglage::HistoriqueActif(v.as_bool()?),
         "historique_jours" => Reglage::HistoriqueJours(parmi(v, &CONSERVATIONS)?),
+        "maj_active" => Reglage::Maj(v.as_bool()?),
         _ => return None,
     })
 }
@@ -409,6 +426,12 @@ fn action(nom: &str, arg: Value) -> Result<Action, String> {
         ("mots_ajouter", Value::String(n)) => Action::Mots(ActionMots::AjouterNom { nom: validate_word(&n)? }),
         ("reprendre_interrompue", Value::String(d)) => Action::ReprendreInterrompue(court(&d, DOSSIER_MAX)?),
         ("oublier_interrompue", Value::String(d)) => Action::OublierInterrompue(court(&d, DOSSIER_MAX)?),
+        ("maj_chercher", Value::Null) => Action::Maj(ActionMaj::Chercher),
+        ("maj_installer", Value::Null) => Action::Maj(ActionMaj::MettreAJour),
+        ("maj_annuler", Value::Null) => Action::Maj(ActionMaj::Annuler),
+        ("maj_plus_tard", Value::Null) => Action::Maj(ActionMaj::PlusTard),
+        ("maj_montrer", Value::Null) => Action::Maj(ActionMaj::Montrer),
+        ("maj_page", Value::Null) => Action::Maj(ActionMaj::Page),
         ("mots_reprendre", Value::String(d)) => Action::ReprendreMots(court(&d, DOSSIER_MAX)?),
         ("fin_terminer", Value::Null) => Action::Fin(ActionFin::Terminer),
         ("fin_lire", Value::Null) => Action::Fin(ActionFin::Lire),
@@ -594,6 +617,14 @@ mod tests {
         assert_eq!(agir("mots_ajouter", json!("Odalie")), ok(ActionMots::AjouterNom { nom: "Odalie".into() }));
         assert!(refuse(agir("mot_corriger", json!({ "id": 2, "bon": "a" }))) && refuse(agir("mot_ignorer", json!(-1))) && refuse(agir("mot_ecouter", json!("1"))));
         assert!(refuse(agir("mots_reprendre", json!(""))) && refuse(agir("fin_lire", json!("ailleurs"))));
+    }
+
+    #[test]
+    fn mise_a_jour_sans_argument() {
+        assert_eq!(agir("maj_installer", Value::Null), Ok(Recu::Demande { id: 1, quoi: Demande::Agir(Action::Maj(ActionMaj::MettreAJour)) }));
+        assert!(refuse(agir("maj_installer", json!("https://exemple.invalid/a.exe"))) && refuse(agir("maj_page", json!("9.2.0"))));
+        assert_eq!(regler("maj_active", json!(false)), voulu(Reglage::Maj(false)));
+        assert!(refuse(regler("maj_active", json!("non"))));
     }
 
     #[test]

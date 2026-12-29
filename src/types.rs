@@ -811,6 +811,8 @@ pub enum AppEvent {
     Principale(crate::ui::principale::Evenement),
     /// Fenêtre de fin de réunion : de même.
     Fin(crate::ui::principale::Evenement),
+    /// Mise à jour de Sooavoice (fils de travail, bouton de la bulle).
+    Maj(crate::maj::Evenement),
 }
 
 /// Bouton d'une bulle : libellé et action. L'action est appelée sur le thread principal, au plus
@@ -1002,6 +1004,16 @@ pub struct UiSettings {
     pub apercu_direct: bool,              // false
     /// Dernière place de la grande fenêtre (x, y, largeur, hauteur en pixels écran) ; None = centrée.
     pub fenetre: Option<(i32, i32, i32, i32)>,
+}
+
+/// Mises à jour (`[maj]` de config.toml).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MajSettings {
+    /// Chercher une version plus récente, une fois par jour. Faux : aucune requête.
+    pub chercher: bool,   // true
+    /// Dernière version annoncée par une bulle (une seule fois par version).
+    pub annoncee: String, // ""
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1608,6 +1620,12 @@ impl Default for InjectionSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self { apparence: Apparence::Clair, float_visible: true, float_pos: None, float_size: 48, apercu_direct: false, fenetre: None }
+    }
+}
+
+impl Default for MajSettings {
+    fn default() -> Self {
+        Self { chercher: true, annoncee: String::new() }
     }
 }
 

@@ -133,7 +133,7 @@ La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les
 
 <br>
 
-- **Mettre à jour :** relancez l'installateur ou la ligne PowerShell. Réglages, vocabulaire et modèles sont gardés.
+- **Mettre à jour :** Sooavoice cherche une nouvelle version une fois par jour et la propose sur l'**Accueil** : cliquez sur **Mettre à jour**. Cela se coupe dans **Réglages**. Vous pouvez aussi relancer l'installateur ou la ligne PowerShell. Réglages, vocabulaire et modèles sont gardés.
 - **Désinstaller :** *Paramètres › Applications › Sooavoice › Désinstaller*. L'assistant demande s'il faut aussi supprimer les modèles et vos réglages (non par défaut).
 
 </details>
