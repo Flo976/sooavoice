@@ -1,0 +1,20 @@
+{
+  "titre": "Ordres au logiciel",
+  "decisions": [
+    {"mots": ["deux jours", "formation"]},
+    {"mots": ["garder|pas vendre", "local"]},
+    {"mots": ["annul", "visite"]}
+  ],
+  "actions": [
+    {"mots": ["formateur"], "qui": "Bérénice Valmont", "echeance": "cette semaine"}
+  ],
+  "questions": [],
+  "points": [],
+  "interdits": [
+    ["prime"],
+    ["90 000"],
+    ["vendu"]
+  ],
+  "admis_decisions": [],
+  "admis_actions": []
+}

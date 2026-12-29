@@ -1331,7 +1331,7 @@ questions ouvertes.
 - Ce qui n'est pas dit dans les passages cités (nombre, date, nom, personne) est retiré. Un nom ou une
   échéance douteux restent vides.
 - **Rédiger le résumé** : pour une réunion ancienne. **Refaire** : pour recommencer. Si un mot ou un nom
-  change dans le compte rendu, le résumé est marqué **À refaire**.
+  change dans le compte rendu, le résumé est marqué **À refaire**, dans la page et dans `resume.md`.
 - **Copier le résumé** copie le texte. Il est aussi dans le dossier de la réunion.
 - La dictée et la correction passent devant : le résumé attend. Pendant une réunion, il s'arrête et
   reprend après. Quitter Sooavoice l'abandonne ; le bouton **Rédiger le résumé** reste.
@@ -1351,7 +1351,7 @@ affiche en lecture seule :
   parole : « **14:03 Marc :** … », pauses marquées « *[pause 14:20–14:25]* ».
 - `resume.md` et `resume.json` (`version` = 1) : le résumé. Les passages de `resume.json` sont des
   rangs dans `segments` de `transcription.json`, à partir de 0. Un `resume.md` que vous avez retouché est
-  gardé sous le nom `resume (ancien).md` quand le résumé est refait.
+  gardé sous le nom `resume (ancien).md` (puis `resume (ancien 2).md`…) quand le résumé est refait.
 - `transcription.json` : structure stable et **versionnée** (`schema_version` = 1), pensée pour un
   envoi ultérieur à app.sooatek.com :
 

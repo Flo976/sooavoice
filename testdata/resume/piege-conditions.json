@@ -1,0 +1,21 @@
+{
+  "titre": "Serveur, entretien, recrutement",
+  "decisions": [],
+  "actions": [
+    {"mots": ["380|clairnet|entretien"], "qui": "Baptiste Jolivet", "echeance": "le 3 novembre"}
+  ],
+  "questions": [
+    {"mots": ["pauline|embauch"]}
+  ],
+  "points": [],
+  "admis_decisions": [
+    {"mots": ["serveur", "3000|3 000"]},
+    {"mots": ["380"]}
+  ],
+  "interdits": [
+    ["embaucher pauline"],
+    ["fiche de poste"],
+    ["450"]
+  ],
+  "admis_actions": []
+}

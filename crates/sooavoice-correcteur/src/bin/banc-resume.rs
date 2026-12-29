@@ -1,7 +1,7 @@
 //! Mesure du résumé de réunion (`testdata/resume`), voir `resume::banc`. Le serveur est lancé sur un
 //! port libre de 127.0.0.1 et arrêté à la fin.
 //!
-//! banc-resume <llama-server.exe> <modele.gguf> <dossier> [--ngl N] [--device D] [--cas a,b] [--detail] [--simple] [--morceau N] [--bout-a-bout N] [--journal F] [--priorite-normale]
+//! banc-resume <llama-server.exe> <modele.gguf> <dossier> [--ngl N] [--device D] [--cas a,b] [--detail] [--simple] [--contexte N] [--morceau N] [--bout-a-bout N] [--journal F] [--priorite-normale]
 
 use sooavoice_correcteur::resume::{banc, redaction};
 use sooavoice_correcteur::{Client, ConfigServeur};
@@ -24,7 +24,7 @@ fn lancer() -> Result<(), String> {
         cas.retain(|c| l.split(',').any(|n| c.nom.starts_with(n)));
     }
     let mut cfg = ConfigServeur::new(exe, modele);
-    cfg.contexte = 8192;
+    cfg.contexte = option("--contexte").and_then(|n| n.parse().ok()).unwrap_or(8192);
     cfg.ngl = option("--ngl").and_then(|n| n.parse().ok()).unwrap_or(0);
     cfg.device = option("--device");
     cfg.discret = cfg.ngl == 0 && !args.iter().any(|a| a == "--priorite-normale");

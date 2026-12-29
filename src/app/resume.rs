@@ -170,6 +170,20 @@ impl App {
         toast::show_action("Le résumé de la réunion est prêt.", ToastKind::Info, action);
     }
 
+    /// Compte rendu corrigé : le fichier du résumé et la page le disent, même fenêtre fermée.
+    pub(super) fn resume_perime(&self, dossier: PathBuf) {
+        let d = dossier.clone();
+        let r = std::thread::Builder::new().name("sv-resume-perime".into()).spawn(move || {
+            if let Err(e) = crate::meeting::resume::signaler(&d) {
+                warn!("résumé à refaire non signalé dans son fichier : {}", e.root_cause());
+            }
+        });
+        if let Err(e) = r {
+            warn!("résumé : {e}");
+        }
+        self.donner_resume(dossier);
+    }
+
     /// Envoie le résumé à la page, sur un autre fil.
     pub(super) fn donner_resume(&self, dossier: PathBuf) {
         if self.fenetre.is_some() {

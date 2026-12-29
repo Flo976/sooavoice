@@ -439,7 +439,10 @@ impl Modele for Patient<'_> {
 
 /// Rédige et écrit le résumé d'un dossier.
 pub fn resumer(dossier: &Path, moteur: &mut dyn Moteur, signaux: &Signaux, dire: &dyn Fn(Nouvelle)) -> Result<(), Echec> {
-    let mut m = Patient { moteur, signaux, attente: &|a| if a { dire(Nouvelle::Avance(None)) }, relances: 0, echec: None };
+    let part = std::cell::Cell::new(0);
+    // À la reprise, la page ne doit plus dire qu'il attend.
+    let attente = |a: bool| dire(Nouvelle::Avance((!a).then(|| part.get())));
+    let mut m = Patient { moteur, signaux, attente: &attente, relances: 0, echec: None };
     for _ in 0..ESSAIS {
         let doc = output::lire(dossier).map_err(|_| Echec::Illisible)?;
         let l = resume::repliques(&doc);
@@ -458,7 +461,10 @@ pub fn resumer(dossier: &Path, moteur: &mut dyn Moteur, signaux: &Signaux, dire:
             let debut = Instant::now();
             let r = m.pret().and_then(|p| {
                 fiche.modele = p.modele;
-                let mut avance = |fait: usize, total: usize| dire(Nouvelle::Avance(Some((fait * 100 / total.max(1)).min(100) as u8)));
+                let mut avance = |fait: usize, total: usize| {
+                    part.set((fait * 100 / total.max(1)).min(100) as u8);
+                    dire(Nouvelle::Avance(Some(part.get())));
+                };
                 let mut suivi = Suivi { avance: Some(&mut avance), ..Default::default() };
                 let r = rediger(&l, Reglages::pour_contexte(p.contexte, p.simple), &mut m, &mut suivi);
                 info!(retires = suivi.retires.len(), secondes = debut.elapsed().as_secs(), "résumé : rédaction terminée");
@@ -693,7 +699,8 @@ mod tests {
         });
         assert_eq!(resumer(&d, &mut f, &s, &|n| vus.borrow_mut().push(n)), Ok(()));
         assert_eq!((f.lances, f.arrets), (2, 1));
-        assert!(vus.borrow().contains(&Nouvelle::Avance(None)));
+        let i = vus.borrow().iter().position(|n| *n == Nouvelle::Avance(None)).unwrap();
+        assert_eq!(vus.borrow()[i + 1], vus.borrow()[i - 1], "la reprise est dite avant la réponse suivante");
         drop(f);
         let _ = std::fs::remove_dir_all(&racine);
     }

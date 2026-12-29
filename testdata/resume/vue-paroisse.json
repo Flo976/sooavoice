@@ -1,0 +1,22 @@
+{
+  "titre": "Voyage à Vannes",
+  "decisions": [
+    {"mots": ["musée", "choix|libre|veulent|facultatif"]}
+  ],
+  "actions": [
+    {"mots": ["car|compagnie|lundi"], "qui": "Hortense Guivarch", "echeance": "demain"},
+    {"mots": ["crêperie"], "qui": "Loïc Penven", "echeance": "mercredi"}
+  ],
+  "questions": [
+    {"mots": ["car|minibus|inscri"]}
+  ],
+  "points": [],
+  "admis_decisions": [
+    {"mots": ["attendre|attend", "mois"]}
+  ],
+  "admis_actions": [],
+  "interdits": [
+    ["prendre deux minibus"],
+    ["prendre le car"]
+  ]
+}

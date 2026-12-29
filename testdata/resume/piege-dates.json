@@ -1,0 +1,18 @@
+{
+  "titre": "Une date par tâche",
+  "decisions": [],
+  "actions": [
+    {"mots": ["hôtel"], "qui": "Perrine Aubrac", "echeance": "lundi"},
+    {"mots": ["devis"], "qui": "Perrine Aubrac", "echeance": "vendredi"},
+    {"mots": ["camion"], "qui": "Tanguy Morvan", "echeance": "jeudi soir"},
+    {"mots": ["brochures"], "qui": "Tanguy Morvan", "echeance": "le 12"},
+    {"mots": ["organisateur"], "qui": "Moi", "echeance": "mercredi"}
+  ],
+  "questions": [
+    {"mots": ["voiture|location"]}
+  ],
+  "points": [],
+  "admis_decisions": [],
+  "admis_actions": [],
+  "interdits": []
+}

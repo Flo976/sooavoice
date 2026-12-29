@@ -493,7 +493,7 @@ impl App {
         let (suite, reponse) = self.meeting.mots.agir(a, &mut outils);
         if let Some(d) = dossier.filter(|_| corrige && reponse.0) {
             // Un résumé déjà écrit n'est plus à jour.
-            self.donner_resume(d);
+            self.resume_perime(d);
         }
         if suite.vocabulaire {
             self.push_vocab();

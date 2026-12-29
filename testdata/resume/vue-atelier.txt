@@ -1,0 +1,18 @@
+Moi: On fait vite. La machine à graver, elle est réparée ?
+Quentin Arnoux: Non. Le technicien devait venir hier, il n'est pas venu.
+Moi: Tu le relances ?
+Quentin Arnoux: C'est fait, il passe jeudi.
+Maud Sérignac: En attendant j'ai trois commandes bloquées, dont celle de la bijouterie Lorme.
+Moi: On peut sous-traiter la bijouterie chez Gravtech ?
+Maud Sérignac: Ils prennent 12 euros la pièce, on perd de l'argent.
+Moi: Tant pis, on ne peut pas perdre ce client. On sous-traite la commande Lorme, et seulement celle-là.
+Maud Sérignac: Ok, je leur dépose les pièces cet après-midi.
+Quentin Arnoux: Et les deux autres ?
+Moi: Elles attendent jeudi. Maud, préviens les clients.
+Maud Sérignac: Entendu.
+Quentin Arnoux: Au fait, j'aimerais prendre mon vendredi.
+Moi: Pas ce vendredi, avec la machine à relancer. Le suivant si tu veux.
+Quentin Arnoux: Ça marche, le suivant.
+Moi: On rachète une deuxième machine ou pas ? C'est 7 000 euros quand même.
+Maud Sérignac: Je n'en sais rien. Il faudrait voir l'occasion.
+Moi: On laisse ça de côté.

@@ -9,34 +9,37 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
-## Résumé de réunion (29 décembre 2026)
+## Résumé de réunion (30 décembre 2026)
 
-RTX 5070 Ti, llama-server Vulkan (contexte 8192), Qwen3.5 Q4_K_M. 13 réunions **inventées**
-(`testdata/resume`, environ 5 400 mots) : 22 décisions, 34 actions, 14 questions, 33 points attendus.
+RTX 5070 Ti, llama-server Vulkan (contexte 8192), Qwen3.5 Q4_K_M. 25 réunions **inventées**
+(`testdata/resume`, environ 7 400 mots) : 38 décisions, 59 actions, 22 questions, 33 points attendus.
+Le 2B et les durées sur le processeur ont été mesurés sur les 13 premières, avant la relecture du code.
 Carte et processeur partagés avec d'autres travaux : durées à ± 50 %.
 
 ```
 sooavoice.exe bench-resume testdata\resume [--modele 2b] [--cpu] [--detail]
 ```
 
-| Mesure | 4B, carte | 2B, carte (résumé et points seulement) |
+| Mesure | 4B, carte, 25 réunions | 2B, carte, 13 réunions (résumé et points seulement) |
 |---|---|---|
-| Décisions trouvées | 14 sur 22 | non demandées |
-| Actions trouvées, avec la bonne personne | 23 sur 34 | non demandées |
-| Échéances | 18 sur 30 | non demandées |
-| Questions ouvertes | 6 sur 14 | non demandées |
-| Points abordés | 27 sur 33 | 12 sur 33 |
-| **Décisions et actions inventées** | **0** | non demandées |
+| Décisions trouvées | 29 sur 38 | non demandées |
+| Actions trouvées (avec la bonne personne) | 40 sur 59 (38) | non demandées |
+| Échéances | 29 sur 53 | non demandées |
+| Questions ouvertes | 11 sur 22 | non demandées |
+| Points abordés | 28 sur 33 | 12 sur 33 |
+| **Décisions et actions fausses** | **0** (1 tâche vraie rangée dans les décisions) | non demandées |
 | Phrases fausses repérées | 0 | 4 |
-| Les 13 réunions | 159 s | 132 s |
+| Durée totale | 292 s | 132 s |
 
 - **Le 2B n'est pas retenu.** Il écrit « On prend Novalys », choix abandonné ensuite, ou « a réservé une
   chambre ». Il prend aussi des propositions pour des décisions.
-- **Un tiers des décisions et des tâches manque** (4B). C'est le prix du gardien et de la relecture : dans
+- **Un quart des décisions, un tiers des tâches et près de la moitié des échéances manquent** (4B). C'est le prix du gardien et de la relecture : dans
   le doute, l'élément est retiré. L'interface dit « à relire ».
 - **Ce que vaut ce zéro.** Le gardien a été réglé sur ces mêmes réunions. Au premier passage sur des
   réunions jamais vues : `reserve-*`, 1 action et 2 phrases fausses ; `neuve-*` et `inedite-*`, aucune
-  décision ni action fausse (2 réunions chacune). Le compteur reconnaît des mots : une relecture à l'œil a
+  décision ni action fausse (2 réunions chacune). Des réunions pièges écrites par un relecteur
+  (`piege-*`, 9 réunions) ont montré un choix annulé plus tard gardé comme décision, une tâche au mauvais
+  objet et des sujets recopiés des consignes : corrigés. Trois autres, écrites après (`vue-*`) : rien de faux. Le compteur reconnaît des mots : une relecture à l'œil a
   trouvé 2 erreurs qu'il ne voyait pas (une échéance, une décision inversée), corrigées depuis. **Une vraie
   réunion, avec des erreurs de transcription, n'a pas été mesurée.**
 - **Une question déjà répondue** peut rester dans « Questions ouvertes » (vu une fois).
@@ -45,6 +48,7 @@ sooavoice.exe bench-resume testdata\resume [--modele 2b] [--cpu] [--detail]
 |---|---|---|
 | `courte` | 10 s | 77 s (526 s pendant des compilations) |
 | `longue` (environ 2 000 mots) | 42 s | 419 s |
+| 12 036 mots bout à bout, petit contexte (4096) | 256 s | non mesuré |
 | 14 256 mots bout à bout, soit environ 1 h 30 | 225 s | non mesuré (sans doute près d'une heure) |
 
 Mémoire de llama-server : jusqu'à 10 Go avec ses réglages d'origine, à cause de sa copie des anciennes

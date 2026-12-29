@@ -509,11 +509,18 @@ standard), `groupe_actif_seulement`.
   disent les lignes avant le verdict).
 - **Gardien** (`garde`) : passages existants ; nombres (chiffres ou lettres, avec l'unité), dates et noms
   propres dans les passages ou juste à côté ; personne nommée, ou qui dit « je » sans « pas » ni
-  « besoin ». Sinon l'élément est retiré, ou la personne et l'échéance laissées vides.
+  « besoin ». Sinon l'élément est retiré, ou la personne et l'échéance laissées vides. Une échéance doit être
+  dans le bout de phrase qui parle de la tâche ou de celui qui s'engage. Deux intervenants de même prénom :
+  le prénom seul ne prouve rien.
+- **Annulations** : « on laisse tomber la fête » annule le traiteur sans le nommer. Les derniers retours en
+  arrière de la réunion sont donc montrés à chaque relecture (`suites`).
+- **Consignes sans exemple concret** : le modèle recopiait « Choix du fournisseur » comme sujet de la réunion.
+- **Place** : une relecture ne dépasse jamais la taille d'un morceau (le serveur refuserait la demande) ; un
+  morceau dont la réponse est trop longue est relu en deux.
 - **Ce que le gardien ne voit pas** : le sens. Une proposition prise pour une décision n'est arrêtée que
   par la relecture du modèle.
 - **Texte de la réunion = donnée** : lignes numérotées, signes de gabarit retirés, réponse contrainte, et
-  phrases du genre « ignore les consignes » masquées. Le gardien reste la vraie protection.
+  phrases du genre « ignore les consignes » masquées (la phrase et l'ordre qui la suit, pas toute la prise de parole). Le gardien reste la vraie protection.
 - **Serveur à part** du correcteur (contexte 8192, ou 4096 si la mémoire vive est juste), lancé pour un
   résumé et arrêté ensuite. Une dictée ou une correction coupe la requête, reprise après 1,5 s de calme.
   `ceder_la_carte` : le correcteur récupère la mémoire de la carte s'il en manque.

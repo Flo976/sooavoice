@@ -15,12 +15,13 @@ use std::path::Path;
 
 pub const JSON_FILE: &str = "resume.json";
 pub const MD_FILE: &str = "resume.md";
-/// Résumé retouché à la main, mis de côté avant d'être refait.
-const MD_ANCIEN: &str = "resume (ancien).md";
+/// Un seul fil écrit à la fois : la rédaction, ou [`signaler`].
+static ECRITURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Version du format de `resume.json`. À incrémenter à tout changement incompatible.
 pub const VERSION: u32 = 1;
 const TAILLE_MAX: u64 = 4 * 1024 * 1024;
 pub const MENTION: &str = "Rédigé automatiquement, à relire";
+const A_REFAIRE: &str = "À refaire : le compte rendu a changé depuis ce résumé.";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fiche {
@@ -76,6 +77,7 @@ pub enum Ecrit {
 /// Écrit le résumé, si la transcription du dossier est toujours celle qui a été résumée. Le dossier
 /// n'est jamais recréé.
 pub fn ecrire(dossier: &Path, mut fiche: Fiche) -> Result<Ecrit> {
+    let _seul = ECRITURE.lock().unwrap_or_else(|e| e.into_inner());
     let doc = output::lire(dossier)?;
     if empreinte(&doc) != fiche.transcription {
         return Ok(Ecrit::Change);
@@ -85,7 +87,7 @@ pub fn ecrire(dossier: &Path, mut fiche: Fiche) -> Result<Ecrit> {
     if let Ok(present) = std::fs::read(&ancien)
         && lire(dossier).is_none_or(|f| f.markdown != sha(&present))
     {
-        std::fs::rename(&ancien, dossier.join(MD_ANCIEN)).context("résumé retouché non mis de côté")?;
+        std::fs::rename(&ancien, libre(dossier)).context("résumé retouché non mis de côté")?;
     }
     fiche.markdown = sha(md.as_bytes());
     // Le JSON en dernier : c'est lui que l'application lit.
@@ -94,6 +96,32 @@ pub fn ecrire(dossier: &Path, mut fiche: Fiche) -> Result<Ecrit> {
     atomic_write(&dossier.join(JSON_FILE), json.as_bytes())?;
     // Corrigée pendant l'écriture : l'empreinte écrite le dira à la lecture.
     Ok(Ecrit::Oui)
+}
+
+/// Où mettre de côté un résumé retouché à la main, sans écraser celui d'avant.
+fn libre(dossier: &Path) -> std::path::PathBuf {
+    let mut p = dossier.join("resume (ancien).md");
+    for i in 2..1000 {
+        if !p.exists() {
+            break;
+        }
+        p = dossier.join(format!("resume (ancien {i}).md"));
+    }
+    p
+}
+
+/// La transcription vient de changer : `resume.md` le dit aussi, pour qui l'ouvre sans Sooavoice.
+/// Retouché à la main, il est laissé tel quel.
+pub fn signaler(dossier: &Path) -> Result<()> {
+    let _seul = ECRITURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut fiche) = lire(dossier) else { return Ok(()) };
+    let (chemin, md) = (dossier.join(MD_FILE), markdown(&fiche, &output::lire(dossier)?));
+    if sha(md.as_bytes()) == fiche.markdown || std::fs::read(&chemin).map_or(true, |p| sha(&p) != fiche.markdown) {
+        return Ok(());
+    }
+    fiche.markdown = sha(md.as_bytes());
+    atomic_write(&chemin, md.as_bytes())?;
+    atomic_write(&dossier.join(JSON_FILE), serde_json::to_string_pretty(&fiche).context("résumé")?.as_bytes())
 }
 
 fn sha(d: &[u8]) -> String {
@@ -158,6 +186,9 @@ pub const TROP_COURTE: &str = "Réunion trop courte pour un résumé.";
 /// Titre, puis (titre de rubrique, lignes). `echappe` : pour du Markdown.
 fn composer(f: &Fiche, doc: &MeetingDoc, titre: &dyn Fn(&str) -> String, echappe: &dyn Fn(&str) -> String) -> String {
     let mut t = format!("{MENTION}.\n");
+    if f.transcription != empreinte(doc) {
+        t.push_str(&format!("\n{A_REFAIRE}\n"));
+    }
     if f.trop_courte {
         return format!("{t}\n{TROP_COURTE}\n");
     }
@@ -275,14 +306,41 @@ pub(crate) mod tests {
         }
         ecrire(&d, fiche(&doc)).unwrap();
         ecrire(&d, fiche(&doc)).unwrap();
-        assert!(!d.join(MD_ANCIEN).exists(), "non retouché : refait sur place");
-        std::fs::write(d.join(MD_FILE), "mes notes").unwrap();
-        ecrire(&d, fiche(&doc)).unwrap();
-        assert_eq!(std::fs::read_to_string(d.join(MD_ANCIEN)).unwrap(), "mes notes");
+        assert!(!d.join("resume (ancien).md").exists(), "non retouché : refait sur place");
+        for (notes, nom) in [("mes notes", "resume (ancien).md"), ("autres notes", "resume (ancien 2).md")] {
+            std::fs::write(d.join(MD_FILE), notes).unwrap();
+            ecrire(&d, fiche(&doc)).unwrap();
+            assert_eq!(std::fs::read_to_string(d.join(nom)).unwrap(), notes);
+        }
+        assert_eq!(std::fs::read_to_string(d.join("resume (ancien).md")).unwrap(), "mes notes", "jamais écrasé");
         let mut f = lire(&d).unwrap();
         f.version = VERSION + 1;
         std::fs::write(d.join(JSON_FILE), serde_json::to_string(&f).unwrap()).unwrap();
         assert!(lire(&d).is_none(), "autre version");
+        let _ = std::fs::remove_dir_all(&racine);
+    }
+
+    #[test]
+    fn fichier_perime_le_dit() {
+        let (racine, d) = reunion("perime");
+        signaler(&d).unwrap();
+        assert!(!d.join(MD_FILE).exists(), "sans résumé, rien n'est écrit");
+        let doc = output::lire(&d).unwrap();
+        ecrire(&d, fiche(&doc)).unwrap();
+        let md = || std::fs::read_to_string(d.join(MD_FILE)).unwrap();
+        signaler(&d).unwrap();
+        assert!(!md().contains(A_REFAIRE));
+        output::corriger(&d, "bouton", "menu", output::Portee::Partout).unwrap();
+        signaler(&d).unwrap();
+        assert!(md().contains(A_REFAIRE) && texte(&d).unwrap().contains(A_REFAIRE), "{}", md());
+        // Ce n'est pas une retouche : refait sur place.
+        ecrire(&d, fiche(&output::lire(&d).unwrap())).unwrap();
+        assert!(!md().contains(A_REFAIRE) && !d.join("resume (ancien).md").exists());
+        // Retouché à la main : laissé tel quel.
+        std::fs::write(d.join(MD_FILE), "mes notes").unwrap();
+        output::corriger(&d, "menu", "lien", output::Portee::Partout).unwrap();
+        signaler(&d).unwrap();
+        assert_eq!(md(), "mes notes");
         let _ = std::fs::remove_dir_all(&racine);
     }
 
