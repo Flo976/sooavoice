@@ -3183,6 +3183,8 @@ impl App {
                 }
             }
             AppEvent::MeetingFinal(r) => self.on_meeting_final(r),
+            AppEvent::Mots(a) => self.on_mots(a),
+            AppEvent::MotsTrouves(o) => self.on_mots_trouves(&o),
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
                 // Un double-clic (geste courant sur une icône) ne doit basculer qu'une fois.
@@ -4092,6 +4094,7 @@ impl App {
 
     fn housekeeping(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
+        self.meeting.mots.tic(Instant::now());
         self.refresh_devices();
         if let Ok(on) = autostart::is_enabled() {
             self.autostart = on;
@@ -4168,6 +4171,7 @@ impl App {
 
 // ======================================================================= mode réunion
 
+use crate::meeting::mots::{self, ActionMots};
 use crate::meeting::{self, session::LiveSession};
 use crate::ui::forms::{self, FormResult, NamingData, NamingSpeaker, VoiceprintRow};
 use crate::ui::meeting_window::{LiveSpeaker, MeetingUiAction, MeetingWindow, Phase as MeetingPhase};
@@ -4194,6 +4198,9 @@ struct MeetingState {
     live_names: std::collections::HashMap<usize, String>,
     /// Interlocuteurs distants annoncés pour la réunion en cours (None = automatique).
     remote: Option<usize>,
+    /// « Mots à vérifier » de la dernière réunion. Hors de `finishing` : n'empêche jamais une
+    /// nouvelle réunion.
+    mots: mots::Verification,
 }
 
 impl MeetingState {
@@ -4354,8 +4361,11 @@ impl App {
             sources: None,
         };
         crate::voix::poignee().couper();
+        // Un extrait en cours d'écoute serait enregistré avec le son de l'ordinateur.
+        self.stop_sound();
         match LiveSession::start(ctx, title.clone()) {
             Ok(live) => {
+                self.meeting.mots.nouvelle_reunion();
                 self.meeting.live = Some(live);
                 self.meeting.folder = None;
                 self.meeting.live_names.clear();
@@ -4647,15 +4657,17 @@ impl App {
 
     /// Écoute d'un court extrait (audio temporaire, avant sa suppression).
     fn play_excerpt(&mut self, id: &str) {
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
         let Some(fin) = &self.meeting.finished else { return };
         let Some((a, b)) = fin.out.details.iter().find(|d| d.id == id).and_then(|d| d.excerpt_audio) else { return };
-        let wav = match crate::audio::load_wav_16k_mono(&fin.recorded.sys) {
-            Ok(s) => {
-                let sr = SAMPLE_RATE as f64;
-                let (i, j) = (((a * sr) as usize).min(s.len()), ((b * sr) as usize).min(s.len()));
-                wav_bytes(&s[i..j])
-            }
+        let piste = fin.recorded.sys.clone();
+        self.jouer(&piste, a, b);
+    }
+
+    /// Joue un passage d'une piste enregistrée (secondes).
+    fn jouer(&mut self, piste: &std::path::Path, debut: f64, fin: f64) {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+        let wav = match mots::lire_extrait(piste, debut, fin) {
+            Ok(s) => wav_bytes(&s),
             Err(e) => {
                 toast::show(&format!("Extrait illisible : {e:#}"), ToastKind::Error);
                 return;
@@ -4681,7 +4693,7 @@ impl App {
     }
 
     /// Validation du nommage : noms, empreintes des personnes qui ont accepté, réécriture des
-    /// fichiers, suppression de l'audio temporaire.
+    /// fichiers, puis recherche des mots à vérifier (l'audio temporaire est gardé jusque-là).
     fn apply_naming(&mut self, res: forms::NamingResult) {
         self.stop_sound();
         let Some(mut fin) = self.meeting.finished.take() else { return };
@@ -4709,8 +4721,10 @@ impl App {
             info!(fusionnes = applied.merged, "intervenants de même nom fusionnés");
         }
         let root = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+        let mut ecrit = None;
         match crate::meeting::output::write(&fin.out.doc, &root, self.meeting.folder.as_deref()) {
             Ok(d) => {
+                ecrit = Some(d.clone());
                 info!(empreintes = remembered, "transcription de la réunion enregistrée");
                 self.meeting.folder = Some(d.clone());
                 if let Some(w) = &self.meeting.window {
@@ -4725,8 +4739,131 @@ impl App {
                 toast::show(&format!("Transcription non enregistrée : {e:#}"), ToastKind::Error);
             }
         }
-        // Plus d'audio conservé.
-        crate::meeting::recorder::delete_recording(&fin.recorded.dir);
+        match ecrit {
+            Some(dossier) if self.cfg.meeting.verifier_mots => self.chercher_mots(fin, dossier),
+            _ => crate::meeting::recorder::delete_recording(&fin.recorded.dir),
+        }
+    }
+
+    // ------------------------------------------------------------------ mots à vérifier
+
+    /// Cherche les mots douteux du compte rendu, hors du fil principal (des milliers de questions au
+    /// dictionnaire). Le résultat arrive en `AppEvent::MotsTrouves`.
+    fn chercher_mots(&mut self, fin: meeting::session::Finished, dossier: PathBuf) {
+        let doc = fin.out.doc;
+        let tour = self.meeting.mots.garder_son(fin.recorded, Instant::now());
+        let vocabulaire = mots::noms_du_vocabulaire(&self.vocab);
+        let appris = self.vocab.appris();
+        let (commandes, pilote) = (self.cfg.commands.clone(), self.cfg.pilot.clone());
+        let sink = self.sink.clone();
+        let r = std::thread::Builder::new().name("sv-mots".into()).spawn(move || {
+            let t0 = Instant::now();
+            let dico: Box<dyn sooavoice_correcteur::Dictionnaire> = match win::orthographe::francais() {
+                Some(d) => Box::new(win::orthographe::Patient::new(d)),
+                None => Box::new(win::orthographe::Absent),
+            };
+            let trouves = {
+                let lexique = mots::Lexique::new(&*dico, mots::noms_connus(&doc, &vocabulaire), &commandes, &pilote);
+                mots::trouver(&doc, &vocabulaire, &appris, &lexique)
+            };
+            info!(mots = trouves.len(), ms = t0.elapsed().as_millis() as u64, "mots à vérifier cherchés");
+            let t = mots::Trouves { titre: doc.meeting.title, dossier, mots: trouves, tour };
+            sink.send(AppEvent::MotsTrouves(Opaque(Arc::new(Mutex::new(Some(t))))));
+        });
+        if let Err(e) = r {
+            error!("thread des mots à vérifier : {e}");
+            self.meeting.mots.effacer_son();
+        }
+    }
+
+    fn on_mots_trouves(&mut self, o: &Opaque) {
+        let Some(t) = o.0.downcast_ref::<Mutex<Option<mots::Trouves>>>().and_then(|m| m.lock().ok()?.take()) else { return };
+        if !self.meeting.mots.ouvrir(t) {
+            return;
+        }
+        if self.meeting.live.is_some() {
+            // Une nouvelle réunion a déjà commencé : rien ne s'ouvre par-dessus.
+            self.on_mots(ActionMots::PlusTard);
+        } else {
+            self.presenter_mots();
+        }
+    }
+
+    /// POINT UNIQUE où la liste ouverte (`liste_mots`) est montrée à l'utilisateur. La page n'existe
+    /// pas encore : l'étape se referme comme « Finir plus tard » (liste gardée dans le dossier de la
+    /// réunion, son effacé). L'intégration remplace ce corps par l'ouverture de la page, qui
+    /// répond par des `AppEvent::Mots` et envoie `PlusTard` si on la ferme.
+    fn presenter_mots(&mut self) {
+        self.on_mots(ActionMots::PlusTard);
+    }
+
+    /// La liste ouverte, à afficher ; `None` : aucune, ou elle vient d'être terminée.
+    #[allow(dead_code)] // pour la page « Mots à vérifier »
+    pub fn liste_mots(&self) -> Option<&mots::ListeMots> {
+        self.meeting.mots.liste()
+    }
+
+    /// État de la case « Retenir ces noms pour les prochaines fois ».
+    #[allow(dead_code)] // pour la page « Mots à vérifier »
+    pub fn retenir_noms(&self) -> bool {
+        self.meeting.mots.retenir()
+    }
+
+    /// Réunions où il reste des mots à vérifier, la plus récente d'abord (lit le disque).
+    #[allow(dead_code)] // pour Vocabulaire > À vérifier, et la page Réunions
+    pub fn reunions_a_verifier(&self) -> Vec<mots::Reste> {
+        mots::restes(&crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref()))
+    }
+
+    /// Rouvre la liste d'une réunion remise à plus tard, sans écoute. À la page de l'afficher
+    /// ensuite (`liste_mots`).
+    #[allow(dead_code)] // pour Vocabulaire > À vérifier
+    pub fn reprendre_mots(&mut self, dossier: &std::path::Path) -> bool {
+        match self.meeting.mots.reprendre(dossier) {
+            Ok(()) => {
+                // Dictionnaire ouvert d'avance, pour que la première correction n'attende pas.
+                let _ = std::thread::Builder::new().name("sv-mots".into()).spawn(win::orthographe::francais);
+                true
+            }
+            Err(e) => {
+                warn!("mots à vérifier : {}", e.root_cause());
+                toast::show("Cette liste de mots n'est plus disponible.", ToastKind::Info);
+                false
+            }
+        }
+    }
+
+    fn on_mots(&mut self, a: ActionMots) {
+        let ecouter = matches!(a, ActionMots::Ecouter { .. });
+        // Le dictionnaire peut mettre un moment à s'ouvrir : demandé seulement quand on apprend.
+        let apprend = matches!(a, ActionMots::Corriger { .. } | ActionMots::Juste { .. } | ActionMots::AjouterNom { .. });
+        let dico: Arc<dyn sooavoice_correcteur::Dictionnaire> = match apprend.then(win::orthographe::francais).flatten() {
+            Some(d) => d,
+            None => Arc::new(win::orthographe::Absent),
+        };
+        let mut outils = mots::Outils {
+            vocab: &mut self.vocab,
+            dico: &*dico,
+            commandes: &self.cfg.commands,
+            pilote: &self.cfg.pilot,
+            date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+        };
+        let suite = self.meeting.mots.agir(a, &mut outils);
+        if suite.vocabulaire {
+            self.push_vocab();
+            let words: Vec<String> = self.vocab.words().iter().rev().cloned().collect();
+            dialogs::refresh_words(&words);
+            dialogs::refresh_replacements(self.vocab.replacements());
+        }
+        if let Some((piste, debut, fin)) = suite.ecouter {
+            self.jouer(&piste, debut, fin);
+        } else if !ecouter && self.meeting.playing.is_some() {
+            // Le mot est traité, ou l'étape finie : l'extrait n'a plus lieu d'être.
+            self.stop_sound();
+        }
+        if let Some((texte, genre)) = suite.message {
+            toast::show(&texte, genre);
+        }
     }
 
     fn open_voiceprints(&self) {
@@ -4787,6 +4924,7 @@ impl App {
         }
         self.meeting.finished = None;
         self.meeting.window = None;
+        self.meeting.mots.quitter();
         crate::meeting::recorder::purge_temp();
     }
 }
@@ -5085,6 +5223,36 @@ mod tests {
     /// Le bouton flottant doit être VISIBLE dès sa création par l'App (défaut float_visible = true).
     /// Crée une petite fenêtre ~0,1 s dans la session de l'utilisateur
     /// (scripts/test-interactive.ps1 -Filter bouton_flottant -IncludeIgnored).
+    /// L'étape des mots n'est pas une réunion « en cours de finalisation » : la suivante peut
+    /// commencer, et quitter ne demande rien.
+    #[test]
+    fn mots_a_verifier_ne_bloquent_pas_une_nouvelle_reunion() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-mots-app-{}", std::process::id()));
+        let son = dir.join("son");
+        std::fs::create_dir_all(&son).unwrap();
+        let rec = meeting::recorder::Recorded { mic: son.join("m"), sys: son.join("s"), dir: son.clone(), timeline: Default::default(), seconds: 1.0 };
+        let mut m = MeetingState::default();
+        let tour = m.mots.garder_son(rec, Instant::now());
+        assert!(!m.finishing(), "pendant la recherche");
+        let mot = mots::Mot {
+            id: 1,
+            entendu: "Kervadeck".into(),
+            proposition: None,
+            fois: 2,
+            avant: String::new(),
+            apres: String::new(),
+            courant: false,
+            deja_corrige: false,
+            remplacable: true,
+        };
+        let place = meeting::output::Place { segment: 0, rang: 0 };
+        assert!(m.mots.ouvrir(mots::Trouves { titre: "Essai".into(), dossier: dir.clone(), mots: vec![(mot, place)], tour }));
+        assert!(!m.finishing(), "liste ouverte");
+        m.mots.nouvelle_reunion();
+        assert!(!son.exists() && m.mots.liste().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn wav_en_memoire() {
         let w = wav_bytes(&[0.0, 0.5, -1.0]);

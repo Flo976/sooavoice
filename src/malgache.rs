@@ -435,6 +435,11 @@ const ENVOIE: FrWord = FrWord {
     fuzzy_lead: &[],
 };
 
+/// Formes connues de ces commandes (forme compacte) : jamais la gauche d'un remplacement.
+pub fn formes_des_commandes() -> impl Iterator<Item = &'static str> {
+    [&COLLE, &EFFACE, &EFFACE_TOUT, &ENVOIE].into_iter().flat_map(|m| m.forms.iter().copied())
+}
+
 /// « Colle » seul (mode malgache), ou une variante `colle_variants` (forme compacte).
 pub fn is_colle(text: &str, extra: &[String]) -> bool {
     COLLE.accepts(text, extra)

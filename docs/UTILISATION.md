@@ -1277,7 +1277,9 @@ dans la visio ou ailleurs) ; on peut la déplacer et la redimensionner (position
    0,91 ») ; une voix non reconnue montre son meilleur score.
 5. **Valider** (ou Entrée, Échap, ×, qui valident aussi ce qui est saisi) : les noms remplacent
    « Intervenant N », le titre est appliqué (le dossier est renommé), les empreintes des seules
-   cases cochées sont créées ou mises à jour, puis **l'audio temporaire est supprimé**.
+   cases cochées sont créées ou mises à jour, puis Sooavoice cherche les noms dont il doute (voir
+   « Mots à vérifier »). **L'audio temporaire est effacé** à la fin de cette étape, 30 minutes au
+   plus tard ; tout de suite s'il n'y a rien à vérifier ou si `verifier_mots = false`.
    **Même nom = même personne** : les intervenants qui reçoivent le même nom (majuscules et
    espaces ignorées : « Marc », « marc ») sont fusionnés en un seul dans les fichiers (un seul
    identifiant, ses tours de parole consécutifs réunis en un paragraphe), avec **une seule
@@ -1285,6 +1287,21 @@ dans la visio ou ailleurs) ; on peut la déplacer et la redimensionner (position
    jour l'empreinte existante de cette personne.
 
 Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarrer (le menu le dit).
+
+### Mots à vérifier (facultatif)
+
+Une fois le compte rendu enregistré, Sooavoice cherche les noms qu'il a peut-être mal écrits : proches
+d'un mot de votre vocabulaire, d'un intervenant ou du titre, écrits de plusieurs façons, ou inconnus
+et répétés (12 au plus). **La page qui les montre n'est pas encore livrée** : pour l'instant la liste
+est seulement gardée dans le dossier de la réunion (`mots-a-verifier.json`) et le son est effacé
+aussitôt.
+
+- La correction change le mot partout dans `transcription.md` et `transcription.json` ; si c'est
+  aussi un mot français courant, seul le passage montré. Un `.md` que vous avez retouché n'est pas
+  refait : seuls les mots y changent.
+- Ce qui est retenu va dans votre vocabulaire, et dans `%APPDATA%\Sooavoice\apprentissage.tsv` pour
+  ne pas redemander. Retirer le mot (ou le remplacement) du vocabulaire annule cette décision.
+- Une nouvelle réunion peut commencer à tout moment : le son de la précédente est alors effacé.
 
 ### Empreintes vocales (opt-in par personne)
 
@@ -1332,7 +1349,8 @@ non calculée). Changement incompatible = `schema_version` incrémenté ; ajout 
 
 **Audio** : les deux pistes sont écrites en temporaire dans
 `%LOCALAPPDATA%\Sooavoice\reunion-temp\` (passe finale, écoute des extraits), puis supprimées à la
-validation du nommage, à la fermeture de l'appli, ou au démarrage suivant après un plantage.
+fin de « Mots à vérifier » (30 minutes au plus après la validation des noms), au démarrage d'une
+autre réunion, à la fermeture de l'appli, ou au démarrage suivant après un plantage.
 Quitter pendant une réunion ou avant le nommage demande confirmation (l'audio serait supprimé).
 
 ### Réglages (`[meeting]` de `config.toml`)
@@ -1343,6 +1361,7 @@ Quitter pendant une réunion ou avant le nommage demande confirmation (l'audio s
 | `hotkey_toggle`, `hotkey_pause` | `Ctrl+Alt+Shift+R`, `Ctrl+Alt+Shift+P` | raccourcis |
 | `always_on_top` | true | fenêtre réunion au-dessus |
 | `output_dir` | (absent) | dossier des transcriptions (défaut : Documents\Sooavoice\Réunions) |
+| `verifier_mots` | true | chercher les mots à vérifier après une réunion ; false : le son est effacé dès la validation des noms |
 | `remote_speakers` | 0 | interlocuteurs distants au démarrage d'une réunion (0 = auto) ; modifiable dans la fenêtre réunion |
 | `cluster_threshold` | 0.6 | 1re étape de sherpa-onnx : distance cosinus maximale entre deux fenêtres d'un même groupe (plus petit = plus de groupes) ; sert surtout à couper aux changements de voix |
 | `merge_similarity` | 0.65 | regroupement des voix : similarité moyenne au-dessus de laquelle deux groupes sont la même personne (plus grand = plus d'intervenants) |
@@ -2377,7 +2396,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |
 | Transcriptions de réunion | `Documents\Sooavoice\Réunions\` |
 | Empreintes vocales (chiffrées) | `%LOCALAPPDATA%\Sooavoice\voix\` |
-| Audio temporaire d'une réunion (supprimé après le nommage) | `%LOCALAPPDATA%\Sooavoice\reunion-temp\` |
+| Audio temporaire d'une réunion (supprimé après « Mots à vérifier », 30 min au plus) | `%LOCALAPPDATA%\Sooavoice\reunion-temp\` |
 | Mode pilote : traces des tâches Freefall, état du modèle (`status.json`) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
 | Mode pilote : témoin « Freefall en cours » (`freefall.temoin`, enlevé à la fin de la tâche) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
 | Mode pilote : captures PNG et fiches `ecran-*.json` de `pilote-ecran` (supprimées après 10 minutes) | `%TEMP%\sooavoice-pilote-ecran\` |

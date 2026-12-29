@@ -1792,7 +1792,27 @@ Ce qui est fait maintenant (`meeting/regroup.rs`, `final_pass::Grouping`) :
 Calibration : `scripts\make-reunion-degradee.ps1` + `reunion-fichier --diarisation-seule
 --balayage …`, résultats dans docs/MESURES.md.
 
-### 6.2 Icône et identité de l'exe
+### 6.2 Mots à vérifier (`meeting/mots.rs`)
+
+Conception : docs/superpowers/specs/2026-12-29-interface-design.md, partie 6.
+
+- `App::apply_naming` écrit le compte rendu puis `chercher_mots` lance le fil `sv-mots` ; le résultat
+  revient en `AppEvent::MotsTrouves`. `App::presenter_mots` est le **point unique** à brancher sur la
+  page ; pour l'instant il envoie `PlusTard`. La page lit `liste_mots()`, `retenir_noms()`,
+  `reunions_a_verifier()`, rouvre une liste par `reprendre_mots(dossier)`, et répond par
+  `AppEvent::Mots(ActionMots)` (`App::on_mots`). Fermer la page = `PlusTard`.
+- `mots::Verification` porte tout l'état (liste, son, délai), sans interface : c'est elle qui est testée.
+  Elle ne compte pas dans `MeetingState::finishing` : rien n'est bloqué.
+- Un passage est désigné par `output::Place` (segment, rang parmi les écritures identiques), stable
+  quand d'autres mots du segment sont corrigés.
+- `output::corriger` écrit le Markdown avant le JSON : si la seconde écriture échoue, un nouvel essai
+  retrouve le mot.
+- Le dictionnaire de Windows est lu par `orthographe::Patient`, hors de la borne de la dictée.
+- Probabilité par mot de Whisper (`WhisperToken::token_probability`) : déjà calculée par whisper.cpp,
+  donc sans coût, mais pas encore lue. `PieceTranscriber` ne rend que du texte nettoyé, à réaligner, et
+  aucun seuil ne peut être choisi sans réunions d'essai annotées (lot 8).
+
+### 6.3 Icône et identité de l'exe
 
 `res/sooavoice.ico` (16 à 256 px, rendu de `ui::icons::app_rgba`, régénéré par le test
 `genere_icone_exe`, vérifié par `icone_exe_a_jour`) est compilée par `build.rs` (`.rc` généré
