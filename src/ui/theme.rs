@@ -153,15 +153,31 @@ thread_local! {
     static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Impose le thème sombre / clair (aperçus et essais) ; None = suivre Windows.
+/// Réglage `[ui] apparence` : 0 clair, 1 sombre, 2 comme Windows.
+static APPARENCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Applique `[ui] apparence` (démarrage et changement du réglage).
+pub fn set_apparence(a: crate::types::Apparence) {
+    APPARENCE.store(a as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Vrai si l'interface doit être sombre maintenant.
+pub fn sombre() -> bool {
+    FORCED.with(|f| f.get()).unwrap_or_else(|| match APPARENCE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => windows_prefers_dark(),
+    })
+}
+
+/// Impose le thème sombre / clair (aperçus et essais) ; None = suivre `[ui] apparence`.
 pub fn force_dark(v: Option<bool>) {
     FORCED.with(|f| f.set(v));
 }
 
-/// Palette du thème Windows courant (relue à chaque appel : suit un changement de thème).
+/// Palette du thème courant (relue à chaque appel : suit un changement de réglage ou de Windows).
 pub fn current() -> &'static Palette {
-    let dark = FORCED.with(|f| f.get()).unwrap_or_else(windows_prefers_dark);
-    if dark { &DARK } else { &LIGHT }
+    if sombre() { &DARK } else { &LIGHT }
 }
 
 // ======================================================================= intervenants

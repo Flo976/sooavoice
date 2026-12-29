@@ -901,9 +901,21 @@ pub struct InjectionSettings {
     pub allow_terminals: bool,        // false
 }
 
+/// Couleurs des fenêtres. Clair par défaut, quel que soit le réglage de Windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Apparence {
+    #[default]
+    Clair,
+    Sombre,
+    /// Comme Windows (mode des applications).
+    Windows,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
+    pub apparence: Apparence,             // clair
     pub float_visible: bool,              // true
     pub float_pos: Option<(i32, i32)>,    // None = bas droite
     pub float_size: u32,                  // 48 (px à 100 %)
@@ -1413,6 +1425,8 @@ pub struct MeetingSettings {
     /// Faisceau de Whisper pour la passe finale sur GPU (1 = glouton, mesuré aussi juste et ~15 %
     /// plus rapide sur 1 h ; None ou 0 = celui de la dictée).
     pub final_beam_size: Option<u32>,
+    /// Après une réunion : proposer la liste facultative des noms et mots à vérifier.
+    pub verifier_mots: bool,
 }
 
 impl Default for MeetingSettings {
@@ -1435,6 +1449,7 @@ impl Default for MeetingSettings {
             live_threshold: 0.5,
             diarization_threads: 4,
             final_beam_size: Some(1),
+            verifier_mots: true,
         }
     }
 }
@@ -1542,7 +1557,7 @@ impl Default for InjectionSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { float_visible: true, float_pos: None, float_size: 48, apercu_direct: false }
+        Self { apparence: Apparence::Clair, float_visible: true, float_pos: None, float_size: 48, apercu_direct: false }
     }
 }
 

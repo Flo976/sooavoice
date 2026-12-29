@@ -2314,6 +2314,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     for w in &cfg_warnings {
         warn!("configuration : {w}");
     }
+    crate::ui::theme::set_apparence(cfg.ui.apparence);
     if cfg.migrated {
         match Config::backup(&cfg_path) {
             Ok(Some(b)) => info!("configuration : copie de sauvegarde {}", b.display()),
