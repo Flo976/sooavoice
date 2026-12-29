@@ -343,9 +343,10 @@ fn fichiers_abimes_changes_supprimes() {
         std::fs::create_dir_all(d.0.join(nom)).unwrap();
         std::fs::write(d.0.join(nom).join(JSON_FILE), contenu).unwrap();
     }
-    // Trop gros : pas même ouvert.
+    // Trop gros, bien que lisible : ignoré.
     std::fs::create_dir_all(d.0.join("gros")).unwrap();
-    std::fs::File::create(d.0.join("gros").join(JSON_FILE)).unwrap().set_len(31 * 1024 * 1024).unwrap();
+    let gros = doc("Grosse", "2026-12-27T10:00", &["Moi: Une girafe de trop."]).to_json() + &" ".repeat(31 * 1024 * 1024);
+    std::fs::write(d.0.join("gros").join(JSON_FILE), gros).unwrap();
     // Un dossier à la place du fichier.
     std::fs::create_dir_all(d.0.join("faux").join(JSON_FILE)).unwrap();
 
