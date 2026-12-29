@@ -86,7 +86,8 @@ La **grande fenêtre** s'ouvre quand vous lancez Sooavoice depuis le menu Démar
 **Ouvrir Sooavoice** en tête du menu de l'icône, ou en relançant l'appli (elle ne tourne qu'une
 fois). Elle ne s'ouvre pas au démarrage de Windows. La fermer n'arrête pas Sooavoice : l'icône et le
 bouton flottant restent. Ses pages : Accueil, Dictée, Réunions, Vocabulaire, Historique, Mode pilote,
-Réglages ; **Ctrl+F** cherche un réglage. Un réglage change tout de suite (« Enregistré »), sauf trois
+Réglages ; **Ctrl+F** cherche un réglage, et propose de chercher les mêmes mots dans vos réunions
+(§ 7, « Chercher dans vos réunions »). Un réglage change tout de suite (« Enregistré »), sauf trois
 réglages rares du mode pilote, qui attendent le **prochain démarrage** (la page le dit).
 Elle a besoin de Microsoft Edge WebView2 (livré avec Windows 11) ; sans lui, une bulle le dit et le menu de
 l'icône gagne un sous-menu **Réglages** avec les réglages les plus courants ; les autres restent dans
@@ -1357,6 +1358,26 @@ autre réunion, ou à la fermeture de l'appli.
 proposent **Faire le compte rendu** ou **Supprimer**. Un arrêt brutal perd au plus les 2 dernières
 secondes. Sans réponse, l'enregistrement est supprimé au bout de 7 jours ; moins de 5 secondes de son,
 rien n'est proposé.
+
+### Chercher dans vos réunions
+
+Page **Réunions**, champ **Chercher dans vos réunions** : tapez (ou dictez) des mots, ou une question
+comme « qu'est-ce qu'on a dit sur le devis ? ». Les passages trouvés sont groupés par réunion, avec qui
+parle, l'heure, la phrase, et celles d'avant et d'après. Un clic ouvre le compte rendu à cet endroit ;
+**Résultats** ramène à la liste.
+
+- Tout se passe sur le PC, sans modèle : Sooavoice ne rédige aucune réponse, il montre ce qui a été dit.
+- Accents, majuscules, pluriels et formes proches (facture, facturer) sont acceptés, ainsi qu'une petite
+  faute dans un mot long. Les synonymes ne le sont pas : « tarif » ne trouve pas « prix ».
+- **Une personne** : « ce que Paul a dit sur le logo », « ce que j'ai dit du budget ». Il faut que la
+  personne ait un nom dans les comptes rendus. « Sur Paul » ou « le devis de Paul » cherchent le mot « Paul ».
+- **Une période** : hier, la semaine dernière, en novembre, le 12 novembre, il y a deux semaines, depuis
+  lundi, en 2025…
+- Le filtre compris est affiché sous le champ ; sa croix le retire.
+- Les comptes rendus illisibles, de plus de 30 Mo, ou restés en ligne (OneDrive) sont ignorés, et leur
+  nombre est affiché. Seuls les 5 000 plus récents sont lus.
+
+En console : `sooavoice.exe reunions-chercher "question" [--dossier D]` (code de sortie 1 : rien trouvé).
 
 ### Réglages (`[meeting]` de `config.toml`)
 

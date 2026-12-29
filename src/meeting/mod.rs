@@ -10,6 +10,7 @@ pub mod live;
 pub mod mots;
 pub mod naming;
 pub mod output;
+pub mod recherche;
 pub mod recorder;
 pub mod regroup;
 pub mod session;

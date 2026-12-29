@@ -955,3 +955,151 @@ fn fermeture_pendant_la_creation() {
     }
     let _ = std::fs::remove_dir_all(&dossier);
 }
+
+/// Recherche dans les réunions : vraie page, vrai index sur des comptes rendus inventés. Question,
+/// passage, compte rendu ouvert au bon endroit, retour, filtre retiré, recherche générale, aucun HTML.
+/// Images dans target\apercus\recherche-*.png.
+#[test]
+#[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+fn recherche_dans_les_reunions() {
+    use super::pont::Recherche;
+    use crate::meeting::recherche::{Index, tests_page};
+    if crate::win::in_service_session() {
+        return;
+    }
+    let _seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
+    let jour = chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+    let html = "<img src=x onerror=alert(1)><b>girafe</b>";
+    let racine = tests_page("page", html);
+    let mut index = Index::default();
+    index.balayer(&racine);
+    while index.a_lire() > 0 {
+        index.lire_un_lot();
+    }
+    let mut fautes = Vec::new();
+    for sombre in [false, true] {
+        for (l, h) in TAILLES {
+            let f = Essai::ouvrir("recherche", (l, h), &Etat { sombre, ..exemple() });
+            let mut photo = |nom: &str| {
+                let nom = format!("recherche-{nom}-{l}x{h}-{}", if sombre { "sombre" } else { "clair" });
+                let d = f.debordements();
+                if d != serde_json::json!([]) {
+                    fautes.push(format!("{nom} : {d}"));
+                }
+                f.capturer(&apercu_dir().join(nom + ".png"));
+            };
+            f.js("aller('reunions')");
+            f.donner("");
+            let _ = f.recus.try_iter().count();
+            // Comme `App` : la réponse à la demande, puis celle de la recherche.
+            let repondre = |id, r: &Recherche| {
+                f.fenetre().repondre(id, true, "");
+                f.fenetre().donner(&donnees("recherche_reunions", &index.chercher(r.n, &r.question, &r.sans, jour)));
+                pump(120);
+            };
+            let recherche = || match f.demande() {
+                (id, Demande::Agir(Action::ChercherReunions(r))) => (id, r),
+                x => panic!("{x:?}"),
+            };
+            let taper = |t: &str| {
+                f.js(&format!("{{ const c = document.getElementById('rq'); c.focus(); c.value = {}; c.dispatchEvent(new Event('input')); }}", serde_json::json!(t)));
+                let (id, r) = recherche();
+                assert_eq!(r.question, t);
+                repondre(id, &r);
+            };
+            let texte = |s: &str| f.js(&format!("(document.querySelector({}) || {{ textContent: '' }}).textContent", serde_json::json!(s))).as_str().unwrap().to_string();
+
+            taper("qu'est-ce qu'on a dit sur le devis de l'hébergement ?");
+            assert_eq!(f.js("document.activeElement.id"), "rq", "le curseur reste dans le champ");
+            assert!(texte(".trouve .res:not(.tete)").contains("1 200 euros par an"));
+            assert!(f.js("[...document.querySelectorAll('.trouve mark')].map((m) => m.textContent)").to_string().contains("hébergement"));
+            photo("question");
+
+            // Clic : le compte rendu s'ouvre sur le passage, visible, ses mots surlignés.
+            let quoi = f.agir("document.querySelector('.trouve .res:not(.tete)').click()");
+            let Demande::Agir(Action::LireReunion(nom)) = quoi else { panic!("{quoi:?}") };
+            let c = super::donnees::compte_rendu(&racine, &nom, jour).unwrap();
+            f.fenetre().donner(&donnees("compte_rendu", &c));
+            pump(150);
+            assert!(texte(".lire .ici").contains("1 200 euros par an"), "{}", texte(".lire .ici"));
+            assert!(f.js("document.querySelectorAll('.ici mark').length").as_u64().unwrap() >= 2);
+            assert_eq!(f.js("(() => { const b = document.querySelector('.ici').getBoundingClientRect(); return b.top >= 0 && b.bottom <= innerHeight; })()"), true);
+            assert_eq!(f.js("[...document.querySelectorAll('.lire p')].map((p) => p.lastChild ? p.textContent : '').join('')").as_str().unwrap().contains(&c.tours[0].texte), true);
+            photo("compte-rendu");
+            // Retour : mêmes résultats, sur le passage quitté.
+            assert_eq!(texte(".retour button"), "Résultats");
+            f.js("document.querySelector('.retour button').click()");
+            assert!(f.js("document.activeElement.textContent").as_str().unwrap().contains("1 200 euros par an"));
+            assert_eq!(f.js("document.getElementById('rq').value"), "qu'est-ce qu'on a dit sur le devis de l'hébergement ?");
+
+            // Une correction faite entre-temps : le passage reste retrouvé, sinon son tour est montré.
+            f.js("document.querySelector('.trouve .res:not(.tete)').click()");
+            let (id, _) = f.demande();
+            f.fenetre().repondre(id, true, "");
+            let mut change = c.clone();
+            for t in &mut change.tours {
+                t.morceaux = vec![("Ajout. ".into(), 0), (t.texte.replace("1 200", "1 300"), 0)];
+            }
+            f.fenetre().donner(&donnees("compte_rendu", &change));
+            pump(100);
+            assert!(texte(".lire .ici").contains("1 300 euros") && f.js("document.querySelectorAll('.ici mark').length") == 0);
+            f.js("revenirAuxResultats()");
+
+            // Filtre compris, affiché, retiré.
+            taper("ce que Paul a dit sur le devis en décembre");
+            assert_eq!(f.js("[...document.querySelectorAll('.filtres li')].map((x) => x.textContent)"), serde_json::json!(["Paul Ferrand", "Décembre 2026"]));
+            photo("filtres");
+            f.js("document.querySelector('.filtres button').click()");
+            let (id, r) = recherche();
+            assert_eq!(r.sans, ["Paul Ferrand"]);
+            repondre(id, &r);
+            assert_eq!(f.js("[...document.querySelectorAll('.filtres li')].map((x) => x.textContent)"), serde_json::json!(["Décembre 2026"]));
+
+            // Réponse dépassée : ignorée. Titre et phrase hostiles : du texte.
+            taper("girafe");
+            let vieille = index.chercher(1, "devis", &[], jour);
+            f.fenetre().donner(&donnees("recherche_reunions", &vieille));
+            pump(80);
+            assert!(texte(".trouve").contains(html) && !texte(".trouve").contains("devis"));
+            assert_eq!(f.js("document.querySelectorAll('.trouve img, .tete b b').length"), 0);
+            taper("mot commun");
+            f.js("{ const b = [...document.querySelectorAll('.trouve .btn')].find((x) => x.textContent.startsWith('Voir')); if (b) b.click(); }");
+            photo("nombreux");
+            taper("kangourou");
+            assert_eq!(texte(".bilan"), "Aucune réunion ne contient « kangourou ».");
+            photo("rien");
+            taper("est-ce que");
+            assert!(texte(".bilan").starts_with("Ajoutez un mot plus précis"));
+
+            // Au clavier : Bas mène au premier résultat, Haut revient, Échap vide.
+            taper("devis");
+            let touche = |t: &str| f.js(&format!("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {{ key: '{t}', bubbles: true, cancelable: true }}))"));
+            f.js("document.getElementById('rq').focus()");
+            touche("ArrowDown");
+            assert_eq!(f.js("document.activeElement.classList.contains('tete')"), true);
+            touche("ArrowUp");
+            assert_eq!(f.js("document.activeElement.id"), "rq");
+            touche("Escape");
+            assert_eq!(f.js("[document.getElementById('rq').value, document.querySelectorAll('.trouve').length, document.querySelectorAll('.row').length > 0]"), serde_json::json!(["", 0, true]));
+
+            // Recherche générale : aucun réglage, Entrée mène aux réunions avec les mêmes mots.
+            let _ = f.recus.try_iter().count();
+            f.js("aller('accueil'); champQ.value = 'acompte'; champQ.focus(); dessiner()");
+            pump(80);
+            photo("generale");
+            touche("Enter");
+            let (id, r) = recherche();
+            assert_eq!(r.question, "acompte");
+            repondre(id, &r);
+            assert_eq!(f.js("[document.getElementById('rq').value, champQ.value, document.activeElement.id]"), serde_json::json!(["acompte", "", "rq"]));
+            assert!(texte(".trouve").contains("acompte de trente"));
+            // Quitter la page oublie la question ; une réponse en retard ne la ramène pas.
+            f.js("aller('accueil'); aller('reunions')");
+            f.fenetre().donner(&donnees("recherche_reunions", &index.chercher(r.n, "acompte", &[], jour)));
+            pump(60);
+            assert_eq!(f.js("[document.getElementById('rq').value, document.querySelectorAll('.trouve').length]"), serde_json::json!(["", 0]));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&racine);
+    assert!(fautes.is_empty(), "débordements :\n{}", fautes.join("\n"));
+}

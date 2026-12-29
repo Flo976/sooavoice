@@ -859,7 +859,7 @@ fn compact(norm: &str) -> String {
 }
 
 /// Lettres latines accentuées courantes → lettre de base (minuscules).
-fn fold_accent(c: char) -> std::borrow::Cow<'static, str> {
+pub(crate) fn fold_accent(c: char) -> std::borrow::Cow<'static, str> {
     use std::borrow::Cow;
     let base = match c {
         'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',

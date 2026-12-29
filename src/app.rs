@@ -2331,6 +2331,7 @@ struct App {
 
 pub(crate) mod fin;
 mod page;
+mod recherche;
 mod reglages;
 
 use reglages::{Commande, ouvrir_dossier};

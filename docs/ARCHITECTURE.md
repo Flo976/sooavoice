@@ -756,6 +756,8 @@ src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), emp
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/app/page.rs            grande fenêtre — demandes de la page appliquées par App, état affiché
 src/app/fin.rs             fin de réunion : mots à vérifier, dernière étape, listes en attente
+src/app/recherche.rs       recherche dans les réunions, côté App (questions passées au fil, réponses données à la page)
+src/meeting/recherche/     recherche dans les réunions : mots et racines, lecture de la question, index en mémoire, fil à part
 src/app/reglages.rs        réglages appliqués à chaud (menu et grande fenêtre), raccourcis, remplacements risqués
 src/ui/principale/         grande fenêtre — fenêtre Win32, navigateur WebView2, pont validé, état envoyé
 assets/interface/          grande fenêtre — page servie depuis la mémoire (HTML, CSS, JavaScript)
@@ -1758,6 +1760,13 @@ a été suivie ; ce qui a été réellement fait :
   - *Listes* (`donnees.rs`) : vocabulaire, historique, réunions, voix et compte rendu ne sont pas dans
     l'état ; ils partent à part, quand la page les montre ou quand ils changent. Réunions et comptes
     rendus sont lus sur un autre fil ; la page les désigne par un nom de dossier, jamais un chemin.
+  - *Recherche dans les réunions* (`meeting/recherche/`) : la page envoie `chercher_reunions` avec un
+    numéro ; le fil « sv-recherche » répond par `donnees("recherche_reunions")`, la page ignore les
+    numéros dépassés. L'index (positions des mots, texte) reste en mémoire le temps de la fenêtre ; il
+    regarde le dossier quand la liste est montrée ou change, et au plus toutes les 3 s pendant une
+    recherche, puis ne relit que les fichiers dont la date ou la taille a changé. Mesure
+    (`mesure_500_reunions`, 500 réunions fabriquées de 8 400 mots, PC de développement) : première
+    lecture 0,4 à 1,6 s, recherche 1 à 4 ms le plus souvent, 27 ms au pire. SQLite n'apporterait rien.
   - *Réglages à chaud* (`app/reglages.rs`) : une fonction par réglage, commune au menu et à la page.
     Le fil de sortie relit `[injection]` avant chaque texte. Seuls `confirmations`, `cerveau` et
     `connaissance` attendent le prochain démarrage : le fil du pilote les copie à sa création.

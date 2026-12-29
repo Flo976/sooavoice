@@ -193,6 +193,18 @@ table+.row{border-top:1px solid var(--line)}
 .lire .v1{color:var(--s1)}.lire .v2{color:var(--s2)}.lire .v3{color:var(--s3)}
 .lire .mono{color:var(--t3);margin-right:8px}
 
+.trouve{margin-bottom:12px;overflow:hidden}
+.trouve .res+.res,.trouve .res+.line{border-top:1px solid var(--line)}
+.trouve .res{overflow-wrap:anywhere}
+.trouve .res:focus-visible{outline-offset:-2px;border-radius:12px}
+.trouve .mono{color:var(--t3);margin-right:8px}
+.trouve .fin{padding:8px 16px;border-top:1px solid var(--line)}
+.filtres{display:flex;gap:10px;align-items:center;margin-bottom:10px}
+.filtres .chips{min-width:0}
+.bilan{margin-bottom:10px}
+.ici{background:var(--soft);border-radius:4px;box-shadow:0 0 0 4px var(--soft);-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.ici:focus-visible{outline:none}
+
 /* mots à vérifier */
 .word{border:1px solid var(--line);border-radius:12px;background:var(--surface);margin-bottom:8px}
 .word .hd{width:100%;border:0;background:none;text-align:left;padding:10px 16px;display:flex;gap:4px 10px;align-items:center;flex-wrap:wrap;border-radius:12px;min-height:44px;overflow-wrap:anywhere}
