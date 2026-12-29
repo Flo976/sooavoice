@@ -43,6 +43,9 @@ pub const COMMAND_PROMPT: &[&str] = &["Apetaho", "Fafao", "Fafao daholo", "Alefa
 /// paiement. Une recopie de « Ajanony » (arrêt) ou « Tsia » (refus) est sans danger.
 pub const PILOT_PROMPT: &[&str] = &["Ajanony", "Tsia"];
 pub const REPLACEMENTS_FILE: &str = "remplacements.tsv";
+/// Décisions prises après les réunions (« Mots à vérifier ») : forme entendue, bonne forme, nombre
+/// de réunions, date, décision. Créé à la première décision.
+pub const APPRENTISSAGE_FILE: &str = "apprentissage.tsv";
 
 /// Prompt d'un segment du mode pilote : mots de contrôle puis le prompt habituel (vide reste vide).
 pub fn pilot_prompt(prompt: &str) -> String {
@@ -70,6 +73,45 @@ const REPLACEMENTS_HEADER: &str = "\
 # Format : mal transcrit<TAB>bonne forme. Lignes # et vides ignorées.
 # Mots entiers, sans tenir compte de la casse à gauche ; plus longue correspondance d'abord.
 ";
+
+const APPRENTISSAGE_HEADER: &str = "\
+# Sooavoice — noms revus après les réunions (PERSONNEL, ne jamais copier dans le dépôt)
+# Format : forme entendue<TAB>bonne forme<TAB>nombre de réunions<TAB>date<TAB>corrigé ou juste
+";
+
+/// Ce que l'utilisateur a décidé d'une forme entendue en réunion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Corrige,
+    Juste,
+}
+
+/// Une ligne de `apprentissage.tsv`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Appris {
+    pub entendu: String,
+    pub bon: String,
+    pub reunions: u32,
+    /// AAAA-MM-JJ.
+    pub date: String,
+    pub decision: Decision,
+}
+
+fn parse_appris(line: &str) -> Option<Appris> {
+    if line.trim_start().starts_with('#') {
+        return None;
+    }
+    let mut c = line.split('\t').map(str::trim);
+    let (entendu, bon) = (c.next()?.to_string(), c.next()?.to_string());
+    let reunions = c.next()?.parse().ok()?;
+    let date = c.next()?.to_string();
+    let decision = match c.next()? {
+        "corrigé" => Decision::Corrige,
+        "juste" => Decision::Juste,
+        _ => return None,
+    };
+    (!entendu.is_empty() && !bon.is_empty()).then_some(Appris { entendu, bon, reunions, date, decision })
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AddOutcome {
@@ -103,6 +145,15 @@ impl LineFile {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let lines = text.lines().map(|l| l.trim_end_matches('\r').to_string()).collect();
         Self { path, lines, crlf }
+    }
+
+    /// Comme [`Self::load_or_create`], sans créer le fichier absent.
+    fn load_or_empty(path: PathBuf, default_content: &str) -> Result<Self> {
+        if path.exists() {
+            Self::load_or_create(path, default_content)
+        } else {
+            Ok(Self::from_text(path, default_content, cfg!(windows)))
+        }
     }
 
     /// Écriture atomique : fichier temporaire puis renommage (remplace l'existant sous Windows).
@@ -182,7 +233,7 @@ fn parse_replacement_line(line: &str) -> Option<Replacement> {
 }
 
 /// Clé de comparaison : minuscules, blancs fusionnés.
-fn key(s: &str) -> String {
+pub(crate) fn key(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
@@ -224,6 +275,7 @@ pub struct VocabStore {
     vocab: LineFile,
     prompt: LineFile,
     replacements_file: LineFile,
+    apprentissage: LineFile,
     words: Vec<String>,
     prompt_words: Vec<String>,
     replacements: Vec<Replacement>,
@@ -243,10 +295,12 @@ impl VocabStore {
         let default_repl = format!("{REPLACEMENTS_HEADER}{}\n", base_rules.join("\n"));
         let replacements_file =
             LineFile::load_or_create(data_dir.join(REPLACEMENTS_FILE), &default_repl)?;
+        let apprentissage = LineFile::load_or_empty(data_dir.join(APPRENTISSAGE_FILE), APPRENTISSAGE_HEADER)?;
         let mut store = Self {
             vocab,
             prompt,
             replacements_file,
+            apprentissage,
             words: Vec::new(),
             prompt_words: Vec::new(),
             replacements: Vec::new(),
@@ -333,12 +387,64 @@ impl VocabStore {
         Ok(if changed { AddOutcome::Added } else { AddOutcome::AlreadyPresent })
     }
 
+    /// Retient un nom vu après une réunion : ajouté s'il manque, et remonté en tête de la liste
+    /// courte (celle qui tient dans le contexte de Whisper). Un mot déjà présent garde sa casse :
+    /// contrairement à [`Self::add_word`], rien d'écrit par l'utilisateur n'est réécrit.
+    pub fn retenir_nom(&mut self, nom: &str) -> Result<AddOutcome> {
+        let nom = sanitize_word(nom)?;
+        let k = key(&nom);
+        let present = self.words.iter().chain(&self.prompt_words).find(|w| key(w) == k).cloned();
+        let ecrit = present.clone().unwrap_or(nom);
+        if !self.words.iter().any(|w| key(w) == k) {
+            self.vocab.lines.push(ecrit.clone());
+            self.vocab.save()?;
+        }
+        if self.prompt_words.first().is_none_or(|w| key(w) != k) {
+            self.prompt.lines.retain(|l| {
+                let t = l.trim();
+                t.is_empty() || t.starts_with('#') || key(t) != k
+            });
+            let at = self.prompt.head_index();
+            self.prompt.lines.insert(at, ecrit);
+            self.prompt.save()?;
+        }
+        self.reparse();
+        Ok(if present.is_some() { AddOutcome::AlreadyPresent } else { AddOutcome::Added })
+    }
+
+    /// Décisions prises après les réunions.
+    pub fn appris(&self) -> Vec<Appris> {
+        self.apprentissage.lines.iter().filter_map(|l| parse_appris(l)).collect()
+    }
+
+    /// Note la décision prise pour une forme entendue (une ligne par forme ; une réunion de plus).
+    pub fn noter_decision(&mut self, entendu: &str, bon: &str, decision: Decision, date: &str) -> Result<()> {
+        let k = key(entendu);
+        let pos = self.apprentissage.lines.iter().position(|l| parse_appris(l).is_some_and(|a| key(&a.entendu) == k));
+        let deja = pos.and_then(|i| parse_appris(&self.apprentissage.lines[i])).map_or(0, |a| a.reunions);
+        let nom = if decision == Decision::Corrige { "corrigé" } else { "juste" };
+        let ligne = format!("{entendu}\t{bon}\t{}\t{date}\t{nom}", deja + 1);
+        match pos {
+            Some(i) => self.apprentissage.lines[i] = ligne,
+            None => self.apprentissage.lines.push(ligne),
+        }
+        self.apprentissage.save()
+    }
+
+    fn annuler_decisions(&mut self, si: impl Fn(&Appris) -> bool) -> Result<()> {
+        let avant = self.apprentissage.lines.len();
+        self.apprentissage.lines.retain(|l| parse_appris(l).is_none_or(|a| !si(&a)));
+        if self.apprentissage.lines.len() != avant { self.apprentissage.save() } else { Ok(()) }
+    }
+
     /// Retire le terme (insensible à la casse) des deux listes. Vrai si retiré quelque part.
+    /// Annule aussi ce qui a été décidé de lui après une réunion : il pourra être demandé de nouveau.
     pub fn remove_word(&mut self, word: &str) -> Result<bool> {
         let k = key(word);
         if k.is_empty() {
             return Ok(false);
         }
+        self.annuler_decisions(|a| key(&a.bon) == k || key(&a.entendu) == k)?;
         let mut removed = false;
         for file in [&mut self.vocab, &mut self.prompt] {
             let before = file.lines.len();
@@ -382,8 +488,10 @@ impl VocabStore {
         Ok(())
     }
 
+    /// Retire la règle, et annule ce qui a été décidé de cette forme après une réunion.
     pub fn remove_replacement(&mut self, from: &str) -> Result<bool> {
         let k = key(from);
+        self.annuler_decisions(|a| key(&a.entendu) == k)?;
         let before = self.replacements_file.lines.len();
         self.replacements_file
             .lines
@@ -737,7 +845,7 @@ pub fn soften_unfinished_end(text: &str, forced_cut: bool) -> String {
 // ------------------------------------------------------------------ remplacements
 
 /// Caractère « intérieur de mot » : lettres, chiffres, apostrophes, tiret.
-fn is_word_char(c: char) -> bool {
+pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '\'' | '’' | '-' | '_')
 }
 
@@ -926,7 +1034,7 @@ pub fn join_with_previous(
     }
 }
 
-fn upper_first(s: &str) -> String {
+pub(crate) fn upper_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
         Some(f) => f.to_uppercase().chain(c).collect(),
@@ -1265,6 +1373,57 @@ mod tests {
         // commentaires d'en-tête conservés
         let txt = std::fs::read_to_string(dir.join(REPLACEMENTS_FILE)).unwrap();
         assert!(txt.starts_with("# Sooavoice"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nom_retenu_remonte_sans_toucher_a_la_casse() {
+        let dir = tmpdir("retenir");
+        let mut s = VocabStore::load(&dir).unwrap();
+        for m in ["Kervadec", "Tikéo", "Solenn Briand"] {
+            s.add_word(m).unwrap();
+        }
+        assert_eq!(s.prompt_words(), ["Solenn Briand", "Tikéo", "Kervadec"]);
+        // Déjà présent, autre casse : remonté tel que l'utilisateur l'a écrit.
+        assert_eq!(s.retenir_nom("KERVADEC").unwrap(), AddOutcome::AlreadyPresent);
+        assert_eq!(s.prompt_words(), ["Kervadec", "Solenn Briand", "Tikéo"]);
+        assert_eq!(s.words(), ["Kervadec", "Tikéo", "Solenn Briand"]);
+        // Nouveau nom : à la fin de la liste complète, en tête de la courte.
+        assert_eq!(s.retenir_nom("Maisonlune").unwrap(), AddOutcome::Added);
+        assert_eq!(s.prompt_words()[0], "Maisonlune");
+        assert_eq!(s.words().last().unwrap(), "Maisonlune");
+        // Présent dans la seule liste complète : il gagne sa place dans la courte. Les commentaires restent.
+        std::fs::write(dir.join(PROMPT_FILE), "# note\nTikéo\n").unwrap();
+        let mut s = VocabStore::load(&dir).unwrap();
+        s.retenir_nom("kervadec").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(PROMPT_FILE)).unwrap(), "# note\nKervadec\nTikéo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decisions_notees_puis_annulees_au_retrait() {
+        let dir = tmpdir("appris");
+        let mut s = VocabStore::load(&dir).unwrap();
+        assert!(!dir.join(APPRENTISSAGE_FILE).exists(), "rien d'écrit sans décision");
+        s.noter_decision("Kervadeck", "Kervadec", Decision::Corrige, "2026-12-01").unwrap();
+        s.noter_decision("kervadeck", "Kervadec", Decision::Corrige, "2026-12-08").unwrap();
+        s.noter_decision("Tikéo", "Tikéo", Decision::Juste, "2026-12-08").unwrap();
+        s.retenir_nom("Kervadec").unwrap();
+        s.add_replacement(r("Solène Brian", "Solenn Briand")).unwrap();
+        s.noter_decision("Solène Brian", "Solenn Briand", Decision::Corrige, "2026-12-08").unwrap();
+        let mut s = VocabStore::load(&dir).unwrap();
+        let a = s.appris();
+        assert_eq!(a.len(), 3);
+        assert_eq!((a[0].bon.as_str(), a[0].reunions, a[0].date.as_str()), ("Kervadec", 2, "2026-12-08"));
+        // Retirer le mot, ou la règle, annule la décision ; l'autre reste.
+        assert!(s.remove_word("kervadec").unwrap());
+        assert!(s.remove_replacement("solène brian").unwrap());
+        // Un mot « juste » mais absent du vocabulaire (case décochée) s'annule aussi.
+        let reste = VocabStore::load(&dir).unwrap().appris();
+        assert_eq!(reste.len(), 1);
+        assert_eq!((reste[0].entendu.as_str(), reste[0].decision), ("Tikéo", Decision::Juste));
+        s.remove_word("Tikéo").unwrap();
+        assert!(VocabStore::load(&dir).unwrap().appris().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

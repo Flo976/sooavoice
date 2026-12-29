@@ -632,6 +632,43 @@ pub fn french_risk(text: &str) -> Option<String> {
     None
 }
 
+/// `texte`, dit seul, est-il une commande vocale (en français ou en malgache) ou un mot du pilote ?
+pub fn est_une_commande(texte: &str, c: &CommandSettings, p: &PilotSettings) -> bool {
+    [false, true].into_iter().any(|mg| {
+        PasteCommand::from_settings(c).matches_in(texte, mg)
+            || CleanCommand::from_settings(c).matches_in(texte, mg).is_some()
+            || EnterCommand::from_settings(c).form_in(texte, mg).is_some()
+            || CorrectCommand::from_settings(c).matches_in(texte, mg)
+    }) || PilotWords::from_settings(p).matches(texte).is_some()
+}
+
+/// Une règle de remplacement qui partirait de `texte` casserait-elle une commande ? Les
+/// remplacements passent AVANT la reconnaissance des commandes : une forme de commande, ou un bout
+/// d'une de ces formes (« daholo », « petaho »), ne doit jamais être remplacée.
+pub fn gene_une_commande(texte: &str, c: &CommandSettings, p: &PilotSettings) -> bool {
+    if est_une_commande(texte, c, p) {
+        return true;
+    }
+    let forme = compact_form(texte);
+    if forme.is_empty() || DAHOLO.accepts(&forme) {
+        return true;
+    }
+    let mots_cles = [&APETAHO, &FAFAO, &DAHOLO, &ALEFA, &AMBOARY, &AJANONY, &ENY, &TSIA];
+    let variantes = [
+        &c.apetaho_variants, &c.fafao_variants, &c.fafao_daholo_variants, &c.alefa_variants, &c.amboary_variants,
+        &c.colle_variants, &c.efface_variants, &c.efface_tout_variants, &c.envoie_variants,
+        &p.ajanony_variants, &p.eny_variants, &p.tsia_variants,
+    ];
+    let anciennes: [&[&str]; 5] = [CALL_FORMS, VERB_FORMS, CLEAN_FORMS, FULL_FORMS, VALID_FORMS];
+    let variantes_anciennes = [&c.paste_variants, &c.clean_variants, &c.clean_all_variants, &c.enter_variants];
+    mots_cles.iter().flat_map(|k| k.forms).any(|f| f.contains(&forme))
+        || crate::malgache::formes_des_commandes().any(|f| f.contains(&forme))
+        || variantes.iter().any(|v| prep_variants(v).iter().any(|f| f.contains(&forme)))
+        || (c.legacy_sooa
+            && (anciennes.iter().any(|v| v.iter().any(|f| f.contains(&forme)))
+                || variantes_anciennes.iter().any(|v| prep_variants(v).iter().any(|f| f.contains(&forme)))))
+}
+
 /// Forme compacte normalisée d'une phrase (« À pétaou. » → « apetaou ») : comparaison des
 /// variantes apprises.
 pub fn compact_form(text: &str) -> String {
@@ -866,6 +903,23 @@ mod tests {
 
     fn cmd() -> PasteCommand {
         PasteCommand::new(&[])
+    }
+
+    #[test]
+    fn remplacement_qui_generait_une_commande() {
+        let c = CommandSettings { fafao_variants: vec!["fa faout lent".into()], efface_variants: vec!["efaka ilay".into()], ..Default::default() };
+        let p = PilotSettings { eny_variants: vec!["Aini".into()], ..Default::default() };
+        for t in ["Fafao", "fafaou", "Fafao daholo", "daholo", "Apetaho", "petaho", "Alefa", "Amboary", "Ajanony", "Eny", "Tsia", "Aini", "faout lent", "kaola", "Efaka ilay"] {
+            assert!(gene_une_commande(t, &c, &p), "{t}");
+        }
+        for t in ["Kervadeck", "Tikéo", "Solenne Brian", "Ambohimangue", "Maisonlune"] {
+            assert!(!gene_une_commande(t, &c, &p), "{t}");
+            assert!(!est_une_commande(t, &c, &p), "{t}");
+        }
+        assert!(est_une_commande("Eny", &c, &p) && est_une_commande("kaola", &c, &p) && !est_une_commande("daholo", &c, &p));
+        // Anciennes commandes « Sooa » : seulement si elles sont activées.
+        assert!(!gene_une_commande("sowa", &c, &p));
+        assert!(gene_une_commande("sowa", &CommandSettings { legacy_sooa: true, ..Default::default() }, &p));
     }
 
     #[test]
