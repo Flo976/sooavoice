@@ -101,7 +101,12 @@ fn entree(ligne: &'static str) -> Entree {
 /// Nombre en tête de `s` : ce nombre et la suite.
 fn nombre_en_tete(s: &str) -> Option<(&str, &str)> {
     let n = s.bytes().take_while(u8::is_ascii_digit).count();
-    (1..=10).contains(&n).then(|| s.split_at(n))
+    ((1..=10).contains(&n) && !numero(&s[..n])).then(|| s.split_at(n))
+}
+
+/// Le code n'écrit jamais de zéro devant un nombre : c'est un numéro (de téléphone, par exemple).
+fn numero(s: &str) -> bool {
+    s.len() > 1 && s.starts_with('0')
 }
 
 impl Entree {
@@ -235,7 +240,7 @@ fn nombre(v: &str) -> bool {
     let chiffres = v.len() - (parts.len() - 1);
     // `f32` écrit par `f64` : beaucoup de décimales, mais un seul point.
     let max = if parts.len() == 2 && parts[0].len() <= 7 { 20 } else { 10 };
-    parts.len() <= 3 && chiffres <= max && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    parts.len() <= 3 && chiffres <= max && !numero(parts[0]) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Compare à [`MOTS`], chaque nombre remplacé par « # ».
@@ -410,7 +415,7 @@ mod tests {
         for ok in ["0", "-1", "12.5", "1.1.2", "1.100000023841858"] {
             assert!(nombre(ok), "{ok}");
         }
-        for non in ["", "-", "192.168.1.20", "33612345678", "1.", ".5", "12a", "1e5", "06.12.345678901"] {
+        for non in ["", "-", "0612345678", "192.168.1.20", "33612345678", "1.", ".5", "12a", "1e5", "06.12.345678901"] {
             assert!(!nombre(non), "{non}");
         }
     }

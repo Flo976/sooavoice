@@ -214,7 +214,7 @@ pub mod tests {
         for l in include_str!("messages.txt").lines().filter(|l| !l.starts_with("# ") && !l.is_empty()) {
             let (m, champs) = l.split_once(" | ").unwrap_or((l, ""));
             let m = m.replace("*motif", "*").replace('#', "7").replace('*', SECRET);
-            for v in [SECRET.to_string(), format!("{:?}", format!("a\" {SECRET}")), format!("Some({SECRET:?})"), format!("ms=0612345678901 {SECRET}")] {
+            for v in [SECRET.to_string(), format!("{:?}", format!("a\" {SECRET}")), format!("Some({SECRET:?})"), format!("ms=0612345678901 {SECRET}"), "0612345678".into()] {
                 let c: String = champs.split_whitespace().map(|c| format!(" {}={v}", c.trim_start_matches('-'))).collect();
                 ligne(&format!("{m}{c}"));
             }
@@ -229,7 +229,7 @@ pub mod tests {
 
     pub fn sans_secret(t: &str, ou: &str) {
         let bas = t.to_lowercase();
-        for s in ["zyxsecret", "secret", "10.11.12.13", "0612345678901", "dpapi", "\\users", "c:\\", "phrase dictée"] {
+        for s in ["zyxsecret", "secret", "10.11.12.13", "0612345678", "dpapi", "\\users", "c:\\", "phrase dictée"] {
             assert!(!bas.contains(s), "« {s} » dans {ou} : {:?}", bas.lines().find(|l| l.contains(s)));
         }
         for v in ["USERNAME", "COMPUTERNAME"] {

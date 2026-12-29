@@ -24,6 +24,14 @@ fn propre(s: &str) -> bool {
     !s.is_empty() && s.chars().count() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || " .,-_()+®™/".contains(c) || (c == '@' && s.contains("GHz")))
 }
 
+/// Windows traduit certains noms (« Carte vidéo de base Microsoft » : pilote de la carte absent). Une carte
+/// n'est jamais oubliée, même si son nom ne peut pas être montré.
+fn nom_de_carte(brut: &str) -> String {
+    let nom = brut.trim();
+    let sans_accent: String = nom.chars().map(|c| if c.is_alphabetic() || c == '\'' || c == '’' { 'a' } else { c }).collect();
+    if propre(&sans_accent) { nom.into() } else { "(nom non montré)".into() }
+}
+
 fn windows() -> String {
     let Some(k) = cle(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") else { return "Windows : version inconnue".into() };
     let build = texte(&k, "CurrentBuild").unwrap_or_default();
@@ -54,20 +62,20 @@ fn memoire() -> Option<String> {
 fn cartes() -> Vec<String> {
     const CLASSE: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
     let Some(k) = cle(CLASSE) else { return Vec::new() };
-    let (mut l, mut vus) = (Vec::new(), Vec::new());
+    let mut l = Vec::new();
     for n in k.enum_keys().flatten().filter(|n| n.len() == 4 && n.bytes().all(|b| b.is_ascii_digit())) {
         let Ok(c) = k.open_subkey(&n) else { continue };
-        let Some(nom) = texte(&c, "DriverDesc") else { continue };
-        // Une même carte peut y rester plusieurs fois, avec d'anciens pilotes.
-        if vus.contains(&nom) {
-            continue;
-        }
+        let Ok(nom) = c.get_value::<String, _>("DriverDesc") else { continue };
+        let nom = nom_de_carte(&nom);
         let pilote = texte(&c, "DriverVersion").unwrap_or_else(|| "inconnu".into());
         let date = texte(&c, "DriverDate").map(|d| format!(" du {d} (mois-jour-année)")).unwrap_or_default();
         let memoire = c.get_value::<u64, _>("HardwareInformation.qwMemorySize").ok().filter(|m| *m > 0);
         let memoire = memoire.map(|m| format!(", {:.0} Go", m as f64 / (1u64 << 30) as f64)).unwrap_or_default();
-        l.push(format!("Carte graphique : {nom}{memoire}, pilote {pilote}{date}"));
-        vus.push(nom);
+        // Une même carte peut y être plusieurs fois ; un autre pilote se voit.
+        let ligne = format!("Carte graphique : {nom}{memoire}, pilote {pilote}{date}");
+        if !l.contains(&ligne) {
+            l.push(ligne);
+        }
     }
     l
 }
@@ -85,6 +93,14 @@ mod tests {
             let nom = std::env::var(v).unwrap_or_default().to_lowercase();
             assert!(nom.len() < 4 || !t.to_lowercase().contains(&nom), "{v}");
         }
+    }
+
+    #[test]
+    fn carte_au_nom_traduit() {
+        for ok in ["Carte vidéo de base Microsoft", "Carte d'affichage", "NVIDIA GeForce RTX 5090"] {
+            assert_eq!(nom_de_carte(ok), ok);
+        }
+        assert_eq!(nom_de_carte(r"C:\Users\secret"), "(nom non montré)");
     }
 
     #[test]

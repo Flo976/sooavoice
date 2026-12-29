@@ -205,8 +205,8 @@ pilote : apprentissage refusé (site de la liste noire)
 pilote : arrêt de la tâche | motif
 pilote : attente de la réponse de ChatGPT abandonnée | attente_ms
 pilote : bureau verrouillé, pas d'Échap Échap ; fin forcée au délai de grâce
-pilote : confirmation accordée d'office | tache -geste motif -pourquoi transmis
-pilote : confirmation demandée à la voix | tache -geste motif -pourquoi
+pilote : confirmation accordée d'office | tache -geste -motif -pourquoi transmis
+pilote : confirmation demandée à la voix | tache -geste -motif -pourquoi
 pilote : contrôle de la nouvelle conversation de ChatGPT | lisible vide prouve
 pilote : conversation Claude, depuis la fin de la parole | segment origine etape depuis_fin_parole_ms
 pilote : conversation de ChatGPT illisible avant l'envoi | champ_ms attente_ms
@@ -255,7 +255,7 @@ pilote : rangement fait | segment -ordre verifie
 pilote : rangement refusé : *
 pilote : rangement refusé | segment -ordre motif_caracteres
 pilote : rangement | -ordre cibles essai ms liste_ms onglets_ms application_ms verification_ms ok verifie
-pilote : relance de la tâche planifiée du modèle demandée | tache
+pilote : relance de la tâche planifiée du modèle demandée | -tache
 pilote : relance de la tâche planifiée impossible : *
 pilote : réponse de ChatGPT attendue
 pilote : réponse de ChatGPT gardée jusqu'à la fin de l'accord

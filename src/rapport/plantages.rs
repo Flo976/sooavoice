@@ -13,7 +13,10 @@ use std::time::{Duration, SystemTime};
 const MAX: usize = 5;
 const AGE_MAX: Duration = Duration::from_secs(30 * 24 * 3600);
 const PILE_MAX: usize = 256 * 1024;
-const APPELS_MAX: usize = 60;
+/// Adresses gardées, de Sooavoice puis des autres modules. Comptées à part : après une panique, Windows
+/// remplit d'abord la pile, et cacherait les appels de Sooavoice qui l'ont causée.
+const APPELS_SOOAVOICE: usize = 120;
+const APPELS_AUTRES: usize = 80;
 const MODULES_MAX: u32 = 2048;
 const FILS_MAX: u32 = 4096;
 const FLUX_MAX: u32 = 256;
@@ -87,12 +90,12 @@ fn u64_a(b: &[u8], i: usize) -> u64 {
     u32_a(b, i) as u64 | (u32_a(b, i + 4) as u64) << 32
 }
 
-/// Nom d'un module, s'il ne peut rien dire de la personne : du dossier de Windows, ou connu.
+/// Nom d'un module, s'il ne peut rien dire de la personne : du système, ou connu.
 fn nom_de_module(chemin: &str) -> String {
     let bas = chemin.to_lowercase();
     let nom = bas.rsplit(['\\', '/']).next().unwrap_or("");
-    // « C:\Windows\… » seulement : un dossier « Windows » de l'utilisateur ne compte pas.
-    let windows = bas.get(1..).is_some_and(|r| r.starts_with(":\\windows\\"));
+    // Fichiers du système seulement : ni un dossier « Windows » de l'utilisateur, ni « C:\Windows\Temp ».
+    let windows = bas.get(1..).is_some_and(|r| [":\\windows\\system32\\", ":\\windows\\winsxs\\"].iter().any(|d| r.starts_with(d)));
     let propre = nom.len() <= 64 && nom.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b)) && nom.rsplit_once('.').is_some_and(|(_, x)| x.len() == 3);
     if propre && (windows || CONNUS.contains(&nom)) { nom.into() } else { "autre-module".into() }
 }
@@ -166,7 +169,14 @@ fn lire<R: Read + Seek>(r: R) -> Result<Plantage> {
     if let Some((rva, taille)) = ou {
         let n = (taille.min(PILE_MAX as u64) & !7).min(l.taille.saturating_sub(rva) & !7) as usize;
         let b = l.lire(rva, n).unwrap_or_default();
-        pile.extend(b.chunks_exact(8).filter_map(|v| situer(u64_a(v, 0), &modules)).take(APPELS_MAX));
+        let (mut a_nous, mut autres) = (0, 0);
+        for appel in b.chunks_exact(8).filter_map(|v| situer(u64_a(v, 0), &modules)) {
+            let (n, max) = if appel.starts_with("sooavoice.exe+") { (&mut a_nous, APPELS_SOOAVOICE) } else { (&mut autres, APPELS_AUTRES) };
+            if *n < max {
+                *n += 1;
+                pile.push(appel);
+            }
+        }
     }
     Ok(Plantage {
         date: u32_a(&tete, 20),
@@ -257,8 +267,12 @@ pub mod tests {
     const PILE: u64 = 0x10_0000;
 
     /// Petit minidump inventé, avec du texte secret partout où un vrai en contient. `complet` : pile dans
-    /// la mémoire complète, comme les fichiers que garde Windows.
+    /// la mémoire complète.
     pub fn faux(complet: bool) -> Vec<u8> {
+        faux_avec(complet, &[EXE + 0x99, EXE + 0x1234, EXE, 0x5345_4352_4554, NTDLL + 0x20, 0x7ffb_0000_0010, u64::MAX, EXE + 0x10_0000])
+    }
+
+    fn faux_avec(complet: bool, mots: &[u64]) -> Vec<u8> {
         let secret: Vec<u8> = "SECRET phrase dictée".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut d = vec![0u8; 32];
         let ajouter = |d: &mut Vec<u8>, b: &[u8]| {
@@ -289,7 +303,6 @@ pub mod tests {
             modules.extend(m);
         }
         let modules = ajouter(&mut d, &modules);
-        let mots = [EXE + 0x99, EXE + 0x1234, EXE, 0x5345_4352_4554, NTDLL + 0x20, 0x7ffb_0000_0010, u64::MAX, EXE + 0x10_0000];
         let mut pile: Vec<u8> = mots.iter().flat_map(|v| v.to_le_bytes()).collect();
         pile.extend(&secret);
         pile.resize(pile.len().next_multiple_of(8), 0);
@@ -347,6 +360,16 @@ pub mod tests {
         }
     }
 
+    /// Panique dans une procédure de fenêtre : des dizaines d'adresses de Windows, puis l'appel fautif.
+    #[test]
+    fn appels_de_sooavoice_apres_ceux_de_windows() {
+        let mut mots = vec![NTDLL + 0x20; 300];
+        mots.extend(vec![EXE + 0x1234; 300]);
+        let p = lire(Cursor::new(faux_avec(false, &mots))).unwrap();
+        let n = |m: &str| p.pile.iter().filter(|a| a.starts_with(m)).count();
+        assert_eq!((n("ntdll.dll+0x20"), n("sooavoice.exe+0x1234")), (APPELS_AUTRES, APPELS_SOOAVOICE));
+    }
+
     /// Fichier coupé n'importe où, ou un octet changé n'importe où : jamais de panique ni de blocage.
     #[test]
     fn minidump_abime() {
@@ -358,7 +381,7 @@ pub mod tests {
                 let mut c = d.clone();
                 c[n] = 0xff;
                 if let Ok(p) = lire(Cursor::new(c)) {
-                    assert!(p.pile.len() <= APPELS_MAX);
+                    assert!(p.pile.len() <= APPELS_SOOAVOICE + APPELS_AUTRES);
                     p.decrire();
                 }
             }
@@ -373,7 +396,9 @@ pub mod tests {
             (r"C:\Windows\System32\KERNELBASE.dll", "kernelbase.dll"),
             (r"D:\outils\cublasLt64_13.dll", "cublaslt64_13.dll"),
             (r"C:\Users\x\Windows\secret.dll", "autre-module"),
-            (r"C:\Windows\Temp\nom prénom.dll", "autre-module"),
+            (r"C:\Windows\WinSxS\amd64_x\comctl32.dll", "comctl32.dll"),
+            (r"C:\Windows\System32\nom prénom.dll", "autre-module"),
+            (r"C:\Windows\Temp\secret.dll", "autre-module"),
             ("", "autre-module"),
             ("é", "autre-module"),
         ] {
