@@ -23,19 +23,27 @@ pub struct Etat {
     /// Modèle malgache en cours de chargement : la dictée est encore en français.
     pub malgache_charge: bool,
     pub correction_auto: bool,
+    pub delai_silence: u32,
+    /// Écrire pendant que je parle, et pourquoi c'est sans effet pour le moment (vide : rien).
+    pub apercu_direct: bool,
+    pub apercu_empeche: &'static str,
+    pub commandes: Commandes,
+    pub terminaux: bool,
+    pub suite_sans_majuscule: bool,
     pub reunion: Reunion,
+    pub reunions: ReglagesReunions,
     pub bouton_visible: bool,
     pub bouton_taille: u32,
     pub demarrage: bool,
     /// « auto », « gpu » ou « cpu ».
     pub transcrire: &'static str,
     pub raccourcis: Raccourcis,
+    /// Raccourci en cours de saisie.
+    pub saisie: Option<Saisie>,
     pub pilote: Pilote,
     pub historique_actif: bool,
+    pub historique_jours: u32,
     pub dictees: Vec<Dictee>,
-    /// Nombre de mots et de remplacements personnels.
-    pub mots: usize,
-    pub remplacements: usize,
     /// Mots d'une réunion à vérifier : l'emplacement existe, le chantier « mots » le remplira.
     pub a_verifier: AVerifier,
     /// Ordinateurs Linux associés.
@@ -85,10 +93,54 @@ pub struct Raccourcis {
     pub touche: String,
 }
 
+/// Raccourci en cours de saisie. L'application le contrôle ; la page montre ce résultat.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Saisie {
+    /// Nom de `pont::RACCOURCIS`.
+    pub quoi: &'static str,
+    /// Touches lues ; vide : rien encore.
+    pub touches: String,
+    /// Pourquoi ce raccourci ne convient pas ; vide : il peut être enregistré.
+    pub erreur: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Commandes {
+    pub colle: bool,
+    pub efface: bool,
+    pub efface_tout: bool,
+    pub entree: bool,
+    pub corrige: bool,
+    /// Mots effacés par « Fafao ».
+    pub mots: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ReglagesReunions {
+    pub verifier_mots: bool,
+    pub mon_nom: String,
+    pub dossier: String,
+    /// Dossier choisi par l'utilisateur, et non celui d'origine.
+    pub dossier_choisi: bool,
+    /// 0 : automatique.
+    pub personnes: u32,
+    pub dessus: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Pilote {
     pub disponible: bool,
     pub mains_libres: bool,
+    /// Touches proposées à maintenir.
+    pub touches: Vec<String>,
+    pub voix: bool,
+    pub voix_nom: String,
+    pub voix_vitesse: f64,
+    /// « voix », « toujours » ou « jamais » (config.toml seulement).
+    pub confirmations: &'static str,
+    /// « claude » ou « freefall ».
+    pub cerveau: &'static str,
+    pub connaissance: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -126,6 +178,16 @@ pub fn transcrire(e: &EngineSettings) -> &'static str {
         (false, _) => "cpu",
         (true, 0) => "gpu",
         (true, _) => "auto",
+    }
+}
+
+/// Pourquoi la frappe en direct ne fait rien pour le moment (mêmes cas que sa bulle, `texte_apercu`).
+pub fn apercu_empeche(b: &BackendState, malgache: bool, autre_pc: bool) -> &'static str {
+    match b {
+        _ if malgache => "Disponible seulement en français.",
+        _ if autre_pc => "Pas tant qu'un autre ordinateur est réglé pour transcrire.",
+        BackendState::CpuFallback { .. } | BackendState::Unavailable { .. } | BackendState::Distant { .. } => "Demande la carte graphique de ce PC.",
+        _ => "",
     }
 }
 
@@ -195,6 +257,17 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             correction_auto: true,
+            delai_silence: 2,
+            apercu_direct: true,
+            commandes: Commandes { colle: true, efface: true, efface_tout: true, entree: true, corrige: true, mots: 5 },
+            suite_sans_majuscule: true,
+            reunions: ReglagesReunions {
+                verifier_mots: true,
+                mon_nom: "Moi".into(),
+                dossier: r"C:\Exemple\Documents\Sooavoice\Réunions".into(),
+                dessus: true,
+                ..Default::default()
+            },
             reunion: Reunion { etat: "aucune", titre: String::new() },
             bouton_visible: true,
             bouton_taille: 48,
@@ -208,16 +281,25 @@ pub(crate) mod tests {
                 pilote: "Ctrl+Alt+Maj+O".into(),
                 touche: "Ctrl droit".into(),
             },
-            pilote: Pilote { disponible: true, mains_libres: false },
+            pilote: Pilote {
+                disponible: true,
+                touches: crate::win::ptt::noms(),
+                voix: true,
+                voix_nom: "F1".into(),
+                voix_vitesse: 1.0,
+                confirmations: "voix",
+                cerveau: "claude",
+                connaissance: true,
+                ..Default::default()
+            },
             historique_actif: true,
+            historique_jours: 30,
             dictees: vec![
                 d("4", "14:32", "Bonjour Tsiory, je vous envoie le devis corrigé avant ce soir.", "messagerie"),
                 d("3", "14:20", "Pouvez-vous me confirmer la date de la visite ?", "messagerie"),
                 d("2", "11:05", "Merci pour votre retour, la nouvelle page est en ligne.", "navigateur"),
                 d("1", "10:41", "Penser à rappeler l'imprimeur pour les affiches.", "notepad"),
             ],
-            mots: 8,
-            remplacements: 3,
             a_verifier: AVerifier { nombre: 5, titre: "Point hebdo produit".into() },
             linux: vec!["portable-exemple".into()],
             ..Default::default()
@@ -268,6 +350,16 @@ pub(crate) mod tests {
         assert_eq!(transcrire(&e), "gpu");
         e.prefer_gpu = false;
         assert_eq!(transcrire(&e), "cpu");
+    }
+
+    #[test]
+    fn frappe_en_direct_empechee() {
+        let gpu = BackendState::Gpu { device_name: "g".into() };
+        assert_eq!(apercu_empeche(&gpu, false, false), "");
+        assert_eq!(apercu_empeche(&BackendState::Loading, false, false), "", "au démarrage, on ne sait pas encore");
+        assert!(apercu_empeche(&gpu, true, false).contains("français"));
+        assert!(apercu_empeche(&gpu, false, true).contains("autre ordinateur"));
+        assert!(apercu_empeche(&BackendState::CpuFallback { reason: "x".into() }, false, false).contains("carte graphique"));
     }
 
     /// Les cinq états du moteur sont distincts pour la page.

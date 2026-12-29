@@ -316,6 +316,7 @@ impl Navigateur {
                 self.envoyer(Evenement::Prete);
             }
             Ok(Recu::Champ(actif)) => CHAMP_DE_PAGE.store(actif, Ordering::Relaxed),
+            Ok(Recu::Vue(v)) => self.envoyer(Evenement::Vue(v)),
             Ok(Recu::Demande { id, quoi }) => self.envoyer(Evenement::Demande { id, quoi }),
             Err(Refus::Ignore(motif)) => warn!("grande fenêtre : {motif}"),
             Err(Refus::Reponse { id, motif }) => self.repondre(id, false, &motif),
@@ -346,6 +347,11 @@ impl Navigateur {
 
     pub fn repondre(&self, id: u64, ok: bool, texte: &str) {
         self.poster(&super::pont::reponse(id, ok, texte));
+    }
+
+    /// Envoie un message déjà écrit (`pont::donnees`).
+    pub fn donner(&self, message: &str) {
+        self.poster(message);
     }
 
     /// Couleur du navigateur avant le premier dessin de la page.

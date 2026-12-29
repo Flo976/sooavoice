@@ -185,6 +185,16 @@ impl Fenetre {
         self.navigateur().repondre(id, ok, texte);
     }
 
+    /// Envoie une liste à la page (`pont::donnees`).
+    pub fn donner(&self, message: &str) {
+        self.navigateur().donner(message);
+    }
+
+    /// Fenêtre propriétaire d'un dialogue de Windows.
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
     fn navigateur(&self) -> &Navigateur {
         self.interne.navigateur.get().expect("navigateur créé avec la fenêtre")
     }

@@ -34,6 +34,11 @@ const KEYS: &[(&str, u16)] = &[
     ("Inser", 0x2D),
 ];
 
+/// Noms de toutes les touches admises, dans l'ordre proposé.
+pub fn noms() -> Vec<String> {
+    KEYS.iter().map(|(n, _)| n.to_string()).chain((13..=24).map(|f| format!("F{f}"))).collect()
+}
+
 /// Touche de ce nom (sans casse ni accents) : nom affiché et code virtuel. F13 à F24 aussi.
 pub fn parse_key(name: &str) -> Option<(String, u16)> {
     let n = crate::voicecmd::normalize(name);

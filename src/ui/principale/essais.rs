@@ -1,8 +1,8 @@
 //! Essais de la page : fichiers servis (toujours), et vraie fenêtre hors écran (ignorés, à la demande).
 
 use super::etat::tests::exemple;
-use super::etat::{Etat, Reunion};
-use super::pont::{Demande, Reglage};
+use super::etat::{Etat, Reunion, Saisie};
+use super::pont::{Action, Commande, Demande, Reglage, Vue, donnees};
 use super::webview::{Navigateur, ORIGINE, fichier, version};
 use super::{Evenement, Fenetre};
 use crate::types::{AppEvent, EventSink};
@@ -18,7 +18,7 @@ use webview2_com::{CapturePreviewCompletedHandler, ExecuteScriptCompletedHandler
 use windows::core::HSTRING;
 
 const PAGES: [&str; 7] = ["accueil", "dictee", "reunions", "vocabulaire", "historique", "pilote", "reglages"];
-const TAILLES: [(i32, i32); 2] = [super::fenetre::TAILLE, super::fenetre::MINIMUM];
+const TAILLES: [(i32, i32); 3] = [super::fenetre::TAILLE, super::fenetre::MINIMUM, (1600, 900)];
 
 fn texte(nom: &str) -> String {
     String::from_utf8(fichier(nom, false).unwrap().0).unwrap()
@@ -78,6 +78,49 @@ fn absence_de_webview2_reconnue() {
 /// Un essai à la fois : `CHAMP_DE_PAGE` est commun au processus.
 static UN_SEUL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Listes fictives des aperçus (noms inventés, comme la maquette). `long` : textes démesurés.
+fn listes(long: &str) -> [(&'static str, serde_json::Value); 4] {
+    let mut mots = vec!["Ambohimanga", "Tsiory", "Novalys", "Kerguelen", "Odalie Renn", "Vinanto", "Maisonlune", "Ikopa"];
+    mots.extend((!long.is_empty()).then_some(long));
+    let phrase = |cle: &str, jour: &str, heure: &str, texte: &str, ou: &str| serde_json::json!({ "cle": cle, "jour": jour, "heure": heure, "texte": texte, "ou": ou });
+    [
+        (
+            "vocabulaire",
+            serde_json::json!({
+                "mots": mots,
+                "remplacements": [["mésonlune", "Maisonlune"], ["tsiori", "Tsiory"], ["i copa", if long.is_empty() { "Ikopa" } else { long }]],
+            }),
+        ),
+        (
+            "historique",
+            serde_json::json!([
+                phrase("4", "Aujourd'hui", "14:32", "Bonjour Tsiory, je vous envoie le devis corrigé avant ce soir.", "messagerie"),
+                phrase("3", "Aujourd'hui", "14:20", if long.is_empty() { "Pouvez-vous me confirmer la date de la visite ?" } else { long }, "messagerie"),
+                phrase("2", "Hier", "11:05", "Merci pour votre retour, la nouvelle page est en ligne.", "navigateur, non tapé, laissé dans le presse-papiers"),
+                phrase("1", "Vendredi 25 décembre", "10:41", "Penser à rappeler l'imprimeur pour les affiches.", "notepad"),
+            ]),
+        ),
+        (
+            "reunions",
+            serde_json::json!([
+                { "dossier": "a", "titre": if long.is_empty() { "Point hebdo produit" } else { long }, "detail": "Aujourd'hui, 14:03, 42 min, 3 personnes", "a_verifier": 5 },
+                { "dossier": "b", "titre": "Atelier page d'accueil", "detail": "Hier, 10:00, 1 h 05 min, 3 personnes", "a_verifier": 0 },
+                { "dossier": "c", "titre": "Préparation du séminaire", "detail": "Vendredi 25 décembre, 16:30, 28 min, 2 personnes", "a_verifier": 0 },
+            ]),
+        ),
+        ("voix", serde_json::json!([{ "id": "v1", "nom": "Tsiory", "detail": "4 réunions, dernière : hier" }, { "id": "v2", "nom": "Odalie Renn", "detail": "1 réunion, dernière : mardi 15 décembre" }])),
+    ]
+}
+
+/// Compte rendu fictif, écrit puis relu comme un vrai.
+fn compte_rendu(texte: &str) -> super::donnees::CompteRendu {
+    let d = std::env::temp_dir().join(format!("sooavoice-essai-reunion-{}", std::process::id()));
+    let nom = super::donnees::tests::ecrire(&d, "Point hebdo produit", 28, texte);
+    let c = super::donnees::compte_rendu(&d, &nom, chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    c
+}
+
 struct Essai {
     fenetre: Option<Fenetre>,
     recus: Receiver<AppEvent>,
@@ -117,6 +160,34 @@ impl Essai {
         self.js("document.fonts.ready.then(() => 0)");
         pump(150);
     }
+    fn donner(&self, long: &str) {
+        for (nom, v) in listes(long) {
+            self.fenetre().donner(&donnees(nom, &v));
+        }
+        pump(80);
+    }
+    /// Prochaine demande validée de la page.
+    fn demande(&self) -> (u64, Demande) {
+        for _ in 0..200 {
+            let r = self.recus.try_iter().find_map(|x| match x {
+                AppEvent::Principale(Evenement::Demande { id, quoi }) => Some((id, quoi)),
+                _ => None,
+            });
+            if let Some(r) = r {
+                return r;
+            }
+            pump(20);
+        }
+        panic!("aucune demande reçue")
+    }
+    /// Fait agir la page ; rend ce que l'application a reçu, et y répond.
+    fn agir(&self, code: &str) -> Demande {
+        self.js(&format!("{{ {code} }}"));
+        let (id, quoi) = self.demande();
+        self.fenetre().repondre(id, true, "");
+        pump(60);
+        quoi
+    }
     /// Exécute dans la page ; rend le résultat (JSON).
     fn js(&self, code: &str) -> serde_json::Value {
         let r: Rc<RefCell<Option<String>>> = Rc::default();
@@ -154,7 +225,7 @@ impl Essai {
     fn debordements(&self) -> serde_json::Value {
         self.js(
             "(() => { const r = []; const max = document.documentElement.clientWidth; \
-             for (const e of document.querySelectorAll('body, .nav, .nav *, .page, .page *')) { \
+             for (const e of document.querySelectorAll('body, .nav, .nav *, .page, .page *, dialog, dialog *')) { \
                if (e.closest('svg') || e.closest('.fl') || !e.getClientRects().length) continue; \
                const b = e.getBoundingClientRect(); \
                const coupe = e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== 'inline' && !['INPUT','SELECT'].includes(e.nodeName); \
@@ -202,19 +273,42 @@ fn apercu_principale() {
             };
             for p in PAGES {
                 f.js(&format!("aller('{p}')"));
-                pump(120);
+                f.donner("");
                 photo(p);
+                // Bas de la page, plis ouverts.
+                f.js("document.querySelectorAll('details').forEach((d) => (d.open = true)); document.getElementById('page').scrollTop = 1e6");
+                pump(250);
+                if f.js("document.getElementById('page').scrollTop > 0 || !!document.querySelector('details')") == true {
+                    photo(&format!("{p}-bas"));
+                }
             }
-            // Bas des Réglages, plis ouverts.
-            f.js("document.querySelectorAll('details').forEach((d) => (d.open = true)); document.getElementById('page').scrollTop = 1e6");
-            pump(250);
-            photo("reglages-plis");
-            f.js("aller('accueil'); champQ.value = 'carte'; dessiner()");
+            for (o, nom) in [("Remplacements", "remplacements"), ("Mots à vérifier", "a-verifier")] {
+                f.js(&format!("aller('vocabulaire', '{o}')"));
+                pump(60);
+                photo(nom);
+            }
+            f.js("aller('vocabulaire', 'Remplacements'); avis = '« rose » est un mot courant : il serait remplacé dans toutes vos dictées. Validez encore pour confirmer.'; \
+                  dessiner(); document.querySelector('[data-regle]').value = 'rose'; dire('Enregistré')");
+            pump(300);
+            photo("remplacement-risque");
+            f.js("document.getElementById('dit').className = 'saved'; aller('reunions')");
+            f.fenetre().donner(&donnees("compte_rendu", &compte_rendu("Bonjour à tous. On fait le point sur la page d'accueil et sur le séminaire.")));
+            pump(120);
+            photo("compte-rendu");
+            f.js("aller('historique'); changerConservation(7)");
+            pump(120);
+            photo("confirmation");
+            f.js("question = null; aller('reglages', 'Mettre la réunion en pause')");
+            f.montrer(&Etat { saisie: Some(Saisie { quoi: "pause", touches: "Ctrl+Alt+Espace".into(), erreur: "Déjà utilisé par une autre action de Sooavoice.".into() }), ..e.clone() });
+            photo("raccourci");
+            f.montrer(&e);
+            f.js("aller('accueil'); champQ.value = 'voix'; dessiner()");
             pump(120);
             photo("recherche");
             f.js("champQ.value = ''; dessiner()");
             let long = "Un nom de matériel ou une phrase très longue sans fin ".repeat(4) + &"mot-sans-espace".repeat(12);
             let situations = [
+                ("demarrage", Etat { moteur: (&crate::types::BackendState::Loading).into(), ..e.clone() }),
                 ("panne", Etat { mode: "coupe", moteur: (&crate::types::BackendState::Unavailable { reason: "modèle introuvable".into() }).into(), ..e.clone() }),
                 ("secours", Etat { moteur: (&crate::types::BackendState::CpuFallback { reason: "carte graphique trop lente".into() }).into(), ..e.clone() }),
                 ("reunion", Etat { mode: "coupe", reunion: Reunion { etat: "en_cours", titre: long.clone() }, ..e.clone() }),
@@ -222,14 +316,39 @@ fn apercu_principale() {
                     "textes-longs",
                     Etat {
                         erreur: Some(long.clone()),
+                        reunions: super::etat::ReglagesReunions { dossier: format!("C:\\{long}"), mon_nom: long.clone(), ..e.reunions.clone() },
                         dictees: e.dictees.iter().map(|d| super::etat::Dictee { texte: long.clone(), ..d.clone() }).collect(),
                         ..e.clone()
                     },
                 ),
             ];
             for (nom, s) in situations {
+                f.js("aller('accueil')");
                 f.montrer(&s);
                 photo(nom);
+                // Les autres pages dans la même situation : débordements seulement, sauf en réunion.
+                for p in &PAGES[1..] {
+                    f.js(&format!("aller('{p}'); document.querySelectorAll('details').forEach((d) => (d.open = true))"));
+                    f.donner(if nom == "textes-longs" { &long } else { "" });
+                    if (nom == "reunion" && ["dictee", "reunions", "pilote"].contains(p)) || (nom == "textes-longs" && *p != "pilote") {
+                        photo(&format!("{nom}-{p}"));
+                    }
+                }
+            }
+            // Valeurs de config.toml hors des choix, tout coupé, listes vides.
+            let mut a_part = Etat { historique_actif: false, historique_jours: 45, delai_silence: 7, correction_auto: false, ..e.clone() };
+            a_part.commandes.mots = 9;
+            a_part.commandes.efface = false;
+            a_part.pilote.confirmations = "jamais";
+            a_part.pilote.voix_vitesse = 1.1;
+            a_part.pilote.voix = false;
+            a_part.reunions.dossier_choisi = true;
+            f.montrer(&a_part);
+            f.js("Object.assign(L, { vocabulaire: { mots: [], remplacements: [] }, historique: [], reunions: [], voix: [] })");
+            for p in &PAGES[1..6] {
+                f.js(&format!("aller('{p}'); document.querySelectorAll('details').forEach((d) => (d.open = true))"));
+                pump(150);
+                photo(&format!("a-part-{p}"));
             }
         }
     }
@@ -251,24 +370,9 @@ fn page_aller_retour() {
     let _seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
     let mut e = exemple();
     let f = Essai::ouvrir("retour", TAILLES[0], &e);
-    let demande = |f: &Essai| {
-        let mut r = None;
-        for _ in 0..200 {
-            r = f.recus.try_iter().find_map(|x| match x {
-                AppEvent::Principale(Evenement::Demande { id, quoi }) => Some((id, quoi)),
-                _ => None,
-            });
-            if r.is_some() {
-                break;
-            }
-            pump(20);
-        }
-        r.expect("aucune demande reçue")
-    };
-
     // Valeur voulue, une seule fois malgré le double clic.
     f.js("{ const b = document.querySelector('.quick .sw'); b.click(); b.click(); }");
-    let (id, quoi) = demande(&f);
+    let (id, quoi) = f.demande();
     assert_eq!(quoi, Demande::Regler(Reglage::CorrectionAuto(false)));
     pump(200);
     assert!(f.recus.try_iter().next().is_none(), "le deuxième clic est parti aussi");
@@ -284,7 +388,7 @@ fn page_aller_retour() {
 
     // Refus : le choix cliqué revient à l'état réel.
     f.js("document.querySelector('.modes input[value=pilote]').click()");
-    let (id, _) = demande(&f);
+    let (id, _) = f.demande();
     f.fenetre().repondre(id, false, "Impossible pour le moment.");
     pump(200);
     assert_eq!(f.js("document.querySelector('.modes input:checked').value"), "dictee");
@@ -305,6 +409,70 @@ fn page_aller_retour() {
     pump(100);
     assert!(!crate::win::foreground::CHAMP_DE_PAGE.load(std::sync::atomic::Ordering::Relaxed), "le curseur n'est plus dans un champ");
     f.js("aller('accueil')");
+
+    // Chaque commande des pages envoie sa demande, validée par le pont.
+    f.donner("");
+    f.js("aller('historique')");
+    pump(100);
+    assert!(f.recus.try_iter().any(|x| matches!(x, AppEvent::Principale(Evenement::Vue(Vue::Historique)))), "la page montrée est annoncée");
+    let avant = std::mem::replace(&mut e.correction_auto, true);
+    f.montrer(&e);
+    toutes_les_commandes(&f);
+    e.correction_auto = avant;
+    f.montrer(&e);
+
+    // Remplacement risqué : l'avertissement reste sous le formulaire, avec le texte saisi.
+    f.js("aller('vocabulaire', 'Remplacements'); { const [a, b] = document.querySelectorAll('[data-regle]'); a.value = 'rose'; b.value = 'Roze'; a.form.requestSubmit(); }");
+    let (id, quoi) = f.demande();
+    let regle = crate::types::Replacement { from: "rose".into(), to: "Roze".into() };
+    assert_eq!(quoi, Demande::Agir(Action::Remplacer(regle.clone())));
+    f.fenetre().repondre(id, false, "« rose » est un mot courant.");
+    pump(150);
+    assert_eq!(f.js("[document.querySelector('.err').textContent, document.querySelector('[data-regle]').value]"), serde_json::json!(["« rose » est un mot courant.", "rose"]));
+    f.js("document.querySelector('[data-regle]').form.requestSubmit()");
+    let (id, quoi) = f.demande();
+    assert_eq!(quoi, Demande::Agir(Action::Remplacer(regle)), "la même demande repart");
+    f.fenetre().repondre(id, true, "Ajouté");
+    pump(150);
+    assert_eq!(f.js("[document.querySelector('.err').textContent, document.querySelector('[data-regle]').value]"), serde_json::json!(["", ""]));
+
+    // Saisie d'un raccourci : la page envoie les touches, montre la réponse, et Échap annule.
+    let touche = |code: &str| f.js(&format!("dialogue.querySelector('.capt').dispatchEvent(new KeyboardEvent('keydown', {{ bubbles: true, cancelable: true, {code} }}))"));
+    let saisie = |touches: &str, erreur: &str| Some(Saisie { quoi: "pause", touches: touches.into(), erreur: erreur.into() });
+    e.saisie = saisie("", "");
+    f.montrer(&e);
+    assert_eq!(f.js("[dialogue.open, document.activeElement.className, dialogue.querySelector('.pr').disabled]"), serde_json::json!([true, "capt", true]));
+    touche("key: 'Control', keyCode: 17, ctrlKey: true");
+    touche("key: 'p', keyCode: 80, ctrlKey: true, altKey: true");
+    let (id, quoi) = f.demande();
+    let t = crate::win::hotkeys::Touches { ctrl: true, alt: true, maj: false, win: false, vk: 80 };
+    assert_eq!(quoi, Demande::Agir(Action::Touches(t)), "la touche de modification seule n'est pas envoyée");
+    f.fenetre().repondre(id, true, "");
+    e.saisie = saisie("Ctrl+Alt+P", "");
+    f.montrer(&e);
+    assert_eq!(f.js("[dialogue.querySelector('.capt').textContent, dialogue.querySelector('.pr').disabled]"), serde_json::json!(["Ctrl+Alt+P", false]));
+    assert_eq!(f.agir("dialogue.querySelector('.pr').click()"), Demande::Agir(Action::ValiderRaccourci));
+    e.saisie = saisie("Ctrl+M", "Déjà utilisé.");
+    f.montrer(&e);
+    assert_eq!(f.js("dialogue.querySelector('.pr').disabled"), true, "un raccourci refusé ne s'enregistre pas");
+    assert_eq!(f.agir("dialogue.dispatchEvent(new Event('cancel', { cancelable: true }))"), Demande::Agir(Action::AnnulerRaccourci));
+    assert_eq!(f.agir("window.dispatchEvent(new Event('blur'))"), Demande::Agir(Action::AnnulerRaccourci), "fenêtre quittée");
+    e.saisie = None;
+    f.montrer(&e);
+    assert_eq!(f.js("dialogue.open"), false);
+
+    // Compte rendu : du texte, jamais du HTML.
+    let html = "<img src=x onerror=alert(1)><b>gras</b>";
+    f.js("aller('reunions')");
+    f.fenetre().donner(&donnees("compte_rendu", &compte_rendu(html)));
+    pump(150);
+    assert_eq!(f.js("[document.querySelector('.ph h1').textContent, document.querySelector('.lire p').lastChild.data, document.querySelectorAll('.lire img, .lire b').length]"),
+        serde_json::json!(["Point hebdo produit", html, 0]));
+    f.js("document.querySelector('.retour button').click()");
+    assert_eq!(f.js("document.querySelector('.ph h1').textContent"), "Réunions");
+    pump(100);
+    f.js("aller('accueil')");
+    let _ = f.recus.try_iter().count();
 
     // Du HTML dans une dictée reste du texte.
     e.dictees[0].texte = "<img src=x onerror=alert(1)><b>gras</b>".into();
@@ -355,6 +523,71 @@ fn page_aller_retour() {
         assert_eq!(WaitForSingleObject(p, 10_000), WAIT_OBJECT_0, "le navigateur tourne encore");
         let _ = windows::Win32::Foundation::CloseHandle(p);
     }
+}
+
+/// Actionne chaque interrupteur, choix, liste et bouton des pages : aucun ne doit être sans effet, et
+/// tout ce qui part doit être accepté par le pont.
+fn toutes_les_commandes(f: &Essai) {
+    let mut reglages: Vec<Reglage> = Vec::new();
+    let mut actions: Vec<Action> = Vec::new();
+    for p in PAGES {
+        for onglet in if p == "vocabulaire" { &["mots", "remplacements"][..] } else { &[""][..] } {
+            let ouvrir = format!("aller('{p}'); if ('{onglet}') choisirOnglet('{onglet}'); document.querySelectorAll('details').forEach((d) => (d.open = true));");
+            f.js(&format!("{{ {ouvrir} }}"));
+            pump(60);
+            const TOUS: &str = "[...document.querySelectorAll('#page button, #page select, #page input[type=radio]')].filter((c) => !c.disabled && !(c.type === 'radio' && c.checked) && c.role !== 'tab')";
+            let n = f.js(&format!("{TOUS}.length")).as_u64().unwrap();
+            for i in 0..n {
+                f.js(&format!("{{ {ouvrir} }}"));
+                let avant = f.recus.try_iter().count();
+                let _ = avant;
+                // Une liste prend une autre valeur ; un formulaire est d'abord rempli.
+                let nom = f.js(&format!(
+                    "(() => {{ const c = {TOUS}[{i}]; const page0 = document.querySelector('#page h1').textContent; \
+                       for (const x of (c.form || {{ elements: [] }}).elements) if (x.type === 'text') x.value = 'Essai' + [...c.form.elements].indexOf(x); \
+                       if (c.nodeName === 'SELECT') {{ c.selectedIndex = c.selectedIndex === 0 ? 1 : 0; c.dispatchEvent(new Event('change', {{ bubbles: true }})); }} else c.click(); \
+                       const q = question; if (q) document.querySelector('dialog .pr').click(); \
+                       const ailleurs = document.querySelector('#page h1').textContent !== page0; \
+                       return [(c.getAttribute('aria-label') || c.textContent || c.name || '').slice(0, 60), ailleurs]; }})()"
+                ));
+                if nom[1] == true {
+                    continue; // un lien vers une autre page
+                }
+                pump(30);
+                let recu: Vec<_> = (0..40)
+                    .find_map(|_| {
+                        let r: Vec<_> = f.recus.try_iter().filter_map(|x| match x { AppEvent::Principale(Evenement::Demande { id, quoi }) => Some((id, quoi)), _ => None }).collect();
+                        if r.is_empty() { pump(20); None } else { Some(r) }
+                    })
+                    .unwrap_or_else(|| panic!("{p} {onglet} : {nom} sans effet"));
+                assert_eq!(recu.len(), 1, "{p} : {nom}");
+                for (id, quoi) in recu {
+                    f.fenetre().repondre(id, true, "");
+                    match quoi {
+                        Demande::Regler(r) => reglages.push(r),
+                        Demande::Agir(a) => actions.push(a),
+                    }
+                }
+                pump(20);
+            }
+        }
+    }
+    let genre = |t: String| t.split(['(', ' ', '{']).next().unwrap_or_default().to_string();
+    let vus: std::collections::BTreeSet<String> = reglages.iter().map(|r| genre(format!("{r:?}"))).collect();
+    // `MonNom` part d'un champ de texte, essayé à part.
+    assert_eq!(vus.len(), 29 - 1, "réglages jamais envoyés ? {vus:?}");
+    for c in [Commande::Colle, Commande::Efface, Commande::EffaceTout, Commande::Entree, Commande::Corrige] {
+        assert!(reglages.iter().any(|r| matches!(r, Reglage::Commande(x, _) if *x == c)), "{c:?}");
+    }
+    let vues: std::collections::BTreeSet<String> = actions.iter().map(|a| genre(format!("{a:?}"))).collect();
+    eprintln!("réglages : {vus:?}\nactions : {vues:?}");
+    for a in ["AjouterMot", "ChoisirDossierReunions", "Copier", "CopierHistorique", "DemarrerReunion", "LireReunion", "Ouvrir", "RaccourcisOrigine", "Remplacer", "RetirerMot", "RetirerRemplacement", "SaisirRaccourci", "SupprimerVoix"] {
+        assert!(vues.contains(a), "{a} jamais demandé : {vues:?}");
+    }
+    assert_eq!(
+        f.agir("aller('reunions'); const c = document.querySelector('[data-val]'); c.value = ' Odalie '; c.dispatchEvent(new Event('change'))"),
+        Demande::Regler(Reglage::MonNom("Odalie".into()))
+    );
 }
 
 /// Fermée pendant que le navigateur se crée : aucun plantage, aucune panne annoncée.
