@@ -20,6 +20,7 @@ mod engine;
 mod erase;
 mod history;
 mod logging;
+mod maj;
 mod malgache;
 mod relay;
 mod meeting;
@@ -50,6 +51,9 @@ struct Cli {
     /// Relancé par le surveillant après un arrêt brutal (code de sortie du processus précédent)
     #[arg(long, hide = true)]
     apres_plantage: Option<u32>,
+    /// Relancé après une mise à jour (code de l'installateur)
+    #[arg(long, hide = true)]
+    apres_maj: Option<u32>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -476,8 +480,12 @@ fn main() -> std::process::ExitCode {
     if args.len() == 1 && args[0] == "claude-verrou" {
         return std::process::ExitCode::from(pilot::verrou_hook::executer() as u8);
     }
+    // Relais d'une mise à jour : une copie de l'exe, sans ses bibliothèques ; rien d'autre n'est chargé.
+    if args.first().map(String::as_str) == Some(maj::relais::COMMANDE) {
+        return std::process::ExitCode::from(maj::relais::executer(&args[1..]) as u8);
+    }
     let app_mode = args.is_empty()
-        || args.iter().all(|a| a == "--autostart" || a.starts_with("--apres-plantage"))
+        || args.iter().all(|a| a == "--autostart" || a.starts_with("--apres-plantage") || a.starts_with(maj::relais::OPTION))
         || args.first().map(String::as_str) == Some("run");
     if app_mode {
         // Identité explicite pour la barre des tâches : fenêtres regroupées et épingle stables
@@ -541,6 +549,9 @@ fn real_main() -> Result<i32> {
     match cli.cmd {
         None | Some(Cmd::Run) => {
             let args: Vec<String> = std::env::args().skip(1).collect();
+            if let (Some(code), None) = (cli.apres_maj, cli.apres_plantage) {
+                let _ = maj::relais::RETOUR.set(code);
+            }
             return app::run(cli.autostart, cli.apres_plantage, win::admin::demande_la_fenetre(&args));
         }
         Some(Cmd::Quitter) => {

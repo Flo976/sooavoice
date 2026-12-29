@@ -17,6 +17,29 @@ Pas d'installeur : on compile l'exe sur le PC, puis on le copie dans un dossier 
 
 Les chemins sont posés dans `scripts\env.ps1`. Si une version change, c'est le seul fichier à modifier.
 
+### Mettre à jour en un clic
+
+Peu après son démarrage, puis une fois par jour, Sooavoice demande à GitHub le numéro de la dernière
+version publiée. Rien d'autre n'est envoyé : ni identifiant, ni réglage, ni votre version. S'il y en a
+une plus récente, une bulle le dit (une seule fois) et l'**Accueil** montre un bandeau :
+
+- **Mettre à jour** télécharge l'installateur de votre carte graphique, vérifie son empreinte
+  SHA-256, l'installe et relance Sooavoice. L'avancement se voit ; **Annuler** arrête tout tant que
+  l'installation n'a pas commencé. Vos réglages, vos modèles, l'icône du bureau et le démarrage avec
+  Windows restent comme ils sont. Un Sooavoice lancé en administrateur est relancé en administrateur.
+- **Plus tard** cache le bandeau jusqu'à la recherche suivante (le lendemain, ou au redémarrage).
+
+Jamais pendant une réunion, un compte rendu en préparation, des noms à valider ou la fenêtre de fin de
+réunion : le bouton dit pourquoi il faut attendre. Si une réunion commence pendant le téléchargement,
+la mise à jour reste prête et attend que vous cliquiez sur **Installer**.
+
+**Réglages › Mises à jour** : **Chercher les mises à jour** (éteint, plus aucune demande n'est faite) et
+**Chercher maintenant**.
+
+Une copie lancée depuis un autre dossier que celui de l'installateur (`target\release`, par exemple) ne
+se remplace pas : le bandeau propose la page de la version. Une copie posée par `scripts\install.ps1`
+dans le dossier habituel est remplacée par la version publiée.
+
 ### Compiler
 
 Dans un PowerShell, depuis le dossier du dépôt :
@@ -2422,6 +2445,7 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[commands]` | `legacy_sooa` | false | true = réactive les anciennes commandes « Sooa colle », « Sooaclean », « Sooaclean full », « Sooa valide », « Soit … » (en plus des mots malgaches) |
 | `[commands]` | `paste_variants`, `clean_variants`, `clean_all_variants`, `enter_variants` | `[]` | variantes des anciennes commandes, actives seulement si `legacy_sooa = true` |
 | `[commands]` | `enter_accept_soit` | true | anciennes commandes : false = jamais « Soit valide » |
+| `[maj]` | `chercher` | true | chercher une version plus récente une fois par jour ; false = aucune demande (aussi à la page **Réglages**) |
 | `[pilot]` | voir § 7 bis | | mode pilote (raccourci, confirmations, Freefall, Magnitude, mots de contrôle) |
 | `[log]` | `level`, `log_text` | `info`, false | journaux ; le texte dicté n'y est jamais écrit sauf `log_text = true` |
 | `[[relays]]` | `screen`, `host`, `port`, `key` | — | relais appairés (écrit par l'appairage ; `host` mis à jour seul si l'adresse change ; `key` chiffrée par DPAPI) |
@@ -2451,6 +2475,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Fichiers de travail de la grande fenêtre (WebView2) | `%LOCALAPPDATA%\Sooavoice\interface\` |
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |
 | Enregistrements du banc | `%LOCALAPPDATA%\Sooavoice\banc\` |
+| Mise à jour en cours (supprimée ensuite) | `%TEMP%\sooavoice-maj-…\` ; en administrateur : `C:\ProgramData\sooavoice-maj-…\` |
 | Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |
 | Transcriptions de réunion | `Documents\Sooavoice\Réunions\` |
 | Empreintes vocales (chiffrées) | `%LOCALAPPDATA%\Sooavoice\voix\` |
@@ -2470,6 +2495,8 @@ Rien de personnel n'est écrit dans le dépôt.
 
 | Symptôme | Cause probable et solution |
 |---|---|
+| Mise à jour : « GitHub ne répond pas » | Pas de connexion, ou un proxy ou un pare-feu bloque `api.github.com`. Sooavoice réessaie seul une heure après ; sinon **Réglages › Chercher maintenant**. |
+| Mise à jour : « n'a pas pu s'installer (code …) » | L'installateur s'est arrêté ; Sooavoice a été relancé. Réessayer, ou relancer l'installateur à la main depuis la page des versions. Lancé à la main, il ne peut pas arrêter un Sooavoice en administrateur : le quitter d'abord par son menu. |
 | Rien ne se passe au double-clic, ou boîte « n'a pas pu démarrer » | Lire le message ; relancer `scripts\install.ps1`. |
 | Anneau orange « un fichier nécessaire à la carte graphique manque » | Les DLL cuBLAS (`cublas64_13.dll`) manquent à côté de l'exe : relancer `scripts\install.ps1`. |
 | Sooavoice épinglé dans la barre des tâches : icône blanche ou vide | Les versions d'avant le 02/11/2026 n'avaient pas d'icône dans l'exe. Après la mise à jour : désépingler puis réépingler Sooavoice (Windows garde l'ancienne icône en cache) ; si elle reste blanche, `ie4uinit.exe -show` ou redémarrer l'Explorateur. |

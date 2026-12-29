@@ -2327,9 +2327,11 @@ struct App {
     sans_webview2: bool,
     /// Remplacement risqué déjà signalé dans le dialogue « Remplacements ».
     regle_a_confirmer: Option<(Option<String>, Replacement)>,
+    maj: crate::maj::suivi::Suivi,
 }
 
 pub(crate) mod fin;
+mod maj;
 mod page;
 mod recherche;
 mod resume;
@@ -2663,6 +2665,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         fin: None,
         sans_webview2: crate::ui::principale::version_installee().is_none(),
         regle_a_confirmer: None,
+        maj: maj::suivi(),
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -2688,6 +2691,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     // 7. Raccourcis, icône, bouton flottant.
     app.init_ui();
     app.maj_voix_possible();
+    app.demarrer_maj();
     // Démarrage en malgache : "fr" sur le disque pendant le chargement du modèle (`save_config`),
     // "mg" de nouveau à sa réussite. Un arrêt brutal pendant ce chargement ne se répète pas à
     // chaque relance.
@@ -3102,6 +3106,7 @@ impl App {
             f.set_status(&status);
             f.set_meeting(self.meeting.live.is_some());
         }
+        self.installer_maj();
         self.montrer_etat();
     }
 
@@ -3230,6 +3235,7 @@ impl App {
                     toast::show(e, ToastKind::Warning);
                 }
             }
+            AppEvent::Maj(e) => self.on_maj(e),
             AppEvent::HistoriqueAjout => self.relire_dictees(),
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
@@ -4150,6 +4156,7 @@ impl App {
         if self.ticks % PURGE_EVERY_TICKS == 0 {
             self.purger_historique();
         }
+        self.tic_maj();
     }
 
     fn purger_historique(&self) {
@@ -4386,6 +4393,10 @@ impl App {
     }
 
     fn start_meeting(&mut self) {
+        if self.maj.en_installation() {
+            toast::show(maj::EN_INSTALLATION, ToastKind::Warning);
+            return;
+        }
         if matches!(self.backend, BackendState::Unavailable { .. }) {
             toast::show(&format!("Réunion impossible : {}.", self.backend.motif()), ToastKind::Error);
             return;
@@ -4485,6 +4496,9 @@ impl App {
 
     /// Compte rendu d'une réunion interrompue, à partir de son enregistrement.
     fn reprendre_interrompue(&mut self, id: &str) -> Result<(), &'static str> {
+        if self.maj.en_installation() {
+            return Err(maj::EN_INSTALLATION);
+        }
         if self.meeting.live.is_some() || self.meeting.finishing() {
             return Err("Terminez d'abord la réunion en cours.");
         }

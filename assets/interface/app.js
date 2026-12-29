@@ -202,6 +202,27 @@ function interrompue() {
     bouton("Supprimer", () => demander({ titre: "Supprimer l'enregistrement", texte: "Aucun compte rendu ne pourra plus être fait de cette réunion.", oui: "Supprimer", faire: () => agir("oublier_interrompue", r.id) }), "li"),
     bouton("Faire le compte rendu", () => agir("reprendre_interrompue", r.id), "pr", { disabled: occupe }));
 }
+// Nouvelle version de Sooavoice. Ses nouveautés viennent du réseau : du texte, comme partout ici.
+function miseAJour() {
+  const m = E.maj;
+  const nom = "Sooavoice " + m.version;
+  const annuler = () => bouton("Annuler", () => agir("maj_annuler"));
+  const maj = (texte) => bouton(texte, () => agir("maj_installer"), "pr", { disabled: !!m.empeche });
+  const note = (genre, gras, corps, ...b) => el("div", { class: "note maj " + genre, "data-cle": "maj" }, el("div", { class: "l" }, el("b", {}, gras), corps), b);
+  const pourquoi = m.empeche && el("small", { class: "why" }, m.empeche);
+  if (m.etape === "telechargement")
+    return note("", m.pourcent < 100 ? "Téléchargement de " + nom + " : " + m.pourcent + " %" : "Vérification de " + nom + "…",
+      [el("progress", { max: "100", value: String(m.pourcent), "aria-label": "Téléchargement" }), "Sooavoice s'installera puis redémarrera seul. Vous pouvez continuer à dicter."], annuler());
+  if (m.etape === "prete") return note("", nom + " est prêt à être installé", [m.empeche ? "" : "Sooavoice va redémarrer.", pourquoi], annuler(), maj("Installer"));
+  if (m.etape === "installation") return note("", "Installation de " + nom + "…", "Sooavoice va se fermer, puis redémarrer seul. Cela prend une minute ou deux.");
+  if (m.plus_tard || (!m.version && !m.erreur)) return null;
+  const plusTard = bouton("Plus tard", () => agir("maj_plus_tard"), "li");
+  if (m.erreur) return note("d", "La mise à jour n'a pas abouti", [m.erreur, pourquoi], plusTard, m.installable && maj("Réessayer"));
+  return note("", nom + " est disponible",
+    [m.nouveautes.length > 0 && el("ul", {}, m.nouveautes.map((n) => el("li", {}, n))),
+      m.installable ? el("small", {}, "Téléchargement de " + m.taille + " Mo, puis Sooavoice redémarre seul.") : el("small", {}, "Cette version s'installe depuis sa page."), pourquoi],
+    plusTard, m.installable ? maj("Mettre à jour") : bouton("Voir la page", () => agir("maj_page"), "pr"));
+}
 function boutonReunion(classe) {
   const r = E.reunion.etat;
   if (enReunion()) return bouton("Afficher la réunion", () => agir("afficher_reunion"), classe);
@@ -616,6 +637,7 @@ const PAGES = {
         el("div", {}, el("h1", { tabindex: "-1" }, t), el("p", {}, p))),
       ...bandeau(),
       interrompue(),
+      miseAJour(),
       el("div", { class: "modes", role: "radiogroup", "aria-label": "Que fait Sooavoice de votre voix ?" },
         modes.map(([v, l, d]) => el("label", {},
           el("input", { type: "radio", name: "mode", value: v, checked: E.mode === v, disabled: enReunion() || (v === "pilote" && !E.pilote.disponible), onchange: () => regler("mode", v) }),
@@ -793,6 +815,13 @@ const PAGES = {
           ligne("Écrire sur un ordinateur Linux", contenu(bouton(E.linux.length ? "Associer un autre…" : "Associer…", ouvrir("linux"))), { aide: "Sur le même réseau." + (E.linux.length ? " Associé : " + E.linux.join(", ") + "." : ""), mots: "relais appairer machine" }),
           ligne("Transcription par un autre ordinateur", tag("", E.distant || "Non utilisée"), { aide: "Se règle à l'installation, pas ici.", mots: "distant serveur" }),
           ligne("Dossier des données", contenu(bouton("Ouvrir", ouvrir("dossier_donnees"))), { aide: "Fermez Sooavoice avant de modifier un fichier de ce dossier.", mots: "config toml journal" }))),
+      titre("Mises à jour"),
+      carte(
+        ligne("Chercher les mises à jour", interrupteur("maj_active", E.maj.active), { aide: "Une fois par jour, Sooavoice demande à GitHub le numéro de la dernière version. Rien d'autre n'est envoyé.", mots: "version nouvelle internet github automatique" }),
+        ligne("Dernière recherche", contenu(
+          E.maj.version && bouton("Voir", () => { agir("maj_montrer"); aller("accueil"); }, "li"),
+          bouton(E.maj.etape === "recherche" ? "Recherche…" : "Chercher maintenant", () => agir("maj_chercher"), "", { disabled: !E.maj.active || !!E.maj.etape })),
+          { aide: E.maj.resultat || (E.maj.active ? "Aucune depuis le démarrage." : ""), pourquoi: E.maj.active ? "" : "La recherche est coupée.", mots: "mise à jour version chercher maintenant" })),
       titre("À propos"),
       carte(
         ligne("Version", tag("", E.version), { mots: "numéro à propos" }),

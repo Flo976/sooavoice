@@ -37,6 +37,7 @@ pub struct Etat {
     pub reunion: Reunion,
     /// Dernière réunion interrompue, à reprendre.
     pub interrompue: Option<Interrompue>,
+    pub maj: Maj,
     pub reunions: ReglagesReunions,
     pub bouton_visible: bool,
     pub bouton_taille: u32,
@@ -101,6 +102,31 @@ pub struct Interrompue {
     pub titre: String,
     /// Date, heure et durée enregistrée.
     pub detail: String,
+}
+
+/// Mise à jour de Sooavoice.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Maj {
+    /// « Chercher les mises à jour ».
+    pub active: bool,
+    /// Vide (rien en cours), « recherche », « telechargement », « prete » ou « installation ».
+    pub etape: &'static str,
+    /// Version proposée ; vide : aucune.
+    pub version: String,
+    /// Texte brut, venu du réseau.
+    pub nouveautes: Vec<String>,
+    /// Taille du téléchargement, en Mo.
+    pub taille: u64,
+    pub pourcent: u32,
+    /// Faux : seulement la page de la version (copie non installée, ou installateur absent).
+    pub installable: bool,
+    /// « Plus tard » : pas de bandeau.
+    pub plus_tard: bool,
+    /// Pourquoi la mise à jour doit attendre ; vide : rien ne l'empêche.
+    pub empeche: &'static str,
+    /// Dernière recherche ; vide : aucune depuis le démarrage.
+    pub resultat: String,
+    pub erreur: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -397,6 +423,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             reunion: Reunion { etat: "aucune", titre: String::new() },
+            maj: Maj { active: true, resultat: "Sooavoice est à jour. Vérifié à 14:05.".into(), ..Default::default() },
             bouton_visible: true,
             bouton_taille: 48,
             demarrage: true,
