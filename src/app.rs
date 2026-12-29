@@ -3017,6 +3017,7 @@ impl App {
         }
         if let Some(f) = self.float.as_mut() {
             f.set_status(&status);
+            f.set_meeting(self.meeting.live.is_some());
         }
     }
 

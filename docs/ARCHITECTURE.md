@@ -1524,8 +1524,9 @@ pub fn quit();
 use crate::types::UiStatus;
 /// RGBA 32×32 pour tray_icon::Icon::from_rgba.
 pub fn tray_rgba(status: &UiStatus) -> (Vec<u8>, u32, u32);
-/// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic.
-pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8>;
+/// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic,
+/// `meeting` = réunion en cours (point rouge).
+pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool, meeting: bool) -> Vec<u8>;
 /// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »…
 pub fn tooltip(status: &UiStatus) -> String;
 
@@ -1548,6 +1549,8 @@ impl FloatButton {
     /// Fenêtre WS_EX_NOACTIVATE|TOPMOST|TOOLWINDOW|LAYERED ; `pos` None = bas droite de l'écran principal.
     pub fn create(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sink: EventSink) -> anyhow::Result<Self>;
     pub fn set_status(&mut self, status: &UiStatus);
+    /// Réunion en cours, pause comprise : point rouge (`App::refresh_ui`).
+    pub fn set_meeting(&mut self, on: bool);
     pub fn set_visible(&mut self, visible: bool);
     pub fn position(&self) -> (i32, i32);
     pub fn hwnd(&self) -> isize;
@@ -1721,8 +1724,14 @@ a été suivie ; ce qui a été réellement fait :
   avant sherpa (`diarize::sherpa_status`).
 - **Empreintes** (`meeting/voiceprint.rs`) : DPAPI utilisateur + entropie applicative, un fichier
   par personne, appariement cosinus un-pour-un avec seuil.
-- **Interface** : `ui/meeting_window.rs` (aucun contrôle enfant, `WS_EX_NOACTIVATE`),
-  `ui/forms.rs` (EDIT natifs + boutons `BS_OWNERDRAW`), `ui/paint.rs` et `ui/theme.rs` (charte).
+- **Interface** : `ui/meeting_window.rs` (aucun contrôle enfant, `WS_EX_NOACTIVATE` ; barre de
+  défilement dessinée), `ui/forms.rs` (EDIT natifs + boutons `BS_OWNERDRAW` dans une fenêtre enfant qui
+  défile seule : les boutons du bas restent visibles sur un petit écran), `ui/paint.rs` et `ui/theme.rs`
+  (charte : couleurs claires et sombres vérifiées en contraste AA par test).
+- **Formes lissées** : GDI crénelle les arrondis. `paint` calcule l'opacité de chaque pixel d'après sa
+  distance à la forme et pose une petite image par `AlphaBlend` (coins, points, icônes) ; les parties
+  droites restent des `FillRect`. Les lignes sont coupées par `paint::couper_lignes`, la même fonction
+  servant à mesurer et à dessiner. Changement de thème : `WM_THEMECHANGED` posté aux fenêtres ouvertes.
 
 ### 6.1 Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 

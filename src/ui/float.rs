@@ -10,6 +10,7 @@
 //! - Clic (pas un glisser) commencé sur le carré « correction auto » quand il est dessiné (mode
 //!   allumé, `icons::clic_sur_le_carre`) → `FloatEvent::ToggleCorrectionAuto` (il l'éteint) ;
 //!   ailleurs, et partout quand le mode est éteint, `Clicked`.
+//! - Point rouge pendant une réunion (`set_meeting`).
 //! - DPI : taille = `size` × facteur DPI du moniteur, recalculée sur `WM_DPICHANGED`.
 
 use crate::types::{AppEvent, EventSink, FloatEvent, UiStatus};
@@ -78,6 +79,7 @@ pub fn click_event(coin: bool) -> FloatEvent {
 struct FloatState {
     sink: EventSink,
     status: RefCell<UiStatus>,
+    meeting: Cell<bool>,
     logical_size: u32,
     px_size: Cell<i32>,
     pressed: Cell<bool>,
@@ -110,6 +112,7 @@ impl FloatButton {
             let state = Box::into_raw(Box::new(FloatState {
                 sink,
                 status: RefCell::new(status.clone()),
+                meeting: Cell::new(false),
                 logical_size: size,
                 px_size: Cell::new(px),
                 pressed: Cell::new(false),
@@ -157,6 +160,14 @@ impl FloatButton {
         }
         *st.status.borrow_mut() = status.clone();
         render(self.hwnd, st);
+    }
+
+    /// Réunion en cours : point rouge sur le bouton.
+    pub fn set_meeting(&mut self, on: bool) {
+        let st = unsafe { &*self.state };
+        if st.meeting.replace(on) != on {
+            render(self.hwnd, st);
+        }
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -246,7 +257,7 @@ fn render(hwnd: HWND, st: &FloatState) {
     let size = st.px_size.get().max(1);
     let pixels = {
         let status = st.status.borrow();
-        icons::float_bgra(&status, size as u32, st.pressed.get())
+        icons::float_bgra(&status, size as u32, st.pressed.get(), st.meeting.get())
     };
     unsafe {
         let screen = GetDC(None);
