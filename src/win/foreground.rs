@@ -1,5 +1,6 @@
 //! Fenêtre au premier plan, processus cible, élévation (UIPI) et état des touches de modification.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
@@ -43,6 +44,9 @@ const SHELL_CLASSES: &[&str] = &[
 /// (bouton flottant, fenêtre cachée de l'icône et de ses menus…) sont refusées.
 const OWN_EDITABLE_CLASSES: &[&str] = &["SooavoiceDialog", "Edit"];
 
+/// Un champ de texte de la grande fenêtre a le curseur (dit par sa page) : on peut y dicter.
+pub static CHAMP_DE_PAGE: AtomicBool = AtomicBool::new(false);
+
 /// Exécutables de terminaux : une phrase dictée qui y arrive peut être exécutée (une fin de ligne,
 /// un collage multiligne). Comparaison sans tenir compte de la casse.
 const TERMINAL_EXES: &[&str] = &[
@@ -74,6 +78,8 @@ pub struct TargetDetails {
     pub focus: isize,
     /// Un menu (contextuel, barre de menus, menu système) est ouvert dans ce thread.
     pub in_menu: bool,
+    /// Grande fenêtre de Sooavoice, avec le curseur dans un champ de sa page.
+    pub champ_de_page: bool,
 }
 
 /// Classe Win32 d'une fenêtre.
@@ -87,6 +93,7 @@ pub fn class_name(hwnd: isize) -> String {
 /// Classe, focus et mode menu du thread de la fenêtre au premier plan.
 pub fn target_details(w: &WindowInfo) -> TargetDetails {
     let class = class_name(w.hwnd);
+    let champ_de_page = class == crate::ui::principale::CLASSE && CHAMP_DE_PAGE.load(Ordering::Relaxed);
     // SAFETY : structure locale de la taille annoncée.
     unsafe {
         let tid = GetWindowThreadProcessId(HWND(w.hwnd as *mut core::ffi::c_void), None);
@@ -97,10 +104,11 @@ pub fn target_details(w: &WindowInfo) -> TargetDetails {
                 class,
                 focus: gui.hwndFocus.0 as isize,
                 in_menu: gui.flags.0 & menu.0 != 0,
+                champ_de_page,
             };
         }
     }
-    TargetDetails { class, focus: 0, in_menu: false }
+    TargetDetails { class, focus: 0, in_menu: false, champ_de_page }
 }
 
 /// Faux si l'entrée clavier va à un autre bureau que « Default » : écran verrouillé, invite UAC
@@ -137,7 +145,7 @@ pub fn refuse_reason(w: &WindowInfo, d: &TargetDetails, own_pid: u32, current_el
         return Some(NotTypedReason::MenuOpen);
     }
     if w.pid == own_pid {
-        let editable = OWN_EDITABLE_CLASSES.iter().any(|c| d.class.eq_ignore_ascii_case(c));
+        let editable = d.champ_de_page || OWN_EDITABLE_CLASSES.iter().any(|c| d.class.eq_ignore_ascii_case(c));
         return (!editable).then_some(NotTypedReason::OwnWindow);
     }
     if is_shell_class(&d.class) {
@@ -286,7 +294,7 @@ mod tests {
     }
 
     fn det(class: &str, in_menu: bool) -> TargetDetails {
-        TargetDetails { class: class.into(), focus: 0, in_menu }
+        TargetDetails { class: class.into(), in_menu, ..Default::default() }
     }
 
     #[test]
@@ -301,6 +309,10 @@ mod tests {
         assert_eq!(refuse_reason(&win(me, Some(false)), &det("tray_icon_app", false), me, false), Some(NotTypedReason::OwnWindow));
         assert_eq!(refuse_reason(&win(me, Some(false)), &det("SooavoiceDialog", false), me, false), None);
         assert_eq!(refuse_reason(&win(me, Some(false)), &det("Edit", false), me, false), None);
+        // Grande fenêtre : seulement quand un champ de sa page a le curseur.
+        assert_eq!(refuse_reason(&win(me, Some(false)), &det("SooavoiceMain", false), me, false), Some(NotTypedReason::OwnWindow));
+        let champ = TargetDetails { champ_de_page: true, ..det("SooavoiceMain", false) };
+        assert_eq!(refuse_reason(&win(me, Some(false)), &champ, me, false), None);
         // Barre des tâches et bureau.
         assert_eq!(refuse_reason(&win(7, Some(false)), &det("Shell_TrayWnd", false), me, false), Some(NotTypedReason::Shell));
         assert_eq!(refuse_reason(&win(7, Some(false)), &det("Progman", false), me, false), Some(NotTypedReason::Shell));

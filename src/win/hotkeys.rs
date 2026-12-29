@@ -107,6 +107,8 @@ fn fold(s: &str) -> String {
 
 macro_rules! keys {
     ($( [$($alias:literal),+] => $code:ident, $vk:expr, $name:literal, $fr:literal; )*) => {
+        /// Nom de chaque touche nommée, pour les retrouver par leur code.
+        const NAMED_KEYS: &[&str] = &[$($name),*];
         fn named_key(token: &str) -> Option<KeySpec> {
             match token {
                 $( $($alias)|+ => Some(KeySpec { code: Code::$code, vk: $vk, name: $name, label_fr: $fr }), )*
@@ -255,13 +257,37 @@ pub(crate) fn parse_hotkey(spec: &str) -> Result<ParsedHotkey, HotkeyError> {
     Ok(p)
 }
 
+/// Touches enfoncées ensemble, telles que la page les a vues (`vk` : code virtuel de Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Touches {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub maj: bool,
+    pub win: bool,
+    pub vk: u16,
+}
+
+/// Raccourci (forme de config.toml) fait de ces touches.
+pub fn depuis_touches(t: Touches) -> Result<String, HotkeyError> {
+    let key = NAMED_KEYS
+        .iter()
+        .chain(&LETTER_NAMES)
+        .chain(&DIGIT_NAMES)
+        .chain(&NUMPAD_NAMES)
+        .chain(&FKEY_NAMES)
+        .filter_map(|n| key_spec(n))
+        .find(|k| k.vk == t.vk)
+        .ok_or_else(|| HotkeyError::Parse("cette touche ne convient pas, essayez-en une autre".into()))?;
+    // La relecture applique les mêmes règles qu'à config.toml (au moins Ctrl, Alt ou Win).
+    canonical_hotkey(&ParsedHotkey { ctrl: t.ctrl, alt: t.alt, shift: t.maj, win: t.win, key }.canonical())
+}
+
 /// Affichage lisible : "Ctrl+Alt+Espace". Une description invalide est rendue telle quelle.
 pub fn display_hotkey(spec: &str) -> String {
     parse_hotkey(spec).map(|p| p.display()).unwrap_or_else(|_| spec.trim().to_string())
 }
 
 /// Forme canonique à enregistrer dans config.toml ("Ctrl+Alt+Space").
-#[allow(dead_code)]
 pub fn canonical_hotkey(spec: &str) -> Result<String, HotkeyError> {
     parse_hotkey(spec).map(|p| p.canonical())
 }
@@ -355,6 +381,8 @@ pub fn owner_label(a: HotkeyAction) -> &'static str {
 pub struct Hotkeys {
     manager: GlobalHotKeyManager,
     active: HashMap<HotkeyAction, HotKey>,
+    /// Rendus à Windows pendant la saisie d'un nouveau raccourci (`active` les garde).
+    suspendus: bool,
 }
 
 impl Hotkeys {
@@ -377,7 +405,7 @@ impl Hotkeys {
                 }
             }));
         });
-        Ok(Self { manager, active: HashMap::new() })
+        Ok(Self { manager, active: HashMap::new(), suspendus: false })
     }
 
     /// Remplace les deux raccourcis ; en cas d'échec, les précédents restent actifs.
@@ -392,44 +420,86 @@ impl Hotkeys {
                 wanted[0].1.display()
             )));
         }
-        for (_, p) in &wanted {
+        self.remplacer(&wanted)
+    }
+
+    /// Remplace les raccourcis de ces actions, tous ou aucun : en cas d'échec, les précédents
+    /// restent actifs. Les autres actions gardent le leur.
+    fn remplacer(&mut self, voulus: &[(HotkeyAction, ParsedHotkey)]) -> Result<(), HotkeyError> {
+        self.reprendre();
+        for (_, p) in voulus {
             check_altgr(p)?;
         }
-
-        // Un raccourci de la réunion ne peut pas servir aussi à la dictée.
-        for (_, p) in &wanted {
-            if let Some((a, _)) = self.active.iter().find(|(a, h)| !is_dictation(**a) && **h == p.hotkey()) {
-                return Err(HotkeyError::UsedBySooavoice(format!("{} sert déjà {} ({a:?})", p.display(), owner_label(*a))));
+        for (i, (_, p)) in voulus.iter().enumerate() {
+            let autres = self.active.iter().filter(|(a, _)| !voulus.iter().any(|(v, _)| v == *a)).map(|(a, h)| (*a, *h));
+            let avant = voulus[..i].iter().map(|(a, p)| (*a, p.hotkey()));
+            if let Some((a, _)) = autres.chain(avant).find(|(_, h)| *h == p.hotkey()) {
+                return Err(HotkeyError::UsedBySooavoice(format!("{} sert déjà {}", p.display(), owner_label(a))));
             }
         }
-        // Retrait des anciens (dictée seulement), puis enregistrement des nouveaux.
-        let previous = self.take_dictation();
-        for hk in previous.values() {
-            let _ = self.manager.unregister(*hk);
+        let anciens: Vec<(HotkeyAction, HotKey)> =
+            voulus.iter().filter_map(|(a, _)| self.active.remove(a).map(|h| (*a, h))).collect();
+        for (_, h) in &anciens {
+            let _ = self.manager.unregister(*h);
         }
-        let mut done: Vec<HotKey> = Vec::new();
-        for (action, p) in &wanted {
+        let mut r = Ok(());
+        for (action, p) in voulus {
             let hk = p.hotkey();
             if let Err(e) = self.manager.register(hk) {
-                // Échec : on défait ce qui vient d'être fait (et on le retire de `active`, qui
-                // ne doit lister que des raccourcis réellement enregistrés), puis on remet les anciens.
-                for d in &done {
-                    let _ = self.manager.unregister(*d);
-                }
-                self.active.retain(|a, _| !is_dictation(*a));
-                for (a, old) in &previous {
-                    if self.manager.register(*old).is_ok() {
-                        self.active.insert(*a, *old);
-                    }
-                }
-                self.publish();
-                return Err(HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));
+                r = Err(HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));
+                break;
             }
-            done.push(hk);
             self.active.insert(*action, hk);
         }
+        if r.is_err() {
+            for (a, _) in voulus {
+                if let Some(h) = self.active.remove(a) {
+                    let _ = self.manager.unregister(h);
+                }
+            }
+            for (a, h) in anciens {
+                if self.manager.register(h).is_ok() {
+                    self.active.insert(a, h);
+                }
+            }
+        }
         self.publish();
-        Ok(())
+        r
+    }
+
+    /// Remplace plusieurs raccourcis d'un coup (« Remettre les raccourcis d'origine »).
+    pub fn set_all(&mut self, voulus: &[(HotkeyAction, &str)]) -> Result<(), HotkeyError> {
+        let lus = voulus.iter().map(|(a, s)| Ok((*a, parse_hotkey(s)?))).collect::<Result<Vec<_>, HotkeyError>>()?;
+        self.remplacer(&lus)
+    }
+
+    /// Rend toutes les combinaisons à Windows, le temps que l'utilisateur en tape une nouvelle :
+    /// sinon celles de Sooavoice agiraient au lieu d'arriver dans la page.
+    pub fn suspendre(&mut self) {
+        if !std::mem::replace(&mut self.suspendus, true) {
+            for h in self.active.values() {
+                let _ = self.manager.unregister(*h);
+            }
+        }
+    }
+
+    /// Reprend les raccourcis suspendus. Un raccourci pris entre-temps par une autre application
+    /// est perdu : ses actions sont rendues.
+    pub fn reprendre(&mut self) -> Vec<HotkeyAction> {
+        if !std::mem::replace(&mut self.suspendus, false) {
+            return Vec::new();
+        }
+        let perdus: Vec<HotkeyAction> =
+            self.active.iter().filter(|(_, h)| self.manager.register(**h).is_err()).map(|(a, _)| *a).collect();
+        self.active.retain(|a, _| !perdus.contains(a));
+        self.publish();
+        perdus
+    }
+
+    /// À qui sert déjà ce raccourci, en dehors de `action`.
+    pub fn deja_pris(&self, action: HotkeyAction, spec: &str) -> Option<HotkeyAction> {
+        let h = parse_hotkey(spec).ok()?.hotkey();
+        self.active.iter().find(|(a, x)| **a != action && **x == h).map(|(a, _)| *a)
     }
 
     /// Enregistre UN seul raccourci (dernier recours quand la paire est impossible) ; l'autre
@@ -437,6 +507,7 @@ impl Hotkeys {
     pub fn apply_single(&mut self, action: HotkeyAction, spec: &str) -> Result<(), HotkeyError> {
         let p = parse_hotkey(spec)?;
         check_altgr(&p)?;
+        self.reprendre();
         for hk in self.take_dictation().values() {
             let _ = self.manager.unregister(*hk);
         }
@@ -456,29 +527,17 @@ impl Hotkeys {
         dict
     }
 
-    /// Raccourci d'une action du mode réunion (indépendant des deux raccourcis de la dictée).
-    /// Chaîne vide = aucun raccourci. En cas d'échec, l'ancien raccourci de l'action est retiré.
+    /// Raccourci d'une seule action. Chaîne vide = aucun raccourci. En cas d'échec, l'ancien reste.
     pub fn set_extra(&mut self, action: HotkeyAction, spec: &str) -> Result<(), HotkeyError> {
+        if !spec.trim().is_empty() {
+            return self.set_all(&[(action, spec)]);
+        }
+        self.reprendre();
         if let Some(old) = self.active.remove(&action) {
             let _ = self.manager.unregister(old);
         }
-        if spec.trim().is_empty() {
-            self.publish();
-            return Ok(());
-        }
-        let p = parse_hotkey(spec)?;
-        check_altgr(&p)?;
-        if let Some((a, _)) = self.active.iter().find(|(_, h)| **h == p.hotkey()) {
-            self.publish();
-            return Err(HotkeyError::UsedBySooavoice(format!("{} sert déjà {} ({a:?})", p.display(), owner_label(*a))));
-        }
-        let hk = p.hotkey();
-        let r = self.manager.register(hk).map_err(|e| HotkeyError::AlreadyRegistered(format!("{} ({e})", p.display())));
-        if r.is_ok() {
-            self.active.insert(action, hk);
-        }
         self.publish();
-        r
+        Ok(())
     }
 
     /// Actions qui ont réellement un raccourci enregistré.
@@ -635,6 +694,57 @@ mod tests {
         drop(a);
     }
 
+    /// Un raccourci refusé (pris, illisible, déjà à Sooavoice) laisse l'ancien en place ; suspendus,
+    /// ils sont libres pour une autre application, puis repris.
+    #[test]
+    fn echec_garde_l_ancien_et_suspension() {
+        if crate::win::in_service_session() {
+            return;
+        }
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut a = Hotkeys::new(EventSink::detached(tx)).unwrap();
+        let autre = GlobalHotKeyManager::new().unwrap();
+        let hk = |s: &str| parse_hotkey(s).unwrap().hotkey();
+        let (x, y, z) = ("Ctrl+Shift+Win+F17", "Ctrl+Shift+Win+F18", "Ctrl+Shift+Win+F19");
+        a.set_extra(HotkeyAction::MeetingToggle, x).unwrap();
+        a.set_extra(HotkeyAction::MeetingPause, y).unwrap();
+        autre.register(hk(z)).unwrap();
+        for (mauvais, quoi) in [(z, "pris ailleurs"), ("M", "illisible"), (y, "déjà à Sooavoice")] {
+            assert!(a.set_extra(HotkeyAction::MeetingToggle, mauvais).is_err(), "{quoi}");
+            assert!(autre.register(hk(x)).is_err(), "ancien raccourci perdu : {quoi}");
+        }
+        // Tous ou aucun.
+        assert!(a.set_all(&[(HotkeyAction::MeetingToggle, "Ctrl+Shift+Win+F20"), (HotkeyAction::MeetingPause, z)]).is_err());
+        assert_eq!(a.active[&HotkeyAction::MeetingToggle], hk(x));
+        // Un échange entre deux actions n'est pas un conflit.
+        a.set_all(&[(HotkeyAction::MeetingToggle, y), (HotkeyAction::MeetingPause, x)]).unwrap();
+        assert_eq!(a.deja_pris(HotkeyAction::MeetingPause, y), Some(HotkeyAction::MeetingToggle));
+        assert_eq!(a.deja_pris(HotkeyAction::MeetingToggle, y), None);
+
+        a.suspendre();
+        a.suspendre();
+        autre.register(hk(x)).expect("suspendu, il est libre");
+        assert_eq!(a.reprendre(), [HotkeyAction::MeetingPause], "pris entre-temps");
+        assert!(a.reprendre().is_empty());
+        assert!(autre.register(hk(y)).is_err(), "repris");
+        for s in [x, z] {
+            autre.unregister(hk(s)).unwrap();
+        }
+    }
+
+    #[test]
+    fn touches_de_la_page() {
+        let t = |ctrl, alt, maj, win, vk| depuis_touches(Touches { ctrl, alt, maj, win, vk });
+        assert_eq!(t(true, true, false, false, 0x20).unwrap(), "Ctrl+Alt+Space");
+        assert_eq!(t(true, false, true, false, 0x4D).unwrap(), "Ctrl+Shift+M");
+        assert_eq!(t(false, false, false, true, 0x31).unwrap(), "Win+1");
+        assert_eq!(t(false, false, false, false, 0x7C).unwrap(), "F13");
+        assert_eq!(t(true, false, false, false, 0x65).unwrap(), "Ctrl+Num5");
+        assert!(t(false, false, true, false, 0x4D).is_err(), "Maj+M taperait un M");
+        assert!(t(true, false, false, false, 0x11).is_err(), "Ctrl seul");
+        assert!(t(true, false, false, false, 0xBE).is_err(), "touche inconnue");
+    }
+
     /// Un conflit avec le raccourci du pilote nomme le pilote, pas la réunion.
     #[test]
     fn proprietaire_du_raccourci() {
@@ -642,7 +752,7 @@ mod tests {
         assert_eq!(owner_label(HotkeyAction::MeetingToggle), "à la réunion");
         assert_eq!(owner_label(HotkeyAction::MeetingPause), "à la réunion");
         assert_eq!(owner_label(HotkeyAction::ToggleListening), "à la dictée");
-        let e = HotkeyError::UsedBySooavoice("Ctrl+Alt+Shift+O sert déjà au mode pilote (TogglePilot)".into());
+        let e = HotkeyError::UsedBySooavoice("Ctrl+Alt+Shift+O sert déjà au mode pilote".into());
         assert!(e.to_string().contains("Sooavoice") && !e.to_string().contains("autre application"));
     }
 }

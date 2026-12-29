@@ -1311,24 +1311,32 @@ fn resultat_label(r: &reecriture::Resultat) -> String {
 /// Entre deux phrases, la minuterie du mode « correction auto » est sondée (`AutoCorrection`).
 /// Les textes provisoires de la frappe en direct passent après les phrases finales en attente, qui
 /// sont toujours celles d'avant.
-pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx, apercu: Apercu) {
+///
+/// `injection` : réglages de saisie partagés avec l'App, relus avant chaque texte (ils changent dans
+/// la page Dictée sans relancer l'application).
+pub fn output_loop(rx: Receiver<Transcript>, mut ctx: OutputCtx, apercu: Apercu, injection: Arc<Mutex<InjectionSettings>>) {
     let mut last: Option<LastInjection> = None;
     let mut auto = AutoCorrection::default();
     let textes = apercu.textes();
-    let livrer = |t: Transcript, last: &mut Option<LastInjection>, auto: &mut AutoCorrection| {
-        let envoye = deliver(&t, &ctx, last);
-        auto.apres_phrase(&t, &envoye, &ctx);
+    let relire = |ctx: &mut OutputCtx| ctx.injection.clone_from(&injection.lock().unwrap_or_else(|e| e.into_inner()));
+    let livrer = |t: Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>, auto: &mut AutoCorrection| {
+        let envoye = deliver(&t, ctx, last);
+        auto.apres_phrase(&t, &envoye, ctx);
     };
     loop {
         let attente = auto.tic(&ctx).map_or_else(crossbeam_channel::never, crossbeam_channel::after);
         crossbeam_channel::select! {
             recv(rx) -> t => match t {
-                Ok(t) => livrer(t, &mut last, &mut auto),
+                Ok(t) => {
+                    relire(&mut ctx);
+                    livrer(t, &ctx, &mut last, &mut auto);
+                }
                 Err(_) => break,
             },
             recv(textes) -> p => {
+                relire(&mut ctx);
                 while let Ok(t) = rx.try_recv() {
-                    livrer(t, &mut last, &mut auto);
+                    livrer(t, &ctx, &mut last, &mut auto);
                 }
                 match p {
                     Ok(Provisoire::Texte { phrase, prise, text }) => {
@@ -2215,6 +2223,8 @@ struct App {
     vocab: VocabStore,
     shared_vocab: SharedVocab,
     history: Arc<History>,
+    /// Réglages de saisie lus par le thread de sortie avant chaque texte.
+    injection: Arc<Mutex<InjectionSettings>>,
     engine: Option<EngineHandle>,
     audio: Option<AudioHandle>,
     /// Pourquoi l'audio est indisponible (modèle VAD absent…).
@@ -2293,13 +2303,32 @@ struct App {
     meeting: MeetingState,
     /// Case « Dictée en malgache » : bascule en cours, bulles.
     mg_menu: crate::malgache::MenuSwitch,
+    /// Grande fenêtre (None : fermée, rien en mémoire).
+    fenetre: Option<crate::ui::principale::Fenetre>,
+    /// Lus à l'ouverture de la grande fenêtre seulement : dernières dictées, et ordinateur qui
+    /// transcrit à la place de celui-ci.
+    dernieres: Vec<HistoryEntry>,
+    autre_pc: Option<String>,
+    page: page::Suivi,
 }
 
-/// Lance l'application (mode normal). Renvoie le code de sortie.
-pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
+mod page;
+mod reglages;
+
+use reglages::{Commande, ouvrir_dossier};
+
+/// Lance l'application (mode normal). Renvoie le code de sortie. `ouvrir` : lancée par l'utilisateur,
+/// elle montre sa grande fenêtre.
+pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Result<i32> {
     // 1. Instance unique : la 2e instance prévient la 1re (bulle) et s'arrête.
-    let Some(_instance) = instance::acquire()? else {
+    let Some(_instance) = instance::acquire(!autostart_flag)? else {
         return Ok(0);
+    };
+    // WebView2 exige COM en STA sur le fil de sa fenêtre : fait avant tout autre usage de COM ici.
+    // SAFETY : premier appel de ce fil, gardé jusqu'à la fin du processus.
+    let com = unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
     };
 
     // 2. Configuration, journaux, historique.
@@ -2313,6 +2342,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     }
     for w in &cfg_warnings {
         warn!("configuration : {w}");
+    }
+    if com.is_err() {
+        warn!("COM sur le fil principal : {com:?} (la grande fenêtre peut ne pas s'ouvrir)");
     }
     crate::ui::theme::set_apparence(cfg.ui.apparence);
     if cfg.migrated {
@@ -2344,6 +2376,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         Err(e) => warn!("déplacement de l'historique vers %LOCALAPPDATA% : {e:#}"),
     }
     let history = Arc::new(History::open(&config::local_data_dir()?, cfg.history.retention_days)?);
+    history.set_actif(cfg.history.enabled);
     match history.purge() {
         Ok(n) if n > 0 => info!("historique : {n} fichier(s) de plus de {} jours supprimé(s)", cfg.history.retention_days),
         Ok(_) => {}
@@ -2438,7 +2471,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     if purged > 0 {
         info!(traces = purged, "pilote : traces de Freefall de plus de {} jours supprimées", cfg.history.retention_days);
     }
-    let record: Option<Recorder> = cfg.history.enabled.then(|| {
+    let record: Option<Recorder> = Some({
         let h = history.clone();
         Box::new(move |e: HistoryEntry| {
             if let Err(err) = h.append(&e) {
@@ -2510,7 +2543,8 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     let ctx = OutputCtx {
         pilot: pilot.clone(),
         injection: cfg.injection.clone(),
-        history: cfg.history.enabled.then(|| history.clone()),
+        // Toujours donné : l'historique sait lui-même s'il est actif (réglable sans relancer).
+        history: Some(history.clone()),
         vocab: shared_vocab.clone(),
         log_text: cfg.log.log_text,
         events: sink.clone(),
@@ -2531,9 +2565,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         ))),
     };
     let textes = apercu.clone();
+    let injection = Arc::new(Mutex::new(cfg.injection.clone()));
+    let saisie = injection.clone();
     let output = std::thread::Builder::new()
         .name("sv-output".into())
-        .spawn(move || output_loop(tr_rx, ctx, textes))
+        .spawn(move || output_loop(tr_rx, ctx, textes, saisie))
         .context("création du thread sv-output")?;
 
     let mg_menu = crate::malgache::MenuSwitch::at_startup(&cfg.engine.dictation_language);
@@ -2545,6 +2581,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         vocab,
         shared_vocab,
         history,
+        injection,
         engine: Some(engine),
         audio,
         audio_unavailable: audio_unavailable.clone(),
@@ -2592,6 +2629,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         listen_epoch,
         meeting: MeetingState::default(),
         mg_menu,
+        fenetre: None,
+        dernieres: Vec::new(),
+        autre_pc: None,
+        page: Default::default(),
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -2630,6 +2671,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             ),
             ToastKind::Warning,
         );
+    }
+
+    if ouvrir && !win::in_service_session() {
+        app.ouvrir_fenetre();
     }
 
     // Essai du surveillant (scripts\essai-appli.ps1 -Plantage N) : simule, au premier lancement
@@ -3019,28 +3064,84 @@ impl App {
             f.set_status(&status);
             f.set_meeting(self.meeting.live.is_some());
         }
+        self.montrer_etat();
     }
 
     /// Carré du bouton flottant ou case du menu : allume ou éteint le mode « correction auto ».
     fn toggle_correction_auto(&mut self) {
         let on = !self.cfg.correcteur.correction_auto;
+        self.regler_correction_auto(on);
+        toast::show(&texte_correction_auto(on, self.cfg.correcteur.delai_silence_s), ToastKind::Info);
+        self.refresh_ui();
+    }
+
+    /// Vrai si le réglage est enregistré (de même pour les autres `regler_…`).
+    fn regler_correction_auto(&mut self, on: bool) -> bool {
         self.cfg.correcteur.correction_auto = on;
         self.correction_auto.actif.store(on, Ordering::Relaxed);
         info!(actif = on, "mode correction auto");
-        self.save_config();
+        let enregistre = self.save_config();
         if on && let Some(s) = self.correct_service.as_ref() {
             // Le modèle se charge pendant que l'utilisateur dicte sa première phrase.
             s.handle().prechauffer();
         }
-        toast::show(&texte_correction_auto(on, self.cfg.correcteur.delai_silence_s), ToastKind::Info);
-        self.refresh_ui();
+        enregistre
+    }
+
+    fn montrer_bouton(&mut self, on: bool) -> bool {
+        self.cfg.ui.float_visible = on;
+        if on {
+            self.ensure_float();
+        } else if let Some(f) = self.float.as_mut() {
+            f.set_visible(false);
+        }
+        self.save_config()
+    }
+
+    fn regler_demarrage(&mut self, on: bool) -> Result<(), String> {
+        autostart::set_enabled(on).map_err(|e| format!("Démarrage avec Windows : {e:#}"))?;
+        self.autostart = autostart::is_enabled().unwrap_or(on);
+        info!(actif = self.autostart, "démarrage avec Windows");
+        Ok(())
+    }
+
+    fn choisir_micro(&mut self, d: Option<DeviceId>) -> bool {
+        self.cfg.audio.device = d.clone();
+        let enregistre = self.save_config();
+        if self.mode.listening()
+            && let Some(a) = self.audio.as_ref()
+        {
+            a.start(CaptureSource::Microphone(d));
+        }
+        enregistre
+    }
+
+    fn regler_priorite_qualite(&mut self, on: bool) -> bool {
+        self.cfg.engine.gpu_slow_ms = if on { 0 } else { crate::types::EngineSettings::default().gpu_slow_ms };
+        let enregistre = self.save_config();
+        if let Some(e) = self.engine.as_ref() {
+            e.set_slow_ms(self.cfg.engine.gpu_slow_ms);
+        }
+        info!(actif = on, "priorité à la qualité");
+        enregistre
+    }
+
+    fn regler_processeur_seul(&mut self, cpu: bool) -> bool {
+        self.cfg.engine.prefer_gpu = !cpu;
+        let enregistre = self.save_config();
+        if let Some(e) = self.engine.as_ref() {
+            e.force_cpu(cpu);
+        }
+        info!(processeur = cpu, "choix du processeur ou de la carte graphique");
+        enregistre
     }
 
     /// Enregistre config.toml. Pendant un chargement du modèle malgache (menu ou démarrage),
     /// `dictation_language` y est écrit "fr" quoi que dise la mémoire : si sherpa termine le
     /// processus pendant ce chargement, le lancement suivant repart en français au lieu de
-    /// replanter. "mg" n'est écrit qu'à la réponse `DictationMode` réussie.
-    fn save_config(&self) {
+    /// replanter. "mg" n'est écrit qu'à la réponse `DictationMode` réussie. Faux (et une bulle) si
+    /// l'écriture échoue.
+    fn save_config(&self) -> bool {
         let saved = if self.mg_menu.awaiting_load() && !self.cfg.engine.dictation_language.eq_ignore_ascii_case("fr") {
             let mut c = self.cfg.clone();
             c.engine.dictation_language = "fr".into();
@@ -3048,10 +3149,11 @@ impl App {
         } else {
             self.cfg.save(&self.cfg_path)
         };
-        if let Err(e) = saved {
+        if let Err(e) = &saved {
             warn!("sauvegarde de la configuration : {e:#}");
             toast::show(&format!("Configuration non enregistrée : {e:#}"), ToastKind::Error);
         }
+        saved.is_ok()
     }
 
     fn handle(&mut self, ev: AppEvent) {
@@ -3122,9 +3224,8 @@ impl App {
             AppEvent::Engine(e) => self.on_engine(e),
             AppEvent::Output(o) => self.on_output(o),
             AppEvent::Dialog(d) => self.on_dialog(d),
-            AppEvent::SecondInstance => {
-                toast::show("Sooavoice tourne déjà (icône dans la zone de notification).", ToastKind::Info)
-            }
+            AppEvent::SecondInstance => self.ouvrir_fenetre(),
+            AppEvent::Principale(e) => self.on_principale(e),
             AppEvent::Housekeeping => self.housekeeping(),
             AppEvent::Notify { text, kind } => {
                 toast::show(&text, kind);
@@ -3186,7 +3287,7 @@ impl App {
     /// si c'est l'écoute choisie. Sans touche utilisable, il reste mains libres.
     fn apply_pilot_key(&mut self) {
         let name = self.cfg.pilot.touche.trim().to_string();
-        self.ptt_key = None;
+        self.lacher_la_touche();
         if self.pilot.is_some() && !name.is_empty() {
             match crate::win::ptt::PttKey::spawn(&name, self.sink.clone()) {
                 Ok(k) => {
@@ -3197,6 +3298,16 @@ impl App {
             }
         }
         self.apply_pilot_listen();
+    }
+
+    /// N'écoute plus la touche. Si elle est enfoncée, son relâchement ne sera plus vu : le micro
+    /// ouvert pour elle seule est refermé ici.
+    fn lacher_la_touche(&mut self) {
+        self.ptt_key = None;
+        if self.ptt_held {
+            self.on_pilot_key(false);
+            self.ptt_held = false;
+        }
     }
 
     fn apply_pilot_listen(&self) {
@@ -3507,6 +3618,7 @@ impl App {
                 self.dictation_blocked();
                 userinput::restore_foreground_after_menu();
             }
+            MenuAction::OuvrirFenetre => self.ouvrir_fenetre(),
             MenuAction::MeetingToggle => {
                 self.meeting_toggle();
                 userinput::restore_foreground_after_menu();
@@ -3517,10 +3629,10 @@ impl App {
             }
             MenuAction::Voiceprints => self.open_voiceprints(),
             MenuAction::OpenMeetingsDir => {
-                let dir = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+                let dir = self.dossier_reunions();
                 let _ = std::fs::create_dir_all(&dir);
-                if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
-                    toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
+                if let Err(e) = ouvrir_dossier(&dir) {
+                    toast::show(&e, ToastKind::Error);
                 }
             }
             MenuAction::Quit if !self.confirm_quit_meeting() => {}
@@ -3531,10 +3643,7 @@ impl App {
             }
             MenuAction::TogglePilotHandsFree => {
                 let free = self.cfg.pilot.ecoute != PilotListen::MainsLibres;
-                self.cfg.pilot.ecoute = if free { PilotListen::MainsLibres } else { PilotListen::Touche };
-                self.apply_pilot_listen();
-                self.save_config();
-                info!(ecoute = self.cfg.pilot.ecoute.as_str(), "écoute du pilote");
+                self.regler_ecoute(free);
                 let key = self.ptt_key.as_ref().map_or("la touche", |k| k.label.as_str());
                 let msg = if free {
                     "Pilote mains libres : en mode pilote, tout ce que vous dites est un ordre.".to_string()
@@ -3545,21 +3654,13 @@ impl App {
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleVoix => {
-                self.cfg.pilot.voix = !self.cfg.pilot.voix;
-                self.apply_voix();
-                self.save_config();
-                info!(actif = self.cfg.pilot.voix, "réponses à voix haute");
-                let msg = if self.cfg.pilot.voix { "Réponses à voix haute activées." } else { "Réponses à voix haute coupées." };
-                toast::show(msg, ToastKind::Info);
+                let on = !self.cfg.pilot.voix;
+                self.regler_voix(on);
+                toast::show(if on { "Réponses à voix haute activées." } else { "Réponses à voix haute coupées." }, ToastKind::Info);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::SetVoix(nom) => {
-                info!(voix = %nom, "voix du pilote");
-                self.cfg.pilot.voix_nom = nom;
-                crate::voix::poignee().couper();
-                self.apply_voix();
-                self.dire(VOIX_EXEMPLE);
-                self.save_config();
+                self.regler_voix_nom(nom);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::AddWord => {
@@ -3573,54 +3674,27 @@ impl App {
             },
             MenuAction::Hotkeys => dialogs::open_hotkeys(&self.active_hotkeys, validate_hotkey, self.sink.clone()),
             MenuAction::ToggleFloat => {
-                self.cfg.ui.float_visible = !self.cfg.ui.float_visible;
-                if self.cfg.ui.float_visible {
-                    self.ensure_float();
-                } else if let Some(f) = self.float.as_mut() {
-                    f.set_visible(false);
-                }
-                self.save_config();
+                self.montrer_bouton(!self.cfg.ui.float_visible);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleAutostart => {
-                let want = !self.autostart;
-                match autostart::set_enabled(want) {
-                    Ok(()) => {
-                        self.autostart = autostart::is_enabled().unwrap_or(want);
-                        info!(actif = self.autostart, "démarrage avec Windows");
-                    }
-                    Err(e) => toast::show(&format!("Démarrage avec Windows : {e:#}"), ToastKind::Error),
+                if let Err(e) = self.regler_demarrage(!self.autostart) {
+                    toast::show(&e, ToastKind::Error);
                 }
             }
             MenuAction::SelectDevice(d) => {
-                self.cfg.audio.device = d.clone();
-                self.save_config();
-                if self.mode.listening()
-                    && let Some(a) = self.audio.as_ref()
-                {
-                    a.start(CaptureSource::Microphone(d));
-                }
+                self.choisir_micro(d);
             }
             MenuAction::ToggleQualityFirst => {
                 let on = self.cfg.engine.gpu_slow_ms != 0;
-                self.cfg.engine.gpu_slow_ms = if on { 0 } else { crate::types::EngineSettings::default().gpu_slow_ms };
-                self.save_config();
-                if let Some(e) = self.engine.as_ref() {
-                    e.set_slow_ms(self.cfg.engine.gpu_slow_ms);
-                }
-                info!(actif = on, "priorité à la qualité");
+                self.regler_priorite_qualite(on);
                 let msg = if on { "Priorité à la qualité : la carte graphique est gardée, même lente." } else { "Priorité à la vitesse : repli sur le processeur si la carte est lente." };
                 toast::show(msg, ToastKind::Info);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCpuOnly => {
                 let cpu = self.cfg.engine.prefer_gpu;
-                self.cfg.engine.prefer_gpu = !cpu;
-                self.save_config();
-                if let Some(e) = self.engine.as_ref() {
-                    e.force_cpu(cpu);
-                }
-                info!(processeur = cpu, "choix du processeur ou de la carte graphique");
+                self.regler_processeur_seul(cpu);
                 let msg = if cpu { "Transcription sur le processeur." } else { "Transcription sur la carte graphique, si elle convient." };
                 toast::show(msg, ToastKind::Info);
                 userinput::restore_foreground_after_menu();
@@ -3631,57 +3705,29 @@ impl App {
                 }
             }
             MenuAction::TogglePasteCommand => {
-                let on = !self.cfg.commands.paste_enabled;
-                self.cfg.commands.paste_enabled = on;
-                self.paste_enabled.store(on, Ordering::Relaxed);
-                if on {
-                    synergy::start_tracker();
-                }
-                info!(actif = on, "commande vocale « Apetaho » (coller)");
-                self.save_config();
+                self.regler_commande(Commande::Colle, !self.cfg.commands.paste_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::PairRelay => self.open_pairing(),
             MenuAction::ToggleCleanCommand => {
-                let on = !self.cfg.commands.clean_enabled;
-                self.cfg.commands.clean_enabled = on;
-                self.clean_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Fafao » (effacer)");
-                self.save_config();
+                self.regler_commande(Commande::Efface, !self.cfg.commands.clean_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCleanAllCommand => {
-                let on = !self.cfg.commands.clean_all_enabled;
-                self.cfg.commands.clean_all_enabled = on;
-                self.clean_all_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Fafao daholo » (tout effacer)");
-                self.save_config();
+                self.regler_commande(Commande::EffaceTout, !self.cfg.commands.clean_all_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleEnterCommand => {
-                let on = !self.cfg.commands.enter_enabled;
-                self.cfg.commands.enter_enabled = on;
-                self.enter_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Alefa » (Entrée)");
-                self.save_config();
+                self.regler_commande(Commande::Entree, !self.cfg.commands.enter_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCorrectCommand => {
-                let on = !self.cfg.commands.correct_enabled;
-                self.cfg.commands.correct_enabled = on;
-                self.correct_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Amboary » (corriger)");
-                self.save_config();
-                // Son mot-clé entre dans le prompt de Whisper ou en sort.
-                self.push_vocab();
+                self.regler_commande(Commande::Corrige, !self.cfg.commands.correct_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleApercu => {
                 let on = !self.cfg.ui.apercu_direct;
-                self.cfg.ui.apercu_direct = on;
-                self.apercu.set_actif(on);
-                info!(actif = on, "frappe en direct");
-                self.save_config();
+                self.regler_apercu(on);
                 let malgache = crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
                 let autre_pc = on && crate::distant::Distant::nouveau().is_some_and(|d| d.nom().is_some());
                 toast::show(texte_apercu(on, &self.backend, malgache, autre_pc), ToastKind::Info);
@@ -3692,13 +3738,9 @@ impl App {
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::SetDelaiSilence(n) => {
-                let n = n.clamp(correction_auto::DELAI_MIN_S, correction_auto::DELAI_MAX_S);
-                self.cfg.correcteur.delai_silence_s = n;
-                self.correction_auto.delai_s.store(n, Ordering::Relaxed);
-                info!(secondes = n, "correction auto : silence réglé");
-                self.save_config();
+                self.regler_delai_silence(n);
                 if self.cfg.correcteur.correction_auto {
-                    toast::show(&texte_correction_auto(true, n), ToastKind::Info);
+                    toast::show(&texte_correction_auto(true, self.cfg.correcteur.delai_silence_s), ToastKind::Info);
                 }
                 userinput::restore_foreground_after_menu();
             }
@@ -3711,16 +3753,12 @@ impl App {
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::SetCleanWords(n) => {
-                let n = n.clamp(1, 10);
-                self.cfg.commands.clean_words = n;
-                self.clean_words.store(n, Ordering::Relaxed);
-                info!(mots = n, "« Fafao » : nombre de mots");
-                self.save_config();
+                self.regler_mots_effaces(n);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::OpenDataDir => {
-                if let Err(e) = std::process::Command::new("explorer.exe").arg(&self.data_dir).spawn() {
-                    toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
+                if let Err(e) = ouvrir_dossier(&self.data_dir) {
+                    toast::show(&e, ToastKind::Error);
                 }
             }
             MenuAction::LearnCommands => self.learn_commands(),
@@ -3748,14 +3786,24 @@ impl App {
     /// le moteur la transcrit en français et ne doit pas charger 1 Go à ce moment ; la case revient
     /// à son état au rafraîchissement du menu.
     fn toggle_dictation_malagasy(&mut self) {
+        let on = !crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
+        match self.regler_malgache(on) {
+            Ok(Some((msg, kind))) => toast::show(msg, kind),
+            Ok(None) => {}
+            Err(msg) => toast::show(msg, ToastKind::Warning),
+        }
+        userinput::restore_foreground_after_menu();
+    }
+
+    /// Demande la langue de la dictée. Rend la bulle à montrer, ou pourquoi c'est refusé.
+    fn regler_malgache(&mut self, on: bool) -> Result<Option<(&'static str, ToastKind)>, &'static str> {
         if self.meeting.live.is_some() || self.meeting.finishing() {
-            toast::show(crate::malgache::MSG_MEETING, ToastKind::Warning);
+            Err(crate::malgache::MSG_MEETING)
         } else if self.pilot.as_ref().is_some_and(|p| p.task_active() || p.accord_ouvert()) {
             // Tâche du pilote ou accord vocal en cours : ses mots (Ajanony, Eny, Tsia) changeraient
             // de sens en pleine attente.
-            toast::show(crate::malgache::MSG_PILOT_BUSY, ToastKind::Warning);
+            Err(crate::malgache::MSG_PILOT_BUSY)
         } else {
-            let on = !crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
             let bubble = self.mg_menu.request(on, &mut self.cfg.engine.dictation_language);
             // Pendant le chargement, `save_config` écrit "fr" (voir sa note) : "mg" n'atteint
             // config.toml qu'une fois le modèle chargé.
@@ -3764,11 +3812,8 @@ impl App {
                 e.set_dictation_mode(on);
             }
             info!(malagasy = on, "langue de la dictée demandée");
-            if let Some((msg, kind)) = bubble {
-                toast::show(msg, kind);
-            }
+            Ok(bubble)
         }
-        userinput::restore_foreground_after_menu();
     }
 
     fn on_audio(&mut self, a: AudioEvent) {
@@ -3872,6 +3917,7 @@ impl App {
     }
 
     fn on_output(&mut self, o: OutputEvent) {
+        self.relire_dictees();
         let OutputEvent::Injected { outcome, .. } = o;
         if let InjectOutcome::NotTyped(n) = outcome {
             // Le message dépend de ce qui s'est réellement passé (partiel, presse-papiers ou non).
@@ -4003,25 +4049,26 @@ impl App {
     }
 
     fn add_word(&mut self, raw: &str) {
-        let word = match dialogs::validate_word(raw) {
-            Ok(w) => w,
-            Err(msg) => {
-                toast::show(&format!("Non ajouté : {msg}"), ToastKind::Warning);
-                return;
-            }
-        };
-        match self.vocab.add_word(&word) {
-            Ok(AddOutcome::Added) => {
+        match self.ajouter_mot(raw) {
+            Ok(AddOutcome::Added) => {}
+            Ok(AddOutcome::AlreadyPresent) => toast::show(&format!("Déjà dans le vocabulaire : {}", raw.trim()), ToastKind::Info),
+            Err(msg) => toast::show(&format!("Non ajouté : {msg}"), ToastKind::Warning),
+        }
+    }
+
+    fn ajouter_mot(&mut self, raw: &str) -> Result<AddOutcome, String> {
+        let word = dialogs::validate_word(raw)?;
+        let r = self.vocab.add_word(&word).map_err(|e| format!("{e:#}"))?;
+        match r {
+            AddOutcome::Added => {
                 self.push_vocab();
                 info!(caracteres = word.chars().count(), "mot ajouté au vocabulaire");
                 let words: Vec<String> = self.vocab.words().iter().rev().cloned().collect();
                 dialogs::refresh_words(&words);
             }
-            Ok(AddOutcome::AlreadyPresent) => {
-                toast::show(&format!("Déjà dans le vocabulaire : {word}"), ToastKind::Info)
-            }
-            Err(e) => toast::show(&format!("Vocabulaire : {e:#}"), ToastKind::Error),
+            AddOutcome::AlreadyPresent => {}
         }
+        Ok(r)
     }
 
     /// Nouveau vocabulaire → moteur (segment suivant) et thread de sortie.
@@ -4033,6 +4080,7 @@ impl App {
         if let Ok(mut v) = self.shared_vocab.lock() {
             *v = snap;
         }
+        self.donner_vocabulaire();
     }
 
     fn refresh_devices(&mut self) {
@@ -4049,16 +4097,20 @@ impl App {
             self.autostart = on;
         }
         if self.ticks % PURGE_EVERY_TICKS == 0 {
-            match self.history.purge() {
-                Ok(n) if n > 0 => info!("historique : {n} fichier(s) purgé(s)"),
-                Ok(_) => {}
-                Err(e) => warn!("purge de l'historique : {e:#}"),
-            }
-            if let Ok(dir) = config::local_data_dir() {
-                let n = crate::pilot::purge_runs(&dir.join("pilote").join("runs"), self.cfg.history.retention_days);
-                if n > 0 {
-                    info!(traces = n, "pilote : traces de Freefall purgées");
-                }
+            self.purger_historique();
+        }
+    }
+
+    fn purger_historique(&self) {
+        match self.history.purge() {
+            Ok(n) if n > 0 => info!("historique : {n} fichier(s) purgé(s)"),
+            Ok(_) => {}
+            Err(e) => warn!("purge de l'historique : {e:#}"),
+        }
+        if let Ok(dir) = config::local_data_dir() {
+            let n = crate::pilot::purge_runs(&dir.join("pilote").join("runs"), self.cfg.history.retention_days);
+            if n > 0 {
+                info!(traces = n, "pilote : traces de Freefall purgées");
             }
         }
     }
@@ -4072,6 +4124,7 @@ impl App {
         }
         info!("arrêt demandé");
         self.meeting_shutdown();
+        self.fermer_fenetre();
         dialogs::close_all();
         toast::close();
         if let Some(f) = self.float.as_ref()
@@ -4444,11 +4497,7 @@ impl App {
                 forms::open_title(&t, self.sink.clone());
             }
             MeetingUiAction::TogglePin => {
-                self.cfg.meeting.always_on_top = !self.cfg.meeting.always_on_top;
-                if let Some(w) = &self.meeting.window {
-                    w.set_pinned(self.cfg.meeting.always_on_top);
-                }
-                self.save_config();
+                self.regler_reunion_dessus(!self.cfg.meeting.always_on_top);
             }
             MeetingUiAction::OpenFolder => {
                 if let Some(d) = &self.meeting.folder

@@ -606,7 +606,7 @@ mod tests {
     #[test]
     fn terminaux_refuses_par_defaut() {
         let w = WindowInfo { hwnd: 1, pid: 5, process_name: "WindowsTerminal.exe".into(), elevated: Some(false) };
-        let d = foreground::TargetDetails { class: "CASCADIA_HOSTING_WINDOW_CLASS".into(), focus: 0, in_menu: false };
+        let d = foreground::TargetDetails { class: "CASCADIA_HOSTING_WINDOW_CLASS".into(), focus: 0, in_menu: false, champ_de_page: false };
         let mut s = InjectionSettings::default();
         assert_eq!(terminal_refusal(&s, &w, &d), Some(NotTypedReason::Terminal("WindowsTerminal.exe".into())));
         s.allow_terminals = true;

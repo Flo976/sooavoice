@@ -82,7 +82,14 @@ Double-cliquez sur `%LOCALAPPDATA%\Programs\Sooavoice\sooavoice.exe` (ou créez-
 - L'écoute est **coupée** au démarrage. Le modèle se charge en 1 à 2 s.
 - Au premier lancement, `%APPDATA%\Sooavoice\config.toml` est créé avec les réglages par défaut.
 
-L'appli ne s'ouvre qu'une fois : la relancer affiche « Sooavoice tourne déjà ».
+La **grande fenêtre** s'ouvre quand vous lancez Sooavoice depuis le menu Démarrer, par
+**Ouvrir Sooavoice** en tête du menu de l'icône, ou en relançant l'appli (elle ne tourne qu'une
+fois). Elle ne s'ouvre pas au démarrage de Windows. La fermer n'arrête pas Sooavoice : l'icône et le
+bouton flottant restent. Ses pages : Accueil, Dictée, Réunions, Vocabulaire, Historique, Mode pilote,
+Réglages ; **Ctrl+F** cherche un réglage. Un réglage change tout de suite (« Enregistré »), sauf trois
+réglages rares du mode pilote, qui attendent le **prochain démarrage** (la page le dit).
+Elle a besoin de Microsoft Edge WebView2 (livré avec Windows 11) ; sans lui, une bulle le dit et tout
+passe par le menu.
 
 Le Gestionnaire des tâches montre **deux** processus `sooavoice.exe` : un petit surveillant
 (quelques Mo) et l'appli elle-même. Si l'appli s'arrête brutalement (erreur du pilote NVIDIA,
@@ -795,6 +802,7 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
 
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
+- **Ouvrir Sooavoice** : la grande fenêtre (§ 2).
 - **Micro coupé** / **Dictée** / **Mode pilote (ordres vocaux)** : trois choix exclusifs (le
   raccourci actif est affiché à droite). La ligne grisée « Pilote : Ajanony = arrêter, Eny = oui,
   Tsia = non » rappelle les mots de contrôle du pilote.
@@ -1047,11 +1055,15 @@ l'appairage (`sooavoice-relais oublier`) en cas de doute.
 | Entrer dans le mode pilote ; depuis le pilote : revenir à l'état d'avant | **Ctrl+Alt+Maj+O** (`[pilot] hotkey`) |
 | Ajouter le texte sélectionné au vocabulaire | **Ctrl+Alt+M** |
 
-Le raccourci du mode pilote se change dans `config.toml` (`[pilot] hotkey`). S'il est déjà pris,
+Si le raccourci du mode pilote est déjà pris au démarrage,
 Sooavoice prend **Ctrl+Alt+Maj+F8** (bulle ; enregistré dans la configuration si c'était le
 défaut).
 
-Pour les changer : menu **Raccourcis…**. Format : `Ctrl+Alt+Space`, `Ctrl+Shift+F9`, `Win+Alt+D`…
+Pour les changer, avec ceux des réunions (§ 7) : grande fenêtre, **Réglages**, **Raccourcis
+clavier**, **Modifier…**, puis appuyez sur les touches voulues. Tant que cette saisie est ouverte, aucun
+raccourci de Sooavoice ne se déclenche ; Échap l'annule. Un raccourci refusé laisse l'ancien actif.
+**Remettre les raccourcis d'origine** rétablit les cinq. Le menu **Raccourcis…** change les deux
+premiers en les écrivant ; format : `Ctrl+Alt+Space`, `Ctrl+Shift+F9`, `Win+Alt+D`…
 (les noms français « Espace », « Maj », « Entrée » sont acceptés).
 
 Si un raccourci **par défaut** est déjà pris par une autre application (ou produit un caractère
@@ -1082,7 +1094,9 @@ est passé comme contexte).
   puis remet votre presse-papiers comme il était, y compris si l'appli source copie en retard.
   Limite : dans un terminal, sans sélection, ce Ctrl+C interromprait le programme en cours.
 - **Par le menu** : **Ajouter un mot…**, tapez-le, Entrée.
-- **Retirer** : dans le même dialogue, choisissez le mot dans la liste puis **Retirer**.
+- **Dans la grande fenêtre** : page **Vocabulaire**, onglet **Mots** ; « Mal écrit (facultatif) »
+  ajoute en même temps un remplacement (§ 5).
+- **Retirer** : la croix du mot dans cette page, ou **Retirer** dans le dialogue.
 
 Un mot = 1 à 5 mots, 60 caractères au plus. Il est pris en compte dès la phrase suivante.
 
@@ -1104,7 +1118,8 @@ Règles : mots entiers seulement, sans tenir compte de la casse, y compris aprè
 (« l'api platform » → « l'API Platform ») ; la bonne forme est écrite telle quelle, avec une
 majuscule si le mot remplacé en avait une (« Bug » en début de phrase → « Bogue ») ; la règle la
 plus longue passe en premier. Ne mettez jamais un mot français courant à gauche (il serait
-remplacé partout).
+remplacé partout) : la grande fenêtre (**Vocabulaire**, **Remplacements**) vous prévient, comme pour
+une commande vocale, et demande une seconde validation. Le dialogue du menu ne prévient pas.
 
 Fichier : `%APPDATA%\Sooavoice\remplacements.tsv` (`mal transcrit<TAB>bonne forme`).
 
@@ -1281,7 +1296,8 @@ Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarr
 - Stockées dans `%LOCALAPPDATA%\Sooavoice\voix\` (un fichier `.empreinte` par personne),
   **chiffrées pour votre compte Windows** (DPAPI) : illisibles depuis un autre compte ou un autre PC.
   Jamais envoyées ailleurs.
-- Menu **Empreintes vocales…** : la liste (nom, nombre de réunions, date) et **Supprimer**.
+- Menu **Empreintes vocales…**, ou grande fenêtre, **Réunions**, **Voix mémorisées** : la liste (nom,
+  nombre de réunions, date) et **Supprimer**.
 - Reconnaissance : similarité cosinus ≥ **0,60** (`voiceprint_threshold`, réglage prudent : en
   dessous, « Intervenant N » ; le score est toujours affiché). Chaque empreinte n'est attribuée
   qu'à un seul intervenant par réunion.
@@ -1289,7 +1305,8 @@ Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarr
 ### Ce qui est écrit
 
 `Documents\Sooavoice\Réunions\AAAA-MM-JJ HHhMM - <titre>\` (menu **Ouvrir le dossier des
-réunions**), jamais purgé automatiquement :
+réunions**), jamais purgé automatiquement. La page **Réunions** de la grande fenêtre les liste et les
+affiche en lecture seule :
 
 - `transcription.md` : en-tête (titre, date, durée, participants), puis un paragraphe par tour de
   parole : « **14:03 Marc :** … », pauses marquées « *[pause 14:20–14:25]* ».
@@ -2354,6 +2371,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Modèles | `%LOCALAPPDATA%\Sooavoice\models\` |
 | Modèle du correcteur et sa vérification (`Qwen3.5-…gguf`, `….gguf.verifie`) | `%LOCALAPPDATA%\Sooavoice\models\` |
 | Serveur du correcteur (`llama-server`, livré) | `llama\vulkan\` et `llama\cpu\` à côté de `sooavoice.exe` |
+| Fichiers de travail de la grande fenêtre (WebView2) | `%LOCALAPPDATA%\Sooavoice\interface\` |
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |
 | Enregistrements du banc | `%LOCALAPPDATA%\Sooavoice\banc\` |
 | Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |

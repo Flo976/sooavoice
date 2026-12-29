@@ -1,0 +1,720 @@
+"use strict";
+// Page de la grande fenêtre. Elle ne garde aucun réglage : elle dessine l'état et les listes reçus de
+// l'application, et envoie des valeurs voulues. Tout texte passe par `textContent` : jamais de HTML construit.
+
+/* ---------- briques ---------- */
+const SVG = "http://www.w3.org/2000/svg";
+const ICONES = {
+  accueil: ["M4 11l8-7 8 7v8.5H4z", "M10 19.5v-5h4v5"],
+  dictee: ["M12 3a3 3 0 0 1 3 3v5a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3z", "M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"],
+  reunions: ["M12.5 8.5a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0z", "M2.5 19.500a6.500 6.500 0 0 1 13 0M16 5.300a3.500 3.500 0 0 1 0 6.400M18 14a6.500 6.500 0 0 1 3.500 5.500"],
+  vocabulaire: ["M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z", "M9 9h6M9 13h4"],
+  historique: ["M20.5 12a8.500 8.500 0 1 1-17 0 8.500 8.500 0 0 1 17 0z", "M12 7v5l3.500 2"],
+  pilote: ["M5 4l14 7-6 2-2 6z"],
+  reglages: ["M4 7h9M17 7h3M4 17h3M11 17h9", "M17 7a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM11 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0z"],
+  loupe: ["M16.5 10.500a6 6 0 1 1-12 0 6 6 0 0 1 12 0z", "M15 15l5 5"],
+  chevron: ["M9 5l7 7-7 7"],
+  coche: ["M5 12.500l4.500 4.500L19 7.500"],
+  retour: ["M15 5l-7 7 7 7"],
+  croix: ["M6 6l12 12M18 6L6 18"],
+};
+function icone(nom, petite) {
+  const s = document.createElementNS(SVG, "svg");
+  s.setAttribute("class", petite ? "ic s" : "ic");
+  s.setAttribute("viewBox", "0 0 24 24");
+  s.setAttribute("aria-hidden", "true");
+  for (const d of ICONES[nom]) {
+    const p = document.createElementNS(SVG, "path");
+    p.setAttribute("d", d);
+    s.append(p);
+  }
+  return s;
+}
+function logoS() {
+  const s = document.createElementNS(SVG, "svg");
+  s.setAttribute("aria-hidden", "true");
+  const u = document.createElementNS(SVG, "use");
+  u.setAttribute("href", "#s");
+  s.append(u);
+  return s;
+}
+// el("p", {class: "sp"}, "texte", autreNoeud) ; une propriété « on… » est un gestionnaire.
+const PROPRIETES = ["checked", "selected", "disabled", "value"];
+function el(nom, attrs, ...enfants) {
+  const e = document.createElement(nom);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on") || PROPRIETES.includes(k)) e[k] = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  e.append(...enfants.flat(Infinity).filter((x) => x != null && x !== false && x !== ""));
+  return e;
+}
+let numero = 0;
+const id = () => "n" + numero++;
+
+/* ---------- échanges avec l'application ---------- */
+let E = null; // dernier état reçu
+// Listes reçues à part ; null : pas encore reçue.
+const L = { vocabulaire: null, historique: null, reunions: null, voix: null };
+let envoi = 0;
+const attente = new Map(); // demandes sans réponse : numéro → clé
+function envoyer(cle, message) {
+  // Un double clic ne part qu'une fois.
+  if ([...attente.values()].includes(cle)) return;
+  envoi += 1;
+  attente.set(envoi, cle);
+  window.chrome.webview.postMessage({ ...message, id: envoi });
+}
+const regler = (cle, valeur) => envoyer("r:" + cle, { type: "regler", cle, valeur });
+const agir = (nom, arg) => envoyer("a:" + nom + ":" + (arg == null ? "" : JSON.stringify(arg)), arg == null ? { type: "action", nom } : { type: "action", nom, arg });
+const ouvrir = (cible) => () => agir("ouvrir", cible);
+
+function recevoir(m) {
+  if (m.type === "etat") {
+    E = m.etat;
+    dessiner();
+  } else if (m.type === "donnees") {
+    if (m.nom === "compte_rendu") {
+      if (page !== "reunions") return;
+      lecture = m.valeur;
+    } else L[m.nom] = m.valeur;
+    dessiner();
+    if (m.nom === "compte_rendu") document.querySelector("#page h1").focus({ preventScroll: true });
+  } else if (m.type === "reponse") {
+    const cle = attente.get(m.id) || "";
+    attente.delete(m.id);
+    const saisie = ["ajouter_mot", "remplacer"].find((n) => cle.startsWith("a:" + n + ":"));
+    if (saisie && m.ok) {
+      avis = "";
+      const champs = [...document.querySelectorAll(saisie === "remplacer" ? "[data-regle]" : "[data-mot]")];
+      const actif = champs.includes(document.activeElement) || champs.some((c) => c.form.contains(document.activeElement));
+      for (const c of champs) c.value = "";
+      if (actif && champs[0]) champs[0].focus();
+    }
+    // Sous le formulaire : l'avertissement demande une seconde validation.
+    if (saisie && !m.ok && page === "vocabulaire") avis = m.texte;
+    // Refus : la commande cliquée revient à l'état réel.
+    if (E) dessiner();
+    if (m.texte && !(avis && avis === m.texte)) dire(m.texte, !m.ok);
+  }
+}
+
+let effacer;
+function dire(texte, erreur) {
+  document.getElementById("annonce").textContent = texte;
+  const e = document.getElementById("dit");
+  clearTimeout(effacer);
+  e.replaceChildren(...(erreur ? [texte] : [icone("coche", true), texte]));
+  e.className = erreur ? "saved on no" : "saved on";
+  effacer = setTimeout(() => e.classList.remove("on"), erreur ? 8000 : 2600);
+}
+
+/* ---------- commandes ---------- */
+const bouton = (texte, onclick, classe, attrs) => el("button", { type: "button", class: "btn " + (classe || ""), onclick, ...attrs }, texte);
+const interrupteur = (cle, actif, o) => (nom) =>
+  el("button", { type: "button", class: "sw", role: "switch", "aria-checked": String(!!actif), "aria-labelledby": nom, disabled: !!(o && o.off), onclick: () => regler(cle, !actif) });
+const choix = (cle, valeur, options, o) => (nom) =>
+  el("span", { class: "seg", role: "radiogroup", "aria-labelledby": nom },
+    options.map(([v, l]) => el("label", {},
+      el("input", { type: "radio", name: cle, value: String(v), checked: v === valeur, disabled: !!(o && o.off), onchange: () => regler(cle, v) }),
+      el("span", {}, l))));
+// Une valeur de config.toml hors des choix est ajoutée telle quelle, jamais remplacée en silence.
+const avec = (options, valeur, libelle) => (options.some(([v]) => v === valeur) ? options : [...options, [valeur, libelle]]);
+const liste = (cle, valeur, options, o = {}) => (nom) =>
+  el("select", { class: "f", "aria-labelledby": nom, disabled: !!o.off, onchange: (e) => (o.change || ((v) => regler(cle, v)))(options.find(([v]) => String(v) === e.target.value)[0]) },
+    options.map(([v, l]) => el("option", { value: String(v), selected: v === valeur }, l)));
+const contenu = (...n) => () => n;
+
+// Une ligne de réglage. o : aide, pourquoi (indisponible), mots (recherche), off.
+function ligne(nom, commande, o = {}) {
+  const i = id();
+  return el("div", { class: o.off ? "row off" : "row", "data-nom": nom, "data-mots": [o.mots, o.aide].filter(Boolean).join(" ") },
+    el("div", { class: "l" }, el("span", { id: i }, nom), o.aide && el("small", {}, o.aide), o.pourquoi && el("small", { class: "why" }, o.pourquoi)),
+    el("div", { class: "c" }, commande ? commande(i) : null));
+}
+const carte = (...l) => el("div", { class: "card" }, l);
+const titre = (t) => el("h2", { class: "sec" }, t);
+const plie = (cle, nom, resume, ...c) =>
+  el("details", { class: "fold", "data-pli": cle, "data-nom-pli": nom, open: plis.has(cle), ontoggle: (e) => (e.target.open ? plis.add(cle) : plis.delete(cle)) },
+    el("summary", {}, icone("chevron", true), nom, el("span", {}, resume)), c);
+const entete = (nom, phrase, commande) =>
+  el("header", { class: "ph" }, el("div", {}, el("h1", { tabindex: "-1" }, nom), el("p", {}, phrase)), el("div", { class: "r" }, commande));
+const touche = (t) => el("span", { class: "key mono" }, t || "aucun");
+const plis = new Set();
+const pluriel = (n, un, des) => (n > 1 ? n + " " + des : n + " " + un);
+
+/* ---------- lecture de l'état ---------- */
+const enReunion = () => E.reunion.etat === "en_cours" || E.reunion.etat === "pause";
+// Le processeur choisi exprès n'est pas une panne.
+const secours = () => E.moteur.etat === "secours" && E.transcrire !== "cpu";
+const sansMicro = () => !E.micro.liste.length;
+const microAbsent = () => sansMicro() || E.micro.absent;
+function nomMicro() {
+  if (!E.micro.choisi) return "par défaut de Windows";
+  const m = E.micro.liste.find((x) => x.id === E.micro.choisi);
+  return m ? m.nom : "débranché";
+}
+// [point, libellé, titre, phrase, pastille]
+function situation() {
+  if (E.reunion.etat === "pause") return ["w", "Réunion en pause", "Réunion en pause", "La dictée est suspendue. Elle reprendra ensuite.", "o rec"];
+  if (enReunion()) return ["d", "Réunion en cours", "Réunion en cours", "La dictée est suspendue. Elle reprendra ensuite.", "o rec"];
+  if (E.moteur.etat === "panne") return ["d", "Transcription impossible", "Transcription impossible", "Réessayez. Si cela continue, redémarrez l'ordinateur.", "d"];
+  if (E.moteur.etat === "demarrage" && !E.malgache_charge) return ["", "Démarrage…", "Sooavoice démarre", "Encore quelques secondes avant la première phrase.", "o"];
+  if (sansMicro()) return ["d", "Aucun micro trouvé", "Aucun micro trouvé", "Branchez un micro pour dicter.", "d"];
+  const lent = secours() ? " lent" : "";
+  if (E.mode === "dictee") return [lent ? "w" : "ok", lent ? "Transcription ralentie" : E.malgache ? "Dictée active, malgache" : "Dictée active", "Dictée active", "Parlez : le texte s'écrit là où se trouve votre curseur.", "e" + lent];
+  if (E.mode === "pilote") return ["p", "Mode pilote actif", "Mode pilote actif", E.pilote.mains_libres ? "Parlez : chaque phrase est un ordre." : "Maintenez " + E.raccourcis.touche + " et demandez ce que vous voulez.", "p" + lent];
+  return [lent ? "w" : "", lent ? "Transcription ralentie" : "Micro coupé", "Micro coupé", "Choisissez Dictée pour commencer à parler.", "o" + lent];
+}
+const reessayer = () => agir("reessayer");
+function bandeau() {
+  const note = (genre, gras, texte, b) => el("div", { class: "note " + genre }, el("div", { class: "l" }, gras && el("b", {}, gras), texte), b);
+  const n = [];
+  if (E.moteur.etat === "panne") n.push(note("d", "", "Le moteur de Sooavoice n'a pas démarré. La dictée et les réunions sont arrêtées." + cause(), bouton("Réessayer", reessayer)));
+  else if (secours()) n.push(note("w", "Transcription ralentie", "Sooavoice utilise le processeur." + cause(), bouton("Réessayer", reessayer)));
+  if (!sansMicro() && E.micro.absent) n.push(note("d", "", "Le micro choisi n'est pas branché.", bouton("Choisir un autre micro", () => aller("dictee", "Micro"))));
+  else if (E.erreur) n.push(note("d", "", E.erreur));
+  return n;
+}
+const cause = () => (E.moteur.detail ? " Cause : " + E.moteur.detail + "." : "");
+
+function boutonReunion(classe) {
+  const r = E.reunion.etat;
+  if (enReunion()) return bouton("Afficher la réunion", () => agir("afficher_reunion"), classe);
+  if (r === "noms") return bouton("Nommer les intervenants", () => agir("afficher_reunion"), classe);
+  if (r === "preparation") return bouton("Compte rendu en préparation", null, classe, { disabled: true });
+  return bouton("Démarrer une réunion", () => agir("demarrer_reunion"), classe, { disabled: E.moteur.etat === "panne" });
+}
+const champ = (nom, indice, max, attrs) =>
+  el("input", { class: "f", type: "text", maxlength: String(max), autocomplete: "off", spellcheck: "false", placeholder: indice, "aria-label": nom, ...attrs });
+const formulaireMot = () =>
+  el("form", { class: "addw", onsubmit: (e) => { e.preventDefault(); agir("ajouter_mot", { mot: e.target.elements[0].value }); } },
+    champ("Mot à ajouter au vocabulaire", "Nom, marque, lieu…", 60, { "data-mot": true }), el("button", { class: "btn" }, "Ajouter"));
+const vide = (texte) => el("p", { class: "empty" }, texte);
+function dictees() {
+  if (!E.historique_actif) return [vide("L'historique est désactivé.")];
+  if (!E.dictees.length) return [vide("Vos prochaines dictées apparaîtront ici.")];
+  return E.dictees.map((d) => el("div", { class: "line", "data-cle": d.cle },
+    el("time", { class: "mono" }, d.heure), el("span", { class: "l" }, d.texte),
+    bouton("Copier", () => agir("copier", d.cle), "li sm", { "aria-label": "Copier : " + d.texte })));
+}
+
+/* ---------- ce que la page retient (jamais un réglage) ---------- */
+let onglet = "mots"; // de la page Vocabulaire
+let avis = ""; // sous le formulaire du vocabulaire
+let filtre = ""; // recherche dans l'historique
+let lecture = null; // compte rendu ouvert
+let question = null; // confirmation demandée : { titre, texte, oui, faire }
+let enRecherche = false; // les pages sont lues par la recherche : sans leurs listes
+
+const COMMANDES = [
+  ["colle", "Apetaho", "Colle", "colle le texte copié"],
+  ["efface", "Fafao", "Efface", "efface les derniers mots"],
+  ["efface_tout", "Fafao daholo", "Efface tout", "efface tout le texte"],
+  ["entree", "Alefa", "Envoie", "appuie sur Entrée, après une pause"],
+  ["corrige", "Amboary", "", "corrige le dernier texte"],
+];
+function commandes() {
+  const mg = E.malgache;
+  return el("div", { class: "card", "data-nom": "Commandes vocales", "data-mots": "voix apetaho fafao daholo alefa amboary coller effacer envoyer entrée corriger mots clés" },
+    el("table", {}, el("thead", {}, el("tr", {}, ["Dites", "Sooavoice", "Actif"].map((t) => el("th", { scope: "col" }, t)))),
+      el("tbody", {}, COMMANDES.map(([cle, fr, enMg, effet]) => {
+        const i = id();
+        const absent = mg && !enMg;
+        return el("tr", {}, el("td", { id: i }, el("b", {}, (mg && enMg) || fr)),
+          el("td", {}, effet, absent && el("span", { class: "sp" }, " (français seulement)")),
+          el("td", {}, interrupteur("commande_" + cle, E.commandes[cle], { off: absent })(i)));
+      }))),
+    ligne("Nombre de mots effacés à chaque fois", liste("mots_effaces", E.commandes.mots, avec([3, 4, 5, 6].map((n) => [n, n + " mots"]), E.commandes.mots, pluriel(E.commandes.mots, "mot", "mots")), { off: !E.commandes.efface }),
+      { off: !E.commandes.efface, pourquoi: E.commandes.efface ? "" : "La commande qui efface est coupée.", mots: "fafao efface" }));
+}
+
+/* Vocabulaire */
+const ONGLETS = [["mots", "Mots"], ["remplacements", "Remplacements"], ["verifier", "Mots à vérifier"]];
+function choisirOnglet(cle) {
+  onglet = cle;
+  avis = "";
+  dessiner();
+}
+const messageAvis = () => el("p", { class: "err", role: "alert" }, avis);
+const oublierAvis = () => { if (avis) { avis = ""; dessiner(); } };
+const VOCABULAIRE = {
+  mots() {
+    const v = L.vocabulaire;
+    return [
+      el("form", { class: "tools", oninput: oublierAvis, onsubmit: (e) => { e.preventDefault(); const [m, r] = e.target.elements; agir("ajouter_mot", { mot: m.value, remplace: r.value }); } },
+        champ("Mot à ajouter", "Un nom, une marque, un lieu…", 60, { "data-mot": true }),
+        champ("Ce que Sooavoice écrit à la place, facultatif", "Mal écrit (facultatif)", 100, { "data-mot": true }),
+        el("button", { class: "btn pr" }, "Ajouter")),
+      messageAvis(),
+      !v ? carte(vide("Chargement…")) : v.mots.length
+        ? el("ul", { class: "chips" }, v.mots.map((m) => el("li", {}, el("span", {}, m),
+            el("button", { type: "button", "aria-label": "Retirer " + m, title: "Retirer", onclick: () => agir("retirer_mot", m) }, icone("croix", true)))))
+        : carte(vide("Aucun mot pour le moment. Ajoutez un nom que Sooavoice écrit mal.")),
+      el("p", { class: "sp apres" }, "Les plus récents sont en premier : ce sont les mieux reconnus.",
+        E.raccourcis.ajout && [" Ailleurs, sélectionnez un mot et faites ", touche(E.raccourcis.ajout), " pour l'ajouter."]),
+    ];
+  },
+  remplacements() {
+    const v = L.vocabulaire;
+    return [
+      el("form", { class: "tools", oninput: oublierAvis, onsubmit: (e) => { e.preventDefault(); const [de, vers] = e.target.elements; agir("remplacer", { de: de.value, vers: vers.value }); } },
+        champ("Forme mal écrite", "Mal écrit", 100, { "data-regle": true }), champ("Bonne écriture", "Bonne écriture", 100, { "data-regle": true }),
+        el("button", { class: "btn pr" }, "Ajouter")),
+      messageAvis(),
+      carte(!v ? vide("Chargement…") : v.remplacements.length
+        ? v.remplacements.map(([de, vers]) => el("div", { class: "line" }, el("span", { class: "l tout" }, el("span", { class: "sp" }, de), " devient ", el("b", {}, vers)),
+            bouton("Retirer", () => agir("retirer_remplacement", de), "li sm", { "aria-label": "Retirer " + de })))
+        : vide("Aucun remplacement.")),
+      el("p", { class: "sp apres" }, "Ces remplacements se font partout, en dictée comme en réunion. Évitez les mots courants."),
+    ];
+  },
+  // Emplacement de la liste « Mots à vérifier », remplie par son propre chantier.
+  verifier() {
+    const n = E.a_verifier.nombre;
+    return [el("div", { class: "card", id: "a-verifier" }, vide(n ? pluriel(n, "mot", "mots") + " à vérifier" + (E.a_verifier.titre ? ", " + E.a_verifier.titre : "") + "." : "Rien à vérifier."))];
+  },
+};
+
+/* Réunions */
+function listeReunions() {
+  if (!L.reunions) return vide("Chargement…");
+  if (!L.reunions.length) return vide("Vos comptes rendus apparaîtront ici.");
+  return L.reunions.map((r) => el("div", { class: "line b" },
+    el("div", { class: "l tout" }, el("b", {}, r.titre), el("div", { class: "sp" }, r.detail)),
+    r.a_verifier > 0 && bouton(pluriel(r.a_verifier, "mot", "mots") + " à vérifier", () => aller("vocabulaire", "Mots à vérifier"), "li sm"),
+    bouton("Ouvrir", () => agir("lire_reunion", r.dossier), "sm", { "aria-label": "Ouvrir " + r.titre })));
+}
+function compteRendu(c) {
+  return [
+    el("div", { class: "retour" }, el("button", { type: "button", class: "btn li sm", onclick: () => aller("reunions") }, icone("retour", true), "Réunions")),
+    entete(c.titre, c.detail),
+    el("div", { class: "tools" }, bouton("Copier le texte", () => agir("copier_reunion", c.dossier)), bouton("Ouvrir le dossier", () => agir("ouvrir_reunion", c.dossier))),
+    el("div", { class: "lire" }, c.tours.length ? c.tours.map((t) => t.qui
+      ? el("p", {}, el("span", { class: "who v" + (t.voix && ((t.voix - 1) % 3) + 1) }, el("span", { class: "mono" }, t.heure), t.qui), t.texte)
+      : el("p", { class: "sp" }, el("span", { class: "mono" }, t.heure), t.texte)) : el("p", {}, "Aucune parole transcrite.")),
+  ];
+}
+const voixMemorisees = () => !L.voix ? vide("Chargement…") : !L.voix.length ? vide("Aucune voix mémorisée.")
+  : L.voix.map((v) => el("div", { class: "line" }, el("span", { class: "l tout" }, v.nom, el("span", { class: "sp bloc" }, v.detail)),
+      bouton("Supprimer", () => demander({ titre: "Supprimer la voix de " + v.nom + " ?", texte: "Cette personne ne sera plus reconnue automatiquement.", oui: "Supprimer", faire: () => agir("supprimer_voix", v.id) }), "li sm", { "aria-label": "Supprimer la voix de " + v.nom })));
+
+/* Historique */
+function phrases() {
+  if (!L.historique) return vide("Chargement…");
+  const q = simple(filtre.trim());
+  const r = L.historique.filter((p) => simple(p.texte).includes(q));
+  if (!r.length) return vide(q ? "Aucune dictée ne contient « " + filtre.trim() + " »." : "Vos prochaines dictées apparaîtront ici.");
+  return r.map((p, i) => [
+    (i === 0 || r[i - 1].jour !== p.jour) && el("h3", { class: "jour" }, p.jour),
+    el("div", { class: "line" }, el("time", { class: "mono" }, p.heure), el("span", { class: "l tout" }, p.texte, el("span", { class: "sp bloc" }, p.ou)),
+      bouton("Copier", () => agir("copier", p.cle), "li sm", { "aria-label": "Copier : " + p.texte.slice(0, 80) }))]);
+}
+function changerConservation(jours) {
+  if (jours > E.historique_jours) return regler("historique_jours", jours);
+  // Les flèches du clavier changent une liste sans l'ouvrir : on n'efface rien sans le demander.
+  demander({
+    titre: "Garder seulement " + pluriel(jours, "jour", "jours") + " ?",
+    texte: "Les dictées plus anciennes sont effacées tout de suite, pour toujours.",
+    oui: "Effacer les plus anciennes",
+    faire: () => regler("historique_jours", jours),
+  });
+}
+
+/* Mode pilote */
+const VOIX = [..."12345"].map((n) => ["F" + n, "Femme " + n]).concat([..."12345"].map((n) => ["M" + n, "Homme " + n]), [["Windows", "Voix de Windows"]]);
+const virgule = (n) => String(Math.round(n * 100) / 100).replace(".", ",");
+const VITESSES = [0.7, 0.85, 1, 1.15, 1.3, 1.5].map((n) => [n, n === 1 ? "Normale" : virgule(n) + " fois"]);
+
+/* ---------- pages ---------- */
+const PAGES = {
+  accueil() {
+    const [, , t, p, pastille] = situation();
+    const modes = [["coupe", "Micro coupé", "N'écoute plus."], ["dictee", "Dictée", "Écrit ce que vous dites."], ["pilote", "Mode pilote", "Exécute ce que vous demandez."]];
+    const c = id();
+    return [
+      el("header", { class: "hero" }, el("span", { class: "fl " + pastille, "aria-hidden": "true" }, logoS()),
+        el("div", {}, el("h1", { tabindex: "-1" }, t), el("p", {}, p))),
+      ...bandeau(),
+      el("div", { class: "modes", role: "radiogroup", "aria-label": "Que fait Sooavoice de votre voix ?" },
+        modes.map(([v, l, d]) => el("label", {},
+          el("input", { type: "radio", name: "mode", value: v, checked: E.mode === v, disabled: enReunion() || (v === "pilote" && !E.pilote.disponible), onchange: () => regler("mode", v) }),
+          el("b", {}, l), el("small", {}, v === "pilote" && !E.pilote.disponible ? "Indisponible sur ce PC." : d)))),
+      el("div", { class: "quick" },
+        el("span", { class: "l" }, "Micro : " + nomMicro() + ". Langue : " + (E.malgache ? "malgache" : "français") + ". ", bouton("Changer", () => aller("dictee", "Micro"), "li sm")),
+        el("span", { id: c }, "Correction automatique"), interrupteur("correction_auto", E.correction_auto)(c)),
+      el("div", { class: "cols" },
+        el("section", {}, titre("Dernières dictées"),
+          carte(dictees(), E.historique_actif && el("div", { class: "line" }, bouton("Voir tout l'historique", () => aller("historique"), "li sm")))),
+        el("section", {}, titre("Réunion"),
+          el("div", { class: "card pad" },
+            enReunion() && [el("b", { class: "deux", title: E.reunion.titre }, E.reunion.titre || "Réunion"), el("p", { class: "sp" }, E.reunion.etat === "pause" ? "En pause" : "Enregistrement en cours")],
+            boutonReunion("full pr"),
+            E.a_verifier.nombre > 0 && el("div", { class: "todo" }, el("b", {}, pluriel(E.a_verifier.nombre, "mot", "mots") + " à vérifier"),
+              el("p", { class: "sp" }, (E.a_verifier.titre ? E.a_verifier.titre + ". " : "") + "Facultatif."),
+              bouton("Vérifier", () => aller("vocabulaire", "Mots à vérifier"), "full"))),
+          titre("Ajouter un mot"), formulaireMot())),
+    ];
+  },
+
+  dictee() {
+    const micros = [["", "Par défaut de Windows"], ...E.micro.liste.map((m) => [m.id, m.nom])];
+    if (E.micro.absent) micros.push([E.micro.choisi, "Micro choisi (débranché)"]);
+    const s = E.delai_silence;
+    return [
+      entete("Dictée", "Sooavoice écrit ce que vous dites, dans n'importe quelle application."),
+      carte(
+        ligne("Micro", liste("micro", E.micro.choisi, micros), { aide: microAbsent() ? "" : "Le micro par défaut suit le choix fait dans Windows.", pourquoi: sansMicro() ? "Aucun micro trouvé." : E.micro.absent ? "Le micro choisi n'est pas branché." : "", mots: "casque son audio entrée" }),
+        ligne("Langue de la dictée", choix("langue", E.malgache ? "mg" : "fr", [["fr", "Français"], ["mg", "Malgache"]], { off: enReunion() || E.malgache_charge }), {
+          aide: E.malgache_charge ? "Chargement du malgache… Vous pouvez continuer en français." : "Le malgache prend environ 1 Go de mémoire au premier chargement.",
+          pourquoi: enReunion() ? "Impossible à changer pendant une réunion." : "", mots: "malagasy francais" }),
+        ligne("Écrire pendant que je parle", interrupteur("apercu_direct", E.apercu_direct, { off: E.apercu_empeche }), { off: !!E.apercu_empeche, aide: "Les mots apparaissent au fur et à mesure.", pourquoi: E.apercu_empeche, mots: "frappe en direct temps réel aperçu" })),
+      titre("Correction automatique"),
+      carte(
+        ligne("Corriger tout seul après une pause", interrupteur("correction_auto", E.correction_auto), { aide: "Fautes et accords. Une bulle permet d'annuler.", mots: "orthographe fautes amboary" }),
+        ligne("Attendre avant de corriger", liste("delai_silence", s, avec([1, 2, 3, 5, 10].map((n) => [n, pluriel(n, "seconde", "secondes")]), s, pluriel(s, "seconde", "secondes")), { off: !E.correction_auto }),
+          { off: !E.correction_auto, pourquoi: E.correction_auto ? "" : "La correction automatique est coupée.", mots: "délai silence" })),
+      titre("Commandes vocales"),
+      commandes(),
+      plie("rares-dictee", "Réglages rares", "apprentissage de votre voix, fenêtres de commande, majuscules", carte(
+        ligne("Apprendre les commandes avec ma voix", contenu(bouton("Commencer…", () => demander({ titre: "Apprendre les commandes", texte: "Vous direz chaque mot cinq fois. Sooavoice se ferme pendant l'exercice, puis redémarre seul.", oui: "Commencer", faire: ouvrir("commandes") }), "", { disabled: enReunion() })),
+          { aide: "Cinq essais par mot. Sooavoice se ferme, puis redémarre seul.", pourquoi: enReunion() ? "Impossible pendant une réunion." : "", mots: "entrainement voix apetaho fafao alefa amboary" }),
+        ligne("Dicter aussi dans les fenêtres de commande", interrupteur("terminaux", E.terminaux), { aide: "PowerShell, Terminal… Attention : une phrase dictée pourrait y être exécutée.", mots: "console terminaux terminal" }),
+        ligne("Continuer la phrase sans majuscule", interrupteur("suite_sans_majuscule", E.suite_sans_majuscule), { aide: "Quand vous reprenez au milieu d'une phrase.", mots: "casse continuation" }))),
+    ];
+  },
+
+  reunions() {
+    if (lecture && !enRecherche) return compteRendu(lecture);
+    const r = E.reunions;
+    const n = L.voix ? L.voix.length : 0;
+    return [
+      entete("Réunions", "Les comptes rendus restent sur cet ordinateur.", boutonReunion("pr")),
+      el("div", { class: "card", "data-nom": "Comptes rendus", "data-mots": "liste transcription dossier des réunions ouvrir lire" }, !enRecherche && listeReunions(),
+        el("div", { class: "line" }, bouton("Ouvrir le dossier des réunions", ouvrir("dossier_reunions"), "li sm"))),
+      titre("Réglages des réunions"),
+      carte(
+        ligne("Proposer les mots à vérifier", interrupteur("verifier_mots", r.verifier_mots), { aide: "À la fin, une liste facultative des noms dont Sooavoice n'est pas sûr.", mots: "noms propres mots clés corriger apprendre liste" }),
+        ligne("Votre nom", (i) => el("input", { class: "f", type: "text", maxlength: "60", autocomplete: "off", spellcheck: "false", "aria-labelledby": i, value: r.mon_nom, "data-val": r.mon_nom,
+          onchange: (e) => regler("mon_nom", (e.target.value = e.target.value.trim() || "Moi")) }), { aide: "Écrit à la place de « Moi » dans les comptes rendus.", mots: "moi" })),
+      plie("voix", "Voix mémorisées", n ? pluriel(n, "personne reconnue", "personnes reconnues") + " d'une réunion à l'autre" : "aucune pour le moment",
+        el("div", { class: "card", "data-nom": "Voix mémorisées", "data-mots": "empreintes vocales personnes supprimer" }, !enRecherche && voixMemorisees())),
+      plie("rares-reunions", "Réglages rares", "dossier, nombre de personnes, position de la fenêtre", carte(
+        ligne("Dossier d'enregistrement", contenu(r.dossier_choisi && bouton("Par défaut", () => agir("dossier_reunions_origine"), "li"), bouton("Changer…", () => agir("choisir_dossier_reunions"))), { aide: r.dossier + (r.dossier_choisi ? ". Les réunions déjà enregistrées ne sont pas déplacées." : ""), mots: "emplacement comptes rendus" }),
+        ligne("Personnes à distance, par défaut", liste("personnes_distance", r.personnes, avec([[0, "Automatique"], ...[1, 2, 3, 4, 5].map((x) => [x, String(x)])], r.personnes, String(r.personnes))), { aide: "Pour la prochaine réunion. Se change aussi pendant la réunion.", mots: "interlocuteurs intervenants nombre" }),
+        ligne("Garder la réunion au-dessus des autres fenêtres", interrupteur("reunion_dessus", r.dessus), { mots: "épingle" }))),
+    ];
+  },
+
+  vocabulaire() {
+    if (enRecherche) {
+      const mots = { mots: "vocabulaire ajouter un mot nom propre", remplacements: "remplacer mal transcrit mal écrit", verifier: "corriger noms propres réunion apprendre" };
+      return ONGLETS.map(([cle, nom]) => el("div", { "data-nom": nom, "data-mots": mots[cle] }));
+    }
+    const n = E.a_verifier.nombre;
+    return [
+      entete("Vocabulaire", "Les noms et mots que Sooavoice doit bien écrire."),
+      el("div", { class: "tabs", role: "tablist", "aria-label": "Vocabulaire" }, ONGLETS.map(([cle, nom]) =>
+        el("button", { type: "button", role: "tab", id: "t-" + cle, "aria-controls": "panneau", "aria-selected": String(onglet === cle), tabindex: onglet === cle ? "0" : "-1", onclick: () => choisirOnglet(cle) },
+          cle === "verifier" ? "À vérifier (" + n + ")" : nom))),
+      el("div", { role: "tabpanel", id: "panneau", "aria-labelledby": "t-" + onglet, "data-cle": onglet }, VOCABULAIRE[onglet]()),
+    ];
+  },
+
+  historique() {
+    const actif = E.historique_actif;
+    const j = E.historique_jours;
+    return [
+      entete("Historique", "Vos 200 dernières dictées, gardées seulement sur cet ordinateur."),
+      !actif && el("div", { class: "note" }, el("div", { class: "l" }, "L'historique est désactivé. Les nouvelles dictées ne sont pas gardées.")),
+      !enRecherche && (actif || (L.historique || []).length > 0) && [
+        el("div", { class: "tools" }, el("input", { class: "f", type: "search", maxlength: "60", autocomplete: "off", spellcheck: "false", placeholder: "Chercher dans les dictées", "aria-label": "Chercher dans les dictées", value: filtre, oninput: (e) => { filtre = e.target.value; dessiner(); } }),
+          bouton("Tout copier", () => agir("copier_historique"), "", { disabled: !(L.historique || []).length })),
+        el("div", { class: "card" }, phrases())],
+      titre("Conservation"),
+      carte(
+        ligne("Garder l'historique", interrupteur("historique_actif", actif), { mots: "confidentialité dictées" }),
+        ligne("Supprimer automatiquement après", liste("historique_jours", j, avec([1, 7, 14, 30].map((n) => [n, pluriel(n, "jour", "jours")]), j, pluriel(j, "jour", "jours")).sort((a, b) => a[0] - b[0]), { change: changerConservation }), { mots: "durée rétention conservation effacer" }),
+        ligne("Dossier de l'historique", contenu(bouton("Ouvrir", ouvrir("dossier_historique"))), { mots: "fichiers" })),
+    ];
+  },
+
+  pilote() {
+    const actif = E.mode === "pilote";
+    const p = E.pilote;
+    const t = E.raccourcis.touche;
+    const muet = !p.voix;
+    const prochain = "Pris en compte au prochain démarrage.";
+    return [
+      entete("Mode pilote", "Demandez à voix haute, votre ordinateur le fait."),
+      carte(
+        ligne("Activer le mode pilote", (n) => el("button", { type: "button", class: "sw", role: "switch", "aria-checked": String(actif), "aria-labelledby": n, disabled: enReunion() || !p.disponible, onclick: () => regler("mode", actif ? "coupe" : "pilote") }), {
+          aide: "La dictée s'arrête pendant ce temps.", pourquoi: !p.disponible ? "Indisponible sur ce PC." : enReunion() ? "Indisponible pendant une réunion." : "" }),
+        ligne("Quand écouter", choix("pilote_ecoute", p.mains_libres ? "libre" : "touche", [["touche", "Touche maintenue"], ["libre", "Tout le temps"]], { off: !t }), {
+          aide: p.mains_libres ? "Tout ce que vous dites en mode pilote." + (t ? " La touche marche aussi." : "") : "Seulement ce que vous dites touche enfoncée, même en dictée ou micro coupé.",
+          pourquoi: t ? "" : "Choisissez d'abord une touche à maintenir.", mots: "mains libres ctrl" }),
+        ligne("Touche à maintenir", liste("pilote_touche", t, avec(p.touches.map((x) => [x, x]), t, "Aucune")), { mots: "clavier" })),
+      titre("Trois mots à retenir"),
+      el("div", { class: "card" }, el("table", { class: "deuxc" }, el("tbody", {}, [["Ajanony", "arrête tout de suite"], ["Eny", "oui, d'accord"], ["Tsia", "non"]].map(([m, s]) => el("tr", {}, el("td", {}, el("b", {}, m)), el("td", {}, s)))))),
+      titre("Réponses"),
+      carte(
+        ligne("Répondre à voix haute", interrupteur("pilote_voix", p.voix), { mots: "parler son" }),
+        ligne("Voix", liste("voix_nom", p.voix_nom, avec(VOIX, p.voix_nom, p.voix_nom), { off: muet }), { off: muet, aide: "Un exemple est joué à chaque changement.", pourquoi: muet ? "Les réponses à voix haute sont coupées." : "" }),
+        ligne("Vitesse", liste("voix_vitesse", p.voix_vitesse, avec(VITESSES, p.voix_vitesse, virgule(p.voix_vitesse) + " fois").sort((a, b) => a[0] - b[0]), { off: muet }), { off: muet, mots: "voix rapide lente" })),
+      plie("rares-pilote", "Réglages rares", "confirmations, assistant utilisé", carte(
+        ligne("Demander mon accord", liste("confirmations", p.confirmations, avec([["voix", "À voix haute"], ["toujours", "Toujours, pour chaque action"]], p.confirmations, "Jamais (config.toml)")), {
+          aide: "Réglage de Freefall seulement. Avec Claude, Sooavoice demande toujours avant un paiement, une suppression définitive ou un envoi incertain. " + prochain, mots: "confirmation sécurité freefall" }),
+        ligne("Assistant utilisé", liste("cerveau", p.cerveau, [["claude", "Claude (Internet)"], ["freefall", "Freefall (sur cet ordinateur)"]]), { aide: "Avec Claude, le texte de vos demandes part sur Internet. " + prochain, mots: "cerveau modèle ia claude" }),
+        ligne("Connaître mes applications, sites et dossiers", interrupteur("connaissance", p.connaissance), { aide: prochain, mots: "connaissance" }))),
+    ];
+  },
+
+  reglages() {
+    const m = E.moteur;
+    const parProcesseur = E.transcrire === "cpu";
+    const tag = (c, t) => contenu(el("span", { class: "tag " + c }, t));
+    const essai = contenu(bouton("Réessayer", reessayer));
+    const [vitesse, commande] = {
+      demarrage: ["Chargement en cours.", tag("", "Démarrage…")],
+      gpu: ["Sur la carte graphique. Tout va bien.", tag("ok", "Rapide")],
+      distant: ["Par un autre ordinateur : " + m.detail + ".", tag("a", "À distance")],
+      secours: parProcesseur ? ["Sur le processeur, à votre demande.", tag("", "Plus lente")] : ["Le processeur remplace la carte graphique." + cause(), essai],
+      panne: ["Le moteur n'a pas démarré." + cause(), essai],
+    }[m.etat];
+    const aideMoteur = { auto: "Passe au processeur si la carte graphique manque ou ralentit trop.", gpu: "Garde la qualité, même si la carte graphique ralentit.", cpu: "Plus lent. Utile si un autre logiciel a besoin de la carte graphique." }[E.transcrire];
+    const tailles = [[40, "Petit"], [48, "Moyen"], [64, "Grand"]];
+    const taillePerso = !tailles.some(([v]) => v === E.bouton_taille);
+    const k = E.raccourcis;
+    const raccourci = (cle) => ligne(ACTIONS[cle], contenu(touche(k[cle]), bouton("Modifier…", () => agir("saisir_raccourci", cle), "sm", { "aria-label": "Modifier le raccourci : " + ACTIONS[cle] })), { mots: "clavier touche raccourci" });
+    return [
+      entete("Réglages", "Apparence, démarrage et fonctionnement de Sooavoice."),
+      titre("Apparence"),
+      carte(
+        ligne("Thème", choix("apparence", E.apparence, [["clair", "Clair"], ["sombre", "Sombre"], ["windows", "Comme Windows"]]), { aide: "Pour toutes les fenêtres de Sooavoice.", mots: "couleurs nuit" }),
+        ligne("Bouton flottant", interrupteur("bouton_visible", E.bouton_visible), { aide: "Un clic active ou coupe la dictée." }),
+        ligne("Taille du bouton flottant", choix("bouton_taille", E.bouton_taille, tailles, { off: !E.bouton_visible }), {
+          off: !E.bouton_visible, aide: taillePerso ? "Taille personnelle : " + E.bouton_taille + " pixels." : "", pourquoi: E.bouton_visible ? "" : "Le bouton flottant est masqué." })),
+      titre("Démarrage"),
+      carte(ligne("Démarrer avec Windows", interrupteur("demarrage", E.demarrage), { aide: "Sooavoice attend près de l'horloge, micro coupé.", mots: "lancement session" })),
+      titre("Fonctionnement"),
+      carte(ligne("Vitesse de transcription", commande, { aide: vitesse, mots: "gpu moteur cpu carte graphique processeur" })),
+      plie("raccourcis", "Raccourcis clavier", "ils marchent dans toutes les applications",
+        carte(
+          Object.keys(ACTIONS).map(raccourci),
+          ligne("Parler au mode pilote, touche maintenue", contenu(touche(k.touche), bouton("Modifier…", () => aller("pilote", "Touche à maintenir"), "sm", { "aria-label": "Modifier la touche du mode pilote" })), { mots: "clavier raccourci" })),
+        el("p", { class: "apres" }, bouton("Remettre les raccourcis d'origine", () => demander({ titre: "Remettre les raccourcis d'origine ?", texte: "Les cinq raccourcis reprennent leur valeur de départ. La touche du mode pilote ne change pas.", oui: "Remettre", faire: () => agir("raccourcis_origine") }), "li sm"))),
+      plie("rares", "Réglages rares", "processeur, autres ordinateurs, dossier des données",
+        carte(
+          ligne("Transcrire avec", liste("transcrire", E.transcrire, [["auto", "Le meilleur choix (conseillé)"], ["gpu", "La carte graphique, même lente"], ["cpu", "Le processeur"]]), { aide: aideMoteur, mots: "processeur cpu gpu carte graphique priorité qualité vitesse" }),
+          ligne("Écrire sur un ordinateur Linux", contenu(bouton(E.linux.length ? "Associer un autre…" : "Associer…", ouvrir("linux"))), { aide: "Sur le même réseau." + (E.linux.length ? " Associé : " + E.linux.join(", ") + "." : ""), mots: "relais appairer machine" }),
+          ligne("Transcription par un autre ordinateur", tag("", E.distant || "Non utilisée"), { aide: "Se règle à l'installation, pas ici.", mots: "distant serveur" }),
+          ligne("Dossier des données", contenu(bouton("Ouvrir", ouvrir("dossier_donnees"))), { aide: "Fermez Sooavoice avant de modifier un fichier de ce dossier.", mots: "config toml journal" }))),
+    ];
+  },
+};
+const ACTIONS = {
+  dictee: "Activer ou couper la dictée",
+  ajout: "Ajouter le texte sélectionné au vocabulaire",
+  reunion: "Démarrer ou arrêter une réunion",
+  pause: "Mettre la réunion en pause",
+  pilote: "Activer le mode pilote",
+};
+
+const RUBRIQUES = [["accueil", "Accueil"], ["dictee", "Dictée"], ["reunions", "Réunions"], ["vocabulaire", "Vocabulaire"], ["historique", "Historique"], ["pilote", "Mode pilote"], ["reglages", "Réglages"]];
+
+/* ---------- recherche ---------- */
+const simple = (s) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+function resultats(q) {
+  const mots = simple(q).split(/\s+/).filter(Boolean);
+  const trouves = [];
+  enRecherche = true;
+  for (const [cle, nom] of RUBRIQUES) {
+    if (cle === "accueil") continue;
+    for (const l of el("div", {}, PAGES[cle]()).querySelectorAll("[data-nom]")) {
+      const texte = simple([l.dataset.nom, l.dataset.mots, nom].join(" "));
+      const pli = l.closest("details");
+      const ou = pli && pli.dataset.pli !== "voix" ? nom + ", " + pli.dataset.nomPli.toLowerCase() : nom;
+      if (mots.every((m) => texte.includes(m))) trouves.push([cle, ou, l.dataset.nom]);
+    }
+  }
+  enRecherche = false;
+  const n = trouves.length;
+  return [
+    el("header", { class: "ph" }, el("div", {}, el("h1", {}, "Recherche"),
+      el("p", {}, n ? pluriel(n, "résultat", "résultats") + " pour « " + q + " »" : "Aucun réglage pour « " + q + " ». Essayez un mot plus simple, comme « micro » ou « voix »."))),
+    n > 0 && carte(trouves.map(([cle, nom, l]) => el("button", { type: "button", class: "res", onclick: () => aller(cle, l) }, l, el("small", {}, nom)))),
+  ].filter(Boolean);
+}
+
+/* ---------- dessin ---------- */
+// Met `a` à l'image de `b` sans recréer ce qui n'a pas changé : le curseur, le texte en cours de
+// saisie (ou de dictée), les listes ouvertes et le défilement restent en place.
+const GESTES = ["onclick", "onchange", "onsubmit", "ontoggle", "oninput"];
+function fondre(a, b) {
+  if (a.nodeName !== b.nodeName || (a.dataset && a.dataset.cle) !== (b.dataset && b.dataset.cle)) return a.replaceWith(b);
+  if (a.nodeType === Node.TEXT_NODE) {
+    if (a.data !== b.data) a.data = b.data;
+    return;
+  }
+  // `open` : pli ouvert par l'utilisateur. `data-val` : valeur réelle d'un champ de texte ; si elle
+  // change, le champ la montre, sinon la saisie en cours reste.
+  const valeur = b.dataset && b.dataset.val !== a.dataset.val ? b.dataset.val : null;
+  for (const { name } of [...a.attributes]) if (name !== "open" && !b.hasAttribute(name)) a.removeAttribute(name);
+  for (const { name, value } of b.attributes) if (name !== "open" && a.getAttribute(name) !== value) a.setAttribute(name, value);
+  for (const g of GESTES) a[g] = b[g];
+  const [va, vb] = [[...a.childNodes], [...b.childNodes]];
+  vb.forEach((n, i) => (va[i] ? fondre(va[i], n) : a.append(n)));
+  va.slice(vb.length).forEach((n) => n.remove());
+  if (a.nodeName === "INPUT" && a.type === "radio") a.checked = b.checked;
+  if (valeur != null) a.value = valeur;
+  if (a.nodeName === "SELECT") a.value = b.value;
+}
+
+let page = "accueil";
+let montree = "";
+const champQ = document.getElementById("q");
+function dessiner() {
+  if (!E) return;
+  numero = 0;
+  document.documentElement.dataset.theme = E.sombre ? "sombre" : "clair";
+  const q = champQ.value.trim();
+  const corps = document.getElementById("page");
+  const neuf = el("div", { class: "in", "data-cle": q ? "recherche" : page === "reunions" && lecture ? "lecture " + lecture.dossier : page }, q ? resultats(q) : PAGES[page]());
+  if (corps.firstChild) fondre(corps.firstChild, neuf);
+  else corps.append(neuf);
+  if (montree !== neuf.dataset.cle) corps.scrollTop = 0;
+  montree = neuf.dataset.cle;
+
+  const n = E.a_verifier.nombre;
+  const nav = document.getElementById("rubriques");
+  const neuve = el("div", {}, RUBRIQUES.map(([cle, nom]) =>
+    el("button", { type: "button", class: "it", "aria-current": page === cle && !q ? "page" : null, onclick: () => aller(cle) },
+      icone(cle), el("span", {}, nom), cle === "vocabulaire" && n > 0 && el("span", { class: "n", "aria-label": pluriel(n, "mot", "mots") + " à vérifier" }, String(n)))));
+  [...neuve.childNodes].forEach((b, i) => (nav.childNodes[i] ? fondre(nav.childNodes[i], b) : nav.append(b)));
+
+  const [point, texte] = situation();
+  document.getElementById("pied").replaceChildren(el("i", { class: "dot " + point }), el("span", {}, texte));
+  dessinerDialogue();
+  signalerChamp();
+}
+
+/* ---------- dialogues ---------- */
+const dialogue = document.getElementById("dialogue");
+function demander(q) {
+  question = q;
+  dessiner();
+}
+function fermerDialogue() {
+  if (E.saisie) agir("annuler_raccourci");
+  question = null;
+  // Un choix abandonné revient à l'état réel.
+  dessiner();
+}
+function dessinerDialogue() {
+  const s = E.saisie;
+  if (!s && !question) {
+    if (dialogue.open) dialogue.close();
+    dialogue.replaceChildren();
+    return;
+  }
+  const boutons = (oui, o) => el("div", { class: "bt" }, bouton("Annuler", fermerDialogue, "", { autofocus: !s }), el("button", { class: "btn pr", ...o }, oui));
+  const neuf = s
+    ? el("form", { "data-cle": "saisie", onsubmit: (e) => { e.preventDefault(); agir("valider_raccourci"); } },
+        el("h1", { id: "dt" }, "Nouveau raccourci"), el("p", {}, ACTIONS[s.quoi] + ". Appuyez ensemble sur les touches voulues. Échap pour annuler."),
+        el("div", { class: "capt", tabindex: "0", autofocus: true, role: "group", "aria-label": "Touches du raccourci", "aria-live": "polite" }, s.touches || "En attente…"),
+        el("p", { class: "err", role: "alert" }, s.erreur), boutons("Enregistrer", { disabled: !s.touches || !!s.erreur }))
+    : el("form", { "data-cle": question.titre, onsubmit: (e) => { e.preventDefault(); const q = question; question = null; dessiner(); q.faire(); } },
+        el("h1", { id: "dt" }, question.titre), el("p", {}, question.texte), boutons(question.oui));
+  if (dialogue.firstChild) fondre(dialogue.firstChild, neuf);
+  else dialogue.append(neuf);
+  if (!dialogue.open) dialogue.showModal();
+}
+dialogue.addEventListener("cancel", (e) => {
+  e.preventDefault();
+  fermerDialogue();
+});
+// Saisie d'un raccourci : les touches partent à l'application, qui dit si elles conviennent.
+dialogue.addEventListener("keydown", (e) => {
+  if (!E.saisie) return;
+  const seule = !(e.ctrlKey || e.altKey || e.metaKey || e.getModifierState("AltGraph"));
+  if (seule && ["Escape", "Tab", "Enter", " "].includes(e.key)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.repeat || ["Control", "Alt", "Shift", "Meta", "AltGraph"].includes(e.key)) return;
+  // `keyCode` est ici le code virtuel de Windows, celui des raccourcis globaux (la lettre écrite sur
+  // la touche, en AZERTY aussi) ; `code` ne donne que sa place. AltGr vaut Ctrl+Alt pour Windows.
+  const altgr = e.getModifierState("AltGraph");
+  agir("touches", { ctrl: e.ctrlKey || altgr, alt: e.altKey || altgr, maj: e.shiftKey, win: e.metaKey, vk: e.keyCode });
+});
+// Ailleurs qu'ici, les raccourcis de Sooavoice doivent marcher : la saisie s'arrête.
+window.addEventListener("blur", () => { if (E && E.saisie) agir("annuler_raccourci"); });
+
+// Ouvre une page et, si demandé, montre une de ses lignes.
+function aller(cle, nom) {
+  if (!PAGES[cle]) return;
+  // L'application envoie les listes de la page montrée, et les tient à jour.
+  if (page !== cle) window.chrome.webview.postMessage({ type: "page", nom: cle });
+  page = cle;
+  lecture = null;
+  filtre = "";
+  avis = "";
+  champQ.value = "";
+  const o = cle === "vocabulaire" && ONGLETS.find(([, n]) => n === nom);
+  if (o) onglet = o[0];
+  dessiner();
+  const l = nom && [...document.querySelectorAll("#page [data-nom]")].find((x) => x.dataset.nom === nom);
+  if (l) {
+    const pli = l.closest("details");
+    if (pli) pli.open = true;
+    l.classList.add("vu");
+    l.scrollIntoView({ block: "center" });
+    const c = l.querySelector("button, select, input");
+    if (c) c.focus({ preventScroll: true });
+  } else if (nom) {
+    (o ? document.getElementById("t-" + o[0]) : document.getElementById("page")).focus({ preventScroll: true });
+  }
+}
+
+/* ---------- clavier et dictée ---------- */
+// L'application n'accepte de dicter dans cette fenêtre que si un champ de texte a le curseur.
+let champActif = false;
+function signalerChamp() {
+  const a = document.activeElement;
+  const actif = !!a && a.nodeName === "INPUT" && (a.type === "text" || a.type === "search") && !a.disabled;
+  if (actif !== champActif) {
+    champActif = actif;
+    window.chrome.webview.postMessage({ type: "champ", actif });
+  }
+}
+document.addEventListener("focusin", signalerChamp);
+document.addEventListener("focusout", () => setTimeout(signalerChamp, 0));
+champQ.addEventListener("input", dessiner);
+document.addEventListener("keydown", (e) => {
+  if (dialogue.open) return;
+  const t = e.target.closest("[role=tab]");
+  if (t && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    e.preventDefault();
+    const n = ONGLETS.length;
+    const [cle] = ONGLETS[(ONGLETS.findIndex(([c]) => c === onglet) + (e.key === "ArrowRight" ? 1 : n - 1)) % n];
+    choisirOnglet(cle);
+    document.getElementById("t-" + cle).focus();
+  } else if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f") {
+    e.preventDefault();
+    champQ.focus();
+    champQ.select();
+  } else if (e.key === "Escape" && champQ.value) {
+    champQ.value = "";
+    dessiner();
+  } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && e.target.closest(".it")) {
+    e.preventDefault();
+    const b = e.key === "ArrowDown" ? e.target.closest(".it").nextElementSibling : e.target.closest(".it").previousElementSibling;
+    if (b) b.focus();
+  }
+});
+// Rien ne se dépose dans la page (un fichier glissé la remplacerait).
+for (const g of ["dragover", "drop"]) document.addEventListener(g, (e) => e.preventDefault());
+
+document.getElementById("recherche").prepend(icone("loupe", true));
+window.chrome.webview.addEventListener("message", (e) => recevoir(e.data));
+window.chrome.webview.postMessage({ type: "pret" });

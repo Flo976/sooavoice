@@ -512,7 +512,10 @@ fn real_main() -> Result<i32> {
         }
     };
     match cli.cmd {
-        None | Some(Cmd::Run) => return app::run(cli.autostart, cli.apres_plantage),
+        None | Some(Cmd::Run) => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            return app::run(cli.autostart, cli.apres_plantage, win::admin::demande_la_fenetre(&args));
+        }
         Some(Cmd::Quitter) => {
             if win::instance::ask_running_to_quit() {
                 println!("Arrêt demandé à Sooavoice.");
