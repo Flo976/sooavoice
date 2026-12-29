@@ -6,7 +6,7 @@
 use super::*;
 use super::reglages::{refus_de_raccourci, risque_du_dictionnaire, risque_immediat};
 use crate::ui::principale::{
-    self, Evenement, Fenetre, donnees, etat,
+    self, Evenement, Fenetre, Genre, Place, donnees, etat,
     pont::{self, Action, Cible, Demande as DemandePage, Moteur as MoteurVoulu, Reglage as ReglagePage, Vue},
 };
 use crate::win::hotkeys::Touches;
@@ -14,7 +14,11 @@ use crate::win::hotkeys::Touches;
 /// Ce que la page montre en ce moment, et les saisies en cours. Oublié à la fermeture.
 #[derive(Default)]
 pub(super) struct Suivi {
-    vue: Vue,
+    /// La page a demandé son premier état.
+    pub(super) prete: bool,
+    pub(super) vue: Vue,
+    /// La liste des mots à vérifier a été montrée : fermer la fenêtre la remet à plus tard.
+    mots_vus: bool,
     /// La liste des réunions est relue quand la réunion change d'état.
     reunion: &'static str,
     saisie: Option<SaisieRaccourci>,
@@ -36,7 +40,7 @@ const PROCHAIN: &str = "Au prochain démarrage";
 const NON_ENREGISTRE: &str = "Le réglage n'a pas pu être enregistré.";
 
 /// Réponse à la page : réussi ou non, et ce qu'elle affiche (vide : rien).
-type Reponse = (bool, String);
+pub(super) type Reponse = (bool, String);
 
 fn enregistre(ok: bool) -> Reponse {
     (ok, if ok { ENREGISTRE } else { NON_ENREGISTRE }.into())
@@ -46,17 +50,17 @@ fn au_prochain(ok: bool) -> Reponse {
     (ok, if ok { PROCHAIN } else { NON_ENREGISTRE }.into())
 }
 
-fn refus(texte: &str) -> Reponse {
+pub(super) fn refus(texte: &str) -> Reponse {
     (false, texte.into())
 }
 
-fn fait(texte: &str) -> Reponse {
+pub(super) fn fait(texte: &str) -> Reponse {
     (true, texte.into())
 }
 
 const ILLISIBLE: &str = "Ce compte rendu n'est plus lisible, ou a été déplacé.";
 
-fn ouvert(d: &std::path::Path) -> Reponse {
+pub(super) fn ouvert(d: &std::path::Path) -> Reponse {
     match ouvrir_dossier(d) {
         Ok(()) => fait(""),
         Err(e) => refus(&e),
@@ -107,31 +111,38 @@ impl App {
             f.devant();
             return;
         }
-        let Some(version) = principale::version_installee() else {
+        self.sans_webview2 = principale::version_installee().is_none();
+        if self.sans_webview2 {
             warn!("WebView2 absent : grande fenêtre indisponible");
             toast::show(
-                "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Tous les réglages restent dans le menu de l'icône (clic droit).",
+                "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Tous les réglages sont dans le menu de l'icône (clic droit), sous « Réglages ».",
                 ToastKind::Warning,
             );
             return;
-        };
-        let r = config::local_data_dir()
-            .map(|d| dossier_navigateur(&d, foreground::current_process_elevated()))
-            .and_then(|d| Fenetre::ouvrir(self.cfg.ui.fenetre, &d, self.sink.clone()));
-        match r {
+        }
+        match self.ouvrir_navigateur(Genre::Principale, self.cfg.ui.fenetre) {
             Ok(f) => {
-                info!(webview2 = %version, "grande fenêtre ouverte");
+                info!(webview2 = principale::version_installee(), "grande fenêtre ouverte");
                 self.fenetre = Some(f);
             }
             Err(e) => self.panne_fenetre(&format!("{e:#}")),
         }
     }
 
+    pub(super) fn ouvrir_navigateur(&self, genre: Genre, place: Option<Place>) -> Result<Fenetre> {
+        let d = dossier_navigateur(&config::local_data_dir()?, foreground::current_process_elevated());
+        Fenetre::ouvrir(genre, place, &d, self.sink.clone())
+    }
+
     /// Ferme la fenêtre et son navigateur, et retient sa place.
     pub(super) fn fermer_fenetre(&mut self) {
         self.finir_la_saisie();
         let Some(f) = self.fenetre.take() else { return };
-        self.page = Default::default();
+        if std::mem::take(&mut self.page).mots_vus && self.fin.is_none() {
+            // La liste de mots était montrée ici.
+            self.stop_sound();
+            self.meeting.mots.plus_tard();
+        }
         let place = Some(f.place());
         drop(f);
         self.dernieres = Vec::new();
@@ -145,8 +156,10 @@ impl App {
     fn panne_fenetre(&mut self, pourquoi: &str) {
         error!("grande fenêtre : {pourquoi}");
         self.fermer_fenetre();
+        // Le menu de l'icône reprend tous les réglages, jusqu'à ce que la fenêtre remarche.
+        self.sans_webview2 = true;
         toast::show(
-            "La grande fenêtre s'est arrêtée. Rouvrez-la, ou utilisez le menu de l'icône (clic droit) : il garde tous les réglages.",
+            "La grande fenêtre s'est arrêtée. Rouvrez-la, ou utilisez « Réglages » dans le menu de l'icône (clic droit).",
             ToastKind::Error,
         );
     }
@@ -156,12 +169,16 @@ impl App {
             Evenement::Prete => {
                 // Page rechargée après une panne : sa saisie de raccourci n'existe plus.
                 self.finir_la_saisie();
-                self.page = Default::default();
+                self.page = Suivi { prete: true, ..Default::default() };
+                self.sans_webview2 = false;
                 self.refresh_devices();
                 self.autre_pc = crate::distant::Distant::nouveau().and_then(|d| d.nom().map(str::to_string));
                 self.relire_dictees();
                 self.donner_vocabulaire();
+                self.donner_restes();
+                self.suivre_destination();
             }
+            Evenement::Restes(r) => self.on_restes(r),
             Evenement::Vue(v) => {
                 self.page.vue = v;
                 match v {
@@ -169,6 +186,11 @@ impl App {
                     Vue::Reunions => {
                         self.donner_voix();
                         self.donner_reunions();
+                        self.donner_restes();
+                    }
+                    Vue::Mots => {
+                        self.page.mots_vus = true;
+                        self.donner_restes();
                     }
                     Vue::Autre => {}
                 }
@@ -181,12 +203,15 @@ impl App {
             Evenement::Controle { id, mot, regle, risque } => {
                 let r = match risque {
                     Some(r) => {
-                        self.page.a_confirmer = Some((mot, regle));
+                        *self.a_confirmer(id) = Some((mot, regle));
                         refus(&r)
                     }
                     None => self.remplacer(mot, regle),
                 };
-                self.repondre(id, r);
+                match id {
+                    Some(id) => self.repondre(id, r),
+                    None => dialogs::reponse_remplacement(r.0, &r.1),
+                }
             }
             Evenement::DossierChoisi { id, dossier } => {
                 let r = match dossier {
@@ -247,19 +272,25 @@ impl App {
         }
     }
 
-    /// Remplacement demandé par la page (et le mot du vocabulaire, s'il est donné). Risqué, il est
+    /// Remplacement risqué déjà signalé, à la page (`id`) ou dans le dialogue.
+    fn a_confirmer(&mut self, id: Option<u64>) -> &mut Option<(Option<String>, Replacement)> {
+        if id.is_some() { &mut self.page.a_confirmer } else { &mut self.regle_a_confirmer }
+    }
+
+    /// Remplacement demandé par la page (et le mot du vocabulaire, s'il est donné), ou par le dialogue
+    /// « Remplacements » (sans `id`). Risqué, il est
     /// signalé une première fois, puis accepté si la même demande revient. None : la réponse vient
     /// d'un autre fil, le dictionnaire pouvant être lent.
-    fn demander_remplacement(&mut self, id: u64, mot: Option<String>, regle: Replacement) -> Option<Reponse> {
+    pub(super) fn demander_remplacement(&mut self, id: Option<u64>, mot: Option<String>, regle: Replacement) -> Option<Reponse> {
         if let Err(e) = dialogs::validate_replacement(&regle.from, &regle.to, self.vocab.replacements()) {
             return Some(refus(&e));
         }
         let demande = (mot, regle);
-        if self.page.a_confirmer.take().as_ref() == Some(&demande) {
+        if self.a_confirmer(id).take().as_ref() == Some(&demande) {
             return Some(self.remplacer(demande.0, demande.1));
         }
         if let Some(risque) = risque_immediat(&demande.1, self.vocab.replacements(), &self.cfg.commands, &self.cfg.pilot) {
-            self.page.a_confirmer = Some(demande);
+            *self.a_confirmer(id) = Some(demande);
             return Some(refus(&risque));
         }
         let sink = self.sink.clone();
@@ -303,7 +334,7 @@ impl App {
 
     /// Lit un fichier sur un autre fil. Une lecture à la fois : la dernière demandée arrive en
     /// dernier, avec l'état le plus récent.
-    fn lire_a_part(&self, f: impl FnOnce() -> Evenement + Send + 'static) {
+    pub(super) fn lire_a_part(&self, f: impl FnOnce() -> Evenement + Send + 'static) {
         static UNE: Mutex<()> = Mutex::new(());
         let sink = self.sink.clone();
         let r = std::thread::Builder::new().name("sv-lecture".into()).spawn(move || {
@@ -313,6 +344,26 @@ impl App {
         if let Err(e) = r {
             warn!("lecture pour la grande fenêtre : {e}");
         }
+    }
+
+    /// Envoie un compte rendu à la page, puis la réponse à sa demande `id`.
+    pub(super) fn lire_reunion(&self, id: u64, nom: String) {
+        let racine = self.dossier_reunions();
+        let sink = self.sink.clone();
+        self.lire_a_part(move || {
+            let r = donnees::compte_rendu(&racine, &nom, chrono::Local::now().date_naive());
+            let (ok, texte) = match r {
+                Ok(c) => {
+                    sink.send(AppEvent::Principale(Evenement::Donnees(pont::donnees("compte_rendu", &c))));
+                    (true, String::new())
+                }
+                Err(e) => {
+                    warn!("compte rendu : {e:#}");
+                    (false, ILLISIBLE.to_string())
+                }
+            };
+            Evenement::Reponse { id, ok, texte }
+        });
     }
 
     fn donner_voix(&self) {
@@ -344,6 +395,7 @@ impl App {
         self.cfg.meeting.output_dir = d;
         info!("dossier des réunions changé");
         self.donner_reunions();
+        self.donner_restes();
         enregistre(self.save_config())
     }
 
@@ -498,7 +550,7 @@ impl App {
             }
             Action::AfficherReunion => {
                 if self.meeting.finished.is_some() {
-                    self.open_naming_screen(None);
+                    self.nommer();
                 } else if let Some(w) = &self.meeting.window {
                     w.show();
                 } else {
@@ -506,7 +558,7 @@ impl App {
                 }
                 fait("")
             }
-            Action::AjouterMot { mot, regle: Some(r) } => return self.demander_remplacement(id, Some(mot), r),
+            Action::AjouterMot { mot, regle: Some(r) } => return self.demander_remplacement(Some(id), Some(mot), r),
             Action::AjouterMot { mot, regle: None } => match self.ajouter_mot(&mot) {
                 Ok(AddOutcome::Added) => fait("Ajouté au vocabulaire"),
                 Ok(AddOutcome::AlreadyPresent) => fait("Déjà dans le vocabulaire"),
@@ -522,7 +574,7 @@ impl App {
                 }
                 Err(e) => refus(&format!("Mot non retiré : {e:#}")),
             },
-            Action::Remplacer(r) => return self.demander_remplacement(id, None, r),
+            Action::Remplacer(r) => return self.demander_remplacement(Some(id), None, r),
             Action::RetirerRemplacement(de) => match self.vocab.remove_replacement(&de) {
                 Ok(_) => {
                     self.push_vocab();
@@ -593,23 +645,12 @@ impl App {
             }
             Action::ChoisirDossierReunions => return self.choisir_dossier(id),
             Action::DossierReunionsOrigine => self.regler_dossier_reunions(None),
+            Action::Mots(a) => self.agir_mots(a),
+            Action::ReprendreMots(nom) => self.reprendre_la_reunion(&nom),
+            // Boutons de l'autre fenêtre.
+            Action::Fin(_) => refus("Demande refusée."),
             Action::LireReunion(nom) => {
-                let racine = self.dossier_reunions();
-                let sink = self.sink.clone();
-                self.lire_a_part(move || {
-                    let r = donnees::compte_rendu(&racine, &nom, chrono::Local::now().date_naive());
-                    let (ok, texte) = match r {
-                        Ok(c) => {
-                            sink.send(AppEvent::Principale(Evenement::Donnees(pont::donnees("compte_rendu", &c))));
-                            (true, String::new())
-                        }
-                        Err(e) => {
-                            warn!("compte rendu : {e:#}");
-                            (false, ILLISIBLE.to_string())
-                        }
-                    };
-                    Evenement::Reponse { id, ok, texte }
-                });
+                self.lire_reunion(id, nom);
                 return None;
             }
             Action::CopierReunion(nom) => {
@@ -661,8 +702,14 @@ impl App {
     }
 
     pub(super) fn montrer_etat(&mut self) {
-        let Some(f) = &self.fenetre else { return };
+        if self.fenetre.is_none() && self.fin.is_none() {
+            return;
+        }
         let e = self.etat_page();
+        if let Some(f) = &self.fin {
+            f.montrer(&e);
+        }
+        let Some(f) = &self.fenetre else { return };
         f.montrer(&e);
         // Compte rendu écrit, renommé ou abandonné : la liste montrée est relue.
         if std::mem::replace(&mut self.page.reunion, e.reunion.etat) != e.reunion.etat && self.page.vue == Vue::Reunions {
@@ -746,7 +793,9 @@ impl App {
             historique_actif: c.history.enabled,
             historique_jours: c.history.retention_days,
             dictees: etat::dictees(&self.dernieres, chrono::Local::now().date_naive()),
-            a_verifier: etat::AVerifier::default(),
+            a_verifier: m.mots.a_verifier(chrono::Local::now().date_naive()),
+            mots: m.mots.etat_mots(),
+            fin: m.mots.etat_fin(),
             linux: c.relays.iter().map(|r| r.screen.clone()).collect(),
             distant: self.autre_pc.clone(),
         }

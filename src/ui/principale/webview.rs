@@ -5,8 +5,8 @@
 //! empruntée : ils ne font que valider et envoyer un `AppEvent`.
 
 use super::pont::{Pont, Recu, Refus};
-use super::{Evenement, etat};
-use crate::types::{AppEvent, EventSink};
+use super::{Evenement, Genre, etat};
+use crate::types::EventSink;
 use crate::win::foreground::CHAMP_DE_PAGE;
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -40,11 +40,14 @@ const ARGUMENTS: &str = "--disable-background-networking --disable-component-upd
 const INDEX: &str = include_str!("../../../assets/interface/index.html");
 
 /// Fichier de la page : (contenu, type). None : rien d'autre n'existe.
-pub fn fichier(nom: &str, sombre: bool) -> Option<(Vec<u8>, &'static str)> {
+pub fn fichier(nom: &str, genre: Genre, sombre: bool) -> Option<(Vec<u8>, &'static str)> {
     Some(match nom {
         // Le thème est écrit dans la page : elle ne s'ouvre jamais dans l'autre couleur.
         "" => {
-            let page = if sombre { INDEX.replace("data-theme=\"clair\"", "data-theme=\"sombre\"") } else { INDEX.to_string() };
+            let mut page = if sombre { INDEX.replace("data-theme=\"clair\"", "data-theme=\"sombre\"") } else { INDEX.to_string() };
+            if genre == Genre::Fin {
+                page = page.replace("data-vue=\"principale\"", "data-vue=\"fin\"").replace("<title>Sooavoice<", "<title>Fin de réunion<");
+            }
             (page.into_bytes(), "text/html; charset=utf-8")
         }
         "app.css" => (include_bytes!("../../../assets/interface/app.css").to_vec(), "text/css; charset=utf-8"),
@@ -83,6 +86,7 @@ fn oublier_les_variables() {
 
 /// Navigateur d'une fenêtre. Vide tant que la création n'est pas finie.
 pub struct Navigateur {
+    genre: Genre,
     hwnd: HWND,
     sink: EventSink,
     ferme: Cell<bool>,
@@ -99,9 +103,10 @@ pub struct Navigateur {
 
 impl Navigateur {
     /// Lance la création et rend la main tout de suite. `dossier` : données du navigateur.
-    pub fn creer(hwnd: HWND, dossier: &Path, sombre: bool, sink: EventSink) -> anyhow::Result<Rc<Self>> {
+    pub fn creer(genre: Genre, hwnd: HWND, dossier: &Path, sombre: bool, sink: EventSink) -> anyhow::Result<Rc<Self>> {
         std::fs::create_dir_all(dossier)?;
         let n = Rc::new(Self {
+            genre,
             hwnd,
             sink,
             ferme: Cell::new(false),
@@ -159,7 +164,7 @@ impl Navigateur {
     }
 
     fn envoyer(&self, e: Evenement) {
-        self.sink.send(AppEvent::Principale(e));
+        self.sink.send(self.genre.evenement(e));
     }
 
     fn preparer(self: Rc<Self>, env: &ICoreWebView2Environment, c: &ICoreWebView2Controller) -> windows::core::Result<()> {
@@ -203,7 +208,7 @@ impl Navigateur {
                     let mut u = PWSTR::null();
                     a.Request()?.Uri(&mut u)?;
                     let u = CoTaskMemPWSTR::from(u).to_string();
-                    let f = u.strip_prefix(ORIGINE).and_then(|n| fichier(n, moi.sombre.get()));
+                    let f = u.strip_prefix(ORIGINE).and_then(|n| fichier(n, moi.genre, moi.sombre.get()));
                     let (code, corps, genre) = f.map_or((404, Vec::new(), "text/plain"), |(c, g)| (200, c, g));
                     let flux = SHCreateMemStream(Some(&corps));
                     let tete = format!(
@@ -265,7 +270,7 @@ impl Navigateur {
                     match genre {
                         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED if !moi.rechargee.replace(true) => {
                             moi.prete.set(false);
-                            CHAMP_DE_PAGE.store(false, Ordering::Relaxed);
+                            moi.champ(false);
                             p.ok_or(E_POINTER)?.Reload()?;
                         }
                         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED | COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => {
@@ -315,11 +320,21 @@ impl Navigateur {
                 self.dernier_etat.borrow_mut().clear();
                 self.envoyer(Evenement::Prete);
             }
-            Ok(Recu::Champ(actif)) => CHAMP_DE_PAGE.store(actif, Ordering::Relaxed),
+            Ok(Recu::Champ(actif)) => self.champ(actif),
             Ok(Recu::Vue(v)) => self.envoyer(Evenement::Vue(v)),
             Ok(Recu::Demande { id, quoi }) => self.envoyer(Evenement::Demande { id, quoi }),
             Err(Refus::Ignore(motif)) => warn!("grande fenêtre : {motif}"),
             Err(Refus::Reponse { id, motif }) => self.repondre(id, false, &motif),
+        }
+    }
+
+    /// Note que le curseur est dans un champ de cette fenêtre, ou n'y est plus (l'autre a pu le prendre).
+    fn champ(&self, actif: bool) {
+        let moi = self.hwnd.0 as isize;
+        if actif {
+            CHAMP_DE_PAGE.store(moi, Ordering::Relaxed);
+        } else {
+            let _ = CHAMP_DE_PAGE.compare_exchange(moi, 0, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 
@@ -414,7 +429,7 @@ impl Navigateur {
     pub fn fermer(&self) {
         self.ferme.set(true);
         self.prete.set(false);
-        CHAMP_DE_PAGE.store(false, Ordering::Relaxed);
+        self.champ(false);
         self.page.borrow_mut().take();
         let c = self.controleur.borrow_mut().take();
         if let Some(c) = c {

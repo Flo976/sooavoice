@@ -1,6 +1,6 @@
 //! Fenêtre au premier plan, processus cible, élévation (UIPI) et état des touches de modification.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
@@ -44,8 +44,9 @@ const SHELL_CLASSES: &[&str] = &[
 /// (bouton flottant, fenêtre cachée de l'icône et de ses menus…) sont refusées.
 const OWN_EDITABLE_CLASSES: &[&str] = &["SooavoiceDialog", "Edit"];
 
-/// Un champ de texte de la grande fenêtre a le curseur (dit par sa page) : on peut y dicter.
-pub static CHAMP_DE_PAGE: AtomicBool = AtomicBool::new(false);
+/// Fenêtre à page web (la grande, ou la fin de réunion) dont un champ de texte a le curseur, dit par
+/// sa page : on peut y dicter. 0 : aucune.
+pub static CHAMP_DE_PAGE: AtomicIsize = AtomicIsize::new(0);
 
 /// Exécutables de terminaux : une phrase dictée qui y arrive peut être exécutée (une fin de ligne,
 /// un collage multiligne). Comparaison sans tenir compte de la casse.
@@ -93,7 +94,7 @@ pub fn class_name(hwnd: isize) -> String {
 /// Classe, focus et mode menu du thread de la fenêtre au premier plan.
 pub fn target_details(w: &WindowInfo) -> TargetDetails {
     let class = class_name(w.hwnd);
-    let champ_de_page = class == crate::ui::principale::CLASSE && CHAMP_DE_PAGE.load(Ordering::Relaxed);
+    let champ_de_page = class == crate::ui::principale::CLASSE && CHAMP_DE_PAGE.load(Ordering::Relaxed) == w.hwnd;
     // SAFETY : structure locale de la taille annoncée.
     unsafe {
         let tid = GetWindowThreadProcessId(HWND(w.hwnd as *mut core::ffi::c_void), None);

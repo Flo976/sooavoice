@@ -630,7 +630,7 @@ enum FallbackKind {
     /// VRAM insuffisante (jeu, autre appli) : retour automatique quand elle se libère.
     Vram,
     /// GPU trop lent (occupé), erreur CUDA, arrêt brutal précédent, GPU absent ou désactivé :
-    /// pas de retour automatique (menu « Réessayer le GPU »).
+    /// pas de retour automatique (menu « Réessayer la carte graphique »).
     Other,
 }
 
@@ -768,7 +768,7 @@ impl Core {
         }
     }
 
-    /// Chargement initial (ou « Réessayer le GPU ») : GPU si possible, sinon CPU (§2.4).
+    /// Chargement initial (ou « Réessayer la carte graphique ») : GPU si possible, sinon CPU (§2.4).
     fn init(&mut self) {
         if let Some(reason) = self.why_not_gpu() {
             self.to_cpu(reason, FallbackKind::Other);
@@ -910,7 +910,7 @@ impl Core {
 
     /// Mode CPU de secours pour manque de VRAM, écoute coupée, inactif depuis longtemps et VRAM
     /// de nouveau disponible : retour au GPU. Jamais après un repli « GPU trop lent », une erreur
-    /// CUDA ou un arrêt brutal (va-et-vient, plantage répété) : menu « Réessayer le GPU ».
+    /// CUDA ou un arrêt brutal (va-et-vient, plantage répété) : menu « Réessayer la carte graphique ».
     fn maybe_auto_retry(&mut self) {
         if self.force_cpu
             || !self.settings.prefer_gpu
@@ -1289,7 +1289,7 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::UpdateVocab(vocab));
     }
 
-    /// Nouvelle tentative GPU (menu « Réessayer le GPU »).
+    /// Nouvelle tentative GPU (menu « Réessayer la carte graphique »).
     pub fn retry_gpu(&self) {
         let _ = self.cmd.send(Cmd::RetryGpu);
     }

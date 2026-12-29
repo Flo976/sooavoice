@@ -1,6 +1,8 @@
 "use strict";
-// Page de la grande fenêtre. Elle ne garde aucun réglage : elle dessine l'état et les listes reçus de
+// Page de la grande fenêtre, et de la petite fenêtre de fin de réunion (`FIN`). Elle ne garde aucun réglage : elle dessine l'état et les listes reçus de
 // l'application, et envoie des valeurs voulues. Tout texte passe par `textContent` : jamais de HTML construit.
+
+const FIN = document.documentElement.dataset.vue === "fin";
 
 /* ---------- briques ---------- */
 const SVG = "http://www.w3.org/2000/svg";
@@ -17,6 +19,7 @@ const ICONES = {
   coche: ["M5 12.500l4.500 4.500L19 7.500"],
   retour: ["M15 5l-7 7 7 7"],
   croix: ["M6 6l12 12M18 6L6 18"],
+  lecture: ["M8 5l11 7-11 7z"],
 };
 function icone(nom, petite) {
   const s = document.createElementNS(SVG, "svg");
@@ -75,6 +78,7 @@ function recevoir(m) {
     E = m.etat;
     dessiner();
   } else if (m.type === "donnees") {
+    if (m.nom === "aller") return aller(m.valeur.page, m.valeur.nom);
     if (m.nom === "compte_rendu") {
       if (page !== "reunions") return;
       lecture = m.valeur;
@@ -94,9 +98,13 @@ function recevoir(m) {
     }
     // Sous le formulaire : l'avertissement demande une seconde validation.
     if (saisie && !m.ok && page === "vocabulaire") avis = m.texte;
+    // Sous le mot, de même.
+    const corrige = cle.startsWith("a:mot_corriger:");
+    if (cle.startsWith("a:mot_")) avisMot = corrige && !m.ok ? m.texte : "";
+    if (cle.startsWith("a:mots_ajouter:") && m.ok) for (const c of document.querySelectorAll("[data-ajout]")) c.value = "";
     // Refus : la commande cliquée revient à l'état réel.
     if (E) dessiner();
-    if (m.texte && !(avis && avis === m.texte)) dire(m.texte, !m.ok);
+    if (m.texte && !(avis && avis === m.texte) && !(corrige && !m.ok)) dire(m.texte, !m.ok);
   }
 }
 
@@ -107,7 +115,7 @@ function dire(texte, erreur) {
   clearTimeout(effacer);
   e.replaceChildren(...(erreur ? [texte] : [icone("coche", true), texte]));
   e.className = erreur ? "saved on no" : "saved on";
-  effacer = setTimeout(() => e.classList.remove("on"), erreur ? 8000 : 2600);
+  effacer = setTimeout(() => e.classList.remove("on"), erreur ? 8000 : Math.max(2600, texte.length * 70));
 }
 
 /* ---------- commandes ---------- */
@@ -235,6 +243,7 @@ const ONGLETS = [["mots", "Mots"], ["remplacements", "Remplacements"], ["verifie
 function choisirOnglet(cle) {
   onglet = cle;
   avis = "";
+  annoncerPage();
   dessiner();
 }
 const messageAvis = () => el("p", { class: "err", role: "alert" }, avis);
@@ -270,12 +279,92 @@ const VOCABULAIRE = {
       el("p", { class: "sp apres" }, "Ces remplacements se font partout, en dictée comme en réunion. Évitez les mots courants."),
     ];
   },
-  // Emplacement de la liste « Mots à vérifier », remplie par son propre chantier.
   verifier() {
-    const n = E.a_verifier.nombre;
-    return [el("div", { class: "card", id: "a-verifier" }, vide(n ? pluriel(n, "mot", "mots") + " à vérifier" + (E.a_verifier.titre ? ", " + E.a_verifier.titre : "") + "." : "Rien à vérifier."))];
+    const m = E.mots;
+    const autres = E.a_verifier.restes.filter((r) => !m || r.dossier !== m.dossier);
+    if (!m && !autres.length) return [carte(vide("Rien à vérifier."))];
+    return [
+      m && el("div", { class: "vtop" },
+        el("p", {}, aVerifier().length
+          ? m.titre + (m.quand ? ", " + m.quand : "") + ". C'est facultatif." + (m.ecoute ? "" : " Le son de la réunion est effacé, l'écoute n'est plus possible.")
+          : m.titre + " : tout est vérifié."),
+        aVerifier().length > 0 && bouton("Tout ignorer", () => agir("mots_tout_ignorer"), "li")),
+      m && motsAVerifier(),
+      autres.length > 0 && [m && titre("Autres réunions"),
+        carte(autres.map((r) => el("div", { class: "line b" },
+          el("div", { class: "l tout" }, el("b", {}, r.titre), el("div", { class: "sp" }, pluriel(r.nombre, "mot", "mots") + " à vérifier" + (r.quand ? ", " + r.quand : ""))),
+          bouton("Vérifier", () => agir("mots_reprendre", r.dossier), "sm", { "aria-label": "Vérifier les mots de " + r.titre }))))],
+    ];
   },
 };
+
+/* Mots à vérifier */
+let motOuvert = null; // numéro du mot déplié
+let listeMontree = ""; // dossier de la liste dont `motOuvert` fait partie
+let motVoulu = null; // cliqué dans un compte rendu : { dossier, id }, en attendant sa liste
+let avisMot = ""; // sous le mot déplié
+const aVerifier = () => (E.mots ? E.mots.lignes.filter((l) => !l.sort) : []);
+const resteDe = (dossier) => (E.a_verifier.restes.find((r) => r.dossier === dossier) || { nombre: 0 }).nombre;
+// Déplie le mot suivant quand le mot déplié vient d'être traité ; vrai si le mot déplié a changé.
+function suivreLeMot() {
+  const m = E.mots;
+  if (!m) return false;
+  const avant = motOuvert;
+  if (motVoulu && motVoulu.dossier === m.dossier) {
+    motOuvert = motVoulu.id;
+    motVoulu = null;
+    listeMontree = m.dossier;
+    avisMot = "";
+    return true;
+  }
+  const i = m.lignes.findIndex((l) => l.id === motOuvert);
+  if (listeMontree !== m.dossier || (i >= 0 && m.lignes[i].sort)) {
+    const reste = aVerifier();
+    const suivant = (listeMontree === m.dossier && m.lignes.slice(i + 1).find((l) => !l.sort)) || reste[0];
+    motOuvert = suivant ? suivant.id : null;
+    listeMontree = m.dossier;
+    avisMot = "";
+  }
+  return motOuvert !== avant;
+}
+const SORTS = { corrige: ["ok", "Corrigé"], juste: ["ok", "Correct"], ignore: ["", "Ignoré"] };
+function mot(l) {
+  const ouvert = motOuvert === l.id && !l.sort;
+  const [classe, sort] = SORTS[l.sort] || [];
+  return el("section", { class: ouvert ? "word cur" : "word", "data-cle": "mot " + E.mots.dossier + " " + l.id },
+    el("button", { type: "button", class: "hd", "aria-expanded": String(ouvert), disabled: !!l.sort, onclick: () => { motOuvert = ouvert ? null : l.id; avisMot = ""; dessiner(); } },
+      el("b", {}, l.entendu),
+      l.sort === "corrige" ? el("span", {}, "devient ", el("b", {}, l.bon)) : !ouvert && !l.sort && el("span", { class: "sp" }, l.proposition ? "peut-être « " + l.proposition + " »" : "nom inconnu"),
+      el("span", { class: "x" }, sort ? el("span", { class: "tag " + classe }, sort + (l.retenu ? ", retenu" : "")) : "entendu " + l.fois + " fois")),
+    ouvert && el("div", { class: "in2" },
+      el("div", { class: "ctx" }, el("p", {}, "« ", l.avant, el("mark", {}, l.entendu), l.apres, " »"),
+        E.mots.ecoute ? bouton([icone("lecture", true), "Écouter"], () => agir("mot_ecouter", l.id), "sm", { "aria-label": "Écouter le passage de " + l.entendu }) : el("span", { class: "sp" }, "Son effacé")),
+      el("form", { class: "ed", oninput: () => { if (avisMot) { avisMot = ""; dessiner(); } },
+        onsubmit: (e) => { e.preventDefault(); const t = e.target.parentNode.querySelector("[data-toujours]"); agir("mot_corriger", { id: l.id, bon: e.target.elements[0].value, toujours: !!t && t.checked }); } },
+        champ("Bonne écriture de " + l.entendu, "Écrivez le bon nom", 60, { value: l.proposition }),
+        el("button", { class: "btn pr" }, "Corriger"),
+        bouton("C'est juste", () => agir("mot_juste", l.id)), bouton("Ignorer", () => agir("mot_ignorer", l.id), "li")),
+      el("p", { class: "err", role: "alert" }, avisMot),
+      l.courant
+        ? el("p", { class: "sp" }, "« " + l.entendu + " » est aussi un mot courant. Seul ce passage sera corrigé et rien ne sera retenu, pour ne pas gêner vos dictées.")
+        : l.remplacable && el("label", { class: "chk" }, el("input", { type: "checkbox", "data-toujours": true, onchange: () => { if (avisMot) { avisMot = ""; dessiner(); } } }),
+            el("span", {}, "Toujours remplacer « " + l.entendu + " », même en dictée", l.deja_corrige && el("small", {}, "Vous avez déjà corrigé ce nom après une autre réunion.")))));
+}
+function motsAVerifier() {
+  const m = E.mots;
+  return [
+    el("label", { class: "chk ret", hidden: !aVerifier().length }, el("input", { type: "checkbox", "data-reel": true, checked: m.retenir, onchange: (e) => agir("mots_retenir", e.target.checked) }), el("span", {}, "Retenir ces noms pour les prochaines fois")),
+    el("div", { class: "words" }, m.lignes.map(mot)),
+    el("form", { class: "tools", onsubmit: (e) => { e.preventDefault(); agir("mots_ajouter", e.target.elements[0].value); } },
+      champ("Un autre nom à retenir", "Un autre nom à retenir", 60, { "data-ajout": true }), el("button", { class: "btn" }, "Ajouter")),
+  ];
+}
+// Ouvre la liste d'une réunion, au mot demandé s'il y en a un.
+function verifierReunion(dossier, id) {
+  motVoulu = id ? { dossier, id } : null;
+  agir("mots_reprendre", dossier);
+  aller("vocabulaire", "Mots à vérifier");
+}
 
 /* Réunions */
 function listeReunions() {
@@ -283,17 +372,22 @@ function listeReunions() {
   if (!L.reunions.length) return vide("Vos comptes rendus apparaîtront ici.");
   return L.reunions.map((r) => el("div", { class: "line b" },
     el("div", { class: "l tout" }, el("b", {}, r.titre), el("div", { class: "sp" }, r.detail)),
-    r.a_verifier > 0 && bouton(pluriel(r.a_verifier, "mot", "mots") + " à vérifier", () => aller("vocabulaire", "Mots à vérifier"), "li sm"),
+    resteDe(r.dossier) > 0 && bouton(pluriel(resteDe(r.dossier), "mot", "mots") + " à vérifier", () => verifierReunion(r.dossier), "li sm"),
     bouton("Ouvrir", () => agir("lire_reunion", r.dossier), "sm", { "aria-label": "Ouvrir " + r.titre })));
 }
 function compteRendu(c) {
+  const n = resteDe(c.dossier);
+  const fini = (id) => E.mots && E.mots.dossier === c.dossier && !aVerifier().some((l) => l.id === id);
+  const texte = (t) => t.morceaux.map(([x, id]) => id && n && !fini(id) ? el("button", { type: "button", class: "dw", title: "À vérifier", onclick: () => verifierReunion(c.dossier, id) }, x) : x);
+  const souligne = c.tours.some((t) => t.morceaux.some(([, id]) => id && n && !fini(id)));
   return [
     el("div", { class: "retour" }, el("button", { type: "button", class: "btn li sm", onclick: () => aller("reunions") }, icone("retour", true), "Réunions")),
     entete(c.titre, c.detail),
-    el("div", { class: "tools" }, bouton("Copier le texte", () => agir("copier_reunion", c.dossier)), bouton("Ouvrir le dossier", () => agir("ouvrir_reunion", c.dossier))),
+    el("div", { class: "tools" }, n > 0 && bouton("Vérifier " + pluriel(n, "mot", "mots"), () => verifierReunion(c.dossier), "pr"), bouton("Copier le texte", () => agir("copier_reunion", c.dossier)), bouton("Ouvrir le dossier", () => agir("ouvrir_reunion", c.dossier))),
+    souligne && el("p", { class: "sp" }, "Les mots soulignés en pointillés sont à vérifier. Cliquez dessus pour les corriger."),
     el("div", { class: "lire" }, c.tours.length ? c.tours.map((t) => t.qui
-      ? el("p", {}, el("span", { class: "who v" + (t.voix && ((t.voix - 1) % 3) + 1) }, el("span", { class: "mono" }, t.heure), t.qui), t.texte)
-      : el("p", { class: "sp" }, el("span", { class: "mono" }, t.heure), t.texte)) : el("p", {}, "Aucune parole transcrite.")),
+      ? el("p", {}, el("span", { class: "who v" + (t.voix && ((t.voix - 1) % 3) + 1) }, el("span", { class: "mono" }, t.heure), t.qui), texte(t))
+      : el("p", { class: "sp" }, el("span", { class: "mono" }, t.heure), texte(t))) : el("p", {}, "Aucune parole transcrite.")),
   ];
 }
 const voixMemorisees = () => !L.voix ? vide("Chargement…") : !L.voix.length ? vide("Aucune voix mémorisée.")
@@ -566,7 +660,7 @@ function fondre(a, b) {
   const [va, vb] = [[...a.childNodes], [...b.childNodes]];
   vb.forEach((n, i) => (va[i] ? fondre(va[i], n) : a.append(n)));
   va.slice(vb.length).forEach((n) => n.remove());
-  if (a.nodeName === "INPUT" && a.type === "radio") a.checked = b.checked;
+  if (a.nodeName === "INPUT" && (a.type === "radio" || "reel" in a.dataset)) a.checked = b.checked;
   if (valeur != null) a.value = valeur;
   if (a.nodeName === "SELECT") a.value = b.value;
 }
@@ -578,6 +672,20 @@ function dessiner() {
   if (!E) return;
   numero = 0;
   document.documentElement.dataset.theme = E.sombre ? "sombre" : "clair";
+  const dansMot = !!document.activeElement.closest(".word");
+  const voulu = !!motVoulu;
+  const change = suivreLeMot();
+  if (FIN) dessinerFin();
+  else dessinerPage();
+  // Mot traité : le suivant prend le clavier, puis ce qui termine la liste.
+  if (change && (dansMot || voulu)) {
+    const c = document.querySelector(".word.cur .f") || document.querySelector("#bas .pr") || document.getElementById("t-verifier");
+    if (c) c.focus();
+    if (c && voulu) c.scrollIntoView({ block: "center" });
+  }
+  signalerChamp();
+}
+function dessinerPage() {
   const q = champQ.value.trim();
   const corps = document.getElementById("page");
   const neuf = el("div", { class: "in", "data-cle": q ? "recherche" : page === "reunions" && lecture ? "lecture " + lecture.dossier : page }, q ? resultats(q) : PAGES[page]());
@@ -596,7 +704,55 @@ function dessiner() {
   const [point, texte] = situation();
   document.getElementById("pied").replaceChildren(el("i", { class: "dot " + point }), el("span", {}, texte));
   dessinerDialogue();
-  signalerChamp();
+}
+
+/* ---------- fin de réunion ---------- */
+const ETAPES = ["Qui parlait ?", "Mots à vérifier (facultatif)", "Terminé"];
+const BILAN = {
+  recherche: () => [[el("h1", { tabindex: "-1" }, "Le compte rendu est enregistré"), el("p", { role: "status" }, "Sooavoice cherche les noms à vérifier…")], [bouton("Passer", () => agir("fin_terminer"))]],
+  mots: () => {
+    const n = aVerifier().length;
+    return [[el("h1", { tabindex: "-1" }, n ? pluriel(n, "mot", "mots") + " à vérifier" : "Tout est vérifié"), el("p", {}, "Le compte rendu est déjà enregistré. Vous pouvez vous arrêter quand vous voulez."), E.mots && motsAVerifier()],
+      n ? [bouton("Tout ignorer", () => agir("mots_tout_ignorer"), "li"), bouton("Finir plus tard", () => agir("fin_terminer"))] : [bouton("Terminer", () => agir("fin_terminer"), "pr")],
+      E.mots && E.mots.ecoute ? "Le son est effacé à la fin, 30 minutes au plus tard." : "Le son de la réunion est effacé."];
+  },
+  fini: () => {
+    const f = E.fin;
+    return [[el("h1", { tabindex: "-1" }, "Le compte rendu est prêt"), el("p", {}, f.titre + ", " + f.detail + "."),
+      carte(
+        ligne(f.corriges ? pluriel(f.corriges, "mot corrigé", "mots corrigés") + " dans le compte rendu" : "Aucun mot corrigé",
+          contenu(f.restants > 0 && bouton(f.restants > 1 ? "Voir les " + f.restants + " restants" : "Voir le mot restant", () => agir("fin_restants"), "li")),
+          { aide: f.retenus ? pluriel(f.retenus, "nom retenu", "noms retenus") + " pour les prochaines fois." : "" }),
+        ligne("Son de la réunion", contenu(el("span", { class: f.son_efface ? "tag ok" : "tag" }, f.son_efface ? "Effacé" : "Effacement en cours")), { aide: "Seul le texte est gardé." }))],
+      [bouton("Ouvrir le dossier", () => agir("fin_dossier")), bouton("Lire le compte rendu", () => agir("fin_lire"), "pr")]];
+  },
+};
+function dessinerFin() {
+  if (!E.fin) return;
+  const etape = E.fin.etape;
+  const i = etape === "fini" ? 2 : 1;
+  const [corps, boutons, note] = BILAN[etape]();
+  const zone = (cle, neuf) => {
+    const z = document.getElementById(cle);
+    z.hidden = false;
+    if (z.firstChild) fondre(z.firstChild, neuf);
+    else z.append(neuf);
+    return z;
+  };
+  document.getElementById("etapes").hidden = false;
+  document.getElementById("etapes").replaceChildren(...ETAPES.map((nom, j) =>
+    el("li", { class: j < i ? "ok" : null, "aria-current": j === i ? "step" : null }, el("i", { "aria-hidden": "true" }, j < i ? icone("coche", true) : String(j + 1)), nom)));
+  const p = zone("page", el("div", { class: "in", "data-cle": etape }, corps));
+  const bas = document.getElementById("bas");
+  bas.hidden = false;
+  const neuf = el("footer", {}, el("span", { class: "l" }, note || ""), boutons);
+  [...neuf.childNodes].forEach((b, k) => (bas.childNodes[k] ? fondre(bas.childNodes[k], b) : bas.append(b)));
+  [...bas.childNodes].slice(boutons.length + 1).forEach((b) => b.remove());
+  if (montree !== etape) {
+    p.scrollTop = 0;
+    p.querySelector("h1").focus({ preventScroll: true });
+  }
+  montree = etape;
 }
 
 /* ---------- dialogues ---------- */
@@ -648,13 +804,19 @@ dialogue.addEventListener("keydown", (e) => {
   agir("touches", { ctrl: e.ctrlKey || altgr, alt: e.altKey || altgr, maj: e.shiftKey, win: e.metaKey, vk: e.keyCode });
 });
 // Ailleurs qu'ici, les raccourcis de Sooavoice doivent marcher : la saisie s'arrête.
-window.addEventListener("blur", () => { if (E && E.saisie) agir("annuler_raccourci"); });
+window.addEventListener("blur", () => { if (!FIN && E && E.saisie) agir("annuler_raccourci"); });
+
+// L'application envoie les listes de la page montrée, et les tient à jour.
+let annoncee = "accueil";
+function annoncerPage() {
+  const nom = page === "vocabulaire" && onglet === "verifier" ? "a_verifier" : page;
+  if (nom !== annoncee) window.chrome.webview.postMessage({ type: "page", nom });
+  annoncee = nom;
+}
 
 // Ouvre une page et, si demandé, montre une de ses lignes.
 function aller(cle, nom) {
   if (!PAGES[cle]) return;
-  // L'application envoie les listes de la page montrée, et les tient à jour.
-  if (page !== cle) window.chrome.webview.postMessage({ type: "page", nom: cle });
   page = cle;
   lecture = null;
   filtre = "";
@@ -662,6 +824,7 @@ function aller(cle, nom) {
   champQ.value = "";
   const o = cle === "vocabulaire" && ONGLETS.find(([, n]) => n === nom);
   if (o) onglet = o[0];
+  annoncerPage();
   dessiner();
   const l = nom && [...document.querySelectorAll("#page [data-nom]")].find((x) => x.dataset.nom === nom);
   if (l) {
@@ -689,9 +852,11 @@ function signalerChamp() {
 }
 document.addEventListener("focusin", signalerChamp);
 document.addEventListener("focusout", () => setTimeout(signalerChamp, 0));
+// L'autre fenêtre a pu prendre la dictée entre-temps.
+window.addEventListener("focus", () => { champActif = null; signalerChamp(); });
 champQ.addEventListener("input", dessiner);
 document.addEventListener("keydown", (e) => {
-  if (dialogue.open) return;
+  if (FIN || dialogue.open) return;
   const t = e.target.closest("[role=tab]");
   if (t && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
     e.preventDefault();

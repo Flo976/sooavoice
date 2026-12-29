@@ -919,6 +919,22 @@ fn text_color(role: Role, tone: Tone, pal: &Palette) -> Rgb {
 
 // ------------------------------------------------------------------ procédure de fenêtre
 
+/// Suite donnée au remplacement demandé : ajouté, ou ce qui l'empêche. Un avertissement garde la
+/// saisie : la même demande, refaite, est acceptée.
+pub fn reponse_remplacement(ok: bool, texte: &str) {
+    let Some(h) = find(Kind::Replacements) else { return };
+    set_status(h, if ok { Tone::Done } else { Tone::Error }, texte);
+    if ok {
+        let de = child(h, ID_EDIT1);
+        set_text(de, "");
+        set_text(child(h, ID_EDIT2), "");
+        // SAFETY : champ de ce dialogue, sur son thread.
+        unsafe {
+            let _ = SetFocus(Some(de));
+        }
+    }
+}
+
 fn set_status(h: HWND, tone: Tone, text: &str) {
     OPEN.with(|o| {
         if let Some(e) = o.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
@@ -991,15 +1007,8 @@ fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
         (Kind::Replacements, IDOK) => {
             let (fe, te) = (child(h, ID_EDIT1), child(h, ID_EDIT2));
             match validate_replacement(&get_text(fe), &get_text(te), &rules) {
-                Ok(r) => {
-                    set_status(h, Tone::Done, &format!("Ajouté : {}", replacement_line(&r)));
-                    send(&sink, DialogResult::AddReplacement(r));
-                    set_text(fe, "");
-                    set_text(te, "");
-                    unsafe {
-                        let _ = SetFocus(Some(fe));
-                    }
-                }
+                // La réponse vient par `reponse_remplacement` : la règle peut être risquée.
+                Ok(r) => send(&sink, DialogResult::AddReplacement(r)),
                 Err(e) => set_status(h, Tone::Error, &e),
             }
         }
@@ -1339,6 +1348,40 @@ mod tests {
         let got: Vec<DialogResult> = rx.try_iter().filter_map(|e| if let AppEvent::Dialog(d) = e { Some(d) } else { None }).collect();
         assert_eq!(got, vec![DialogResult::AddWord("Antananarivo".into()), DialogResult::RemoveWord("Nosy Be".into())]);
         assert_eq!(open_count(), 0);
+    }
+
+    /// Dialogue « Remplacements » (hors écran) : rien n'est dit ajouté avant la réponse de l'App ; un
+    /// avertissement garde la saisie, et la même demande repart à la seconde validation.
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn remplacement_risque_pilote() {
+        use crate::ui::meeting_window::tests::pump;
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        open_replacements(&[], EventSink::detached(tx));
+        pump(100);
+        let h = find(Kind::Replacements).unwrap();
+        let champs = || (get_text(child(h, ID_EDIT1)), get_text(child(h, ID_EDIT2)));
+        let valider = || unsafe { SendMessageW(h, WM_COMMAND, Some(WPARAM(IDOK as usize)), Some(LPARAM(0))) };
+        set_text(child(h, ID_EDIT1), "rose");
+        set_text(child(h, ID_EDIT2), "Roze");
+        valider();
+        assert!(!get_text(child(h, ID_STATUS)).contains("Ajouté"));
+        reponse_remplacement(false, "« rose » est un mot courant. Validez encore pour confirmer.");
+        assert!(get_text(child(h, ID_STATUS)).starts_with("« rose » est un mot courant"));
+        assert_eq!(champs(), ("rose".into(), "Roze".into()));
+        valider();
+        reponse_remplacement(true, "Ajouté");
+        assert_eq!((get_text(child(h, ID_STATUS)), champs()), ("Ajouté".into(), (String::new(), String::new())));
+        close_all();
+        pump(50);
+        reponse_remplacement(true, "Ajouté"); // dialogue fermé entre-temps
+        paint::OFFSCREEN.with(|o| o.set(false));
+        let got = rx.try_iter().filter(|e| matches!(e, AppEvent::Dialog(DialogResult::AddReplacement(r)) if r.from == "rose" && r.to == "Roze")).count();
+        assert_eq!(got, 2);
     }
 
     /// Aperçus des cinq dialogues (clair et sombre), capturés hors écran dans target\\apercus.

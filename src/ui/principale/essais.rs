@@ -4,7 +4,7 @@ use super::etat::tests::exemple;
 use super::etat::{Etat, Reunion, Saisie};
 use super::pont::{Action, Commande, Demande, Reglage, Vue, donnees};
 use super::webview::{Navigateur, ORIGINE, fichier, version};
-use super::{Evenement, Fenetre};
+use super::{Evenement, Fenetre, Genre};
 use crate::types::{AppEvent, EventSink};
 use crate::ui::meeting_window::tests::{apercu_dir, pump};
 use crate::ui::paint;
@@ -21,7 +21,7 @@ const PAGES: [&str; 7] = ["accueil", "dictee", "reunions", "vocabulaire", "histo
 const TAILLES: [(i32, i32); 3] = [super::fenetre::TAILLE, super::fenetre::MINIMUM, (1600, 900)];
 
 fn texte(nom: &str) -> String {
-    String::from_utf8(fichier(nom, false).unwrap().0).unwrap()
+    String::from_utf8(fichier(nom, Genre::Principale, false).unwrap().0).unwrap()
 }
 
 /// La page ne nomme aucune adresse extérieure, et tout ce qu'elle demande est servi.
@@ -38,9 +38,9 @@ fn page_sans_ressource_externe() {
     }
     assert_eq!(demandes.len(), 5, "{demandes:?}");
     for d in demandes {
-        assert!(fichier(d, false).is_some(), "{d} n'est pas servi");
+        assert!(fichier(d, Genre::Principale, false).is_some(), "{d} n'est pas servi");
     }
-    assert!(fichier("../config.toml", false).is_none() && fichier("app.js?x", false).is_none());
+    assert!(fichier("../config.toml", Genre::Principale, false).is_none() && fichier("app.js?x", Genre::Principale, false).is_none());
 }
 
 /// Le texte dicté ne devient jamais du HTML, et la page n'a ni script ni style écrits en ligne (la
@@ -59,7 +59,7 @@ fn page_sans_html_construit() {
 #[test]
 fn page_ouverte_dans_le_bon_theme() {
     assert!(texte("").contains("data-theme=\"clair\""));
-    assert!(String::from_utf8(fichier("", true).unwrap().0).unwrap().contains("data-theme=\"sombre\""));
+    assert!(String::from_utf8(fichier("", Genre::Principale, true).unwrap().0).unwrap().contains("data-theme=\"sombre\""));
 }
 
 /// Sans WebView2 (ici : un dossier vide à la place du navigateur), l'absence est reconnue avant
@@ -74,6 +74,10 @@ fn absence_de_webview2_reconnue() {
 }
 
 // ---------------------------------------------------------------- vraie fenêtre, hors écran
+
+fn champ_de_page() -> bool {
+    crate::win::foreground::CHAMP_DE_PAGE.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
 
 /// Un essai à la fois : `CHAMP_DE_PAGE` est commun au processus.
 static UN_SEUL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -103,13 +107,43 @@ fn listes(long: &str) -> [(&'static str, serde_json::Value); 4] {
         (
             "reunions",
             serde_json::json!([
-                { "dossier": "a", "titre": if long.is_empty() { "Point hebdo produit" } else { long }, "detail": "Aujourd'hui, 14:03, 42 min, 3 personnes", "a_verifier": 5 },
-                { "dossier": "b", "titre": "Atelier page d'accueil", "detail": "Hier, 10:00, 1 h 05 min, 3 personnes", "a_verifier": 0 },
-                { "dossier": "c", "titre": "Préparation du séminaire", "detail": "Vendredi 25 décembre, 16:30, 28 min, 2 personnes", "a_verifier": 0 },
+                { "dossier": "a", "titre": if long.is_empty() { "Point hebdo produit" } else { long }, "detail": "Aujourd'hui, 14:03, 42 min, 3 personnes" },
+                { "dossier": "b", "titre": "Atelier page d'accueil", "detail": "Hier, 10:00, 1 h 05 min, 3 personnes" },
+                { "dossier": "c", "titre": "Préparation du séminaire", "detail": "Vendredi 25 décembre, 16:30, 28 min, 2 personnes" },
             ]),
         ),
         ("voix", serde_json::json!([{ "id": "v1", "nom": "Tsiory", "detail": "4 réunions, dernière : hier" }, { "id": "v2", "nom": "Odalie Renn", "detail": "1 réunion, dernière : mardi 15 décembre" }])),
     ]
+}
+
+/// Liste de mots fictive, comme la maquette. `faits` : premiers mots déjà traités.
+fn mots(ecoute: bool, faits: usize) -> super::etat::Mots {
+    use super::etat::LigneMot;
+    let l = |id, entendu: &str, proposition: &str, fois, avant: &str, apres: &str| LigneMot {
+        id,
+        entendu: entendu.into(),
+        proposition: proposition.into(),
+        fois,
+        avant: avant.into(),
+        apres: apres.into(),
+        remplacable: true,
+        ..Default::default()
+    };
+    let mut lignes = vec![
+        l(1, "Kervadeck", "Kervadec", 3, "On voit ça avec ", " pour le devis de la salle."),
+        LigneMot { deja_corrige: true, ..l(2, "Solenne Brian", "Solenn Briand", 2, "La page de ", " est prête.") },
+        LigneMot { courant: true, remplacable: false, ..l(3, "Rose", "Roze", 1, "Demandez à madame ", " de relire la page.") },
+        l(4, "Ambohimangue", "Ambohimanga", 1, "On part à ", " demain."),
+        l(5, "Tikéo", "", 4, "Et puis ", " a promis de rappeler."),
+    ];
+    for (l, (sort, bon, retenu)) in lignes.iter_mut().zip([("corrige", "Kervadec", true), ("juste", "Solenne Brian", true), ("ignore", "Rose", false), ("corrige", "Ambohimanga", true), ("ignore", "Tikéo", false)]).take(faits) {
+        (l.sort, l.bon, l.retenu) = (sort, bon.into(), retenu);
+    }
+    super::etat::Mots { dossier: "a".into(), titre: "Point hebdo produit".into(), quand: "aujourd'hui".into(), retenir: true, ecoute, lignes }
+}
+
+fn fin(etape: &'static str) -> super::etat::Fin {
+    super::etat::Fin { etape, titre: "Point hebdo produit".into(), detail: "42 min, 3 personnes".into(), son_efface: etape == "fini", ..Default::default() }
 }
 
 /// Compte rendu fictif, écrit puis relu comme un vrai.
@@ -129,6 +163,9 @@ struct Essai {
 
 impl Essai {
     fn ouvrir(nom: &str, taille: (i32, i32), e: &Etat) -> Self {
+        Self::ouvrir_genre(Genre::Principale, nom, taille, e)
+    }
+    fn ouvrir_genre(genre: Genre, nom: &str, taille: (i32, i32), e: &Etat) -> Self {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         paint::OFFSCREEN.with(|o| o.set(true));
         // SAFETY : COM de ce fil d'essai.
@@ -136,7 +173,7 @@ impl Essai {
         crate::ui::theme::force_dark(Some(e.sombre));
         let (tx, recus) = crossbeam_channel::unbounded();
         let dossier = std::env::temp_dir().join(format!("sooavoice-essai-{nom}-{}", std::process::id()));
-        let fenetre = Fenetre::ouvrir(Some((0, 0, taille.0, taille.1)), &dossier, EventSink::detached(tx)).unwrap();
+        let fenetre = Fenetre::ouvrir(genre, Some((0, 0, taille.0, taille.1)), &dossier, EventSink::detached(tx)).unwrap();
         let s = Self { fenetre: Some(fenetre), recus, dossier };
         s.attendre("page prête", || s.nav().est_prete());
         s.montrer(e);
@@ -170,7 +207,7 @@ impl Essai {
     fn demande(&self) -> (u64, Demande) {
         for _ in 0..200 {
             let r = self.recus.try_iter().find_map(|x| match x {
-                AppEvent::Principale(Evenement::Demande { id, quoi }) => Some((id, quoi)),
+                AppEvent::Principale(Evenement::Demande { id, quoi }) | AppEvent::Fin(Evenement::Demande { id, quoi }) => Some((id, quoi)),
                 _ => None,
             });
             if let Some(r) = r {
@@ -295,6 +332,21 @@ fn apercu_principale() {
             f.fenetre().donner(&donnees("compte_rendu", &compte_rendu("Bonjour à tous. On fait le point sur la page d'accueil et sur le séminaire.")));
             pump(120);
             photo("compte-rendu");
+            let mut c = compte_rendu("On voit ça avec Kervadeck pour le devis de la salle. Demandez à madame Rose de relire la page.");
+            c.dossier = "a".into();
+            for t in &mut c.tours {
+                t.morceaux = crate::meeting::mots::souligner(&t.texte, &mots_douteux());
+            }
+            f.js("aller('reunions')");
+            f.fenetre().donner(&donnees("compte_rendu", &c));
+            pump(120);
+            photo("compte-rendu-mots");
+            f.montrer(&Etat { mots: Some(mots(false, 0)), ..e.clone() });
+            f.js("aller('vocabulaire', 'Mots à vérifier')");
+            photo("mots");
+            f.js("motOuvert = 3; dessiner()");
+            photo("mot-courant");
+            f.montrer(&e);
             f.js("aller('historique'); changerConservation(7)");
             pump(120);
             photo("confirmation");
@@ -355,6 +407,225 @@ fn apercu_principale() {
     assert!(fautes.is_empty(), "débordements :\n{}", fautes.join("\n"));
 }
 
+fn mots_douteux() -> Vec<crate::meeting::mots::Mot> {
+    mots(false, 0)
+        .lignes
+        .into_iter()
+        .map(|l| crate::meeting::mots::Mot {
+            id: l.id,
+            entendu: l.entendu,
+            proposition: None,
+            fois: l.fois,
+            avant: l.avant,
+            apres: l.apres,
+            courant: l.courant,
+            deja_corrige: l.deja_corrige,
+            remplacable: l.remplacable,
+        })
+        .collect()
+}
+
+/// Fenêtre de fin de réunion, dans target\apercus\fin-*.png.
+#[test]
+#[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+fn apercu_fin() {
+    if crate::win::in_service_session() {
+        return;
+    }
+    let _seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut fautes = Vec::new();
+    for sombre in [false, true] {
+        let e = Etat { sombre, fin: Some(fin("recherche")), ..exemple() };
+        for (l, h) in [(760, 700), (600, 480)] {
+            let f = Essai::ouvrir_genre(Genre::Fin, "fin", (l, h), &e);
+            let mut photo = |nom: &str, e: &Etat| {
+                f.montrer(e);
+                let nom = format!("fin-{nom}-{l}x{h}-{}", if sombre { "sombre" } else { "clair" });
+                let d = f.debordements();
+                if d != serde_json::json!([]) {
+                    fautes.push(format!("{nom} : {d}"));
+                }
+                f.capturer(&apercu_dir().join(nom + ".png"));
+            };
+            photo("recherche", &e);
+            let liste = |m| Etat { mots: Some(m), fin: Some(fin("mots")), ..e.clone() };
+            photo("mots", &liste(mots(true, 0)));
+            f.js("motOuvert = 3; dessiner()");
+            photo("mot-courant", &liste(mots(true, 0)));
+            photo("mots-en-cours", &liste(mots(true, 1)));
+            photo("son-efface", &liste(mots(false, 1)));
+            f.js("avisMot = '« Solenne Brian » est déjà remplacé par « Solène Brian ». Validez encore pour changer ce remplacement.'; dessiner()");
+            photo("avis", &liste(mots(false, 1)));
+            photo("mots-finis", &liste(mots(true, 5)));
+            let mut longs = mots(true, 1);
+            for l in &mut longs.lignes {
+                (l.entendu, l.proposition, l.bon) = ("Mot-sans-espace".repeat(4), "Autre".repeat(12), "Autre".repeat(12));
+            }
+            photo("textes-longs", &liste(longs));
+            photo("fini", &Etat { fin: Some(super::etat::Fin { corriges: 2, retenus: 3, ..fin("fini") }), ..e.clone() });
+            photo("fini-restants", &Etat { fin: Some(super::etat::Fin { corriges: 1, retenus: 0, restants: 4, ..fin("fini") }), ..e.clone() });
+        }
+    }
+    assert!(fautes.is_empty(), "débordements :\n{}", fautes.join("\n"));
+}
+
+/// Bout en bout : la vraie page, la vraie étape et un vrai compte rendu dans un dossier temporaire ;
+/// seuls l'App, le dictionnaire et le son joué manquent. Noms inventés.
+#[test]
+#[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+fn parcours_des_mots() {
+    use super::pont::ActionFin;
+    use crate::app::fin::Parcours;
+    use crate::meeting::mots::{self, ActionMots, tests::Banc};
+    if crate::win::in_service_session() {
+        return;
+    }
+    let _seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut b = Banc::new("page", mots::tests::REUNION, mots::tests::VOCAB);
+    b.v.plus_tard();
+    b.vocab.add_replacement(crate::types::Replacement { from: "solenne brian".into(), to: "Solène Brian".into() }).unwrap();
+    let mut p = Parcours::default();
+    p.commencer("Point avec Novalys".into(), "1 min, 2 personnes".into(), b.dossier.clone(), true);
+    let tour = p.garder_son(b.enregistrement("2"), b.t0);
+    let jour = chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+    let etat = |p: &Parcours| Etat { mots: p.etat_mots(), fin: p.etat_fin(), a_verifier: p.a_verifier(jour), ..exemple() };
+    let f = Essai::ouvrir_genre(Genre::Fin, "mots", (760, 700), &etat(&p));
+    let h1 = || f.js("document.querySelector('#page h1').textContent");
+    assert_eq!(h1(), "Le compte rendu est enregistré");
+    let t = b.trouves(tour);
+    assert!(p.ouvrir(t));
+    f.montrer(&etat(&p));
+    assert_eq!(h1(), "5 mots à vérifier");
+    assert_eq!(f.js("document.querySelector('[aria-current=step]').textContent"), "2Mots à vérifier (facultatif)");
+    let ouvert = || f.js("(document.querySelector('.word.cur .hd b') || {}).textContent || ''");
+    assert_eq!(ouvert(), "Kervadeck", "le premier mot est déplié");
+    assert_eq!(f.js("document.querySelector('[data-toujours]').checked"), false, "jamais coché d'avance");
+
+    // Un geste dans la page, comme `App::on_fin` : état d'abord, puis réponse. Rend (réussi, bulle ou texte).
+    let mut geste = |p: &mut Parcours, code: &str| -> (ActionMots, bool, String, mots::Suite) {
+        f.js(&format!("{{ {code} }}"));
+        let (id, Demande::Agir(Action::Mots(a))) = f.demande() else { panic!("{code}") };
+        let (suite, (ok, texte)) = p.agir(a.clone(), &mut b.outils());
+        if a == ActionMots::ToutIgnorer {
+            p.finir();
+        }
+        f.montrer(&etat(p));
+        f.fenetre().repondre(id, ok, &texte);
+        pump(100);
+        (a, ok, texte, suite)
+    };
+    let bouton = |texte: &str| format!("[...document.querySelectorAll('.word.cur button, #bas button, .tools button')].find((b) => b.textContent === '{texte}').click()");
+
+    // Écouter : le passage, dans la piste de l'intervenant ; la liste ne bouge pas.
+    let (a, ok, _, suite) = geste(&mut p, &bouton("Écouter"));
+    assert!(ok && matches!(a, ActionMots::Ecouter { .. }) && suite.ecouter.is_some());
+    assert_eq!(ouvert(), "Kervadeck");
+
+    // Corriger, avec la règle : compte rendu réécrit, nom retenu, mot suivant prêt à la saisie.
+    f.js("document.querySelector('.word.cur .f').focus()");
+    let (a, ok, texte, _) = geste(&mut p, "document.querySelector('[data-toujours]').click(); document.querySelector('.word.cur form').requestSubmit()");
+    assert_eq!(a, ActionMots::Corriger { id: 1, bon: "Kervadec".into(), toujours: true });
+    assert!(ok, "{texte}");
+    assert_eq!(h1(), "4 mots à vérifier");
+    assert_eq!(f.js("document.querySelector('.word .hd').textContent"), "Kervadeckdevient KervadecCorrigé, retenu");
+    assert_eq!(ouvert(), "Solenne Brian");
+    assert_eq!(f.js("document.activeElement.getAttribute('aria-label')"), "Bonne écriture de Solenne Brian");
+    assert_eq!(f.js("document.getElementById('dit').textContent"), "Corrigé : Kervadec");
+
+    // Saisie vide : refusée par le pont, la raison sous le champ.
+    f.js("document.querySelector('.word.cur .f').value = ' '; document.querySelector('.word.cur form').requestSubmit()");
+    pump(150);
+    assert_eq!(f.js("document.querySelector('.word.cur .err').textContent"), "Écrivez le bon nom.");
+
+    // Règle déjà là : refusée une première fois avec sa raison, saisie gardée ; la même demande passe.
+    let demande = "{ const c = document.querySelector('.word.cur .f'); c.value = 'Solenn Briand'; c.form.dispatchEvent(new Event('input')); } \
+                   document.querySelector('[data-toujours]').checked = true; document.querySelector('.word.cur form').requestSubmit()";
+    let (_, ok, texte, _) = geste(&mut p, demande);
+    assert!(!ok && texte.contains("déjà remplacé par « Solène Brian »"), "{texte}");
+    assert_eq!(
+        f.js("[document.querySelector('.word.cur .err').textContent, document.querySelector('.word.cur .f').value, document.querySelector('[data-toujours]').checked]"),
+        serde_json::json!([texte, "Solenn Briand", true])
+    );
+    let (_, ok, texte, _) = geste(&mut p, "document.querySelector('.word.cur form').requestSubmit()");
+    assert!(ok, "{texte}");
+
+    // « Rose », mot courant : pas de règle proposée ; ignoré.
+    assert_eq!(ouvert(), "Rose");
+    assert_eq!(f.js("[!!document.querySelector('[data-toujours]'), document.querySelector('.word.cur .in2 > .sp').textContent.includes('mot courant')]"), serde_json::json!([false, true]));
+    geste(&mut p, &bouton("Ignorer"));
+    assert_eq!(ouvert(), "Ambohimangue");
+
+    // Nom ajouté à la main, et case « Retenir » décochée : le mot suivant est corrigé sans être appris.
+    let (_, ok, _, _) = geste(&mut p, "{ const c = document.querySelector('[data-ajout]'); c.value = 'Odalie Renn'; c.form.requestSubmit(); }");
+    assert!(ok && f.js("document.querySelector('[data-ajout]').value") == "");
+    let (a, ..) = geste(&mut p, "document.querySelector('.ret input').click()");
+    assert_eq!(a, ActionMots::Retenir(false));
+    assert_eq!(f.js("document.querySelector('.ret input').checked"), false);
+    geste(&mut p, "document.querySelector('.word.cur .f').value = 'Ambohimanga'; document.querySelector('.word.cur form').requestSubmit()");
+    assert_eq!(f.js("document.querySelectorAll('.word')[3].querySelector('.tag').textContent"), "Corrigé");
+    assert_eq!(p.a_verifier(jour).nombre, 1, "le compteur suit");
+    assert!(!p.etat_fin().unwrap().son_efface);
+
+    // « Finir plus tard » : dernière étape, son effacé, le mot restant attend dans son dossier.
+    f.js(&bouton("Finir plus tard"));
+    let (id, quoi) = f.demande();
+    assert_eq!(quoi, Demande::Agir(Action::Fin(ActionFin::Terminer)));
+    p.finir();
+    f.montrer(&etat(&p));
+    f.fenetre().repondre(id, true, "");
+    assert_eq!(h1(), "Le compte rendu est prêt");
+    let corps = f.js("document.getElementById('page').textContent");
+    let corps = corps.as_str().unwrap();
+    for attendu in ["Point avec Novalys, 1 min, 2 personnes.", "3 mots corrigés dans le compte rendu", "3 noms retenus", "Voir le mot restant", "Effacé"] {
+        assert!(corps.contains(attendu), "{attendu} : {corps}");
+    }
+    assert!(p.liste().is_none() && p.etat_mots().is_none() && p.etat_fin().unwrap().son_efface);
+    assert_eq!(f.agir(&bouton("Lire le compte rendu")), Demande::Agir(Action::Fin(ActionFin::Lire)));
+    assert_eq!(f.agir(&bouton("Ouvrir le dossier")), Demande::Agir(Action::Fin(ActionFin::OuvrirDossier)));
+    assert_eq!(f.agir("[...document.querySelectorAll('#page button')].find((b) => b.textContent === 'Voir le mot restant').click()"), Demande::Agir(Action::Fin(ActionFin::Restants)));
+    drop(f);
+
+    // Sur le disque.
+    assert_eq!(b.sons(), 0, "le son est effacé");
+    let md = b.md();
+    assert!(md.contains("Kervadec") && !md.contains("Kervadeck") && md.contains("Solenn Briand") && md.contains("madame Rose") && md.contains("Ambohimanga demain"), "{md}");
+    let mots_retenus = b.vocab.words().to_vec();
+    assert!(mots_retenus.iter().any(|m| m == "Odalie Renn"), "{mots_retenus:?}");
+    assert!(b.vocab.replacements().iter().any(|r| r.from == "Kervadeck" && r.to == "Kervadec"));
+    assert!(b.vocab.replacements().iter().any(|r| r.from.eq_ignore_ascii_case("Solenne Brian") && r.to == "Solenn Briand"));
+
+    // Plus tard, dans la grande fenêtre : le compte rendu souligne le mot, un clic ouvre sa liste, sans son.
+    let racine = b.racine.join("reunions");
+    p.noter_restes(mots::restes(&racine));
+    let f = Essai::ouvrir("mots-suite", TAILLES[1], &etat(&p));
+    assert_eq!(f.js("document.querySelector('.todo b').textContent"), "1 mot à vérifier");
+    f.js("aller('reunions')");
+    let nom = b.dossier.file_name().unwrap().to_string_lossy().into_owned();
+    f.fenetre().donner(&donnees("compte_rendu", &super::donnees::compte_rendu(&racine, &nom, jour).unwrap()));
+    pump(120);
+    assert_eq!(f.js("[...document.querySelectorAll('.dw')].map((x) => x.textContent)"), serde_json::json!(["Tikéo", "Tikéo", "Tikéo", "Tikéo"]));
+    let _ = f.recus.try_iter().count();
+    f.js("document.querySelector('.dw').click()");
+    let (id, quoi) = f.demande();
+    assert_eq!(quoi, Demande::Agir(Action::ReprendreMots(nom)));
+    p.reprendre(&b.dossier).unwrap();
+    f.montrer(&etat(&p));
+    f.fenetre().repondre(id, true, "");
+    pump(100);
+    assert_eq!(f.js("[document.querySelector('.word.cur .hd b').textContent, document.querySelector('.ctx .sp').textContent, document.activeElement.getAttribute('aria-label')]"), serde_json::json!(["Tikéo", "Son effacé", "Bonne écriture de Tikéo"]));
+    f.js("[...document.querySelectorAll('.vtop button')].find((x) => x.textContent === 'Tout ignorer').click()");
+    let (id, quoi) = f.demande();
+    assert_eq!(quoi, Demande::Agir(Action::Mots(ActionMots::ToutIgnorer)));
+    let (_, (ok, _)) = p.agir(ActionMots::ToutIgnorer, &mut b.outils());
+    f.montrer(&etat(&p));
+    f.fenetre().repondre(id, ok, "");
+    pump(100);
+    assert!(ok && p.liste().is_none() && !b.attente());
+    assert_eq!(f.js("[document.querySelector('.vtop p').textContent, document.getElementById('t-verifier').textContent]"), serde_json::json!(["Point avec Novalys : tout est vérifié.", "À vérifier (0)"]));
+    // Une demande en retard est refusée sans rien changer.
+    assert!(!p.agir(ActionMots::Ignorer { id: 5 }, &mut b.outils()).1.0);
+}
+
 /// Vraie page : une demande arrive validée, la réponse s'affiche, un refus ramène l'état réel, le
 /// texte en cours de saisie survit à un changement d'état, rien n'est demandé à l'extérieur, et la
 /// fermeture arrête le navigateur.
@@ -396,7 +667,7 @@ fn page_aller_retour() {
     // Texte en cours de saisie gardé, et champ signalé à l'application (dictée permise).
     f.js("{ const c = document.querySelector('[data-mot]'); c.focus(); c.value = 'Kergu'; signalerChamp(); }");
     pump(200);
-    assert!(crate::win::foreground::CHAMP_DE_PAGE.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(champ_de_page());
     e.mode = "coupe";
     f.montrer(&e);
     assert_eq!(f.js("document.activeElement.value"), "Kergu");
@@ -407,7 +678,7 @@ fn page_aller_retour() {
     assert_eq!(f.js("[document.querySelector('.ph h1').textContent, document.querySelector('[data-pli=rares]').open, document.activeElement.textContent]"),
         serde_json::json!(["Réglages", true, "Associer un autre…"]));
     pump(100);
-    assert!(!crate::win::foreground::CHAMP_DE_PAGE.load(std::sync::atomic::Ordering::Relaxed), "le curseur n'est plus dans un champ");
+    assert!(!champ_de_page(), "le curseur n'est plus dans un champ");
     f.js("aller('accueil')");
 
     // Chaque commande des pages envoie sa demande, validée par le pont.
@@ -517,7 +788,7 @@ fn page_aller_retour() {
     // SAFETY : processus vivant, simple attente.
     let p = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap() };
     drop(f);
-    assert!(!crate::win::foreground::CHAMP_DE_PAGE.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(!champ_de_page());
     // SAFETY : handle valide, fermé ensuite.
     unsafe {
         assert_eq!(WaitForSingleObject(p, 10_000), WAIT_OBJECT_0, "le navigateur tourne encore");
@@ -606,12 +877,12 @@ fn fermeture_pendant_la_creation() {
     // Dossier impossible (un fichier à sa place) : erreur rendue, l'App se rabat sur ses dialogues.
     let fichier = std::env::temp_dir().join(format!("sooavoice-essai-fichier-{}", std::process::id()));
     std::fs::write(&fichier, "x").unwrap();
-    assert!(Fenetre::ouvrir(None, &fichier, EventSink::detached(crossbeam_channel::unbounded().0)).is_err());
+    assert!(Fenetre::ouvrir(Genre::Principale, None, &fichier, EventSink::detached(crossbeam_channel::unbounded().0)).is_err());
     let _ = std::fs::remove_file(&fichier);
     for attente in [0, 60, 200] {
         let (tx, recus) = crossbeam_channel::unbounded();
         let t = Instant::now();
-        let f = Fenetre::ouvrir(None, &dossier, EventSink::detached(tx)).unwrap();
+        let f = Fenetre::ouvrir(Genre::Principale, None, &dossier, EventSink::detached(tx)).unwrap();
         assert!(t.elapsed() < Duration::from_secs(2), "l'ouverture ne doit pas attendre le navigateur");
         pump(attente);
         drop(f);

@@ -84,6 +84,9 @@ pub const REGROUP_CHOICES: [usize; 4] = [1, 2, 3, 4];
 pub struct NamingResult {
     pub title: String,
     pub entries: Vec<(String, String, bool)>,
+    /// Place de l'écran validé par son bouton : la suite s'ouvre là. None : écran fermé (croix, Échap),
+    /// l'utilisateur a voulu en rester là.
+    pub suite: Option<(i32, i32, i32, i32)>,
 }
 
 /// Ligne de la liste des empreintes.
@@ -284,6 +287,19 @@ impl Layout {
     fn footer(&mut self, id: i32, label: &str, style: ButtonStyle, action: BtnAction) {
         self.footer.push((id, BtnSpec { label: label.into(), look: Look::Button(style, None), action, on_card: false }));
     }
+}
+
+/// Amène devant l'écran de nommage déjà ouvert, avec ce qui y est saisi. Faux : il n'y en a pas.
+pub fn montrer_nommage() -> bool {
+    let Some(h) = OPEN.with(|o| o.borrow().iter().find(|(k, _)| *k == Kind::Naming).map(|(_, h)| *h)) else { return false };
+    // SAFETY : fenêtre de ce thread, encore ouverte (retirée de la liste à sa destruction).
+    unsafe {
+        if IsIconic(h).as_bool() {
+            let _ = ShowWindow(h, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(h);
+    }
+    true
 }
 
 /// Écran de nommage (fin de réunion). Remplace un écran de nommage déjà ouvert.
@@ -825,7 +841,10 @@ fn draw_button(f: &Form, dis: &DRAWITEMSTRUCT) {
     }
 }
 
-fn submit(hwnd: HWND, cell: &RefCell<Form>) {
+fn submit(hwnd: HWND, cell: &RefCell<Form>, bouton: bool) {
+    let mut r = RECT::default();
+    // SAFETY : fenêtre de ce formulaire, encore ouverte.
+    let suite = (bouton && unsafe { GetWindowRect(hwnd, &mut r) }.is_ok()).then_some((r.left, r.top, r.right - r.left, r.bottom - r.top));
     let (kind, sink, values, consents) = {
         let f = cell.borrow();
         let values: Vec<(String, String)> = f.edits.iter().map(|(k, h)| (k.clone(), window_text(*h))).collect();
@@ -843,6 +862,7 @@ fn submit(hwnd: HWND, cell: &RefCell<Form>) {
                 .filter(|(k, _)| k != "titre")
                 .map(|(k, v)| (k.clone(), v.trim().to_string(), consents.iter().find(|(s, _)| s == k).map(|(_, c)| *c).unwrap_or(false)))
                 .collect(),
+            suite,
         })),
         Kind::Voiceprints => None,
     };
@@ -953,11 +973,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     _ => None,
                 });
                 match action {
-                    Some(BtnAction::Submit) => submit(hwnd, cell),
+                    Some(BtnAction::Submit) => submit(hwnd, cell, true),
                     Some(BtnAction::Cancel) => {
                         // Échap sur l'écran de nommage = valider tel quel (rien n'est perdu).
                         if kind == Some(Kind::Naming) {
-                            submit(hwnd, cell);
+                            submit(hwnd, cell, false);
                         } else {
                             let _ = DestroyWindow(hwnd);
                         }
@@ -1028,7 +1048,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let kind = cell.try_borrow().map(|f| f.kind.clone()).ok();
                 if kind == Some(Kind::Naming) {
                     // Fermer l'écran de nommage = valider ce qui est saisi (les cases cochées comprises).
-                    submit(hwnd, cell);
+                    submit(hwnd, cell, false);
                 } else {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1147,13 +1167,10 @@ mod tests {
             AppEvent::Form(FormResult::Named(n)) => Some(n),
             _ => None,
         });
-        assert_eq!(
-            got,
-            Some(NamingResult {
-                title: "Point budget".into(),
-                entries: vec![("s1".into(), "Marc".into(), false), ("s2".into(), "Léa".into(), true)],
-            })
-        );
+        let got = got.expect("noms envoyés");
+        assert_eq!(got.title, "Point budget");
+        assert_eq!(got.entries, [("s1".into(), "Marc".into(), false), ("s2".into(), "Léa".into(), true)]);
+        assert!(got.suite.is_some(), "validé par le bouton : la suite s'ouvre à la même place");
         assert!(OPEN.with(|o| o.borrow().is_empty()), "l'écran de nommage doit être fermé");
     }
 

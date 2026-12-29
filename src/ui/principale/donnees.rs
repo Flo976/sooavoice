@@ -3,6 +3,7 @@
 //! Tout est du texte brut : la page l'affiche par `textContent`.
 
 use crate::meeting::doc::{Block, MeetingDoc, SELF_ID, blocks, format_duration};
+use crate::meeting::mots;
 use crate::meeting::output::JSON_FILE;
 use crate::meeting::voiceprint::Voiceprint;
 use crate::types::{HistoryEntry, Replacement};
@@ -93,8 +94,6 @@ pub struct Reunion {
     pub titre: String,
     /// « Aujourd'hui, 14:03, 42 min, 3 personnes ».
     pub detail: String,
-    /// Mots encore à vérifier (rempli par le chantier « Mots à vérifier »).
-    pub a_verifier: usize,
 }
 
 /// Ce que la liste lit d'un compte rendu, sans garder son texte.
@@ -146,7 +145,7 @@ pub fn reunions(racine: &Path, aujourdhui: NaiveDate) -> Vec<Reunion> {
             let a: Apercu = serde_json::from_slice(&lire(&racine.join(&nom)).ok()?).ok()?;
             let voix: std::collections::HashSet<_> = a.segments.iter().map(|s| s.speaker_id.as_str()).collect();
             let detail = detail(a.meeting.start, a.meeting.duration, voix.len(), aujourdhui);
-            Some((a.meeting.start, Reunion { dossier: nom, titre: titre(&a.meeting.title), detail, a_verifier: 0 }))
+            Some((a.meeting.start, Reunion { dossier: nom, titre: titre(&a.meeting.title), detail }))
         })
         .collect();
     lues.sort_by(|a, b| b.0.cmp(&a.0));
@@ -190,11 +189,16 @@ pub struct Tour {
     pub qui: String,
     /// 0 : l'utilisateur ; 1, 2… : les autres, dans l'ordre où ils parlent.
     pub voix: usize,
+    #[serde(skip)]
     pub texte: String,
+    /// Le même texte, coupé autour des mots à vérifier : (morceau, numéro du mot ; 0 : aucun).
+    pub morceaux: Vec<(String, u32)>,
 }
 
 pub fn compte_rendu(racine: &Path, nom: &str, aujourdhui: NaiveDate) -> Result<CompteRendu> {
-    let doc: MeetingDoc = serde_json::from_slice(&lire(&dossier(racine, nom)?)?).context("compte rendu illisible")?;
+    let d = dossier(racine, nom)?;
+    let doc: MeetingDoc = serde_json::from_slice(&lire(&d)?).context("compte rendu illisible")?;
+    let douteux = mots::douteux(&d);
     let autres: Vec<&str> = doc.active_speakers().iter().map(|s| s.id.as_str()).filter(|id| *id != SELF_ID).collect();
     let tours = blocks(&doc)
         .into_iter()
@@ -203,14 +207,13 @@ pub fn compte_rendu(racine: &Path, nom: &str, aujourdhui: NaiveDate) -> Result<C
                 heure: doc.clock(start).format("%H:%M").to_string(),
                 qui: doc.speaker_name(&speaker_id),
                 voix: autres.iter().position(|a| *a == speaker_id).map_or(0, |i| i + 1),
+                morceaux: mots::souligner(&text, &douteux),
                 texte: text,
             },
-            Block::Pause { start, end } => Tour {
-                heure: doc.clock(start).format("%H:%M").to_string(),
-                qui: String::new(),
-                voix: 0,
-                texte: format!("Réunion en pause pendant {}", format_duration(end - start)),
-            },
+            Block::Pause { start, end } => {
+                let texte = format!("Réunion en pause pendant {}", format_duration(end - start));
+                Tour { heure: doc.clock(start).format("%H:%M").to_string(), qui: String::new(), voix: 0, morceaux: vec![(texte.clone(), 0)], texte }
+            }
         })
         .collect();
     Ok(CompteRendu {

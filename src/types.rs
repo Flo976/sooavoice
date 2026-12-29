@@ -577,7 +577,8 @@ pub struct MenuState {
     pub selected_device: Option<DeviceId>,
     pub hotkey_toggle: String,
     pub backend: BackendState,
-    pub last_error: Option<String>,
+    /// La grande fenêtre ne peut pas s'ouvrir : le menu garde un sous-menu « Réglages ».
+    pub sans_fenetre: bool,
     /// Commande vocale « Apetaho » (coller) active.
     pub paste_command: bool,
     /// Commande vocale « Fafao » (effacer N mots) active.
@@ -615,6 +616,8 @@ pub struct MeetingMenu {
     pub paused: bool,
     /// Passe finale ou nommage en cours : pas de nouvelle réunion.
     pub finishing: bool,
+    /// Dont : compte rendu prêt, intervenants à nommer.
+    pub naming: bool,
     pub hotkey_toggle: String,
     pub hotkey_pause: String,
 }
@@ -684,6 +687,8 @@ pub enum MenuAction {
     /// Démarrer / arrêter une réunion.
     MeetingToggle,
     MeetingPause,
+    /// Rouvre l'écran des noms de la réunion terminée.
+    Nommer,
     /// Empreintes vocales mémorisées.
     Voiceprints,
     /// Ouvrir le dossier des transcriptions de réunion.
@@ -757,10 +762,10 @@ pub enum AppEvent {
     MeetingProgress(String),
     /// Mode réunion : passe finale terminée (résultat opaque pour les modules d'interface).
     MeetingFinal(Result<Opaque, String>),
-    /// « Mots à vérifier » : action de l'utilisateur dans la liste.
-    Mots(crate::meeting::mots::ActionMots),
     /// « Mots à vérifier » : recherche terminée (`meeting::mots::Trouves`, opaque).
     MotsTrouves(Opaque),
+    /// « Mots à vérifier » : bouton de la bulle.
+    VoirMots,
     /// Formulaires du mode réunion (nommage, titre, empreintes).
     Form(crate::ui::forms::FormResult),
     /// Relais vers une autre machine (appairage, changement d'adresse).
@@ -771,6 +776,8 @@ pub enum AppEvent {
     PilotKey(bool),
     /// Grande fenêtre : demande de la page, fermeture, panne.
     Principale(crate::ui::principale::Evenement),
+    /// Fenêtre de fin de réunion : de même.
+    Fin(crate::ui::principale::Evenement),
 }
 
 /// Bouton d'une bulle : libellé et action. L'action est appelée sur le thread principal, au plus

@@ -1947,7 +1947,7 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
     if let Err(r) = result {
         let mut text = format!("« Apetaho » (coller) non exécuté : {}.", r.describe());
         if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
-            text.push_str(" Collez avec Ctrl+V sur cette machine, ou appairez son relais (menu).");
+            text.push_str(" Collez avec Ctrl+V sur cette machine, ou associez-la à Sooavoice (Réglages, Réglages rares).");
         }
         if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
             text.push_str(" Cliquez dans la fenêtre où coller.");
@@ -2019,7 +2019,7 @@ fn run_enter_command(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInje
     if let Err(r) = result {
         let mut text = format!("« Alefa » (Entrée) non exécuté : {}.", r.describe());
         if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
-            text.push_str(" Appuyez sur Entrée sur cette machine, ou appairez son relais (menu).");
+            text.push_str(" Appuyez sur Entrée sur cette machine, ou associez-la à Sooavoice (Réglages, Réglages rares).");
         }
         if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
             text.push_str(" Cliquez dans la fenêtre à valider.");
@@ -2310,8 +2310,16 @@ struct App {
     dernieres: Vec<HistoryEntry>,
     autre_pc: Option<String>,
     page: page::Suivi,
+    destination: Option<fin::Destination>,
+    /// Fenêtre de fin de réunion (mots à vérifier, puis terminé).
+    fin: Option<crate::ui::principale::Fenetre>,
+    /// WebView2 absent, ou grande fenêtre en panne : le menu de l'icône garde tous les réglages.
+    sans_webview2: bool,
+    /// Remplacement risqué déjà signalé dans le dialogue « Remplacements ».
+    regle_a_confirmer: Option<(Option<String>, Replacement)>,
 }
 
+pub(crate) mod fin;
 mod page;
 mod reglages;
 
@@ -2633,6 +2641,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         dernieres: Vec::new(),
         autre_pc: None,
         page: Default::default(),
+        destination: None,
+        fin: None,
+        sans_webview2: crate::ui::principale::version_installee().is_none(),
+        regle_a_confirmer: None,
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -2913,7 +2925,7 @@ impl App {
                     }
                     Err(e) => {
                         warn!("raccourcis : {e}");
-                        toast::show(&format!("Aucun raccourci actif : {e}. Menu Raccourcis… pour en choisir."), ToastKind::Warning);
+                        toast::show(&format!("Aucun raccourci actif : {e}. Choisissez-en un dans Sooavoice : Réglages, Raccourcis clavier."), ToastKind::Warning);
                     }
                 }
                 self.apply_meeting_hotkeys(&mut hk);
@@ -2960,13 +2972,13 @@ impl App {
             self.cfg.hotkeys = persisted;
             self.save_config();
             format!(
-                "Raccourci par défaut déjà pris sur ce PC : {} / {} enregistrés à la place (modifiables dans Raccourcis…).",
+                "Raccourci par défaut déjà pris sur ce PC : {} / {} enregistrés à la place (modifiables dans Réglages, Raccourcis clavier).",
                 hotkey_label(&used.toggle),
                 hotkey_label(&used.add_selection)
             )
         } else {
             format!(
-                "Raccourci déjà pris par une autre application : {} / {} utilisés pour cette session (menu Raccourcis… pour choisir).",
+                "Raccourci déjà pris par une autre application : {} / {} utilisés pour cette session. Pour en choisir un autre : Réglages, Raccourcis clavier.",
                 hotkey_label(&used.toggle),
                 hotkey_label(&used.add_selection)
             )
@@ -3027,7 +3039,7 @@ impl App {
                 hotkeys::display_hotkey(&self.active_hotkeys.toggle)
             },
             backend: self.backend.clone(),
-            last_error: self.error.clone(),
+            sans_fenetre: self.sans_webview2,
             paste_command: self.cfg.commands.paste_enabled,
             clean_command: self.cfg.commands.clean_enabled,
             clean_all_command: self.cfg.commands.clean_all_enabled,
@@ -3043,6 +3055,7 @@ impl App {
                 active: self.meeting.live.is_some(),
                 paused: self.meeting.live.as_ref().is_some_and(|l| l.is_paused()),
                 finishing: self.meeting.finishing(),
+                naming: self.meeting.finished.is_some(),
                 hotkey_toggle: self.meeting.hotkey_toggle.clone(),
                 hotkey_pause: self.meeting.hotkey_pause.clone(),
             },
@@ -3183,8 +3196,8 @@ impl App {
                 }
             }
             AppEvent::MeetingFinal(r) => self.on_meeting_final(r),
-            AppEvent::Mots(a) => self.on_mots(a),
             AppEvent::MotsTrouves(o) => self.on_mots_trouves(&o),
+            AppEvent::VoirMots => self.voir_les_mots(),
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
                 // Un double-clic (geste courant sur une icône) ne doit basculer qu'une fois.
@@ -3228,6 +3241,7 @@ impl App {
             AppEvent::Dialog(d) => self.on_dialog(d),
             AppEvent::SecondInstance => self.ouvrir_fenetre(),
             AppEvent::Principale(e) => self.on_principale(e),
+            AppEvent::Fin(e) => self.on_fin(e),
             AppEvent::Housekeeping => self.housekeeping(),
             AppEvent::Notify { text, kind } => {
                 toast::show(&text, kind);
@@ -3511,7 +3525,7 @@ impl App {
         };
         if let BackendState::Unavailable { reason } = &self.backend {
             toast::show(
-                &format!("Transcription indisponible : {reason}. Menu > Réessayer le GPU."),
+                &format!("Transcription indisponible : {reason}. « Réessayer la transcription » est dans le menu de l'icône."),
                 ToastKind::Error,
             );
             return false;
@@ -3616,8 +3630,11 @@ impl App {
 
     fn on_menu(&mut self, m: MenuAction) {
         match m {
-            MenuAction::SetMode(_) if self.meeting.live.is_some() => {
-                self.dictation_blocked();
+            MenuAction::SetMode(m) if self.meeting.live.is_some() => {
+                // Seul « Micro coupé » reste cliquable : c'est déjà le cas.
+                if m != self.mode {
+                    self.dictation_blocked();
+                }
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::OuvrirFenetre => self.ouvrir_fenetre(),
@@ -3629,6 +3646,7 @@ impl App {
                 self.meeting_pause_toggle();
                 userinput::restore_foreground_after_menu();
             }
+            MenuAction::Nommer => self.nommer(),
             MenuAction::Voiceprints => self.open_voiceprints(),
             MenuAction::OpenMeetingsDir => {
                 let dir = self.dossier_reunions();
@@ -3669,7 +3687,10 @@ impl App {
                 let words: Vec<String> = self.vocab.words().iter().rev().cloned().collect();
                 dialogs::open_add_word(None, &words, self.sink.clone())
             }
-            MenuAction::Replacements => dialogs::open_replacements(self.vocab.replacements(), self.sink.clone()),
+            MenuAction::Replacements => {
+                self.regle_a_confirmer = None;
+                dialogs::open_replacements(self.vocab.replacements(), self.sink.clone())
+            }
             MenuAction::History => match self.history.recent(dialogs::HISTORY_MAX) {
                 Ok(entries) => dialogs::open_history(&entries),
                 Err(e) => toast::show(&format!("Historique illisible : {e:#}"), ToastKind::Error),
@@ -3879,7 +3900,7 @@ impl App {
                         if bubble || stopped {
                             toast::show(
                                 &format!(
-                                    "Transcription indisponible : {reason}.{} Menu > Réessayer le GPU.",
+                                    "Transcription indisponible : {reason}.{} « Réessayer la transcription » est dans le menu de l'icône.",
                                     if stopped { " Écoute coupée." } else { "" }
                                 ),
                                 ToastKind::Error,
@@ -3945,15 +3966,8 @@ impl App {
                 Err(e) => toast::show(&format!("Vocabulaire : {e:#}"), ToastKind::Error),
             },
             DialogResult::AddReplacement(r) => {
-                let label = format!("{} → {}", r.from, r.to);
-                match self.vocab.add_replacement(r) {
-                    Ok(()) => {
-                        self.push_vocab();
-                        dialogs::refresh_replacements(self.vocab.replacements());
-                        info!(regles = self.vocab.replacements().len(), "remplacement ajouté");
-                        toast::show(&format!("Remplacement ajouté : {label}"), ToastKind::Info);
-                    }
-                    Err(e) => toast::show(&format!("Remplacement : {e:#}"), ToastKind::Error),
+                if let Some((ok, texte)) = self.demander_remplacement(None, None, r) {
+                    dialogs::reponse_remplacement(ok, &texte);
                 }
             }
             DialogResult::RemoveReplacement { from } => match self.vocab.remove_replacement(&from) {
@@ -4200,7 +4214,7 @@ struct MeetingState {
     remote: Option<usize>,
     /// « Mots à vérifier » de la dernière réunion. Hors de `finishing` : n'empêche jamais une
     /// nouvelle réunion.
-    mots: mots::Verification,
+    mots: fin::Parcours,
 }
 
 impl MeetingState {
@@ -4245,7 +4259,7 @@ impl App {
             Err(e) => {
                 self.pilot_hotkey = String::new();
                 let msg = format!(
-                    "Raccourci du mode pilote indisponible ({}, {e}). Le menu de l'icône reste utilisable ; changez-le dans config.toml ([pilot] hotkey).",
+                    "Raccourci du mode pilote indisponible ({}, {e}). Choisissez-en un autre dans Sooavoice : Réglages, Raccourcis clavier.",
                     hotkey_label(&wanted)
                 );
                 warn!("{msg}");
@@ -4277,7 +4291,7 @@ impl App {
         }
         if !fails.is_empty() {
             let msg = format!(
-                "Raccourci de réunion indisponible : {}. Le menu de l'icône reste utilisable ; changez-le dans config.toml ([meeting]).",
+                "Raccourci de réunion indisponible : {}. Choisissez-en un autre dans Sooavoice : Réglages, Raccourcis clavier.",
                 fails.join(", ")
             );
             warn!("{msg}");
@@ -4295,7 +4309,12 @@ impl App {
         if self.meeting.live.is_some() {
             self.stop_meeting();
         } else if self.meeting.finishing() {
-            toast::show("La réunion précédente est en cours de finalisation : nommez ses intervenants d'abord.", ToastKind::Info);
+            if self.meeting.finished.is_some() {
+                toast::show("Nommez d'abord les intervenants de la réunion précédente.", ToastKind::Info);
+                self.nommer();
+                return;
+            }
+            toast::show("Le compte rendu de la réunion précédente est en préparation.", ToastKind::Info);
             if let Some(w) = &self.meeting.window {
                 w.show();
             }
@@ -4572,6 +4591,13 @@ impl App {
         toast::show("Transcription finale prête : nommez les intervenants (fenêtre ouverte à côté).", ToastKind::Info);
     }
 
+    /// Montre l'écran de nommage, sans perdre ce qui y est déjà saisi.
+    fn nommer(&self) {
+        if !forms::montrer_nommage() {
+            self.open_naming_screen(None);
+        }
+    }
+
     /// Ouvre (ou rouvre, après « Ils étaient N ») l'écran de nommage. `title` : titre déjà saisi.
     fn open_naming_screen(&self, title: Option<String>) {
         let Some(fin) = &self.meeting.finished else { return };
@@ -4731,8 +4757,6 @@ impl App {
                     w.set_title(&fin.out.doc.meeting.title);
                     w.set_phase(MeetingPhase::Done(d));
                 }
-                let extra = if remembered > 0 { format!(" {remembered} voix mémorisée(s).") } else { String::new() };
-                toast::show(&format!("Transcription enregistrée (Documents › Sooavoice › Réunions).{extra}"), ToastKind::Info);
             }
             Err(e) => {
                 error!("écriture de la transcription : {e:#}");
@@ -4740,129 +4764,18 @@ impl App {
             }
         }
         match ecrit {
-            Some(dossier) if self.cfg.meeting.verifier_mots => self.chercher_mots(fin, dossier),
-            _ => crate::meeting::recorder::delete_recording(&fin.recorded.dir),
-        }
-    }
-
-    // ------------------------------------------------------------------ mots à vérifier
-
-    /// Cherche les mots douteux du compte rendu, hors du fil principal (des milliers de questions au
-    /// dictionnaire). Le résultat arrive en `AppEvent::MotsTrouves`.
-    fn chercher_mots(&mut self, fin: meeting::session::Finished, dossier: PathBuf) {
-        let doc = fin.out.doc;
-        let tour = self.meeting.mots.garder_son(fin.recorded, Instant::now());
-        let vocabulaire = mots::noms_du_vocabulaire(&self.vocab);
-        let appris = self.vocab.appris();
-        let (commandes, pilote) = (self.cfg.commands.clone(), self.cfg.pilot.clone());
-        let sink = self.sink.clone();
-        let r = std::thread::Builder::new().name("sv-mots".into()).spawn(move || {
-            let t0 = Instant::now();
-            let dico: Box<dyn sooavoice_correcteur::Dictionnaire> = match win::orthographe::francais() {
-                Some(d) => Box::new(win::orthographe::Patient::new(d)),
-                None => Box::new(win::orthographe::Absent),
-            };
-            let trouves = {
-                let lexique = mots::Lexique::new(&*dico, mots::noms_connus(&doc, &vocabulaire), &commandes, &pilote);
-                mots::trouver(&doc, &vocabulaire, &appris, &lexique)
-            };
-            info!(mots = trouves.len(), ms = t0.elapsed().as_millis() as u64, "mots à vérifier cherchés");
-            let t = mots::Trouves { titre: doc.meeting.title, dossier, mots: trouves, tour };
-            sink.send(AppEvent::MotsTrouves(Opaque(Arc::new(Mutex::new(Some(t))))));
-        });
-        if let Err(e) = r {
-            error!("thread des mots à vérifier : {e}");
-            self.meeting.mots.effacer_son();
-        }
-    }
-
-    fn on_mots_trouves(&mut self, o: &Opaque) {
-        let Some(t) = o.0.downcast_ref::<Mutex<Option<mots::Trouves>>>().and_then(|m| m.lock().ok()?.take()) else { return };
-        if !self.meeting.mots.ouvrir(t) {
-            return;
-        }
-        if self.meeting.live.is_some() {
-            // Une nouvelle réunion a déjà commencé : rien ne s'ouvre par-dessus.
-            self.on_mots(ActionMots::PlusTard);
-        } else {
-            self.presenter_mots();
-        }
-    }
-
-    /// POINT UNIQUE où la liste ouverte (`liste_mots`) est montrée à l'utilisateur. La page n'existe
-    /// pas encore : l'étape se referme comme « Finir plus tard » (liste gardée dans le dossier de la
-    /// réunion, son effacé). L'intégration remplace ce corps par l'ouverture de la page, qui
-    /// répond par des `AppEvent::Mots` et envoie `PlusTard` si on la ferme.
-    fn presenter_mots(&mut self) {
-        self.on_mots(ActionMots::PlusTard);
-    }
-
-    /// La liste ouverte, à afficher ; `None` : aucune, ou elle vient d'être terminée.
-    #[allow(dead_code)] // pour la page « Mots à vérifier »
-    pub fn liste_mots(&self) -> Option<&mots::ListeMots> {
-        self.meeting.mots.liste()
-    }
-
-    /// État de la case « Retenir ces noms pour les prochaines fois ».
-    #[allow(dead_code)] // pour la page « Mots à vérifier »
-    pub fn retenir_noms(&self) -> bool {
-        self.meeting.mots.retenir()
-    }
-
-    /// Réunions où il reste des mots à vérifier, la plus récente d'abord (lit le disque).
-    #[allow(dead_code)] // pour Vocabulaire > À vérifier, et la page Réunions
-    pub fn reunions_a_verifier(&self) -> Vec<mots::Reste> {
-        mots::restes(&crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref()))
-    }
-
-    /// Rouvre la liste d'une réunion remise à plus tard, sans écoute. À la page de l'afficher
-    /// ensuite (`liste_mots`).
-    #[allow(dead_code)] // pour Vocabulaire > À vérifier
-    pub fn reprendre_mots(&mut self, dossier: &std::path::Path) -> bool {
-        match self.meeting.mots.reprendre(dossier) {
-            Ok(()) => {
-                // Dictionnaire ouvert d'avance, pour que la première correction n'attende pas.
-                let _ = std::thread::Builder::new().name("sv-mots".into()).spawn(win::orthographe::francais);
-                true
+            Some(dossier) => {
+                let voix = match remembered {
+                    0 => "",
+                    1 => " Une voix mémorisée.",
+                    _ => " Voix mémorisées.",
+                };
+                // La fenêtre qui s'ouvre dit déjà que le compte rendu est prêt.
+                if !self.apres_les_noms(fin, dossier, res.suite) {
+                    toast::show(&format!("Compte rendu enregistré (Documents › Sooavoice › Réunions).{voix}"), ToastKind::Info);
+                }
             }
-            Err(e) => {
-                warn!("mots à vérifier : {}", e.root_cause());
-                toast::show("Cette liste de mots n'est plus disponible.", ToastKind::Info);
-                false
-            }
-        }
-    }
-
-    fn on_mots(&mut self, a: ActionMots) {
-        let ecouter = matches!(a, ActionMots::Ecouter { .. });
-        // Le dictionnaire peut mettre un moment à s'ouvrir : demandé seulement quand on apprend.
-        let apprend = matches!(a, ActionMots::Corriger { .. } | ActionMots::Juste { .. } | ActionMots::AjouterNom { .. });
-        let dico: Arc<dyn sooavoice_correcteur::Dictionnaire> = match apprend.then(win::orthographe::francais).flatten() {
-            Some(d) => d,
-            None => Arc::new(win::orthographe::Absent),
-        };
-        let mut outils = mots::Outils {
-            vocab: &mut self.vocab,
-            dico: &*dico,
-            commandes: &self.cfg.commands,
-            pilote: &self.cfg.pilot,
-            date: chrono::Local::now().format("%Y-%m-%d").to_string(),
-        };
-        let suite = self.meeting.mots.agir(a, &mut outils);
-        if suite.vocabulaire {
-            self.push_vocab();
-            let words: Vec<String> = self.vocab.words().iter().rev().cloned().collect();
-            dialogs::refresh_words(&words);
-            dialogs::refresh_replacements(self.vocab.replacements());
-        }
-        if let Some((piste, debut, fin)) = suite.ecouter {
-            self.jouer(&piste, debut, fin);
-        } else if !ecouter && self.meeting.playing.is_some() {
-            // Le mot est traité, ou l'étape finie : l'extrait n'a plus lieu d'être.
-            self.stop_sound();
-        }
-        if let Some((texte, genre)) = suite.message {
-            toast::show(&texte, genre);
+            None => crate::meeting::recorder::delete_recording(&fin.recorded.dir),
         }
     }
 
@@ -4900,13 +4813,16 @@ impl App {
         if self.meeting.live.is_none() && !self.meeting.finishing() {
             return true;
         }
+        let texte = if self.meeting.finished.is_some() && self.meeting.live.is_none() {
+            "Les intervenants de la réunion ne sont pas encore nommés. Le compte rendu est déjà enregistré, mais sans leurs noms.\n\nQuitter quand même ?"
+        } else {
+            "Une réunion est en cours, ou son compte rendu est en préparation. Si vous quittez maintenant, le son est effacé et aucun compte rendu n'est fait.\n\nQuitter quand même ?"
+        };
         // SAFETY : chaînes valides pendant l'appel.
         let r = unsafe {
             MessageBoxW(
                 None,
-                &windows::core::HSTRING::from(
-                    "Une réunion est en cours (ou en cours de finalisation). Quitter maintenant supprime son audio : la transcription finale ne sera pas faite (ou les noms pas enregistrés).\n\nQuitter quand même ?",
-                ),
+                &windows::core::HSTRING::from(texte),
                 &windows::core::HSTRING::from("Sooavoice"),
                 MB_YESNO | MB_ICONWARNING,
             )
@@ -4924,6 +4840,7 @@ impl App {
         }
         self.meeting.finished = None;
         self.meeting.window = None;
+        self.fin = None;
         self.meeting.mots.quitter();
         crate::meeting::recorder::purge_temp();
     }

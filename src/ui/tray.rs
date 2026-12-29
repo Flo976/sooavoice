@@ -1,19 +1,21 @@
 //! Icône de la zone de notification et son menu clic droit (`tray-icon 0.24.2`, menus `muda 0.19`
 //! via `tray_icon::menu`). Clic gauche = bascule de l'écoute (`AppEvent::TrayClick`).
 //!
-//! Le menu est mis à jour sur place (textes, coches) ; il n'est reconstruit que si sa structure change
-//! (liste des micros, entrée « Réessayer le GPU »). L'ancien menu est gardé en vie une génération, au cas
-//! où il serait encore affiché pendant la reconstruction.
+//! Sept lignes au repos, huit au plus : tout le reste est dans la grande fenêtre (`ui::principale`). Si
+//! elle ne peut pas s'ouvrir, un sous-menu « Réglages » le remplace.
+//!
+//! [`lignes`] décrit le menu voulu. Il est mis à jour sur place (textes, coches) et n'est reconstruit que
+//! si ses entrées changent. L'ancien menu est gardé en vie une génération, au cas où il serait encore
+//! affiché pendant la reconstruction.
 
 use crate::types::{AppEvent, BackendState, DeviceId, EventSink, MenuAction, MenuState, Mode, UiStatus};
 use crate::ui::icons;
 use crate::voix::VOIX;
 use anyhow::{Context, Result};
-use tray_icon::menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // Identifiants fixes des entrées (MenuId = chaîne).
-pub const ID_INFO: &str = "info";
 pub const ID_OUVRIR: &str = "ouvrir";
 /// Trois choix exclusifs : micro coupé, dictée (`toggle`, identifiant historique), mode pilote.
 pub const ID_MODE_OFF: &str = "mode_off";
@@ -56,6 +58,7 @@ pub const CLEAN_WORDS_CHOICES: [u32; 4] = [3, 4, 5, 6];
 pub const ID_QUIT: &str = "quit";
 pub const ID_MEETING: &str = "meeting";
 pub const ID_MEETING_PAUSE: &str = "meeting_pause";
+pub const ID_NOMMER: &str = "nommer";
 pub const ID_VOICEPRINTS: &str = "voiceprints";
 pub const ID_MEETINGS_DIR: &str = "meetings_dir";
 /// Case « Dictée en malgache » (`[engine] dictation_language`).
@@ -94,6 +97,7 @@ pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
         ID_LEARN_CMDS => MenuAction::LearnCommands,
         ID_MEETING => MenuAction::MeetingToggle,
         ID_MEETING_PAUSE => MenuAction::MeetingPause,
+        ID_NOMMER => MenuAction::Nommer,
         ID_VOICEPRINTS => MenuAction::Voiceprints,
         ID_MEETINGS_DIR => MenuAction::OpenMeetingsDir,
         ID_QUIT => MenuAction::Quit,
@@ -135,34 +139,6 @@ pub fn device_menu_id(dev: Option<&DeviceId>) -> String {
     }
 }
 
-/// Ligne d'information grisée en tête de menu.
-pub fn info_text(menu: &MenuState) -> String {
-    let s = if let Some(err) = &menu.last_error {
-        format!("Erreur : {}", err.trim())
-    } else {
-        match &menu.backend {
-            BackendState::Loading => "Chargement du modèle…".to_string(),
-            BackendState::Gpu { device_name } if device_name.trim().is_empty() => "GPU".to_string(),
-            BackendState::Gpu { device_name } => format!("GPU : {}", device_name.trim()),
-            BackendState::CpuFallback { reason } if reason.trim().is_empty() => "CPU de secours".to_string(),
-            BackendState::CpuFallback { reason } => format!("CPU de secours : {}", reason.trim()),
-            BackendState::Distant { nom } => format!("Transcription par {nom}"),
-            BackendState::Unavailable { reason } => format!("Moteur indisponible : {}", reason.trim()),
-        }
-    };
-    escape_menu_text(&icons::truncate_chars(&s, 80))
-}
-
-/// Texte de l'entrée « Dictée », raccourci aligné à droite (tabulation Win32).
-pub fn toggle_text(menu: &MenuState) -> String {
-    with_hotkey("Dictée", &menu.hotkey_toggle)
-}
-
-/// Texte de l'entrée « Mode pilote », raccourci à droite.
-pub fn pilot_text(menu: &MenuState) -> String {
-    with_hotkey("Mode pilote (ordres vocaux)", &menu.hotkey_pilot)
-}
-
 /// Ligne grisée des mots de contrôle du pilote.
 pub const PILOT_WORDS_TEXT: &str = "Pilote : Ajanony = arrêter, Eny = oui, Tsia = non";
 
@@ -195,25 +171,7 @@ pub fn escape_menu_text(s: &str) -> String {
     s.replace('&', "&&")
 }
 
-/// Entrée « Démarrer une réunion » / « Arrêter la réunion », raccourci à droite.
-pub fn meeting_text(menu: &MenuState) -> String {
-    let m = &menu.meeting;
-    let base = if m.active {
-        "Arrêter la réunion"
-    } else if m.finishing {
-        "Réunion : transcription finale…"
-    } else {
-        "Démarrer une réunion"
-    };
-    with_hotkey(base, &m.hotkey_toggle)
-}
-
-/// Entrée « Mettre la réunion en pause » / « Reprendre la réunion ».
-pub fn meeting_pause_text(menu: &MenuState) -> String {
-    let base = if menu.meeting.paused { "Reprendre la réunion" } else { "Mettre la réunion en pause" };
-    with_hotkey(base, &menu.meeting.hotkey_pause)
-}
-
+/// Raccourci aligné à droite (tabulation Win32).
 fn with_hotkey(base: &str, hk: &str) -> String {
     if hk.trim().is_empty() { base.to_string() } else { format!("{base}\t{}", escape_menu_text(hk.trim())) }
 }
@@ -274,59 +232,155 @@ pub fn clean_sub_text(menu: &MenuState) -> String {
     format!("« {} » efface", command_words(menu)[1])
 }
 
-fn retry_visible(menu: &MenuState) -> bool {
-    matches!(menu.backend, BackendState::CpuFallback { .. } | BackendState::Unavailable { .. })
-}
-
-/// Partie du `MenuState` qui impose une reconstruction du menu.
+/// Une ligne du menu.
 #[derive(Debug, Clone, PartialEq)]
-struct Structure {
-    devices: Vec<(DeviceId, String, bool)>,
-    retry: bool,
+pub enum Ligne {
+    /// `coche` : None si l'entrée n'est pas une case.
+    Entree { id: String, texte: String, actif: bool, coche: Option<bool> },
+    Trait,
+    Sous { texte: String, actif: bool, lignes: Vec<Ligne> },
 }
 
-impl Structure {
-    fn of(menu: &MenuState) -> Self {
-        Self {
-            devices: menu.devices.iter().map(|d| (d.id.clone(), d.name.clone(), d.is_default)).collect(),
-            retry: retry_visible(menu),
+impl Ligne {
+    /// Même entrée, au texte et à la coche près : elle se met à jour sur place.
+    fn meme_place(&self, autre: &Ligne) -> bool {
+        match (self, autre) {
+            (Ligne::Entree { id: a, coche: x, .. }, Ligne::Entree { id: b, coche: y, .. }) => a == b && x.is_some() == y.is_some(),
+            (Ligne::Trait, Ligne::Trait) => true,
+            (Ligne::Sous { lignes: a, .. }, Ligne::Sous { lignes: b, .. }) => meme_structure(a, b),
+            _ => false,
         }
     }
 }
 
-/// Entrées du menu gardées pour les mises à jour sur place.
+fn meme_structure(a: &[Ligne], b: &[Ligne]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.meme_place(y))
+}
+
+fn entree(id: impl Into<String>, texte: impl Into<String>) -> Ligne {
+    Ligne::Entree { id: id.into(), texte: texte.into(), actif: true, coche: None }
+}
+
+fn case(id: impl Into<String>, texte: impl Into<String>, coche: bool) -> Ligne {
+    Ligne::Entree { id: id.into(), texte: texte.into(), actif: true, coche: Some(coche) }
+}
+
+fn si(actif: bool, l: Ligne) -> Ligne {
+    match l {
+        Ligne::Entree { id, texte, coche, .. } => Ligne::Entree { id, texte, actif, coche },
+        Ligne::Sous { texte, lignes, .. } => Ligne::Sous { texte, actif, lignes },
+        Ligne::Trait => Ligne::Trait,
+    }
+}
+
+/// Nouvel essai du moteur, quand il y a lieu. Pas en réunion : le moteur n'est jamais rechargé pendant
+/// qu'elle s'enregistre. Le processeur choisi exprès n'est pas une panne.
+fn reessayer(menu: &MenuState) -> Option<&'static str> {
+    match &menu.backend {
+        _ if menu.meeting.active => None,
+        BackendState::Unavailable { .. } => Some("Réessayer la transcription"),
+        BackendState::CpuFallback { .. } if !menu.cpu_only => Some("Réessayer la carte graphique"),
+        _ => None,
+    }
+}
+
+/// Le menu voulu pour cet état.
+pub fn lignes(menu: &MenuState) -> Vec<Ligne> {
+    let m = &menu.meeting;
+    let mode = |id, texte, hk, voulu| si(!m.active, case(id, with_hotkey(texte, hk), menu.mode == voulu));
+    let mut l = Vec::new();
+    if let Some(texte) = reessayer(menu) {
+        l.extend([entree(ID_RETRY_GPU, texte), Ligne::Trait]);
+    }
+    l.extend([
+        entree(ID_OUVRIR, "Ouvrir Sooavoice"),
+        Ligne::Trait,
+        case(ID_MODE_OFF, "Micro coupé", menu.mode == Mode::Coupe),
+        mode(ID_TOGGLE, "Dictée", &menu.hotkey_toggle, Mode::Dictee),
+        mode(ID_PILOT, "Mode pilote", &menu.hotkey_pilot, Mode::Pilote),
+        Ligne::Trait,
+    ]);
+    if m.active {
+        l.push(entree(ID_MEETING, with_hotkey("Arrêter la réunion", &m.hotkey_toggle)));
+        l.push(entree(ID_MEETING_PAUSE, with_hotkey(if m.paused { "Reprendre la réunion" } else { "Mettre en pause" }, &m.hotkey_pause)));
+    } else if m.naming {
+        l.push(entree(ID_NOMMER, "Nommer les intervenants…"));
+    } else if m.finishing {
+        l.push(si(false, entree(ID_MEETING, "Compte rendu en préparation…")));
+    } else {
+        let possible = !matches!(menu.backend, BackendState::Unavailable { .. });
+        l.push(si(possible, entree(ID_MEETING, with_hotkey("Démarrer une réunion", &m.hotkey_toggle))));
+    }
+    l.extend([entree(ID_ADD_WORD, "Ajouter un mot…"), Ligne::Trait]);
+    if menu.sans_fenetre {
+        l.extend([Ligne::Sous { texte: "Réglages".into(), actif: true, lignes: reglages(menu) }, Ligne::Trait]);
+    }
+    l.push(entree(ID_QUIT, "Quitter"));
+    l
+}
+
+/// Tout ce que règle la grande fenêtre, quand elle ne peut pas s'ouvrir.
+fn reglages(menu: &MenuState) -> Vec<Ligne> {
+    let choix = |prefixe: &str, n: u32, texte: String, choisi: u32| case(format!("{prefixe}{n}"), texte, n == choisi);
+    let voix = VOIX.iter().map(|v| case(format!("{ID_VOIX_PREFIX}{v}"), voix_label(v), menu.voix_nom == *v)).collect();
+    let par_defaut = match menu.devices.iter().find(|d| d.is_default).map(|d| d.name.trim()) {
+        Some(n) if !n.is_empty() => format!("Par défaut ({})", escape_menu_text(&icons::truncate_chars(n, 50))),
+        _ => "Par défaut".to_string(),
+    };
+    let mut micros = vec![case(device_menu_id(None), par_defaut, menu.selected_device.is_none())];
+    if !menu.devices.is_empty() {
+        micros.push(Ligne::Trait);
+    }
+    micros.extend(menu.devices.iter().map(|d| case(device_menu_id(Some(&d.id)), device_label(&d.name, d.is_default), menu.selected_device.as_ref() == Some(&d.id))));
+    let delais = DELAI_SILENCE_CHOICES.map(|n| choix(ID_DELAI_SILENCE_PREFIX, n, delai_label(n), menu.delai_silence_s)).to_vec();
+    let mots = CLEAN_WORDS_CHOICES.map(|n| choix(ID_CLEAN_WORDS_PREFIX, n, format!("{n} mots"), menu.clean_words)).to_vec();
+    let sous = |texte: &str, lignes| Ligne::Sous { texte: texte.into(), actif: true, lignes };
+    let mut l = vec![
+        case(ID_PILOT_HANDS_FREE, hands_free_text(menu), menu.pilot_hands_free),
+        case(ID_VOIX, "Réponses à voix haute", menu.voix),
+        si(menu.voix, sous("Voix", voix)),
+        si(false, entree(ID_PILOT_WORDS, PILOT_WORDS_TEXT)),
+        Ligne::Trait,
+        entree(ID_VOICEPRINTS, "Voix mémorisées…"),
+        entree(ID_MEETINGS_DIR, "Ouvrir le dossier des réunions"),
+        Ligne::Trait,
+        case(ID_DICTATION_MG, "Dictée en malgache", menu.dictation_malagasy),
+        entree(ID_REPLACEMENTS, "Remplacements…"),
+        entree(ID_HISTORY, "Historique…"),
+        sous("Micro", micros),
+        entree(ID_HOTKEYS, "Raccourcis…"),
+        case(ID_FLOAT, "Bouton flottant", menu.float_visible),
+        case(ID_APERCU, "Frappe en direct", menu.apercu_direct),
+        case(ID_AUTOSTART, "Démarrer avec Windows", menu.autostart),
+        case(ID_CPU_ONLY, "Utiliser le processeur (sans carte graphique)", menu.cpu_only),
+        case(ID_QUALITY, "Priorité à la qualité (garder la carte graphique, même lente)", menu.quality_first),
+        Ligne::Trait,
+        si(false, entree(ID_KEYWORDS, keywords_text(menu))),
+        case(ID_PASTE_CMD, paste_cmd_text(menu), menu.paste_command),
+        case(ID_CLEAN_CMD, clean_cmd_text(menu), menu.clean_command),
+        case(ID_CLEAN_ALL_CMD, clean_all_cmd_text(menu), menu.clean_all_command),
+        sous(&clean_sub_text(menu), mots),
+        case(ID_ENTER_CMD, enter_cmd_text(menu), menu.enter_command),
+    ];
+    if menu.legacy_sooa {
+        l.push(si(menu.enter_command, case(ID_ENTER_SOIT, "Anciennes commandes : accepter « Soit valide »", menu.enter_accept_soit)));
+    }
+    l.extend([
+        case(ID_CORRECT_CMD, "Commande « Amboary » (corriger)", menu.correct_command),
+        case(ID_CORRECTION_AUTO, correction_auto_text(menu), menu.correction_auto),
+        sous("Correction automatique après", delais),
+        entree(ID_LEARN_CMDS, "Apprendre les commandes vocales…"),
+        Ligne::Trait,
+        entree(ID_PAIR, "Associer un ordinateur Linux…"),
+        entree(ID_OPEN_DATA, "Ouvrir le dossier des données"),
+    ]);
+    l
+}
+
+/// Menu affiché, et les lignes qu'il montre.
 struct Built {
     menu: Menu,
-    info: MenuItem,
-    mode_off: CheckMenuItem,
-    toggle: CheckMenuItem,
-    pilot: CheckMenuItem,
-    hands_free: CheckMenuItem,
-    voix: CheckMenuItem,
-    voix_sub: Submenu,
-    voix_noms: Vec<(&'static str, CheckMenuItem)>,
-    meeting: MenuItem,
-    meeting_pause: MenuItem,
-    float: CheckMenuItem,
-    autostart: CheckMenuItem,
-    cpu_only: CheckMenuItem,
-    quality: CheckMenuItem,
-    keywords: MenuItem,
-    paste_cmd: CheckMenuItem,
-    clean_cmd: CheckMenuItem,
-    clean_all_cmd: CheckMenuItem,
-    enter_cmd: CheckMenuItem,
-    enter_soit: CheckMenuItem,
-    correct_cmd: CheckMenuItem,
-    correction_auto: CheckMenuItem,
-    apercu: CheckMenuItem,
-    delai_silence: Vec<(u32, CheckMenuItem)>,
-    clean_words: Vec<(u32, CheckMenuItem)>,
-    device_default: CheckMenuItem,
-    devices: Vec<(DeviceId, CheckMenuItem)>,
-    structure: Structure,
-    dictation_mg: CheckMenuItem,
-    clean_sub: Submenu,
+    lignes: Vec<Ligne>,
 }
 
 pub struct Tray {
@@ -380,19 +434,19 @@ impl Tray {
     }
 
     pub fn set_menu_state(&mut self, menu: &MenuState) {
-        if Structure::of(menu) != self.built.structure {
+        if !meme_structure(&lignes(menu), &self.built.lignes) {
             match build_menu(menu) {
                 Ok(new) => {
                     self.icon.set_menu(Some(Box::new(new.menu.clone())));
                     let old = std::mem::replace(&mut self.built, new);
                     self._previous = Some(old.menu);
                 }
-                Err(_) => update_in_place(&self.built, menu),
+                Err(e) => tracing::warn!("menu de l'icône non reconstruit : {e:#}"),
             }
         } else {
             // Toujours réappliquer les coches : muda inverse une case cochée au clic, même si
             // l'App refuse ensuite le changement (ex. échec d'écriture du registre).
-            update_in_place(&self.built, menu);
+            mettre_a_jour(&self.built.menu.items(), &lignes(menu));
         }
     }
 
@@ -419,215 +473,56 @@ impl Tray {
     }
 }
 
-fn update_in_place(b: &Built, menu: &MenuState) {
-    b.info.set_text(info_text(menu));
-    b.mode_off.set_checked(menu.mode == Mode::Coupe);
-    b.toggle.set_text(toggle_text(menu));
-    b.toggle.set_checked(menu.mode == Mode::Dictee);
-    b.pilot.set_text(pilot_text(menu));
-    b.pilot.set_checked(menu.mode == Mode::Pilote);
-    b.hands_free.set_text(hands_free_text(menu));
-    b.hands_free.set_checked(menu.pilot_hands_free);
-    b.voix.set_checked(menu.voix);
-    b.voix_sub.set_enabled(menu.voix);
-    for (nom, item) in &b.voix_noms {
-        item.set_checked(menu.voix_nom == *nom);
+fn mettre_a_jour(entrees: &[MenuItemKind], voulues: &[Ligne]) {
+    for (e, v) in entrees.iter().zip(voulues) {
+        match (e, v) {
+            (MenuItemKind::MenuItem(e), Ligne::Entree { texte, actif, .. }) => {
+                e.set_text(texte);
+                e.set_enabled(*actif);
+            }
+            (MenuItemKind::Check(e), Ligne::Entree { texte, actif, coche, .. }) => {
+                e.set_text(texte);
+                e.set_enabled(*actif);
+                e.set_checked(coche.unwrap_or_default());
+            }
+            (MenuItemKind::Submenu(e), Ligne::Sous { texte, actif, lignes }) => {
+                e.set_text(texte);
+                e.set_enabled(*actif);
+                mettre_a_jour(&e.items(), lignes);
+            }
+            _ => {}
+        }
     }
-    b.meeting.set_text(meeting_text(menu));
-    b.meeting.set_enabled(!menu.meeting.finishing || menu.meeting.active);
-    b.meeting_pause.set_text(meeting_pause_text(menu));
-    b.meeting_pause.set_enabled(menu.meeting.active);
-    b.float.set_checked(menu.float_visible);
-    b.autostart.set_checked(menu.autostart);
-    b.cpu_only.set_checked(menu.cpu_only);
-    b.quality.set_checked(menu.quality_first);
-    b.keywords.set_text(keywords_text(menu));
-    b.paste_cmd.set_text(paste_cmd_text(menu));
-    b.paste_cmd.set_checked(menu.paste_command);
-    b.clean_cmd.set_text(clean_cmd_text(menu));
-    b.clean_cmd.set_checked(menu.clean_command);
-    b.clean_all_cmd.set_text(clean_all_cmd_text(menu));
-    b.clean_all_cmd.set_checked(menu.clean_all_command);
-    b.enter_cmd.set_text(enter_cmd_text(menu));
-    b.enter_cmd.set_checked(menu.enter_command);
-    b.enter_soit.set_checked(menu.enter_accept_soit);
-    b.enter_soit.set_enabled(menu.enter_command && menu.legacy_sooa);
-    b.correct_cmd.set_checked(menu.correct_command);
-    b.correction_auto.set_text(correction_auto_text(menu));
-    b.correction_auto.set_checked(menu.correction_auto);
-    b.apercu.set_checked(menu.apercu_direct);
-    for (n, item) in &b.delai_silence {
-        item.set_checked(menu.delai_silence_s == *n);
-    }
-    for (n, item) in &b.clean_words {
-        item.set_checked(menu.clean_words == *n);
-    }
-    b.device_default.set_checked(menu.selected_device.is_none());
-    for (id, item) in &b.devices {
-        item.set_checked(menu.selected_device.as_ref() == Some(id));
-    }
-    b.dictation_mg.set_checked(menu.dictation_malagasy);
-    b.clean_sub.set_text(clean_sub_text(menu));
+}
+
+fn construire(l: &Ligne) -> Result<Box<dyn IsMenuItem>> {
+    Ok(match l {
+        Ligne::Entree { id, texte, actif, coche: None } => Box::new(MenuItem::with_id(id, texte, *actif, None)),
+        Ligne::Entree { id, texte, actif, coche: Some(c) } => Box::new(CheckMenuItem::with_id(id, texte, *actif, *c, None)),
+        Ligne::Trait => Box::new(PredefinedMenuItem::separator()),
+        Ligne::Sous { texte, actif, lignes } => {
+            let s = Submenu::new(texte, *actif);
+            for l in lignes {
+                s.append(&*construire(l)?)?;
+            }
+            Box::new(s)
+        }
+    })
 }
 
 fn build_menu(menu: &MenuState) -> Result<Built> {
+    use windows::Win32::UI::WindowsAndMessaging::{HMENU, SetMenuDefaultItem};
+    let lignes = lignes(menu);
     let m = Menu::new();
-    let ouvrir = MenuItem::with_id(ID_OUVRIR, "Ouvrir Sooavoice", true, None);
-    let info = MenuItem::with_id(ID_INFO, info_text(menu), false, None);
-    let mode_off = CheckMenuItem::with_id(ID_MODE_OFF, "Micro coupé", true, menu.mode == Mode::Coupe, None);
-    let toggle = CheckMenuItem::with_id(ID_TOGGLE, toggle_text(menu), true, menu.mode == Mode::Dictee, None);
-    let pilot = CheckMenuItem::with_id(ID_PILOT, pilot_text(menu), true, menu.mode == Mode::Pilote, None);
-    let hands_free = CheckMenuItem::with_id(ID_PILOT_HANDS_FREE, hands_free_text(menu), true, menu.pilot_hands_free, None);
-    let voix = CheckMenuItem::with_id(ID_VOIX, "Réponses à voix haute", true, menu.voix, None);
-    let voix_sub = Submenu::new("Voix", menu.voix);
-    let mut voix_noms = Vec::new();
-    for nom in VOIX {
-        let item = CheckMenuItem::with_id(format!("{ID_VOIX_PREFIX}{nom}"), voix_label(nom), true, menu.voix_nom == nom, None);
-        voix_sub.append(&item)?;
-        voix_noms.push((nom, item));
+    for l in &lignes {
+        m.append(&*construire(l)?)?;
     }
-    let pilot_words = MenuItem::with_id(ID_PILOT_WORDS, PILOT_WORDS_TEXT, false, None);
-    let add_word = MenuItem::with_id(ID_ADD_WORD, "Ajouter un mot…", true, None);
-    let repl = MenuItem::with_id(ID_REPLACEMENTS, "Remplacements…", true, None);
-    let hist = MenuItem::with_id(ID_HISTORY, "Historique…", true, None);
-    let meeting = MenuItem::with_id(ID_MEETING, meeting_text(menu), !menu.meeting.finishing || menu.meeting.active, None);
-    let meeting_pause = MenuItem::with_id(ID_MEETING_PAUSE, meeting_pause_text(menu), menu.meeting.active, None);
-    let voiceprints = MenuItem::with_id(ID_VOICEPRINTS, "Empreintes vocales…", true, None);
-    let meetings_dir = MenuItem::with_id(ID_MEETINGS_DIR, "Ouvrir le dossier des réunions", true, None);
-
-    let mic = Submenu::new("Micro", true);
-    let default_name = menu.devices.iter().find(|d| d.is_default).map(|d| d.name.trim().to_string());
-    let default_label = match default_name {
-        Some(n) if !n.is_empty() => format!("Par défaut ({})", escape_menu_text(&icons::truncate_chars(&n, 50))),
-        _ => "Par défaut".to_string(),
-    };
-    let device_default =
-        CheckMenuItem::with_id(device_menu_id(None), default_label, true, menu.selected_device.is_none(), None);
-    mic.append(&device_default)?;
-    let mut devices = Vec::new();
-    if !menu.devices.is_empty() {
-        mic.append(&PredefinedMenuItem::separator())?;
+    // « Ouvrir Sooavoice » en gras, comme l'entrée principale des menus de Windows.
+    if let Some(i) = lignes.iter().position(|l| matches!(l, Ligne::Entree { id, .. } if id == ID_OUVRIR)) {
+        // SAFETY : menu vivant, position existante.
+        let _ = unsafe { SetMenuDefaultItem(HMENU(m.hpopupmenu() as *mut core::ffi::c_void), i as u32, 1) };
     }
-    for d in &menu.devices {
-        let item = CheckMenuItem::with_id(
-            device_menu_id(Some(&d.id)),
-            device_label(&d.name, d.is_default),
-            true,
-            menu.selected_device.as_ref() == Some(&d.id),
-            None,
-        );
-        mic.append(&item)?;
-        devices.push((d.id.clone(), item));
-    }
-
-    let hotkeys = MenuItem::with_id(ID_HOTKEYS, "Raccourcis…", true, None);
-    let float = CheckMenuItem::with_id(ID_FLOAT, "Bouton flottant", true, menu.float_visible, None);
-    let autostart = CheckMenuItem::with_id(ID_AUTOSTART, "Démarrer avec Windows", true, menu.autostart, None);
-    let cpu_only = CheckMenuItem::with_id(ID_CPU_ONLY, "Utiliser le processeur (sans carte graphique)", true, menu.cpu_only, None);
-    let quality = CheckMenuItem::with_id(ID_QUALITY, "Priorité à la qualité (garder la carte graphique, même lente)", true, menu.quality_first, None);
-    let keywords = MenuItem::with_id(ID_KEYWORDS, keywords_text(menu), false, None);
-    let paste_cmd = CheckMenuItem::with_id(ID_PASTE_CMD, paste_cmd_text(menu), true, menu.paste_command, None);
-    let pair = MenuItem::with_id(ID_PAIR, "Appairer une machine Linux (relais)…", true, None);
-    let clean_cmd = CheckMenuItem::with_id(ID_CLEAN_CMD, clean_cmd_text(menu), true, menu.clean_command, None);
-    let clean_all_cmd = CheckMenuItem::with_id(ID_CLEAN_ALL_CMD, clean_all_cmd_text(menu), true, menu.clean_all_command, None);
-    let enter_cmd = CheckMenuItem::with_id(ID_ENTER_CMD, enter_cmd_text(menu), true, menu.enter_command, None);
-    let enter_soit = CheckMenuItem::with_id(
-        ID_ENTER_SOIT,
-        "Anciennes commandes : accepter « Soit valide »",
-        menu.enter_command && menu.legacy_sooa,
-        menu.enter_accept_soit,
-        None,
-    );
-    let correct_cmd =
-        CheckMenuItem::with_id(ID_CORRECT_CMD, "Commande « Amboary » (corriger)", true, menu.correct_command, None);
-    let correction_auto =
-        CheckMenuItem::with_id(ID_CORRECTION_AUTO, correction_auto_text(menu), true, menu.correction_auto, None);
-    let apercu = CheckMenuItem::with_id(ID_APERCU, "Frappe en direct", true, menu.apercu_direct, None);
-    let delai_sub = Submenu::new("Correction automatique après", true);
-    let mut delai_silence = Vec::new();
-    for n in DELAI_SILENCE_CHOICES {
-        let item = CheckMenuItem::with_id(
-            format!("{ID_DELAI_SILENCE_PREFIX}{n}"),
-            delai_label(n),
-            true,
-            menu.delai_silence_s == n,
-            None,
-        );
-        delai_sub.append(&item)?;
-        delai_silence.push((n, item));
-    }
-    let learn = MenuItem::with_id(ID_LEARN_CMDS, "Apprendre les commandes vocales…", true, None);
-    let clean_sub = Submenu::new(clean_sub_text(menu), true);
-    let mut clean_words = Vec::new();
-    for n in CLEAN_WORDS_CHOICES {
-        let item = CheckMenuItem::with_id(
-            format!("{ID_CLEAN_WORDS_PREFIX}{n}"),
-            format!("{n} mots"),
-            true,
-            menu.clean_words == n,
-            None,
-        );
-        clean_sub.append(&item)?;
-        clean_words.push((n, item));
-    }
-    let dictation_mg = CheckMenuItem::with_id(ID_DICTATION_MG, "Dictée en malgache", true, menu.dictation_malagasy, None);
-    let retry = MenuItem::with_id(ID_RETRY_GPU, "Réessayer le GPU", true, None);
-    let open_data = MenuItem::with_id(ID_OPEN_DATA, "Ouvrir le dossier des données", true, None);
-    let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
-
-    m.append(&ouvrir)?;
-    m.append(&info)?;
-    m.append_items(&[&mode_off, &toggle, &pilot, &hands_free, &voix, &voix_sub, &pilot_words])?;
-    m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&meeting, &meeting_pause, &voiceprints, &meetings_dir])?;
-    m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&dictation_mg, &add_word, &repl, &hist, &mic, &hotkeys, &float, &apercu, &autostart, &cpu_only, &quality])?;
-    m.append(&PredefinedMenuItem::separator())?;
-    m.append_items(&[&keywords, &paste_cmd, &clean_cmd, &clean_all_cmd, &clean_sub, &enter_cmd])?;
-    if menu.legacy_sooa {
-        m.append(&enter_soit)?;
-    }
-    m.append_items(&[&correct_cmd, &correction_auto, &delai_sub, &learn, &pair])?;
-    if retry_visible(menu) {
-        m.append(&retry)?;
-    }
-    m.append(&open_data)?;
-    m.append(&PredefinedMenuItem::separator())?;
-    m.append(&quit)?;
-
-    Ok(Built {
-        menu: m,
-        info,
-        mode_off,
-        toggle,
-        pilot,
-        hands_free,
-        voix,
-        voix_sub,
-        voix_noms,
-        meeting,
-        meeting_pause,
-        float,
-        autostart,
-        cpu_only,
-        quality,
-        keywords,
-        paste_cmd,
-        clean_cmd,
-        clean_all_cmd,
-        enter_cmd,
-        enter_soit,
-        correct_cmd,
-        correction_auto,
-        apercu,
-        delai_silence,
-        clean_words,
-        device_default,
-        devices,
-        structure: Structure::of(menu),
-        dictation_mg,
-        clean_sub,
-    })
+    Ok(Built { menu: m, lignes })
 }
 
 // ------------------------------------------------------------------ tests
@@ -656,7 +551,7 @@ mod tests {
             selected_device: None,
             hotkey_toggle: "Ctrl+Alt+Espace".into(),
             backend: BackendState::Gpu { device_name: "NVIDIA GeForce RTX 5070 Ti".into() },
-            last_error: None,
+            sans_fenetre: false,
             paste_command: true,
             clean_command: true,
             clean_all_command: true,
@@ -711,6 +606,7 @@ mod tests {
             (ID_QUIT, MenuAction::Quit),
             (ID_MEETING, MenuAction::MeetingToggle),
             (ID_MEETING_PAUSE, MenuAction::MeetingPause),
+            (ID_NOMMER, MenuAction::Nommer),
             (ID_VOICEPRINTS, MenuAction::Voiceprints),
             (ID_MEETINGS_DIR, MenuAction::OpenMeetingsDir),
             (ID_DICTATION_MG, MenuAction::ToggleDictationMalagasy),
@@ -718,7 +614,6 @@ mod tests {
         for (id, action) in all {
             assert_eq!(parse_menu_id(id), Some(action));
         }
-        assert_eq!(parse_menu_id(ID_INFO), None);
         assert_eq!(parse_menu_id(ID_PILOT_WORDS), None);
         assert_eq!(parse_menu_id("inconnu"), None);
         assert_eq!(parse_menu_id("voix:F9"), None);
@@ -735,17 +630,7 @@ mod tests {
 
     #[test]
     fn texts() {
-        let mut s = state();
-        assert_eq!(info_text(&s), "GPU : NVIDIA GeForce RTX 5070 Ti");
-        assert_eq!(toggle_text(&s), "Dictée\tCtrl+Alt+Espace");
-        assert_eq!(pilot_text(&s), "Mode pilote (ordres vocaux)\tCtrl+Alt+Maj+O");
-        s.hotkey_pilot.clear();
-        assert_eq!(pilot_text(&s), "Mode pilote (ordres vocaux)");
-        s.backend = BackendState::CpuFallback { reason: "VRAM insuffisante".into() };
-        assert_eq!(info_text(&s), "CPU de secours : VRAM insuffisante");
-        assert!(retry_visible(&s));
-        s.last_error = Some("micro débranché".into());
-        assert_eq!(info_text(&s), "Erreur : micro débranché");
+        let s = state();
         assert_eq!([voix_label("F1"), voix_label("M5"), voix_label("Windows")], ["F1 (femme)", "M5 (homme)", "Voix de Windows"]);
         assert_eq!(device_label("Casque R&D", false), "Casque R&&D");
         assert_eq!(device_label("Micro", true), "Micro (par défaut de Windows)");
@@ -777,13 +662,109 @@ mod tests {
         assert_eq!(clean_all_cmd_text(&s), "Commande « Efface tout » (tout effacer)");
         assert_eq!(enter_cmd_text(&s), "Commande « Envoie » (Entrée, après une pause)");
         assert_eq!(clean_sub_text(&s), "« Efface » efface");
-        // La case ne change pas la structure du menu (mise à jour sur place).
-        assert_eq!(Structure::of(&s), Structure::of(&state()));
+    }
+
+    /// Lignes du menu, sans les traits ; `~` devant une ligne grisée.
+    fn montrees(l: &[Ligne]) -> Vec<String> {
+        l.iter()
+            .filter_map(|l| match l {
+                Ligne::Entree { texte, actif, coche, .. } => Some(format!("{}{texte}{}", if *actif { "" } else { "~" }, if *coche == Some(true) { " [x]" } else { "" })),
+                Ligne::Sous { texte, .. } => Some(format!("{texte} >")),
+                Ligne::Trait => None,
+            })
+            .collect()
+    }
+
+    /// Conception, partie 2 modifiée par la partie 10 : sept lignes au repos, huit au plus.
+    #[test]
+    fn lignes_par_situation() {
+        let voir = |f: &dyn Fn(&mut MenuState)| {
+            let mut s = state();
+            s.meeting.hotkey_toggle = "Ctrl+Alt+M".into();
+            s.meeting.hotkey_pause = "Ctrl+Alt+P".into();
+            f(&mut s);
+            let l = lignes(&s);
+            assert!(l.windows(2).all(|p| p[0] != Ligne::Trait || p[1] != Ligne::Trait) && l.last() != Some(&Ligne::Trait), "traits en trop");
+            montrees(&l)
+        };
+        assert_eq!(
+            voir(&|_| ()),
+            [
+                "Ouvrir Sooavoice",
+                "Micro coupé [x]",
+                "Dictée\tCtrl+Alt+Espace",
+                "Mode pilote\tCtrl+Alt+Maj+O",
+                "Démarrer une réunion\tCtrl+Alt+M",
+                "Ajouter un mot…",
+                "Quitter"
+            ]
+        );
+        assert_eq!(
+            voir(&|s| s.meeting.active = true),
+            [
+                "Ouvrir Sooavoice",
+                "Micro coupé [x]",
+                "~Dictée\tCtrl+Alt+Espace",
+                "~Mode pilote\tCtrl+Alt+Maj+O",
+                "Arrêter la réunion\tCtrl+Alt+M",
+                "Mettre en pause\tCtrl+Alt+P",
+                "Ajouter un mot…",
+                "Quitter"
+            ]
+        );
+        let l = voir(&|s| (s.meeting.active, s.meeting.paused) = (true, true));
+        assert_eq!((l.len(), l[5].as_str()), (8, "Reprendre la réunion\tCtrl+Alt+P"));
+        let secours = |s: &mut MenuState| s.backend = BackendState::CpuFallback { reason: "mémoire".into() };
+        let l = voir(&secours);
+        assert_eq!((l.len(), l[0].as_str(), l[1].as_str()), (8, "Réessayer la carte graphique", "Ouvrir Sooavoice"));
+        // Choisi exprès, ou réunion en cours : rien à réessayer.
+        assert_eq!(voir(&|s| (secours(s), s.cpu_only = true).0).len(), 7);
+        let l = voir(&|s| (secours(s), s.meeting.active = true).0);
+        assert_eq!((l.len(), l[0].as_str()), (8, "Ouvrir Sooavoice"));
+        let l = voir(&|s| s.backend = BackendState::Unavailable { reason: "modèle".into() });
+        assert_eq!((l.len(), l[0].as_str(), l[5].as_str()), (8, "Réessayer la transcription", "~Démarrer une réunion\tCtrl+Alt+M"));
+        let l = voir(&|s| s.meeting.finishing = true);
+        assert_eq!((l.len(), l[4].as_str()), (7, "~Compte rendu en préparation…"));
+        let l = voir(&|s| (s.meeting.finishing, s.meeting.naming) = (true, true));
+        assert_eq!((l.len(), l[4].as_str()), (7, "Nommer les intervenants…"));
+        // Sans raccourci : le texte seul.
+        assert_eq!(voir(&|s| s.hotkey_pilot.clear())[3], "Mode pilote");
+        // Sans grande fenêtre : un sous-menu de plus.
+        let l = voir(&|s| s.sans_fenetre = true);
+        assert_eq!((l.len(), l[6].as_str(), l[7].as_str()), (8, "Réglages >", "Quitter"));
+    }
+
+    /// Sans grande fenêtre, chaque action du menu reste accessible.
+    #[test]
+    fn reglages_sans_grande_fenetre() {
+        fn ids(l: &[Ligne], out: &mut Vec<String>) {
+            for l in l {
+                match l {
+                    Ligne::Entree { id, actif: true, .. } => out.push(id.clone()),
+                    Ligne::Sous { lignes, .. } => ids(lignes, out),
+                    _ => {}
+                }
+            }
+        }
+        let mut s = state();
+        (s.sans_fenetre, s.legacy_sooa) = (true, true);
+        let mut vus = Vec::new();
+        ids(&lignes(&s), &mut vus);
+        assert!(vus.iter().all(|i| parse_menu_id(i).is_some()), "{vus:?}");
+        for id in [
+            ID_PILOT_HANDS_FREE, ID_VOIX, "voix:M3", ID_REPLACEMENTS, ID_HISTORY, ID_HOTKEYS, ID_FLOAT, ID_APERCU, ID_AUTOSTART, ID_CPU_ONLY, ID_QUALITY,
+            ID_OPEN_DATA, ID_PASTE_CMD, ID_PAIR, ID_CLEAN_CMD, ID_CLEAN_ALL_CMD, ID_ENTER_CMD, ID_ENTER_SOIT, ID_CORRECT_CMD, ID_CORRECTION_AUTO,
+            "delai_silence:3", "clean_words:4", ID_LEARN_CMDS, ID_VOICEPRINTS, ID_MEETINGS_DIR, ID_DICTATION_MG, "device:", "device:{b}",
+        ] {
+            assert!(vus.iter().any(|v| v == id), "{id} absent");
+        }
     }
 
     #[test]
-    fn structure_changes_only_on_devices_or_retry() {
-        let a = state();
+    fn reconstruit_seulement_si_les_entrees_changent() {
+        let pareil = |a: &MenuState, b: &MenuState| meme_structure(&lignes(a), &lignes(b));
+        let mut a = state();
+        a.sans_fenetre = true;
         let mut b = a.clone();
         b.mode = Mode::Pilote;
         b.autostart = true;
@@ -791,11 +772,46 @@ mod tests {
         b.voix_nom = "M2".into();
         b.selected_device = Some(DeviceId("{b}".into()));
         b.backend = BackendState::Gpu { device_name: "autre".into() };
-        assert_eq!(Structure::of(&a), Structure::of(&b));
+        b.dictation_malagasy = true;
+        assert!(pareil(&a, &b));
         b.devices.pop();
-        assert_ne!(Structure::of(&a), Structure::of(&b));
+        assert!(!pareil(&a, &b));
         let mut c = a.clone();
         c.backend = BackendState::CpuFallback { reason: String::new() };
-        assert_ne!(Structure::of(&a), Structure::of(&c));
+        assert!(!pareil(&a, &c));
+        c = a.clone();
+        c.meeting.active = true;
+        assert!(!pareil(&a, &c));
+    }
+
+    /// Le vrai menu Win32 suit la description, cases et textes compris (rien n'est affiché).
+    #[test]
+    fn vrai_menu_mis_a_jour() {
+        let etat = |b: &Built| -> Vec<(String, bool, bool)> {
+            b.menu
+                .items()
+                .iter()
+                .filter_map(|e| match e {
+                    MenuItemKind::MenuItem(e) => Some((e.text(), e.is_enabled(), false)),
+                    MenuItemKind::Check(e) => Some((e.text(), e.is_enabled(), e.is_checked())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut s = state();
+        let b = build_menu(&s).unwrap();
+        assert_eq!(etat(&b).len(), 7);
+        s.mode = Mode::Dictee;
+        s.hotkey_toggle = "F9".into();
+        s.backend = BackendState::Loading;
+        mettre_a_jour(&b.menu.items(), &lignes(&s));
+        assert_eq!(etat(&b)[1..3], [("Micro coupé".to_string(), true, false), ("Dictée".to_string(), true, true)]);
+        // Ce que Windows affichera : raccourci à droite, et l'entrée principale en gras.
+        use windows::Win32::UI::WindowsAndMessaging::{GMDI_USEDISABLED, GetMenuDefaultItem, GetMenuStringW, HMENU, MF_BYPOSITION};
+        let h = HMENU(b.menu.hpopupmenu() as *mut core::ffi::c_void);
+        let mut t = [0u16; 64];
+        // SAFETY : menu vivant, tampon local.
+        let (n, gras) = unsafe { (GetMenuStringW(h, 3, Some(&mut t), MF_BYPOSITION), GetMenuDefaultItem(h, 1, GMDI_USEDISABLED)) };
+        assert_eq!((String::from_utf16_lossy(&t[..n as usize]), gras), ("Dictée\tF9".to_string(), 0));
     }
 }

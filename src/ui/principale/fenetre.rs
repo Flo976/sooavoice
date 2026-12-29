@@ -30,6 +30,26 @@ const CLASSE_W: PCWSTR = w!("SooavoiceMain");
 pub const TAILLE: (i32, i32) = (1160, 760);
 pub const MINIMUM: (i32, i32) = (900, 600);
 
+/// Ce que montre la fenêtre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Genre {
+    Principale,
+    /// Fin de réunion, après l'écran des noms (`ui::forms`), dont elle reprend la taille.
+    Fin,
+}
+
+impl Genre {
+    fn taille(self) -> (i32, i32) {
+        if self == Genre::Fin { (760, 700) } else { TAILLE }
+    }
+    fn minimum(self) -> (i32, i32) {
+        if self == Genre::Fin { (600, 480) } else { MINIMUM }
+    }
+    pub(super) fn evenement(self, e: Evenement) -> AppEvent {
+        if self == Genre::Fin { AppEvent::Fin(e) } else { AppEvent::Principale(e) }
+    }
+}
+
 /// x, y, largeur, hauteur (pixels écran).
 pub type Place = (i32, i32, i32, i32);
 
@@ -62,6 +82,7 @@ pub fn placer(retenue: Option<Place>, zones: &[Place], taille: (i32, i32), minim
 }
 
 struct Interne {
+    genre: Genre,
     sink: EventSink,
     navigateur: OnceCell<Rc<Navigateur>>,
     sombre: Cell<bool>,
@@ -74,9 +95,9 @@ pub struct Fenetre {
 
 impl Fenetre {
     /// Ouvre la fenêtre devant les autres ; la page arrive un peu après (création sans attente).
-    pub fn ouvrir(place: Option<Place>, dossier: &Path, sink: EventSink) -> Result<Self> {
+    pub fn ouvrir(genre: Genre, place: Option<Place>, dossier: &Path, sink: EventSink) -> Result<Self> {
         let sombre = theme::sombre();
-        let interne = Rc::new(Interne { sink: sink.clone(), navigateur: OnceCell::new(), sombre: Cell::new(sombre) });
+        let interne = Rc::new(Interne { genre, sink: sink.clone(), navigateur: OnceCell::new(), sombre: Cell::new(sombre) });
         // SAFETY : classe et fenêtre de ce fil ; l'état confié à la fenêtre est repris par WM_NCDESTROY.
         let hwnd = unsafe {
             let hinst = GetModuleHandleW(None)?;
@@ -94,13 +115,13 @@ impl Fenetre {
             let hors_ecran = paint::OFFSCREEN.with(|o| o.get());
             let dpi = dpi_principal();
             let e = |(l, h): (i32, i32)| (theme::px(l, dpi), theme::px(h, dpi));
-            let (x, y, l, h) = if hors_ecran { place.unwrap_or((0, 0, TAILLE.0, TAILLE.1)) } else { placer(place, &zones(), e(TAILLE), e(MINIMUM)) };
+            let (x, y, l, h) = if hors_ecran { place.unwrap_or((0, 0, genre.taille().0, genre.taille().1)) } else { placer(place, &zones(), e(genre.taille()), e(genre.minimum())) };
             let donnees = Rc::into_raw(interne.clone());
             let ex = if hors_ecran { WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE } else { WS_EX_APPWINDOW };
             let r = CreateWindowExW(
                 ex,
                 CLASSE_W,
-                w!("Sooavoice"),
+                if genre == Genre::Fin { w!("Fin de réunion") } else { w!("Sooavoice") },
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 paint::place_x(x),
                 y,
@@ -123,7 +144,7 @@ impl Fenetre {
         let f = Self { hwnd, interne };
         barre_de_titre(hwnd, sombre);
         // Échec : `f` est détruite ici, la fenêtre n'a jamais été montrée.
-        let _ = f.interne.navigateur.set(Navigateur::creer(hwnd, dossier, sombre, sink)?);
+        let _ = f.interne.navigateur.set(Navigateur::creer(genre, hwnd, dossier, sombre, sink)?);
         f.devant();
         Ok(f)
     }
@@ -308,7 +329,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(hwnd);
                 let m = &mut *(lp.0 as *mut MINMAXINFO);
-                m.ptMinTrackSize = POINT { x: theme::px(MINIMUM.0, dpi), y: theme::px(MINIMUM.1, dpi) };
+                m.ptMinTrackSize = POINT { x: theme::px(i.genre.minimum().0, dpi), y: theme::px(i.genre.minimum().1, dpi) };
                 LRESULT(0)
             }
             WM_DPICHANGED => {
@@ -326,12 +347,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // Windows passe en clair ou en sombre : l'App relit le thème et renvoie l'état.
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
-                i.sink.send(AppEvent::Principale(Evenement::ThemeWindows));
+                i.sink.send(i.genre.evenement(Evenement::ThemeWindows));
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             // L'App retient la place, puis détruit la fenêtre et son navigateur.
             WM_CLOSE => {
-                i.sink.send(AppEvent::Principale(Evenement::Fermee));
+                i.sink.send(i.genre.evenement(Evenement::Fermee));
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),

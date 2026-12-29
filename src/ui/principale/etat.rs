@@ -44,8 +44,12 @@ pub struct Etat {
     pub historique_actif: bool,
     pub historique_jours: u32,
     pub dictees: Vec<Dictee>,
-    /// Mots d'une réunion à vérifier : l'emplacement existe, le chantier « mots » le remplira.
+    /// Réunions où il reste des mots à vérifier.
     pub a_verifier: AVerifier,
+    /// Liste de mots ouverte, ses mots déjà traités compris.
+    pub mots: Option<Mots>,
+    /// Fin de réunion (pour sa fenêtre).
+    pub fin: Option<Fin>,
     /// Ordinateurs Linux associés.
     pub linux: Vec<String>,
     /// Ordinateur qui transcrit à la place de celui-ci.
@@ -153,8 +157,66 @@ pub struct Dictee {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct AVerifier {
+    /// Mots, toutes réunions comprises.
     pub nombre: usize,
+    /// Titre de la réunion, ou « 2 réunions ».
     pub titre: String,
+    /// La plus récente d'abord.
+    pub restes: Vec<Reste>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Reste {
+    /// Nom du dossier de la réunion, comme dans la liste des réunions.
+    pub dossier: String,
+    pub titre: String,
+    /// « aujourd'hui », « vendredi 25 décembre ».
+    pub quand: String,
+    pub nombre: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Mots {
+    pub dossier: String,
+    pub titre: String,
+    pub quand: String,
+    /// « Retenir ces noms pour les prochaines fois ».
+    pub retenir: bool,
+    /// Le son de la réunion est encore là.
+    pub ecoute: bool,
+    pub lignes: Vec<LigneMot>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct LigneMot {
+    pub id: u32,
+    pub entendu: String,
+    /// Vide : nom inconnu.
+    pub proposition: String,
+    pub fois: u32,
+    pub avant: String,
+    pub apres: String,
+    pub courant: bool,
+    pub deja_corrige: bool,
+    pub remplacable: bool,
+    /// Vide : à vérifier ; sinon « corrige », « juste » ou « ignore ».
+    pub sort: &'static str,
+    /// Bonne écriture, une fois corrigé.
+    pub bon: String,
+    /// Entré au vocabulaire.
+    pub retenu: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Fin {
+    /// « recherche » (des mots), « mots » ou « fini ».
+    pub etape: &'static str,
+    pub titre: String,
+    pub detail: String,
+    pub corriges: usize,
+    pub retenus: usize,
+    pub restants: usize,
+    pub son_efface: bool,
 }
 
 pub fn mode(m: Mode) -> &'static str {
@@ -300,7 +362,11 @@ pub(crate) mod tests {
                 d("2", "11:05", "Merci pour votre retour, la nouvelle page est en ligne.", "navigateur"),
                 d("1", "10:41", "Penser à rappeler l'imprimeur pour les affiches.", "notepad"),
             ],
-            a_verifier: AVerifier { nombre: 5, titre: "Point hebdo produit".into() },
+            a_verifier: AVerifier {
+                nombre: 5,
+                titre: "Point hebdo produit".into(),
+                restes: vec![Reste { dossier: "a".into(), titre: "Point hebdo produit".into(), quand: "aujourd'hui".into(), nombre: 5 }],
+            },
             linux: vec!["portable-exemple".into()],
             ..Default::default()
         }

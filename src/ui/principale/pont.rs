@@ -7,6 +7,7 @@
 //! Application → page : `{type:"etat", etat}`, `{type:"donnees", nom, valeur}` (listes, voir
 //! `donnees`) et `{type:"reponse", id, ok, texte}`.
 
+use crate::meeting::mots::ActionMots;
 use crate::types::{Apparence, ConfirmMode, DeviceId, HotkeyAction, Mode, PilotBrain, Replacement};
 use crate::win::hotkeys::Touches;
 use serde::Deserialize;
@@ -103,6 +104,8 @@ pub enum Vue {
     Autre,
     Historique,
     Reunions,
+    /// Vocabulaire > À vérifier.
+    Mots,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +138,22 @@ pub enum Action {
     CopierReunion(String),
     OuvrirReunion(String),
     Ouvrir(Cible),
+    /// Dans la liste de mots ouverte.
+    Mots(ActionMots),
+    /// Rouvre la liste de mots d'une réunion (nom de son dossier).
+    ReprendreMots(String),
+    Fin(ActionFin),
+}
+
+/// Boutons de la fenêtre de fin de réunion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionFin {
+    /// « Finir plus tard » ou « Terminer » : dernière étape.
+    Terminer,
+    Lire,
+    OuvrirDossier,
+    /// Les mots remis à plus tard, dans la grande fenêtre.
+    Restants,
 }
 
 /// Raccourcis de la page Réglages, sous le nom que la page leur donne.
@@ -202,6 +221,13 @@ struct RegleBrute {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CorrectionBrute {
+    id: u32,
+    bon: String,
+    toujours: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TouchesBrutes {
     ctrl: bool,
     alt: bool,
@@ -234,6 +260,7 @@ impl Pont {
             Brut::Page { nom } => Ok(Recu::Vue(match nom.as_str() {
                 "historique" => Vue::Historique,
                 "reunions" => Vue::Reunions,
+                "a_verifier" => Vue::Mots,
                 _ => Vue::Autre,
             })),
             Brut::Regler { id, cle, valeur } => {
@@ -366,6 +393,21 @@ fn action(nom: &str, arg: Value) -> Result<Action, String> {
         ("valider_raccourci", Value::Null) => Action::ValiderRaccourci,
         ("annuler_raccourci", Value::Null) => Action::AnnulerRaccourci,
         ("raccourcis_origine", Value::Null) => Action::RaccourcisOrigine,
+        ("mots_tout_ignorer", Value::Null) => Action::Mots(ActionMots::ToutIgnorer),
+        ("mots_retenir", Value::Bool(oui)) => Action::Mots(ActionMots::Retenir(oui)),
+        ("mot_corriger", arg) => {
+            let CorrectionBrute { id, bon, toujours } = objet(arg)?;
+            Action::Mots(ActionMots::Corriger { id, bon: validate_word(&bon).map_err(|e| if bon.trim().is_empty() { "Écrivez le bon nom.".into() } else { e })?, toujours })
+        }
+        ("mot_juste", arg) => Action::Mots(ActionMots::Juste { id: objet(arg)? }),
+        ("mot_ignorer", arg) => Action::Mots(ActionMots::Ignorer { id: objet(arg)? }),
+        ("mot_ecouter", arg) => Action::Mots(ActionMots::Ecouter { id: objet(arg)? }),
+        ("mots_ajouter", Value::String(n)) => Action::Mots(ActionMots::AjouterNom { nom: validate_word(&n)? }),
+        ("mots_reprendre", Value::String(d)) => Action::ReprendreMots(court(&d, DOSSIER_MAX)?),
+        ("fin_terminer", Value::Null) => Action::Fin(ActionFin::Terminer),
+        ("fin_lire", Value::Null) => Action::Fin(ActionFin::Lire),
+        ("fin_dossier", Value::Null) => Action::Fin(ActionFin::OuvrirDossier),
+        ("fin_restants", Value::Null) => Action::Fin(ActionFin::Restants),
         ("choisir_dossier_reunions", Value::Null) => Action::ChoisirDossierReunions,
         ("dossier_reunions_origine", Value::Null) => Action::DossierReunionsOrigine,
         // Mêmes règles que les dialogues, et leur phrase en cas de refus.
@@ -534,9 +576,25 @@ mod tests {
     }
 
     #[test]
+    fn mots_a_verifier_valides() {
+        let ok = |a: ActionMots| Ok(Recu::Demande { id: 1, quoi: Demande::Agir(Action::Mots(a)) });
+        assert_eq!(
+            agir("mot_corriger", json!({ "id": 2, "bon": " Kervadec ", "toujours": true })),
+            ok(ActionMots::Corriger { id: 2, bon: "Kervadec".into(), toujours: true })
+        );
+        assert_eq!(agir("mot_corriger", json!({ "id": 2, "bon": " ", "toujours": false })), Err(Refus::Reponse { id: 1, motif: "Écrivez le bon nom.".into() }));
+        assert_eq!(agir("mot_juste", json!(3)), ok(ActionMots::Juste { id: 3 }));
+        assert_eq!(agir("mots_retenir", json!(false)), ok(ActionMots::Retenir(false)));
+        assert_eq!(agir("mots_ajouter", json!("Odalie")), ok(ActionMots::AjouterNom { nom: "Odalie".into() }));
+        assert!(refuse(agir("mot_corriger", json!({ "id": 2, "bon": "a" }))) && refuse(agir("mot_ignorer", json!(-1))) && refuse(agir("mot_ecouter", json!("1"))));
+        assert!(refuse(agir("mots_reprendre", json!(""))) && refuse(agir("fin_lire", json!("ailleurs"))));
+    }
+
+    #[test]
     fn page_montree() {
         let lu = |n: &str| Pont::default().lire(&json!({ "type": "page", "nom": n }).to_string());
         assert_eq!(lu("historique"), Ok(Recu::Vue(Vue::Historique)));
+        assert_eq!(lu("a_verifier"), Ok(Recu::Vue(Vue::Mots)));
         assert_eq!(lu("n'importe quoi"), Ok(Recu::Vue(Vue::Autre)));
     }
 }
