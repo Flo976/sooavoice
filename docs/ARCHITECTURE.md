@@ -754,6 +754,7 @@ src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relan
 src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), empreintes, rejet du bruit, commandes françaises, case du menu
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/app/page.rs            grande fenêtre — demandes de la page appliquées par App, état affiché
+src/app/reglages.rs        réglages appliqués à chaud (menu et grande fenêtre), raccourcis, remplacements risqués
 src/ui/principale/         grande fenêtre — fenêtre Win32, navigateur WebView2, pont validé, état envoyé
 assets/interface/          grande fenêtre — page servie depuis la mémoire (HTML, CSS, JavaScript)
 src/ui/mod.rs              agent 4
@@ -1735,6 +1736,18 @@ a été suivie ; ce qui a été réellement fait :
   inscrite aux dialogues (`IsDialogMessage` prendrait Tab et Échap à la page). La page appartient au
   processus msedgewebview2.exe : `userinput` reconnaît ses clics par la fenêtre racine, et
   `foreground::CHAMP_DE_PAGE` permet d'y dicter quand un champ de texte a le curseur.
+  - *Listes* (`donnees.rs`) : vocabulaire, historique, réunions, voix et compte rendu ne sont pas dans
+    l'état ; ils partent à part, quand la page les montre ou quand ils changent. Réunions et comptes
+    rendus sont lus sur un autre fil ; la page les désigne par un nom de dossier, jamais un chemin.
+  - *Réglages à chaud* (`app/reglages.rs`) : une fonction par réglage, commune au menu et à la page.
+    Le fil de sortie relit `[injection]` avant chaque texte. Seuls `confirmations`, `cerveau` et
+    `connaissance` attendent le prochain démarrage : le fil du pilote les copie à sa création.
+  - *Saisie d'un raccourci* : l'état est dans `App` (`page::Suivi`), pas dans la page. Les raccourcis
+    globaux et la touche du pilote sont rendus à Windows pendant la saisie, et repris quelle que soit
+    sa fin (validée, annulée, page rechargée, fenêtre quittée, fermée ou en panne).
+    `Hotkeys::set_all` change tout ou rien : l'ancien raccourci reste actif en cas d'échec.
+  - *Remplacement risqué* (mot courant du dictionnaire de Windows, commande vocale, règle déjà
+    présente) : refusé une première fois avec la raison, accepté si la même demande revient.
 
 ### 6.1 Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 
