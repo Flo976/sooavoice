@@ -20,3 +20,6 @@ correcteur aussi travaille sur ce PC : le texte n'est envoyé nulle part.
 
 Après l'installation, l'icône « s » apparaît près de l'horloge.
 Ctrl+Alt+Espace active ou coupe l'écoute.
+Les réglages, le vocabulaire et les réunions sont dans la fenêtre de Sooavoice : clic droit sur
+l'icône, puis « Ouvrir Sooavoice ». Elle a besoin de Microsoft Edge WebView2, déjà présent dans
+Windows 11.

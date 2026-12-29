@@ -92,7 +92,7 @@ Principes :
   `FftFixedIn::<f32>::new(48_000, 16_000, 480, 2, 1)`. Si la fréquence native est déjà 16 kHz, pas de
   rééchantillonnage. (rubato 5.0.1 existe, API `audioadapter` différente ; migration non nécessaire au MVP.)
 - Sélection du périphérique : `None` = périphérique par défaut de Windows (suivi dynamiquement, voir
-  ci-dessous), `Some(DeviceId)` = périphérique choisi dans le sous-menu « Micro ». La liste est
+  ci-dessous), `Some(DeviceId)` = périphérique choisi (page Dictée). La liste est
   rafraîchie à chaque ouverture du menu.
 - **Micro débranché** (trois signaux, n'importe lequel suffit) :
   1. `error_callback` reçoit une erreur de type `ErrorKind::DeviceNotAvailable` ;
@@ -184,7 +184,7 @@ Sur CPU (`small-q5_1`) : probablement 1-3 s, le critère < 1 s n'est **pas** vis
 
 ### 2.4 Bascule GPU → CPU et indicateurs
 
-Au démarrage (et sur « Réessayer le GPU ») :
+Au démarrage (et sur « Réessayer la carte graphique ») :
 
 1. Sonde NVML (`nvml-wrapper 0.13`, charge `nvml.dll` dynamiquement, aucun plantage si absent) :
    VRAM libre ≥ `min_free_vram_mb` (défaut 3000 pour f16, 2000 pour q8_0) ? Sinon → CPU, raison
@@ -197,12 +197,12 @@ En fonctionnement :
 - erreur de `full()` sur GPU → rechargement en CPU immédiat et retranscription du segment ;
 - « GPU trop occupé » : si la médiane des 5 dernières inférences GPU dépasse `gpu_slow_ms` (défaut 2000 ms)
   → bascule CPU (le modèle CPU est chargé paresseusement puis gardé en mémoire, ~200 Mo de RAM) ;
-- retour au GPU : élément de menu « Réessayer le GPU » + tentative automatique toutes les 10 min quand
+- retour au GPU : entrée de menu « Réessayer la carte graphique » + tentative automatique toutes les 10 min quand
   l'écoute est inactive et que la VRAM libre le permet.
 
 Événement `EngineEvent::Backend(BackendState)` → icône : cadre ambre « CPU de secours » sur l'icône de
-zone de notification et sur le bouton flottant, infobulle « Mode CPU de secours : <raison> », ligne
-d'information grisée en tête du menu.
+zone de notification et sur le bouton flottant, infobulle « Mode CPU de secours : <raison> »,
+bandeau de l'Accueil.
 
 **Risque non couvert au MVP** : une erreur CUDA fatale *pendant* le calcul (ex. VRAM prise par un autre
 programme en cours d'inférence) fait appeler `abort()` à ggml, ce qui tue le processus. Parade légère : le
@@ -276,20 +276,21 @@ reportée (v2 si le cas se présente).
   `assets/ui/wordmark-40`), dessinée à la taille système (`SM_CXSMICON`) : bleu nuit barré = coupé,
   ardoise barrée = modèle en chargement, vert = écoute, bleu Sooatek = transcription, rouge = erreur,
   cadre ambre = CPU de secours (cumulable).
-- Menu clic droit :
+- Menu clic droit : `tray::lignes(&MenuState)` décrit les lignes, un test les compte par situation.
   ```
-  [info grisée : « GPU : RTX 5070 Ti » / « CPU de secours : <raison> » / « Erreur : … »]
-  ☐ Écoute active                       Ctrl+Alt+Espace
+  Réessayer la carte graphique | Réessayer la transcription   (seulement s'il y a lieu, hors réunion)
   ─────────
+  Ouvrir Sooavoice                      (en gras)
+  ─────────
+  ☑ Micro coupé
+  ☐ Dictée                              Ctrl+Alt+Espace      (grisé en réunion)
+  ☐ Mode pilote                         Ctrl+Alt+Maj+O       (grisé en réunion)
+  ─────────
+  Démarrer une réunion                  Ctrl+Alt+Maj+R
+    | Arrêter la réunion + Mettre en pause | Compte rendu en préparation… | Nommer les intervenants…
   Ajouter un mot…
-  Remplacements…
-  Historique…
-  Micro ▸ (● Par défaut (nom) / liste des périphériques)
-  Raccourcis…
-  ☐ Bouton flottant
-  ☐ Démarrer avec Windows
-  Réessayer le GPU            (visible seulement en mode CPU)
-  Ouvrir le dossier des données
+  ─────────
+  Réglages ▸                            (seulement si la grande fenêtre ne peut pas s'ouvrir)
   ─────────
   Quitter
   ```
@@ -318,7 +319,7 @@ reportée (v2 si le cas se présente).
 - DPI : processus `PerMonitorV2` (manifeste) ; taille 48 px × facteur DPI ; au démarrage, si la position
   sauvegardée n'est sur aucun écran (`MonitorFromPoint(.., MONITOR_DEFAULTTONULL)`), retour en bas à droite
   de l'écran principal.
-- Masquable : menu « Bouton flottant » ; l'état est persistant.
+- Masquable : Réglages, « Bouton flottant » ; l'état est persistant.
 
 ### 2.10 Dialogues (ajout de mot, remplacements, historique, raccourcis)
 
@@ -630,7 +631,7 @@ pointage de Claude sur une capture (essai 4 du contrat). Seules des lectures à 
 
 ### 2.20 Mode malgache (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-mode-malgache-design.md`)
 
-Case « Dictée en malgache » du menu : la DICTÉE (et elle seule) passe par le modèle w2v-BERT
+Réglage « Langue de la dictée » : la DICTÉE (et elle seule) passe par le modèle w2v-BERT
 malgache (`src/malgache.rs`, sherpa-onnx 2.0.4, CPU), sans relancer. Points à respecter lors d'une
 fusion (`coach-en-direct` réécrit `enum Cmd`, `apply` et `run_job` ; `souris-voix` et
 `pilote-0.1.3` touchent `app.rs`) :
@@ -754,6 +755,7 @@ src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relan
 src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), empreintes, rejet du bruit, commandes françaises, case du menu
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/app/page.rs            grande fenêtre — demandes de la page appliquées par App, état affiché
+src/app/fin.rs             fin de réunion : mots à vérifier, dernière étape, listes en attente
 src/app/reglages.rs        réglages appliqués à chaud (menu et grande fenêtre), raccourcis, remplacements risqués
 src/ui/principale/         grande fenêtre — fenêtre Win32, navigateur WebView2, pont validé, état envoyé
 assets/interface/          grande fenêtre — page servie depuis la mémoire (HTML, CSS, JavaScript)
@@ -1019,7 +1021,9 @@ pub struct MenuState {
     pub selected_device: Option<DeviceId>,
     pub hotkey_toggle: String,
     pub backend: BackendState,
-    pub last_error: Option<String>,
+    /// La grande fenêtre ne peut pas s'ouvrir : sous-menu « Réglages ».
+    pub sans_fenetre: bool,
+    /// …
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1320,7 +1324,7 @@ impl EngineHandle {
     ) -> anyhow::Result<Self>;
     /// Pris en compte à partir du segment suivant.
     pub fn update_vocab(&self, vocab: Arc<VocabSnapshot>);
-    /// Nouvelle tentative GPU (menu « Réessayer le GPU »).
+    /// Nouvelle tentative GPU (menu « Réessayer la carte graphique »).
     pub fn retry_gpu(&self);
     /// Forcer le CPU (banc `--cpu`).
     pub fn force_cpu(&self, on: bool);
@@ -1744,7 +1748,9 @@ a été suivie ; ce qui a été réellement fait :
   envoie une valeur voulue, `App` répond par l'état réel puis le résultat. La fenêtre n'est pas
   inscrite aux dialogues (`IsDialogMessage` prendrait Tab et Échap à la page). La page appartient au
   processus msedgewebview2.exe : `userinput` reconnaît ses clics par la fenêtre racine, et
-  `foreground::CHAMP_DE_PAGE` permet d'y dicter quand un champ de texte a le curseur.
+  `foreground::CHAMP_DE_PAGE` (la fenêtre dont un champ de texte a le curseur) permet d'y dicter.
+  - *Fin de réunion* (`Genre::Fin`) : la même page et le même pont dans une petite fenêtre, dont les
+    messages arrivent en `AppEvent::Fin`. Voir § 6.2.
   - *Listes* (`donnees.rs`) : vocabulaire, historique, réunions, voix et compte rendu ne sont pas dans
     l'état ; ils partent à part, quand la page les montre ou quand ils changent. Réunions et comptes
     rendus sont lus sur un autre fil ; la page les désigne par un nom de dossier, jamais un chemin.
@@ -1756,7 +1762,8 @@ a été suivie ; ce qui a été réellement fait :
     sa fin (validée, annulée, page rechargée, fenêtre quittée, fermée ou en panne).
     `Hotkeys::set_all` change tout ou rien : l'ancien raccourci reste actif en cas d'échec.
   - *Remplacement risqué* (mot courant du dictionnaire de Windows, commande vocale, règle déjà
-    présente) : refusé une première fois avec la raison, accepté si la même demande revient.
+    présente) : refusé une première fois avec la raison, accepté si la même demande revient. Le
+    dialogue natif passe par le même contrôle (`Evenement::Controle` sans numéro de demande).
 
 ### 6.1 Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 
@@ -1792,15 +1799,23 @@ Ce qui est fait maintenant (`meeting/regroup.rs`, `final_pass::Grouping`) :
 Calibration : `scripts\make-reunion-degradee.ps1` + `reunion-fichier --diarisation-seule
 --balayage …`, résultats dans docs/MESURES.md.
 
-### 6.2 Mots à vérifier (`meeting/mots.rs`)
+### 6.2 Mots à vérifier (`meeting/mots.rs`, `app/fin.rs`)
 
 Conception : docs/superpowers/specs/2026-12-29-interface-design.md, partie 6.
 
 - `App::apply_naming` écrit le compte rendu puis `chercher_mots` lance le fil `sv-mots` ; le résultat
-  revient en `AppEvent::MotsTrouves`. `App::presenter_mots` est le **point unique** à brancher sur la
-  page ; pour l'instant il envoie `PlusTard`. La page lit `liste_mots()`, `retenir_noms()`,
-  `reunions_a_verifier()`, rouvre une liste par `reprendre_mots(dossier)`, et répond par
-  `AppEvent::Mots(ActionMots)` (`App::on_mots`). Fermer la page = `PlusTard`.
+  revient en `AppEvent::MotsTrouves`.
+- `app::fin::Parcours` est l'étape vue par la page, sans fenêtre : liste ouverte et mots déjà traités,
+  dernière étape, réunions en attente. L'essai `parcours_des_mots` le pilote avec une vraie page hors
+  écran. Une seule liste est ouverte à la fois ; la fenêtre de fin et Vocabulaire > À vérifier montrent
+  la même.
+- Noms validés par le bouton (`NamingResult::suite`) : la fenêtre de fin s'ouvre à la place de l'écran
+  des noms (« recherche », « mots », « fini »). Écran fermé autrement : une bulle « Vérifier »
+  (`AppEvent::VoirMots`). WebView2 absent, ou nouvelle réunion commencée : la liste est remise à plus
+  tard. Fermer la fenêtre qui la montre aussi.
+- Les réunions en attente sont relues sur le disque hors du fil principal (`Evenement::Restes`) ; le
+  compteur de la liste ouverte suit chaque action. Le compte rendu arrive coupé autour des mots douteux
+  (`mots::souligner`).
 - `mots::Verification` porte tout l'état (liste, son, délai), sans interface : c'est elle qui est testée.
   Elle ne compte pas dans `MeetingState::finishing` : rien n'est bloqué.
 - Un passage est désigné par `output::Place` (segment, rang parmi les écritures identiques), stable

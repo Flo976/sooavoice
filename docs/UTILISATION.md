@@ -45,7 +45,7 @@ officielle de llama.cpp s'ils ne sont pas déjà dans `target\llama-b13559`, vé
 `-SansLlama` s'en passe (correction simple seule).
 
 cuBLAS est chargé « en différé » : si les DLL manquent, l'appli démarre quand même, en CPU de
-secours (cadre ambre, raison affichée dans le menu).
+secours (cadre ambre, raison affichée dans l'infobulle de l'icône et sur l'Accueil).
 
 ### Télécharger les modèles
 
@@ -88,8 +88,8 @@ fois). Elle ne s'ouvre pas au démarrage de Windows. La fermer n'arrête pas Soo
 bouton flottant restent. Ses pages : Accueil, Dictée, Réunions, Vocabulaire, Historique, Mode pilote,
 Réglages ; **Ctrl+F** cherche un réglage. Un réglage change tout de suite (« Enregistré »), sauf trois
 réglages rares du mode pilote, qui attendent le **prochain démarrage** (la page le dit).
-Elle a besoin de Microsoft Edge WebView2 (livré avec Windows 11) ; sans lui, une bulle le dit et tout
-passe par le menu.
+Elle a besoin de Microsoft Edge WebView2 (livré avec Windows 11) ; sans lui, une bulle le dit et le menu de
+l'icône gagne un sous-menu **Réglages** qui garde toutes les fonctions.
 
 Le Gestionnaire des tâches montre **deux** processus `sooavoice.exe` : un petit surveillant
 (quelques Mo) et l'appli elle-même. Si l'appli s'arrête brutalement (erreur du pilote NVIDIA,
@@ -104,7 +104,7 @@ le surveillant.
 | bleu nuit barré | écoute coupée |
 | vert | écoute en cours |
 | bleu clair | transcription d'une phrase |
-| rouge | erreur (micro absent, modèle introuvable…) : l'infobulle et la 1re ligne du menu disent pourquoi |
+| rouge | erreur (micro absent, modèle introuvable…) : l'infobulle et l'Accueil disent pourquoi |
 | ardoise barrée | chargement du modèle |
 | cadre ambre autour | **mode CPU de secours** (GPU indisponible ou trop occupé) : plus lent, un peu moins précis |
 | violet | **mode pilote** : chaque phrase est un ordre (voir § 7 bis) |
@@ -139,7 +139,7 @@ Bon à savoir :
   premier plan. Sooavoice ne tape jamais dans la barre des tâches ni dans ses propres fenêtres :
   la phrase est mise dans le presse-papiers avec une bulle. Cliquez dans votre fenêtre avant de
   parler. Un double-clic sur l'icône ne bascule qu'une fois.
-- **Menu** (« Dictée », « Bouton flottant »…) : après le choix, Sooavoice rend le premier
+- **Menu** (« Dictée », « Mode pilote »…) : après le choix, Sooavoice rend le premier
   plan à la fenêtre où vous travailliez. Si vous fermez le menu sans rien choisir (Échap, clic
   ailleurs), recliquez dans votre fenêtre.
 - Sooavoice ne tape **jamais** pendant qu'un menu est ouvert (les lettres choisiraient des
@@ -156,7 +156,8 @@ Bon à savoir :
 
 ### Frappe en direct : le texte s'écrit pendant que vous parlez
 
-Menu › **Frappe en direct** (éteinte par défaut ; le choix est retenu et prend effet tout de suite).
+Grande fenêtre, **Dictée**, **Écrire pendant que je parle** (éteint par défaut ; le choix est retenu
+et prend effet tout de suite).
 Les mots s'écrivent au curseur, dans votre fenêtre, environ toutes les 0,6 s. À la pause, la
 transcription complète de la phrase corrige ce qui diffère : c'est le même texte que sans ce réglage.
 
@@ -201,7 +202,7 @@ Dans tous ces cas, le texte (ou **la partie non tapée**) est mis dans le presse
 bulle dit exactement ce qui s'est passé (« Phrase tapée en partie (40 caractères sur 95)… »).
 Collez avec Ctrl+V. Attention : **le contenu précédent du presse-papiers est remplacé** (et si
 plusieurs phrases ne sont pas tapées de suite, seule la dernière y est). Toutes les phrases restent
-dans l'**historique** (menu Historique…, marquées « non tapé »). Si même le presse-papiers est
+dans l'**historique** (grande fenêtre, page **Historique**, marquées « non tapé »). Si même le presse-papiers est
 inaccessible, la bulle le dit et la phrase n'est que dans l'historique.
 
 #### Dicter dans un terminal (`allow_terminals = true`)
@@ -227,25 +228,25 @@ comme un éditeur (tapé), retours à la ligne compris.
 
 ### Dictée en malgache
 
-Menu de l'icône > **Dictée en malgache** (case à cocher, gardée dans `config.toml` :
+Grande fenêtre, **Dictée**, **Langue de la dictée** (gardée dans `config.toml` :
 `[engine] dictation_language = "mg"`, `"fr"` par défaut).
 
-- **Cochée** : la dictée passe en malgache tout de suite, sans relancer. La première fois, bulle
+- **Malgache** : la dictée passe en malgache tout de suite, sans relancer. La première fois, bulle
   « Chargement du modèle malgache… » (environ 2 s), puis « Dictée en malgache. » ; le modèle reste
   ensuite en mémoire (environ 1,1 Go). Si le modèle est absent ou abîmé (taille et empreinte
-  SHA-256 vérifiées avant le chargement), une bulle d'erreur le dit, la case se décoche et la
+  SHA-256 vérifiées avant le chargement), une bulle d'erreur le dit, le réglage revient et la
   dictée reste en français.
-- **Décochée** : retour immédiat au français (bulle « Dictée en français. »).
-- **Au lancement**, si la case était cochée, le modèle malgache se charge juste après celui de
-  Whisper ; s'il manque, la dictée française marche normalement (bulle d'erreur, case décochée).
+- **Français** : retour immédiat au français (bulle « Dictée en français. »).
+- **Au lancement**, si le malgache était choisi, son modèle se charge juste après celui de
+  Whisper ; s'il manque, la dictée française marche normalement (bulle d'erreur, réglage revenu au français).
 - **Texte** : minuscules sans accents (le modèle n'en a pas) ; Sooavoice ajoute la majuscule
   initiale et le point final. Pas de vocabulaire (ce modèle n'a pas de prompt) ; les
   **remplacements** (§ 5) s'appliquent ; la casse « intelligente » française
   (`continuation_case`) est coupée.
 - **Commandes vocales** : en français, « Colle », « Efface », « Efface tout », « Envoie » (voir
-  « En mode malgache » ci-dessous) ; les libellés du menu suivent.
+  « En mode malgache » ci-dessous) ; les noms affichés suivent.
 - **Reste en français** : le mode pilote (et ses mots Ajanony, Eny, Tsia) et les réunions
-  (transcription en direct et finale). Pendant une réunion, la case ne peut pas être changée
+  (transcription en direct et finale). Pendant une réunion, la langue ne peut pas être changée
   (bulle) : changez-la après.
 - **Modèle** : `%LOCALAPPDATA%\Sooavoice\models\w2v-bert-malagasy-int8\` (`model.int8.onnx`,
   876 Mo, et `tokens.txt`) : w2v-BERT 2.0 malgache (Flo976/w2v-bert-malagasy, CC-BY-4.0), sur le
@@ -268,8 +269,8 @@ d'équivalent français plausible (l'ancien préfixe « Sooa » était transcrit
 | **Alefa** | « a-lé-f » (a final presque muet) | « envoie », « vas-y » | touche Entrée (après une pause) |
 | **Amboary** | « am-bou-ari » | « répare-le » | corrige ce que Sooavoice vient de taper |
 
-Le menu les rappelle : « Mots-clés : Apetaho = coller, Fafao = effacer 5 mots, Fafao daholo =
-tout effacer, Alefa = Entrée, Amboary = corriger ».
+La page **Dictée** de la grande fenêtre les rappelle (**Commandes vocales**), avec un interrupteur
+pour chacune.
 
 - **Seul, entre deux pauses** : le segment ne doit contenir **que** le mot-clé (1 à 3 mots
   transcrits, 4 pour « Fafao daholo »). « Apetaho le texte », « Alors fafao », « Alefa
@@ -298,7 +299,7 @@ tout effacer, Alefa = Entrée, Amboary = corriger ».
   l'ajout d'« Amboary » : 46 commandes reconnues sur 48 avec ce prompt, 33 avec l'ancien, 22 sans
   prompt ; docs/MESURES.md). « Amboary » y est malgré le risque qu'il soit recopié sur un bruit :
   le pire serait une correction non demandée, que le gardien du correcteur limite à l'orthographe
-  (le sens ne change jamais) et qu'on peut annuler ; commande « Amboary » coupée (menu), il n'y est
+  (le sens ne change jamais) et qu'on peut annuler ; commande « Amboary » coupée, il n'y est
   pas. « Eny » (le oui du pilote) n'y est jamais.
 - **Si Whisper les écrit autrement chez vous** : lancez l'apprentissage (ci-dessous), ou ajoutez
   la transcription vue dans l'historique à `apetaho_variants`, `fafao_variants`,
@@ -308,7 +309,7 @@ tout effacer, Alefa = Entrée, Amboary = corriger ».
 
 Apetaho, Fafao, Fafao daholo et Alefa sont alors du malgache ordinaire : ils sont **tapés comme du
 texte**. Les commandes deviennent des mots **français**, dits seuls entre deux pauses, avec les
-mêmes cases du menu et les mêmes garde-fous :
+mêmes interrupteurs et les mêmes garde-fous :
 
 | Dire | Action |
 |---|---|
@@ -334,7 +335,8 @@ mêmes cases du menu et les mêmes garde-fous :
 #### Apprendre les commandes (votre voix)
 
 Il n'existe pas de voix malgache de synthèse pour tester : c'est **votre voix** qui dit comment
-Whisper écrit ces mots. Menu **Apprendre les commandes vocales…**, ou dans un terminal :
+Whisper écrit ces mots. Grande fenêtre, **Dictée**, **Réglages rares**,
+**Commencer…**, ou dans un terminal :
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\Sooavoice\sooavoice.exe" apprendre-commandes
@@ -342,7 +344,7 @@ Whisper écrit ces mots. Menu **Apprendre les commandes vocales…**, ou dans un
 
 1. Sooavoice est **arrêté** pendant l'apprentissage (micro, carte graphique et `config.toml`
    libres ; depuis un terminal, il demande confirmation), puis **relancé** à la fin. Refusé
-   depuis le menu pendant une réunion.
+   pendant une réunion.
 2. Pour chaque mot-clé (rappel de la prononciation et du sens) : **5 essais**. Entrée, dites le
    mot **seul** d'une voix naturelle, puis Entrée (comme le banc). `s` = passer ce mot, `q` =
    terminer.
@@ -365,8 +367,7 @@ sont **désactivées** par défaut (`legacy_sooa = false` dans `[commands]`) : c
 tapées comme du texte. Pour les réactiver (en plus des mots malgaches) : `legacy_sooa = true`,
 puis relancer l'appli ; leurs variantes (`paste_variants`, `clean_variants`,
 `clean_all_variants`, `enter_variants`) redeviennent actives, et « Soit valide » suit
-`enter_accept_soit` (menu **Anciennes commandes : accepter « Soit valide »**, visible seulement
-dans ce cas). Les règles de l'époque : « Soit », « Sois », « Soie », « Soi » valaient « Sooa »
+`enter_accept_soit` (à régler dans `config.toml`). Les règles de l'époque : « Soit », « Sois », « Soie », « Soi » valaient « Sooa »
 seulement en premier mot d'un segment de 2 ou 3 mots qui n'est que la commande.
 
 ### Commande vocale « Apetaho » (coller)
@@ -391,7 +392,7 @@ avez copié vous-même (Ctrl+C), pas le texte dicté.
   « [Apetaho] → écran ubuntu-2823a28e » (application « Synergy »), marquée « non tapé » si
   la commande a été refusée. **Bulle** seulement en cas d'échec (« « Apetaho » non exécuté :
   fenêtre administrateur. »…).
-- **Désactiver** : menu **Commande « Apetaho » (coller)** (case à cocher), ou `paste_enabled`.
+- **Désactiver** : grande fenêtre, **Dictée**, **Commandes vocales**, ou `paste_enabled`.
 
 **Quel écran reçoit le clavier ?** Sooavoice détecte l'écran Synergy actif ainsi :
 
@@ -452,14 +453,14 @@ message.
   suivante ne commence pas par une espace de jonction.
 - **Historique** : « [Alefa] → ce PC » (avec l'application) ou « [Alefa] → écran
   ubuntu-… ».
-- **Désactiver** : menu **Commande « Alefa » (Entrée, après une pause)**, ou `enter_enabled = false`
+- **Désactiver** : grande fenêtre, **Dictée**, **Commandes vocales**, ou `enter_enabled = false`
   dans `[commands]` ; transcriptions supplémentaires : `enter_variants`.
 
 ### Commandes vocales « Fafao » et « Fafao daholo » (effacer)
 
 Dites **« Fafao »**, seul, entre deux pauses : Sooavoice efface les **5 derniers mots qu'il a
-lui-même tapés** (réglable : menu **« Fafao » efface**, 3 à 6 mots, ou `clean_words`, 1 à
-10). Redites-le : il efface 5 mots de plus, et ainsi de suite. **« Fafao daholo »** efface
+lui-même tapés** (réglable : grande fenêtre, **Dictée**, **Nombre de mots effacés**, 3 à 6, ou
+`clean_words`, 1 à 10). Redites-le : il efface 5 mots de plus, et ainsi de suite. **« Fafao daholo »** efface
 **tout ce que Sooavoice a tapé** depuis le début du contexte courant (voir ci-dessous). Rien de la
 commande n'est tapé.
 
@@ -513,8 +514,8 @@ premier mot effacé aussi : la phrase dictée ensuite se raccroche normalement.
   dans la plupart des éditeurs), **y compris des mots que vous avez tapés vous-même**, et rien
   pour « Fafao daholo ». Dans le Bloc-notes classique et certains champs anciens, Ctrl+Retour
   arrière insère un petit carré (caractère de contrôle) au lieu d'effacer. À n'activer qu'en connaissance de cause.
-- **Désactiver** : menu **Commande « Fafao » (effacer 5 mots)** et **Commande « Fafao daholo » (tout effacer)**
-  (cases à cocher), ou `clean_enabled` / `clean_all_enabled`.
+- **Désactiver** : grande fenêtre, **Dictée**, **Commandes vocales** (un interrupteur pour chacune), ou
+  `clean_enabled` / `clean_all_enabled`.
 
 ### Commande vocale « Amboary » (corriger)
 
@@ -605,7 +606,7 @@ Pour un nom que Whisper écrit mal ou en minuscules, ajoutez une paire exacte da
 - **Reconnaissance** : voir les mots-clés malgaches ci-dessus (« Amboary », « Amboarny »,
   « Ambouari »…), et `amboary_variants`. Jamais dans une phrase (« Amboary le texte » est tapé
   tel quel), ni « Amboise », « Ambroise ».
-- **Désactiver** : menu **Commande « Amboary » (corriger)** (case à cocher), ou
+- **Désactiver** : grande fenêtre, **Dictée**, **Commandes vocales**, ou
   `correct_enabled = false` dans `[commands]` : le mot est alors tapé comme du texte.
 
 #### Mode « correction auto »
@@ -615,12 +616,12 @@ ce qu'il a tapé dans ce champ et qui n'a pas encore été corrigé (au plus les
 par le même mécanisme que « Amboary » : même gardien, même bulle « Annuler » quand le texte change.
 Éteint par défaut.
 
-- **Allumer / éteindre** : menu **Correction automatique (après N s de silence)** (case à cocher).
-  Une bulle confirme le changement. Allumé, un **petit carré bleu cerné de blanc** est dessiné dans
+- **Allumer / éteindre** : grande fenêtre, **Accueil** ou **Dictée**, **Correction automatique**.
+  Allumé, un **petit carré bleu cerné de blanc** est dessiné dans
   le coin bas-droit du bouton flottant ; un clic sur ce carré l'éteint. Éteint, il n'y a pas de
   carré et tout le bouton, coin compris, garde son clic (dictée) : un clic pour couper le micro
   n'allume jamais la correction automatique. Le glisser ne change pas.
-- **Silence** : sous-menu **Correction automatique après** (1, 2, 3, 5 ou 10 secondes), ou
+- **Silence** : **Dictée**, **Attendre avant de corriger** (1, 2, 3, 5 ou 10 secondes), ou
   `delai_silence_s` (1 à 10) dans `[correcteur]` de `config.toml` ; `correction_auto = true`
   l'allume.
 - **Ce qui l'interrompt** : une nouvelle parole fait repartir l'attente ; une frappe ou un clic
@@ -802,42 +803,24 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
 
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
+Sept lignes ; tout le reste est dans la grande fenêtre. Les raccourcis actifs sont affichés à droite.
+
 - **Ouvrir Sooavoice** : la grande fenêtre (§ 2).
-- **Micro coupé** / **Dictée** / **Mode pilote (ordres vocaux)** : trois choix exclusifs (le
-  raccourci actif est affiché à droite). La ligne grisée « Pilote : Ajanony = arrêter, Eny = oui,
-  Tsia = non » rappelle les mots de contrôle du pilote.
-- **Pilote mains libres** : coché, le pilote écoute tout ce qui est dit ; décoché (défaut), il
-  n'entend que ce que vous dites en maintenant **Ctrl droit** (§ 7 bis).
-- **Réponses à voix haute** (coché par défaut) et **Voix** : le pilote vous parle ; choisir une voix
-  la fait entendre (§ 7 bis).
-- **Démarrer une réunion** / **Arrêter la réunion**, **Mettre la réunion en pause**,
-  **Empreintes vocales…**, **Ouvrir le dossier des réunions** : voir § 7.
-- **Dictée en malgache** : la dictée en malgache, commandes en français (voir « Dictée en
-  malgache »). Les libellés des commandes ci-dessous deviennent alors « Colle », « Efface »,
-  « Efface tout », « Envoie ».
-- **Ajouter un mot…** : le vocabulaire : ajouter un mot ou un nom propre, voir la liste, retirer
-  un mot (voir § 4).
-- **Remplacements…** : corrige automatiquement une transcription récurrente (voir § 5).
-- **Historique…** : les 200 dernières dictées (date, heure, application, texte).
-- **Micro** : par défaut celui de Windows (suivi s'il change), ou un micro précis.
-- **Raccourcis…** : changer les deux raccourcis.
-- **Bouton flottant** : l'afficher ou le masquer.
-- **Frappe en direct** : la phrase s'écrit pendant que vous parlez (voir plus haut).
-- **Correction automatique (après N s de silence)** et **Correction automatique après** : le mode
-  « correction auto » et son silence (voir « Amboary » ci-dessus).
-- **Démarrer avec Windows** : lancement à l'ouverture de session (l'écoute reste coupée).
-- **Mots-clés : Apetaho = coller, Fafao = effacer 5 mots, Fafao daholo = tout effacer, Alefa =
-  Entrée, Amboary = corriger** (ligne grisée) : les commandes vocales actuelles.
-- **Commande « Apetaho » (coller)**, **Commande « Fafao » (effacer 5 mots)**, **Commande « Fafao
-  daholo » (tout effacer)**, **Commande « Alefa » (Entrée, après une pause)**, **Commande
-  « Amboary » (corriger)** : activent /
-  désactivent chaque commande ; **« Fafao » efface** : 3, 4, 5 (défaut) ou 6 mots.
-- **Apprendre les commandes vocales…** : 5 essais par mot-clé avec votre voix, variantes
-  proposées (voir plus haut).
-- **Appairer une machine Linux (relais)…** : code à saisir sur le portable Linux (§ 2 bis).
-- **Réessayer le GPU** : visible en mode CPU de secours ou si la transcription est indisponible.
-- **Ouvrir le dossier des données** : `%APPDATA%\Sooavoice`.
-- **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées.
+- **Micro coupé** / **Dictée** / **Mode pilote** : un seul est coché ; recliquer dessus ne fait rien.
+- **Démarrer une réunion** (§ 7). Pendant une réunion, **Arrêter la réunion** et **Mettre en pause** ;
+  Dictée et Mode pilote sont alors grisés. Ensuite « Compte rendu en préparation… », puis **Nommer les
+  intervenants…**, qui ramène l'écran des noms.
+- **Ajouter un mot…** : ajouter un nom propre au vocabulaire, ou en retirer un (§ 4).
+- **Quitter** : la phrase en cours et celles en attente sont encore transcrites et tapées. Pendant une
+  réunion, Sooavoice demande confirmation : le son serait effacé, sans compte rendu.
+
+Une ligne s'ajoute en tête quand la transcription a un problème : **Réessayer la carte graphique**
+(le processeur la remplace) ou **Réessayer la transcription** (elle ne marche plus, et aucune réunion ne
+peut démarrer). Pas pendant une réunion.
+
+Si la grande fenêtre ne peut pas s'ouvrir (WebView2 absent, ou arrêté sur une erreur), un sous-menu
+**Réglages** donne accès à toutes ses fonctions : micro, langue, commandes vocales, remplacements,
+historique, raccourcis, voix, réunions, démarrage, ordinateur Linux, dossier des données.
 
 ## 2 bis. Écrire sur une machine Linux via Synergy (relais)
 
@@ -953,7 +936,7 @@ le PC fixe : il ne fait que des connexions sortantes.
 
 ### Appairage (une fois)
 
-1. PC fixe : menu Sooavoice > **Appairer une machine Linux (relais)…**. Le dialogue affiche
+1. PC fixe : grande fenêtre, **Réglages**, **Réglages rares**, **Écrire sur un ordinateur Linux**. Le dialogue affiche
    `sooavoice-relais appairer XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (code de 128 bits + 10 bits de
    contrôle, nouveau à chaque appairage) : bouton **Copier**.
 2. Portable, dans un terminal : coller (Ctrl+Maj+V ; le presse-papiers est partagé par Synergy) et
@@ -1062,8 +1045,7 @@ défaut).
 Pour les changer, avec ceux des réunions (§ 7) : grande fenêtre, **Réglages**, **Raccourcis
 clavier**, **Modifier…**, puis appuyez sur les touches voulues. Tant que cette saisie est ouverte, aucun
 raccourci de Sooavoice ne se déclenche ; Échap l'annule. Un raccourci refusé laisse l'ancien actif.
-**Remettre les raccourcis d'origine** rétablit les cinq. Le menu **Raccourcis…** change les deux
-premiers en les écrivant ; format : `Ctrl+Alt+Space`, `Ctrl+Shift+F9`, `Win+Alt+D`…
+**Remettre les raccourcis d'origine** rétablit les cinq. Dans `config.toml`, le format est `Ctrl+Alt+Space`, `Ctrl+Shift+F9`, `Win+Alt+D`…
 (les noms français « Espace », « Maj », « Entrée » sont acceptés).
 
 Si un raccourci **par défaut** est déjà pris par une autre application (ou produit un caractère
@@ -1093,7 +1075,7 @@ est passé comme contexte).
   n'entre donc pas dans le contexte de Whisper). L'appli copie la sélection par un Ctrl+C simulé
   puis remet votre presse-papiers comme il était, y compris si l'appli source copie en retard.
   Limite : dans un terminal, sans sélection, ce Ctrl+C interromprait le programme en cours.
-- **Par le menu** : **Ajouter un mot…**, tapez-le, Entrée.
+- **Par le menu de l'icône** : **Ajouter un mot…**, tapez-le, Entrée.
 - **Dans la grande fenêtre** : page **Vocabulaire**, onglet **Mots** ; « Mal écrit (facultatif) »
   ajoute en même temps un remplacement (§ 5).
 - **Retirer** : la croix du mot dans cette page, ou **Retirer** dans le dialogue.
@@ -1111,15 +1093,15 @@ compte) :
 ## 5. Remplacements
 
 Quand Whisper écrit toujours la même chose de travers (« soatek » au lieu de « Sooatek »), ajoutez
-un remplacement : menu **Remplacements…**, « Mal transcrit » = `soatek`, « Bonne forme » =
-`Sooatek`, **Ajouter**. La règle s'applique dès la phrase suivante.
+un remplacement : grande fenêtre, **Vocabulaire**, **Remplacements**, « Mal écrit » = `soatek`,
+« Bonne écriture » = `Sooatek`, **Ajouter**. La règle s'applique dès la phrase suivante.
 
 Règles : mots entiers seulement, sans tenir compte de la casse, y compris après une élision
 (« l'api platform » → « l'API Platform ») ; la bonne forme est écrite telle quelle, avec une
 majuscule si le mot remplacé en avait une (« Bug » en début de phrase → « Bogue ») ; la règle la
 plus longue passe en premier. Ne mettez jamais un mot français courant à gauche (il serait
-remplacé partout) : la grande fenêtre (**Vocabulaire**, **Remplacements**) vous prévient, comme pour
-une commande vocale, et demande une seconde validation. Le dialogue du menu ne prévient pas.
+remplacé partout) : Sooavoice vous prévient, comme pour une commande vocale, et demande une seconde
+validation (de même dans le dialogue **Remplacements…**, si la grande fenêtre manque).
 
 Fichier : `%APPDATA%\Sooavoice\remplacements.tsv` (`mal transcrit<TAB>bonne forme`).
 
@@ -1210,7 +1192,7 @@ Sans micro, des sessions de test en voix de synthèse se fabriquent avec
 Le mode réunion transcrit une visio (Meet, Teams, Zoom, WhatsApp…) qui passe par le son de **ce
 PC**, en direct puis proprement à la fin, avec qui a dit quoi. Tout reste sur le PC.
 
-- **Votre micro** (celui choisi dans le menu « Micro ») = **« Moi »** : attribué sans
+- **Votre micro** (celui choisi à la page **Dictée**) = **« Moi »** : attribué sans
   reconnaissance de voix. Le nom affiché se règle dans `config.toml` (`[meeting] self_name`).
 - **Le son de l'ordinateur** (capture « loopback » de la **sortie audio par défaut** de Windows)
   = les autres participants, séparés par reconnaissance des voix.
@@ -1222,7 +1204,7 @@ PC**, en direct puis proprement à la fin, avec qui a dit quoi. Tout reste sur l
 | Action | Menu de l'icône | Raccourci par défaut | Fenêtre réunion |
 |---|---|---|---|
 | Démarrer / arrêter | **Démarrer une réunion** / **Arrêter la réunion** | **Ctrl+Alt+Maj+R** | bouton **Arrêter** |
-| Pause / reprise | **Mettre la réunion en pause** / **Reprendre la réunion** | **Ctrl+Alt+Maj+P** | **Pause** / **Reprendre** |
+| Pause / reprise | **Mettre en pause** / **Reprendre la réunion** | **Ctrl+Alt+Maj+P** | **Pause** / **Reprendre** |
 
 - **Au démarrage**, la dictée est suspendue (la phrase en cours est d'abord tapée) ; à l'arrêt,
   elle revient comme elle était. Pendant la réunion, le raccourci de dictée affiche une bulle et ne
@@ -1232,8 +1214,8 @@ PC**, en direct puis proprement à la fin, avec qui a dit quoi. Tout reste sur l
   « Réunion ». Modifiable pendant la réunion (bouton **Titre…**) et à la fin.
 - **Pause** : rien n'est enregistré ni transcrit ; la transcription porte « [pause HH:MM–HH:MM] ».
   Arrêter pendant une pause compte la pause jusqu'à l'arrêt.
-- Les raccourcis se changent dans `config.toml` (`[meeting] hotkey_toggle`, `hotkey_pause`, même
-  format que les autres raccourcis ; vide = aucun). S'ils sont déjà pris, une bulle le dit au
+- Les raccourcis se changent dans la grande fenêtre (**Réglages**, **Raccourcis clavier**) ou dans
+  `config.toml` (`[meeting] hotkey_toggle`, `hotkey_pause` ; vide = aucun). S'ils sont déjà pris, une bulle le dit au
   démarrage et le menu reste utilisable.
 
 ### Pendant la réunion : la fenêtre latérale
@@ -1286,15 +1268,28 @@ dans la visio ou ailleurs) ; on peut la déplacer et la redimensionner (position
    empreinte** : la moyenne des groupes cochés, pondérée par leur durée de parole, qui met à
    jour l'empreinte existante de cette personne.
 
-Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarrer (le menu le dit).
+Tant que le nommage n'est pas validé, une nouvelle réunion ne peut pas démarrer : **Nommer les
+intervenants…**, dans le menu de l'icône, ramène cet écran devant.
 
 ### Mots à vérifier (facultatif)
 
 Une fois le compte rendu enregistré, Sooavoice cherche les noms qu'il a peut-être mal écrits : proches
 d'un mot de votre vocabulaire, d'un intervenant ou du titre, écrits de plusieurs façons, ou inconnus
-et répétés (12 au plus). **La page qui les montre n'est pas encore livrée** : pour l'instant la liste
-est seulement gardée dans le dossier de la réunion (`mots-a-verifier.json`) et le son est effacé
-aussitôt.
+et répétés (12 au plus). Après **Valider les noms**, la liste s'ouvre à la place de l'écran des noms.
+Si vous l'avez fermé par sa croix ou Échap, une bulle la propose (**Vérifier**).
+
+- Pour chaque mot : la phrase où il a été entendu, **Écouter** (tant que le son est là), puis
+  **Corriger**, **C'est juste** ou **Ignorer**. Le mot suivant s'ouvre tout seul.
+- **Toujours remplacer**, jamais coché d'avance, ajoute aussi un remplacement (§ 5), valable en dictée.
+  Il n'est pas proposé pour un mot français courant ; si un autre remplacement existe déjà pour ce mot,
+  Sooavoice le dit et attend une seconde validation.
+- **Retenir ces noms pour les prochaines fois** : décoché, le compte rendu est corrigé sans rien
+  apprendre. **Un autre nom à retenir** ajoute un nom que la liste n'a pas.
+- **Finir plus tard**, ou fermer la fenêtre : la liste attend dans le dossier de la réunion
+  (`mots-a-verifier.json`) et le son est effacé. Elle se reprend, sans écoute, par **Vocabulaire**,
+  **À vérifier**, par la page **Réunions**, ou en cliquant un mot souligné dans le compte rendu.
+- Dernière étape : **Lire le compte rendu** ou **Ouvrir le dossier**.
+- Sans WebView2, la liste est gardée de la même façon mais ne peut pas être montrée.
 
 - La correction change le mot partout dans `transcription.md` et `transcription.json` ; si c'est
   aussi un mot français courant, seul le passage montré. Un `.md` que vous avez retouché n'est pas
@@ -1313,7 +1308,7 @@ aussitôt.
 - Stockées dans `%LOCALAPPDATA%\Sooavoice\voix\` (un fichier `.empreinte` par personne),
   **chiffrées pour votre compte Windows** (DPAPI) : illisibles depuis un autre compte ou un autre PC.
   Jamais envoyées ailleurs.
-- Menu **Empreintes vocales…**, ou grande fenêtre, **Réunions**, **Voix mémorisées** : la liste (nom,
+- Grande fenêtre, **Réunions**, **Voix mémorisées** : la liste (nom,
   nombre de réunions, date) et **Supprimer**.
 - Reconnaissance : similarité cosinus ≥ **0,60** (`voiceprint_threshold`, réglage prudent : en
   dessous, « Intervenant N » ; le score est toujours affiché). Chaque empreinte n'est attribuée
@@ -1321,8 +1316,8 @@ aussitôt.
 
 ### Ce qui est écrit
 
-`Documents\Sooavoice\Réunions\AAAA-MM-JJ HHhMM - <titre>\` (menu **Ouvrir le dossier des
-réunions**), jamais purgé automatiquement. La page **Réunions** de la grande fenêtre les liste et les
+`Documents\Sooavoice\Réunions\AAAA-MM-JJ HHhMM - <titre>\` (**Ouvrir le dossier des
+réunions**, page **Réunions**), jamais purgé automatiquement. La page **Réunions** de la grande fenêtre les liste et les
 affiche en lecture seule :
 
 - `transcription.md` : en-tête (titre, date, durée, participants), puis un paragraphe par tour de
@@ -1421,10 +1416,10 @@ La voix est transcrite sur le PC. Le texte des demandes confiées à Claude part
   rien.
 - Avec ce réglage, le pilote **n'entend rien d'autre** : ni les conversations autour de vous, ni la
   télévision.
-- **Mains libres** : clic droit sur l'icône, « Pilote mains libres ». En mode pilote, tout ce qui
+- **Mains libres** : grande fenêtre, **Mode pilote**, **Quand écouter**, « Tout le temps ». En mode pilote, tout ce qui
   est dit devient un ordre, découpé aux pauses ; une phrase de moins de trois mots qui n'est pas un
   ordre connu est ignorée. La touche maintenue marche toujours.
-- Autre touche : `[pilot] touche` (`Maj droite`, `Windows droite`, `Menu`, `Pause`, `Arrêt défil`,
+- Autre touche : même page, **Touche à maintenir**, ou `[pilot] touche` (`Maj droite`, `Windows droite`, `Menu`, `Pause`, `Arrêt défil`,
   `Inser`, `F13` à `F24` ; vide = aucune, le pilote est alors mains libres).
 
 ### Tout le reste : la conversation Claude
@@ -1493,8 +1488,8 @@ défaut de Windows). La voix est fabriquée sur le PC.
 - Si vous êtes en train de parler, la voix attend que vous ayez fini ; au bout de 10 s elle renonce,
   la bulle suffit.
 - **Jamais** pendant une réunion (elle enregistre les haut-parleurs) ni session verrouillée.
-- Menu de l'icône : **Réponses à voix haute** (oui / non), **Voix** (F1 à F5, M1 à M5, voix de
-  Windows ; chaque choix dit une phrase d'exemple). Vitesse : `[pilot] voix_vitesse`.
+- Grande fenêtre, **Mode pilote** : **Répondre à voix haute**, **Voix** (cinq femmes, cinq hommes, voix
+  de Windows ; chaque choix dit une phrase d'exemple) et **Vitesse**.
 - Sans le modèle de voix (`scripts\fetch-models.ps1`), c'est la voix française de Windows.
 
 ### Entrer et sortir
@@ -2341,25 +2336,25 @@ valeur hors bornes est ramenée à une valeur sûre (bulle aussi). Les principau
 | `[engine]` | `prefer_gpu` | true | false = toujours le CPU |
 | `[engine]` | `min_free_vram_mb` | 3000 | VRAM libre exigée pour le GPU |
 | `[engine]` | `language` | `fr` | **toujours `fr`** : toute autre valeur est ramenée à `fr` |
-| `[engine]` | `dictation_language` | `fr` | `mg` = dictée en malgache (case du menu) ; toute autre valeur est ramenée à `fr` |
+| `[engine]` | `dictation_language` | `fr` | `mg` = dictée en malgache (page **Dictée**) ; toute autre valeur est ramenée à `fr` |
 | `[injection]` | `mode` | `unicode` | `clipboard` = collage, `auto` = collage au-delà de 400 caractères (voir ci-dessous) |
 | `[injection]` | `continuation_case` | `smart` | `smart` = minuscule quand une pause coupe une phrase ; `keep` = casse de Whisper |
 | `[injection]` | `allow_terminals` | false | true = taper aussi dans les terminaux (Windows Terminal, cmd, PowerShell, WSL…), jamais de touche Entrée, collage par Maj+Inser ; sinon presse-papiers + bulle |
 | `[history]` | `enabled`, `retention_days` | true, 30 | historique local (texte seul) ; 30 jours **au plus** |
-| `[commands]` | `paste_enabled` | true | commande vocale « Apetaho » = Ctrl+V (aussi dans le menu) |
+| `[commands]` | `paste_enabled` | true | commande vocale « Apetaho » = Ctrl+V (aussi à la page **Dictée**) |
 | `[commands]` | `paste_remote` | true | false = « Apetaho » jamais envoyé à une autre machine (relais) |
 | `[commands]` | `apetaho_variants` | `[]` | transcriptions supplémentaires de « Apetaho » (3 mots au plus, relancer l'appli ; remplies par l'apprentissage) |
 | `[commands]` | `fafao_variants`, `fafao_daholo_variants` | `[]` | transcriptions supplémentaires de « Fafao » (3 mots) et « Fafao daholo » (4 mots) |
 | `[commands]` | `alefa_variants` | `[]` | transcriptions supplémentaires de « Alefa » (3 mots ; mêmes garde-fous de pauses) |
-| `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Fafao », « Fafao daholo » (aussi dans le menu) |
-| `[commands]` | `enter_enabled` | true | commande vocale « Alefa » = touche Entrée (aussi dans le menu) |
-| `[commands]` | `correct_enabled` | true | commande vocale « Amboary » = corriger (aussi dans le menu) |
+| `[commands]` | `clean_enabled`, `clean_all_enabled` | true, true | « Fafao », « Fafao daholo » (aussi à la page **Dictée**) |
+| `[commands]` | `enter_enabled` | true | commande vocale « Alefa » = touche Entrée (aussi à la page **Dictée**) |
+| `[commands]` | `correct_enabled` | true | commande vocale « Amboary » = corriger (aussi à la page **Dictée**) |
 | `[commands]` | `amboary_variants` | `[]` | transcriptions supplémentaires de « Amboary » (3 mots au plus ; remplies par l'apprentissage) |
-| `[ui]` | `apercu_direct` | false | frappe en direct : la phrase s'écrit au curseur pendant la dictée (aussi dans le menu) |
-| `[correcteur]` | `correction_auto` | false | mode « correction auto » (carré du bouton flottant, case du menu) |
+| `[ui]` | `apercu_direct` | false | frappe en direct : la phrase s'écrit au curseur pendant la dictée (aussi à la page **Dictée**) |
+| `[correcteur]` | `correction_auto` | false | mode « correction auto » (carré du bouton flottant, page **Dictée**) |
 | `[correcteur]` | `delai_silence_s` | 2 | silence (1 à 10 s) avant la correction auto |
 | `[commands]` | `enter_min_pause_ms` | 1200 | silence minimal avant « Alefa » (0 à 10 000 ms) ; voir ses garde-fous |
-| `[commands]` | `clean_words` | 5 | mots effacés par « Fafao » (1 à 10 ; menu : 3 à 6) |
+| `[commands]` | `clean_words` | 5 | mots effacés par « Fafao » (1 à 10 ; page **Dictée** : 3 à 6) |
 | `[commands]` | `clean_fallback_ctrl_backspace` | false | contexte perdu : Ctrl+Retour arrière × `clean_words` (efface aussi VOTRE texte) au lieu de ne rien faire |
 | `[commands]` | `legacy_sooa` | false | true = réactive les anciennes commandes « Sooa colle », « Sooaclean », « Sooaclean full », « Sooa valide », « Soit … » (en plus des mots malgaches) |
 | `[commands]` | `paste_variants`, `clean_variants`, `clean_all_variants`, `enter_variants` | `[]` | variantes des anciennes commandes, actives seulement si `legacy_sooa = true` |
@@ -2416,15 +2411,15 @@ Rien de personnel n'est écrit dans le dépôt.
 | Anneau orange « … cublas64_13.dll introuvable » | Les DLL cuBLAS manquent à côté de l'exe : relancer `scripts\install.ps1`. |
 | Sooavoice épinglé dans la barre des tâches : icône blanche ou vide | Les versions d'avant le 02/11/2026 n'avaient pas d'icône dans l'exe. Après la mise à jour : désépingler puis réépingler Sooavoice (Windows garde l'ancienne icône en cache) ; si elle reste blanche, `ie4uinit.exe -show` ou redémarrer l'Explorateur. |
 | Icône rouge, « modèle VAD introuvable » | Lancer `scripts\fetch-models.ps1`, puis réactiver l'écoute. |
-| Anneau orange « CPU de secours : VRAM insuffisante » | Un autre programme (ComfyUI, jeu…) occupe la carte. Libérer la VRAM puis menu **Réessayer le GPU** ; l'appli réessaie aussi seule après 10 min sans dictée, écoute coupée. |
-| Anneau orange « GPU trop occupé » | Pas de retour automatique (il ferait des va-et-vient) : menu **Réessayer le GPU** quand la carte est libre. |
-| Bulle « Sooavoice s'est arrêté brutalement… relancé » | Erreur CUDA ou pilote réinitialisé pendant une transcription : l'appli a été relancée par le surveillant, en CPU par prudence. **Réessayer le GPU**. |
-| Anneau orange « … arrêté pendant une transcription GPU » | Le lancement précédent s'est arrêté pendant un calcul GPU (plantage, ou arrêt forcé du PC). Une fois en CPU par prudence ; **Réessayer le GPU**. |
-| Bulle « Transcription indisponible… Écoute coupée » | Ni GPU ni modèle CPU utilisables : vérifier les modèles, puis **Réessayer le GPU**. |
+| Anneau orange « CPU de secours : VRAM insuffisante » | Un autre programme (ComfyUI, jeu…) occupe la carte. Libérer la VRAM puis menu **Réessayer la carte graphique** ; l'appli réessaie aussi seule après 10 min sans dictée, écoute coupée. |
+| Anneau orange « GPU trop occupé » | Pas de retour automatique (il ferait des va-et-vient) : menu **Réessayer la carte graphique** quand la carte est libre. |
+| Bulle « Sooavoice s'est arrêté brutalement… relancé » | Erreur CUDA ou pilote réinitialisé pendant une transcription : l'appli a été relancée par le surveillant, en CPU par prudence. Menu **Réessayer la carte graphique**. |
+| Anneau orange « … arrêté pendant une transcription GPU » | Le lancement précédent s'est arrêté pendant un calcul GPU (plantage, ou arrêt forcé du PC). Une fois en CPU par prudence ; menu **Réessayer la carte graphique**. |
+| Bulle « Transcription indisponible… Écoute coupée » | Ni GPU ni modèle CPU utilisables : vérifier les modèles, puis menu **Réessayer la transcription**. |
 | « Accès au micro refusé » | Paramètres Windows > Confidentialité > Microphone > autoriser les applications de bureau. |
 | « Micro débranché » | Rebrancher : l'appli réessaie toutes les 2 s tant que l'écoute est active. |
 | Bulle « Transcription en retard » ou « blocs audio perdus » | Le PC est saturé (souvent en CPU de secours) : les phrases arrivent en retard ou dégradées. |
-| Le raccourci ne fait rien | Il est peut-être pris par une autre appli (bulle au démarrage) : en choisir un autre dans **Raccourcis…**. |
+| Le raccourci ne fait rien | Il est peut-être pris par une autre appli (bulle au démarrage) : en choisir un autre dans **Réglages**, **Raccourcis clavier**. |
 | Bulle « Texte non tapé : … » | Voir « Quand le texte n'est pas tapé » (§ 2) : Ctrl+V pour coller. |
 | Texte tapé dans la mauvaise fenêtre | Le texte va dans la fenêtre active quand la phrase est prête : rester dans la fenêtre cible jusqu'à l'apparition du texte. |
 | Caractères perdus dans une appli | Essayer `mode = "clipboard"` dans `[injection]`, ou augmenter `chunk_delay_ms`. |
@@ -2440,7 +2435,7 @@ Rien de personnel n'est écrit dans le dépôt.
 | Pilote : « Freefall a refusé la tâche : … another agent is acting » | Une autre tâche Freefall tourne déjà (autre programme) : attendre sa fin. |
 | Pilote : un ordre simple part à Freefall | Seule la phrase exacte compte (« Défile. », pas « Défile un peu plus bas s'il te plaît ») : redire l'ordre seul. |
 | Pilote : « Ajanony », « Eny » ou « Tsia » mal compris | Les dire seuls, après une pause ; ajouter la transcription vue dans l'historique à `[pilot] …_variants`. |
-| Pilote : il ne parle pas | Menu **Réponses à voix haute** coché ? Réunion en cours ? Vérifier la sortie par défaut de Windows, puis `sooavoice.exe voix-essai "Bonjour."` : il affiche ce qui ne va pas. Réponses de Claude muettes ou mal formées après une mise à jour : fermer la fenêtre Claude. |
+| Pilote : il ne parle pas | **Mode pilote**, **Répondre à voix haute** allumé ? Réunion en cours ? Vérifier la sortie par défaut de Windows, puis `sooavoice.exe voix-essai "Bonjour."` : il affiche ce qui ne va pas. Réponses de Claude muettes ou mal formées après une mise à jour : fermer la fenêtre Claude. |
 | Une phrase dictée pendant que le pilote parlait a disparu | Le micro est sourd pendant la voix : maintenir la touche pour lui couper la parole. |
 | Correcteur : bulle « modèle … absent » | Menu Démarrer **Sooavoice - télécharger le correcteur**, ou `scripts\fetch-models.ps1 -Correcteur auto -CorrecteurSeul` ; pas besoin de relancer l'appli. |
 | Correcteur : bulle « modèle … abîmé ou incomplet » | Téléchargement interrompu ou fichier modifié : la même commande le remplace (taille et SHA-256 revérifiés). |

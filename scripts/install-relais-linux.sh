@@ -115,7 +115,7 @@ fi
 cat <<FIN
 
 == Étape suivante : appairage
-   Sur le PC fixe : menu de Sooavoice > « Appairer une machine Linux (relais)… » > Copier.
+   Sur le PC fixe : fenêtre de Sooavoice > Réglages > Réglages rares > « Associer… » > Copier.
    Ici, dans un terminal :  sooavoice-relais appairer XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX --ecran ubuntu-2823a28e
    Le PC fixe trouve le relais tout seul (bulle « Appairé : écran ubuntu-2823a28e … »).
    Vérifier : sooavoice-relais etat ; journal : journalctl --user -u sooavoice-relais -f
