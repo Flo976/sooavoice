@@ -27,7 +27,9 @@ Set-Location $repo
 
 $env:SOOAVOICE_CUDA_ARCH = '75;80;86;89;120'
 . (Join-Path $PSScriptRoot 'env.ps1') -Vulkan:$Vulkan
-$targetDir = if ($Vulkan) { 'target\vulkan' } else { 'target' }
+# Dossiers à part : cargo ne voit pas changer SOOAVOICE_CUDA_ARCH et reprendrait la compilation de
+# build.ps1, faite pour la seule carte de cette machine.
+$targetDir = if ($Vulkan) { 'target\vulkan' } else { 'target\cuda' }
 $suffix = if ($Vulkan) { '-vulkan' } else { '' }
 
 $version = (Select-String -Path (Join-Path $repo 'Cargo.toml') -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
@@ -38,6 +40,13 @@ if (-not $SansCompilation) {
     if ($Vulkan) { $cargoArgs += @('--no-default-features', '--features', 'vulkan') }
     & "$cargoBin\cargo.exe" @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw 'compilation en échec' }
+}
+if (-not $Vulkan) {
+    $cache = Get-ChildItem (Join-Path $repo "$targetDir\release\build\whisper-rs-sys-*\out\build\CMakeCache.txt") -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime | Select-Object -Last 1
+    if (-not $cache -or -not (Select-String -Path $cache.FullName -SimpleMatch "=$($env:SOOAVOICE_CUDA_ARCH)" -Quiet)) {
+        throw "compilation CUDA faite pour d'autres cartes que $($env:SOOAVOICE_CUDA_ARCH) : supprimer $targetDir et relancer"
+    }
 }
 
 $rel = Join-Path $repo "$targetDir\release"
