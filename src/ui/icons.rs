@@ -202,6 +202,7 @@ pub fn app_rgba(size: u32) -> Vec<u8> {
         error: None,
         pilot: None,
         correction_auto: false,
+        reunion: None,
     };
     render(&status, size.max(1), Style::App)
         .into_iter()
@@ -209,11 +210,14 @@ pub fn app_rgba(size: u32) -> Vec<u8> {
         .collect()
 }
 
-/// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »,
-/// « Sooavoice — pilote : tâche en cours (GPU) »… Tronquée à 120 caractères (limite Windows : 127).
+/// Infobulle : « Sooavoice — écoute (carte graphique) », « Sooavoice — coupé (processeur : …) »,
+/// « Sooavoice — réunion en cours (carte graphique) »… Tronquée à 120 caractères (limite Windows : 127).
 pub fn tooltip(status: &UiStatus) -> String {
     let pilot;
     let listen = match (status.pilot, status.listen) {
+        // La dictée est suspendue : ce qui compte est que le son est enregistré, ou ne l'est plus.
+        _ if status.reunion == Some(false) => "réunion en cours",
+        _ if status.reunion == Some(true) => "réunion en pause",
         (Some(p), ListenState::Transcribing) if p == PilotPhase::Ready => "pilote : transcription",
         (Some(p), _) => {
             pilot = format!("pilote : {}", p.label());
@@ -225,11 +229,10 @@ pub fn tooltip(status: &UiStatus) -> String {
     };
     let backend = match &status.backend {
         BackendState::Loading => "chargement du modèle".to_string(),
-        BackendState::Gpu { .. } => "GPU".to_string(),
-        BackendState::CpuFallback { reason } if reason.trim().is_empty() => "CPU de secours".to_string(),
-        BackendState::CpuFallback { reason } => format!("CPU de secours : {}", reason.trim()),
+        BackendState::Gpu { .. } => "carte graphique".to_string(),
+        BackendState::CpuFallback { .. } => format!("processeur : {}", status.backend.motif()),
         BackendState::Distant { nom } => format!("transcription par {nom}"),
-        BackendState::Unavailable { reason } => format!("moteur indisponible : {}", reason.trim()),
+        BackendState::Unavailable { .. } => "transcription impossible".to_string(),
     };
     let s = match &status.error {
         Some(err) => format!("Sooavoice — erreur : {} ({listen}, {backend})", err.trim()),
@@ -586,7 +589,7 @@ mod tests {
     use super::*;
 
     fn st(listen: ListenState, backend: BackendState, error: Option<&str>) -> UiStatus {
-        UiStatus { listen, backend, error: error.map(String::from), pilot: None, correction_auto: false }
+        UiStatus { listen, backend, error: error.map(String::from), pilot: None, correction_auto: false, reunion: None }
     }
     fn pilote(listen: ListenState, phase: PilotPhase) -> UiStatus {
         UiStatus { pilot: Some(phase), ..st(listen, gpu(), None) }
@@ -597,10 +600,10 @@ mod tests {
 
     #[test]
     fn tooltips() {
-        assert_eq!(tooltip(&st(ListenState::Listening, gpu(), None)), "Sooavoice — écoute (GPU)");
+        assert_eq!(tooltip(&st(ListenState::Listening, gpu(), None)), "Sooavoice — écoute (carte graphique)");
         assert_eq!(
             tooltip(&st(ListenState::Off, BackendState::CpuFallback { reason: "VRAM insuffisante".into() }, None)),
-            "Sooavoice — coupé (CPU de secours : VRAM insuffisante)"
+            "Sooavoice — coupé (processeur : la carte graphique n'a pas assez de mémoire libre)"
         );
         assert_eq!(
             tooltip(&st(ListenState::Transcribing, BackendState::Loading, None)),
@@ -608,20 +611,23 @@ mod tests {
         );
         assert_eq!(
             tooltip(&st(ListenState::Listening, gpu(), Some("micro débranché"))),
-            "Sooavoice — erreur : micro débranché (écoute, GPU)"
+            "Sooavoice — erreur : micro débranché (écoute, carte graphique)"
         );
-        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Ready)), "Sooavoice — pilote : prêt (GPU)");
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Ready)), "Sooavoice — pilote : prêt (carte graphique)");
         assert_eq!(
             tooltip(&pilote(ListenState::Transcribing, PilotPhase::Ready)),
-            "Sooavoice — pilote : transcription (GPU)"
+            "Sooavoice — pilote : transcription (carte graphique)"
         );
-        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Task)), "Sooavoice — pilote : tâche en cours (GPU)");
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Task)), "Sooavoice — pilote : tâche en cours (carte graphique)");
         assert_eq!(
             tooltip(&pilote(ListenState::Listening, PilotPhase::Confirm)),
-            "Sooavoice — pilote : confirmation demandée, Eny / Tsia (GPU)"
+            "Sooavoice — pilote : confirmation demandée, Eny / Tsia (carte graphique)"
         );
-        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::NotReady)), "Sooavoice — pilote : modèle non prêt (GPU)");
-        let long = tooltip(&st(ListenState::Off, BackendState::CpuFallback { reason: "é".repeat(300) }, None));
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::NotReady)), "Sooavoice — pilote : modèle non prêt (carte graphique)");
+        let reunion = |pause| tooltip(&UiStatus { reunion: Some(pause), ..st(ListenState::Off, gpu(), None) });
+        assert_eq!(reunion(false), "Sooavoice — réunion en cours (carte graphique)");
+        assert_eq!(reunion(true), "Sooavoice — réunion en pause (carte graphique)");
+        let long = tooltip(&st(ListenState::Off, gpu(), Some(&"é".repeat(300))));
         assert_eq!(long.chars().count(), 120);
         assert!(long.ends_with('…'));
     }

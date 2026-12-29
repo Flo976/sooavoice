@@ -52,13 +52,13 @@ pub fn historique(entrees: &[HistoryEntry], aujourdhui: NaiveDate) -> Vec<Phrase
             let ou = match e.dest.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
                 Some(d) => d.trim_start_matches("→ ").to_string(),
                 None => {
-                    let app = e.app.strip_suffix(".exe").unwrap_or(&e.app);
+                    let app = super::etat::application(&e.app);
                     let suite = match (e.delivered, e.in_clipboard) {
                         (true, _) => "",
                         (false, true) => "non tapé, laissé dans le presse-papiers",
                         (false, false) => "non tapé",
                     };
-                    [app, suite].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
+                    [app.as_str(), suite].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ")
                 }
             };
             Phrase {
@@ -358,8 +358,12 @@ pub(crate) mod tests {
             dest: dest.map(Into::into),
         };
         let h = historique(&[e(29, true, false, None), e(28, false, true, None), e(28, true, false, Some("→ pilote"))], le(2026, 12, 29));
-        assert_eq!((h[0].jour.as_str(), h[0].heure.as_str(), h[0].texte.as_str(), h[0].ou.as_str()), ("Aujourd'hui", "09:05", "Un", "notepad"));
-        assert_eq!(h[1].ou, "notepad, non tapé, laissé dans le presse-papiers");
+        assert_eq!((h[0].jour.as_str(), h[0].heure.as_str(), h[0].texte.as_str(), h[0].ou.as_str()), ("Aujourd'hui", "09:05", "Un", "Bloc-notes"));
+        assert_eq!(h[1].ou, "Bloc-notes, non tapé, laissé dans le presse-papiers");
+        let nom = |app: &str| historique(&[HistoryEntry { app: app.into(), ..e(29, true, false, None) }], le(2026, 12, 29))[0].ou.clone();
+        for (app, lu) in [("WINWORD.EXE", "Word"), ("Notepad.exe", "Bloc-notes"), ("chrome.exe", "Chrome"), ("mon-outil.EXE", "Mon-outil"), ("Synergy", "Synergy"), ("", "")] {
+            assert_eq!(nom(app), lu, "{app}");
+        }
         assert_eq!((h[2].jour.as_str(), h[2].ou.as_str()), ("Hier", "pilote"));
     }
 }

@@ -17,13 +17,27 @@ pub(super) struct Suivi {
     /// La page a demandé son premier état.
     pub(super) prete: bool,
     pub(super) vue: Vue,
-    /// La liste des mots à vérifier a été montrée : fermer la fenêtre la remet à plus tard.
-    mots_vus: bool,
+    /// Réunion dont la liste de mots a été montrée ici : fermer la fenêtre la remet à plus tard. Une
+    /// liste arrivée ensuite, jamais montrée, garde son son.
+    mots_vus: Option<PathBuf>,
     /// La liste des réunions est relue quand la réunion change d'état.
     reunion: &'static str,
     saisie: Option<SaisieRaccourci>,
     /// Remplacement risqué déjà signalé : la même demande, refaite, est acceptée.
     a_confirmer: Option<(Option<String>, Replacement)>,
+}
+
+impl Suivi {
+    /// À appeler à chaque envoi de l'état. `ouverte` : réunion de la liste de mots ouverte.
+    fn noter_les_mots(&mut self, ouverte: Option<&std::path::Path>) {
+        if self.vue == Vue::Mots && ouverte.is_some() {
+            self.mots_vus = ouverte.map(Into::into);
+        }
+    }
+
+    fn a_montre(&self, ouverte: Option<&std::path::Path>) -> bool {
+        ouverte.is_some() && self.mots_vus.as_deref() == ouverte
+    }
 }
 
 struct SaisieRaccourci {
@@ -115,7 +129,7 @@ impl App {
         if self.sans_webview2 {
             warn!("WebView2 absent : grande fenêtre indisponible");
             toast::show(
-                "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Tous les réglages sont dans le menu de l'icône (clic droit), sous « Réglages ».",
+                "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Les réglages courants sont dans le menu de l'icône (clic droit), sous « Réglages » ; les autres, dans config.toml.",
                 ToastKind::Warning,
             );
             return;
@@ -138,7 +152,8 @@ impl App {
     pub(super) fn fermer_fenetre(&mut self) {
         self.finir_la_saisie();
         let Some(f) = self.fenetre.take() else { return };
-        if std::mem::take(&mut self.page).mots_vus && self.fin.is_none() {
+        let page = std::mem::take(&mut self.page);
+        if self.fin.is_none() && page.a_montre(self.meeting.mots.liste().map(|l| l.dossier.as_path())) {
             // La liste de mots était montrée ici.
             self.stop_sound();
             self.meeting.mots.plus_tard();
@@ -156,7 +171,7 @@ impl App {
     fn panne_fenetre(&mut self, pourquoi: &str) {
         error!("grande fenêtre : {pourquoi}");
         self.fermer_fenetre();
-        // Le menu de l'icône reprend tous les réglages, jusqu'à ce que la fenêtre remarche.
+        // Le menu de l'icône reprend les réglages courants, jusqu'à ce que la fenêtre remarche.
         self.sans_webview2 = true;
         toast::show(
             "La grande fenêtre s'est arrêtée. Rouvrez-la, ou utilisez « Réglages » dans le menu de l'icône (clic droit).",
@@ -188,10 +203,7 @@ impl App {
                         self.donner_reunions();
                         self.donner_restes();
                     }
-                    Vue::Mots => {
-                        self.page.mots_vus = true;
-                        self.donner_restes();
-                    }
+                    Vue::Mots => self.donner_restes(),
                     Vue::Autre => {}
                 }
             }
@@ -346,9 +358,14 @@ impl App {
         }
     }
 
+    /// Où est le dossier de cette réunion (nom venu de la page).
+    pub(super) fn racine_de(&self, nom: &str) -> PathBuf {
+        self.meeting.mots.racine_de(nom).unwrap_or_else(|| self.dossier_reunions())
+    }
+
     /// Envoie un compte rendu à la page, puis la réponse à sa demande `id`.
     pub(super) fn lire_reunion(&self, id: u64, nom: String) {
-        let racine = self.dossier_reunions();
+        let racine = self.racine_de(&nom);
         let sink = self.sink.clone();
         self.lire_a_part(move || {
             let r = donnees::compte_rendu(&racine, &nom, chrono::Local::now().date_naive());
@@ -534,6 +551,7 @@ impl App {
     /// None : la réponse viendra d'un autre fil.
     fn agir_depuis_la_page(&mut self, id: u64, a: Action) -> Option<Reponse> {
         Some(match a {
+            Action::Reessayer if self.meeting.live.is_some() => refus("Réessayez après la réunion."),
             Action::Reessayer => match self.engine.as_ref() {
                 Some(e) => {
                     e.retry_gpu();
@@ -654,12 +672,12 @@ impl App {
                 return None;
             }
             Action::CopierReunion(nom) => {
-                let racine = self.dossier_reunions();
+                let racine = self.racine_de(&nom);
                 return self.copier(id, "Texte copié", move || {
                     donnees::compte_rendu(&racine, &nom, chrono::Local::now().date_naive()).map(|c| c.texte()).map_err(|_| ILLISIBLE.into())
                 });
             }
-            Action::OuvrirReunion(nom) => match donnees::dossier(&self.dossier_reunions(), &nom) {
+            Action::OuvrirReunion(nom) => match donnees::dossier(&self.racine_de(&nom), &nom) {
                 Ok(d) => ouvert(&d),
                 Err(_) => refus(ILLISIBLE),
             },
@@ -711,6 +729,7 @@ impl App {
         }
         let Some(f) = &self.fenetre else { return };
         f.montrer(&e);
+        self.page.noter_les_mots(self.meeting.mots.liste().map(|l| l.dossier.as_path()));
         // Compte rendu écrit, renommé ou abandonné : la liste montrée est relue.
         if std::mem::replace(&mut self.page.reunion, e.reunion.etat) != e.reunion.etat && self.page.vue == Vue::Reunions {
             self.donner_reunions();
@@ -813,6 +832,19 @@ mod tests {
         assert_eq!(etat_reunion(true, true, false, false), "pause");
         assert_eq!(etat_reunion(false, false, true, false), "preparation");
         assert_eq!(etat_reunion(false, false, false, true), "noms");
+    }
+
+    /// Seule la liste réellement montrée est remise à plus tard à la fermeture.
+    #[test]
+    fn liste_de_mots_montree() {
+        let (a, b) = (std::path::Path::new("a"), std::path::Path::new("b"));
+        let mut s = Suivi { vue: Vue::Mots, ..Default::default() };
+        s.noter_les_mots(None);
+        assert!(!s.a_montre(None) && !s.a_montre(Some(a)));
+        s.noter_les_mots(Some(a));
+        s.vue = Vue::Autre;
+        s.noter_les_mots(Some(b));
+        assert!(s.a_montre(Some(a)) && !s.a_montre(Some(b)), "arrivée après la visite de l'onglet");
     }
 
     #[test]

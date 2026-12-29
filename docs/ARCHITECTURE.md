@@ -201,7 +201,7 @@ En fonctionnement :
   l'écoute est inactive et que la VRAM libre le permet.
 
 Événement `EngineEvent::Backend(BackendState)` → icône : cadre ambre « CPU de secours » sur l'icône de
-zone de notification et sur le bouton flottant, infobulle « Mode CPU de secours : <raison> »,
+zone de notification et sur le bouton flottant, infobulle « processeur : <motif> » (`BackendState::motif`, en mots simples ; le motif technique va au journal),
 bandeau de l'Accueil.
 
 **Risque non couvert au MVP** : une erreur CUDA fatale *pendant* le calcul (ex. VRAM prise par un autre
@@ -1535,7 +1535,7 @@ pub fn tray_rgba(status: &UiStatus) -> (Vec<u8>, u32, u32);
 /// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic,
 /// `meeting` = réunion en cours (point rouge).
 pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool, meeting: bool) -> Vec<u8>;
-/// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »…
+/// Infobulle : « Sooavoice — écoute (carte graphique) », « Sooavoice — coupé (processeur : …) »…
 pub fn tooltip(status: &UiStatus) -> String;
 
 // ---------------- src/ui/tray.rs
@@ -1749,8 +1749,12 @@ a été suivie ; ce qui a été réellement fait :
   inscrite aux dialogues (`IsDialogMessage` prendrait Tab et Échap à la page). La page appartient au
   processus msedgewebview2.exe : `userinput` reconnaît ses clics par la fenêtre racine, et
   `foreground::CHAMP_DE_PAGE` (la fenêtre dont un champ de texte a le curseur) permet d'y dicter.
+  La page signale aussi chaque changement de champ et chaque clic dans un champ : `TargetDetails::focus`
+  en tient compte (`CURSEUR_DE_PAGE`), donc rien n'est joint ni effacé d'un champ à l'autre.
   - *Fin de réunion* (`Genre::Fin`) : la même page et le même pont dans une petite fenêtre, dont les
     messages arrivent en `AppEvent::Fin`. Voir § 6.2.
+  - *Historique* : `History::append` prévient l'App (`AppEvent::HistoriqueAjout`), quelle que soit
+    l'origine de la phrase ; l'Accueil et la page Historique sont alors relus.
   - *Listes* (`donnees.rs`) : vocabulaire, historique, réunions, voix et compte rendu ne sont pas dans
     l'état ; ils partent à part, quand la page les montre ou quand ils changent. Réunions et comptes
     rendus sont lus sur un autre fil ; la page les désigne par un nom de dossier, jamais un chemin.

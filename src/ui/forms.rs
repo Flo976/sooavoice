@@ -1130,6 +1130,7 @@ mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let sp = |i: usize| NamingSpeaker {
             id: format!("s{i}"),
             label: format!("Intervenant {i}"),
@@ -1162,6 +1163,7 @@ mod tests {
             SendMessageW(h, WM_COMMAND, Some(WPARAM(ID_OK as usize)), Some(LPARAM(0)));
         }
         pump(50);
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
         let got = rx.try_iter().find_map(|e| match e {
             AppEvent::Form(FormResult::Named(n)) => Some(n),
@@ -1184,6 +1186,7 @@ mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let sp = |i: usize| NamingSpeaker {
             id: format!("s{i}"),
             label: format!("Intervenant {i}"),
@@ -1221,6 +1224,7 @@ mod tests {
         assert!(OPEN.with(|o| !o.borrow().is_empty()), "l'écran reste ouvert jusqu'à sa réouverture");
         close_all();
         pump(50);
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
     }
 
@@ -1304,6 +1308,7 @@ mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let (tx, _rx) = crossbeam_channel::unbounded();
         open_naming(&people(6), EventSink::detached(tx));
         let h = last_form();
@@ -1346,6 +1351,7 @@ mod tests {
         drop(f);
         close_all();
         pump(50);
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
     }
 
@@ -1358,6 +1364,7 @@ mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let (tx, rx) = crossbeam_channel::unbounded();
         open_naming(&people(2), EventSink::detached(tx));
         let h = last_form();
@@ -1371,6 +1378,7 @@ mod tests {
         assert_eq!(rx.try_iter().count(), 1);
         close_all();
         pump(50);
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
     }
 

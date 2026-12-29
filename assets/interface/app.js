@@ -175,12 +175,13 @@ function situation() {
   if (E.mode === "pilote") return ["p", "Mode pilote actif", "Mode pilote actif", E.pilote.mains_libres ? "Parlez : chaque phrase est un ordre." : "Maintenez " + E.raccourcis.touche + " et demandez ce que vous voulez.", "p" + lent];
   return [lent ? "w" : "", lent ? "Transcription ralentie" : "Micro coupé", "Micro coupé", "Choisissez Dictée pour commencer à parler.", "o" + lent];
 }
-const reessayer = () => agir("reessayer");
+// Pas pendant une réunion : le moteur n'est jamais rechargé pendant qu'elle s'enregistre.
+const boutonReessayer = () => !enReunion() && bouton("Réessayer", () => agir("reessayer"));
 function bandeau() {
   const note = (genre, gras, texte, b) => el("div", { class: "note " + genre }, el("div", { class: "l" }, gras && el("b", {}, gras), texte), b);
   const n = [];
-  if (E.moteur.etat === "panne") n.push(note("d", "", "Le moteur de Sooavoice n'a pas démarré. La dictée et les réunions sont arrêtées." + cause(), bouton("Réessayer", reessayer)));
-  else if (secours()) n.push(note("w", "Transcription ralentie", "Sooavoice utilise le processeur." + cause(), bouton("Réessayer", reessayer)));
+  if (E.moteur.etat === "panne") n.push(note("d", "", "Le moteur de Sooavoice n'a pas démarré. La dictée et les réunions sont arrêtées." + cause(), boutonReessayer()));
+  else if (secours()) n.push(note("w", "Transcription ralentie", "Sooavoice utilise le processeur." + cause(), boutonReessayer()));
   if (!sansMicro() && E.micro.absent) n.push(note("d", "", "Le micro choisi n'est pas branché.", bouton("Choisir un autre micro", () => aller("dictee", "Micro"))));
   else if (E.erreur) n.push(note("d", "", E.erreur));
   return n;
@@ -568,7 +569,7 @@ const PAGES = {
     const m = E.moteur;
     const parProcesseur = E.transcrire === "cpu";
     const tag = (c, t) => contenu(el("span", { class: "tag " + c }, t));
-    const essai = contenu(bouton("Réessayer", reessayer));
+    const essai = contenu(boutonReessayer());
     const [vitesse, commande] = {
       demarrage: ["Chargement en cours.", tag("", "Démarrage…")],
       gpu: ["Sur la carte graphique. Tout va bien.", tag("ok", "Rapide")],
@@ -820,6 +821,8 @@ function aller(cle, nom) {
   page = cle;
   lecture = null;
   filtre = "";
+  const c = document.querySelector("#page input[type=search]");
+  if (c) c.value = "";
   avis = "";
   champQ.value = "";
   const o = cle === "vocabulaire" && ONGLETS.find(([, n]) => n === nom);
@@ -832,8 +835,8 @@ function aller(cle, nom) {
     if (pli) pli.open = true;
     l.classList.add("vu");
     l.scrollIntoView({ block: "center" });
-    const c = l.querySelector("button, select, input");
-    if (c) c.focus({ preventScroll: true });
+    const b = l.querySelector("button, select, input");
+    if (b) b.focus({ preventScroll: true });
   } else if (nom) {
     (o ? document.getElementById("t-" + o[0]) : document.getElementById("page")).focus({ preventScroll: true });
   }
@@ -841,20 +844,35 @@ function aller(cle, nom) {
 
 /* ---------- clavier et dictée ---------- */
 // L'application n'accepte de dicter dans cette fenêtre que si un champ de texte a le curseur.
-let champActif = false;
+// Chaque champ, et chaque clic dans un champ, est signalé : pour Windows, la page n'est qu'un seul
+// contrôle, et rien d'autre ne dit que le curseur a bougé (une commande vocale effacerait ailleurs).
+let champActif = null; // undefined : à signaler de nouveau
 function signalerChamp() {
   const a = document.activeElement;
-  const actif = !!a && a.nodeName === "INPUT" && (a.type === "text" || a.type === "search") && !a.disabled;
-  if (actif !== champActif) {
-    champActif = actif;
-    window.chrome.webview.postMessage({ type: "champ", actif });
+  const c = a && a.nodeName === "INPUT" && (a.type === "text" || a.type === "search") && !a.disabled ? a : null;
+  if (c !== champActif) {
+    champActif = c;
+    window.chrome.webview.postMessage({ type: "champ", actif: !!c });
   }
 }
+document.addEventListener("mousedown", (e) => {
+  if (champActif && e.target === champActif) champActif = undefined;
+  signalerChamp();
+});
 document.addEventListener("focusin", signalerChamp);
 document.addEventListener("focusout", () => setTimeout(signalerChamp, 0));
 // L'autre fenêtre a pu prendre la dictée entre-temps.
-window.addEventListener("focus", () => { champActif = null; signalerChamp(); });
-champQ.addEventListener("input", dessiner);
+window.addEventListener("focus", () => { champActif = undefined; signalerChamp(); });
+champQ.addEventListener("input", () => {
+  dessiner();
+  const p = champQ.value.trim() && document.querySelector("#page .ph p");
+  document.getElementById("annonce").textContent = p ? p.textContent : "";
+});
+// Résultat voisin : du champ au premier, puis de l'un à l'autre.
+function autreResultat(depuis, bas) {
+  const r = [...document.querySelectorAll("#page .res")];
+  return depuis === champQ ? bas && r[0] : r[r.indexOf(depuis) + (bas ? 1 : -1)] || (bas ? null : champQ);
+}
 document.addEventListener("keydown", (e) => {
   if (FIN || dialogue.open) return;
   const t = e.target.closest("[role=tab]");
@@ -871,6 +889,13 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && champQ.value) {
     champQ.value = "";
     dessiner();
+  } else if (e.key === "Enter" && e.target === champQ) {
+    const r = autreResultat(champQ, true);
+    if (r) r.click();
+  } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && (e.target === champQ || e.target.closest(".res"))) {
+    e.preventDefault();
+    const r = autreResultat(e.target, e.key === "ArrowDown");
+    if (r) r.focus();
   } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && e.target.closest(".it")) {
     e.preventDefault();
     const b = e.key === "ArrowDown" ? e.target.closest(".it").nextElementSibling : e.target.closest(".it").previousElementSibling;

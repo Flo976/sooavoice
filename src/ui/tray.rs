@@ -319,7 +319,7 @@ pub fn lignes(menu: &MenuState) -> Vec<Ligne> {
     l
 }
 
-/// Tout ce que règle la grande fenêtre, quand elle ne peut pas s'ouvrir.
+/// Les réglages courants, quand la grande fenêtre ne peut pas s'ouvrir ; le reste est dans config.toml.
 fn reglages(menu: &MenuState) -> Vec<Ligne> {
     let choix = |prefixe: &str, n: u32, texte: String, choisi: u32| case(format!("{prefixe}{n}"), texte, n == choisi);
     let voix = VOIX.iter().map(|v| case(format!("{ID_VOIX_PREFIX}{v}"), voix_label(v), menu.voix_nom == *v)).collect();

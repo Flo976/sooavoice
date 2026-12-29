@@ -111,7 +111,34 @@ pub enum BackendState {
 }
 
 impl BackendState {
-    /// Libellé français pour les bulles et le journal (jamais le format de débogage).
+    /// Pourquoi la carte graphique ne transcrit pas, ou pourquoi rien ne transcrit, en mots simples :
+    /// pour les bulles, l'infobulle et la page. Le motif technique reste au journal.
+    pub fn motif(&self) -> String {
+        const MOTIFS: [(&str, &str); 10] = [
+            ("VRAM insuffisante", "la carte graphique n'a pas assez de mémoire libre"),
+            ("GPU trop occupé", "la carte graphique est trop occupée"),
+            ("trop lent", "la carte graphique est trop lente"),
+            ("aucun GPU utilisable", "aucune carte graphique utilisable"),
+            ("compilé sans GPU", "cette version n'utilise pas la carte graphique"),
+            ("CPU demandé", "vous l'avez choisi dans les réglages"),
+            ("GPU désactivé", "vous l'avez choisi dans les réglages"),
+            ("arrêté pendant une transcription", "Sooavoice s'est arrêté pendant un calcul de la carte graphique"),
+            ("introuvable à côté de l'exécutable", "un fichier nécessaire à la carte graphique manque"),
+            ("modèle GPU illisible", "le modèle prévu pour la carte graphique est introuvable"),
+        ];
+        match self {
+            // Le nom de l'autre ordinateur aide à savoir lequel rallumer.
+            BackendState::CpuFallback { reason } if reason.contains("ne répond pas") => reason.clone(),
+            BackendState::CpuFallback { reason } => {
+                let connu = MOTIFS.iter().find(|(m, _)| reason.contains(m)).map(|(_, t)| *t);
+                connu.unwrap_or("la carte graphique a rencontré une erreur").into()
+            }
+            BackendState::Unavailable { .. } => "aucun modèle de transcription n'a pu être chargé".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// Libellé français pour les erreurs et le journal (jamais le format de débogage).
     pub fn label(&self) -> String {
         match self {
             BackendState::Loading => "chargement du modèle en cours".into(),
@@ -346,7 +373,7 @@ impl NotTypedReason {
                 "curseur sur une autre machine (collage à distance désactivé dans config.toml)".into()
             }
             NotTypedReason::Terminal(exe) => format!(
-                "la fenêtre active est un terminal ({}) : rien n'y est tapé par sécurité (allow_terminals dans config.toml)",
+                "la fenêtre active est un terminal ({}) : rien n'y est tapé par sécurité (pour l'autoriser : Dictée, Réglages rares)",
                 if exe.is_empty() { "console" } else { exe }
             ),
             NotTypedReason::RemoteNoRelay(screen) => {
@@ -550,6 +577,8 @@ pub struct UiStatus {
     pub pilot: Option<PilotPhase>,
     /// Mode « correction auto » allumé : petit carré dans le coin du bouton flottant.
     pub correction_auto: bool,
+    /// Réunion enregistrée en ce moment ; vrai : en pause.
+    pub reunion: Option<bool>,
 }
 
 /// Contenu dynamique du menu (reconstruit par `Tray::set_menu_state`).
@@ -774,6 +803,8 @@ pub enum AppEvent {
     Pilot(PilotEvent),
     /// Touche du pilote enfoncée (vrai) ou relâchée (faux, un peu après, voir `win::ptt`).
     PilotKey(bool),
+    /// Une phrase, une commande ou un ordre vient d'entrer dans l'historique.
+    HistoriqueAjout,
     /// Grande fenêtre : demande de la page, fermeture, panne.
     Principale(crate::ui::principale::Evenement),
     /// Fenêtre de fin de réunion : de même.
@@ -916,15 +947,46 @@ pub struct InjectionSettings {
     pub allow_terminals: bool,        // false
 }
 
-/// Couleurs des fenêtres. Clair par défaut, quel que soit le réglage de Windows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Apparence {
-    #[default]
-    Clair,
-    Sombre,
-    /// Comme Windows (mode des applications).
-    Windows,
+/// Réglage texte à valeurs fixes : sans casse ; valeur inconnue = défaut (jamais tout le fichier
+/// rejeté pour une faute de frappe).
+macro_rules! text_setting {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident => $text:literal $(| $alias:literal)*),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub enum $name { $($(#[$vm])* $v),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$v => $text),+ }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                Ok(match String::deserialize(d)?.trim().to_lowercase().as_str() {
+                    $($text $(| $alias)* => $name::$v,)+
+                    _ => $name::default(),
+                })
+            }
+        }
+    };
+}
+
+text_setting! {
+    /// Couleurs des fenêtres (`[ui] apparence`). Clair par défaut, quel que soit le réglage de Windows.
+    Apparence {
+        #[default]
+        Clair => "clair",
+        Sombre => "sombre",
+        /// Comme Windows (mode des applications).
+        Windows => "windows",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1077,37 +1139,6 @@ pub const DEFAULT_TITRES_MESSAGERIE: &[&str] = &[
     "Facebook", "Skype", "Viber", "Paiement", "Payment", "Checkout", "PayPal", "Panier", "Banque", "Bank",
     "Connexion", "Se connecter", "Login", "Log in", "Sign in", "Mot de passe", "Password",
 ];
-
-/// Réglage texte à valeurs fixes : sans casse ; valeur inconnue = défaut (jamais tout le fichier
-/// rejeté pour une faute de frappe).
-macro_rules! text_setting {
-    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident => $text:literal $(| $alias:literal)*),+ $(,)? }) => {
-        $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-        pub enum $name { $($(#[$vm])* $v),+ }
-
-        impl $name {
-            pub fn as_str(self) -> &'static str {
-                match self { $($name::$v => $text),+ }
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                s.serialize_str(self.as_str())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                Ok(match String::deserialize(d)?.trim().to_lowercase().as_str() {
-                    $($text $(| $alias)* => $name::$v,)+
-                    _ => $name::default(),
-                })
-            }
-        }
-    };
-}
 
 text_setting! {
     /// Écoute du pilote (`[pilot] ecoute`).

@@ -71,4 +71,4 @@ if ($llamaOk) {
 Write-Host ""
 Write-Host "Installé dans $dest"
 Write-Host "Lancer : `"$dest\sooavoice.exe`""
-Write-Host "Démarrage avec Windows : l'activer depuis le menu de CETTE copie (clic droit sur l'icône)."
+Write-Host "Démarrage avec Windows : l'activer dans CETTE copie (Ouvrir Sooavoice > Réglages > Démarrage)."

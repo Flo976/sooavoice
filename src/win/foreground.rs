@@ -47,6 +47,20 @@ const OWN_EDITABLE_CLASSES: &[&str] = &["SooavoiceDialog", "Edit"];
 /// Fenêtre à page web (la grande, ou la fin de réunion) dont un champ de texte a le curseur, dit par
 /// sa page : on peut y dicter. 0 : aucune.
 pub static CHAMP_DE_PAGE: AtomicIsize = AtomicIsize::new(0);
+/// Change chaque fois que le curseur va dans un autre champ d'une page, ou ailleurs dans le même.
+pub static CURSEUR_DE_PAGE: AtomicIsize = AtomicIsize::new(0);
+
+/// Pour Windows, une page n'est qu'un contrôle, le même pour tous ses champs. Ce faux contrôle, un par
+/// place du curseur, fait voir ses changements comme dans un dialogue. Aucune fenêtre n'a une
+/// valeur aussi basse.
+fn focus_de_page() -> isize {
+    isize::MIN + CURSEUR_DE_PAGE.load(Ordering::Relaxed)
+}
+
+/// Vrai pour un [`TargetDetails::focus`] qui n'est pas une fenêtre, mais un champ d'une page.
+pub fn est_focus_de_page(focus: isize) -> bool {
+    focus < isize::MIN / 2
+}
 
 /// Exécutables de terminaux : une phrase dictée qui y arrive peut être exécutée (une fin de ligne,
 /// un collage multiligne). Comparaison sans tenir compte de la casse.
@@ -75,7 +89,8 @@ pub fn is_terminal(process_name: &str, class: &str) -> bool {
 pub struct TargetDetails {
     /// Classe de la fenêtre au premier plan.
     pub class: String,
-    /// Contrôle qui a le focus clavier dans le thread de la cible (0 = inconnu).
+    /// Contrôle qui a le focus clavier dans le thread de la cible (0 = inconnu), ou place du curseur
+    /// dans une page de Sooavoice ([`est_focus_de_page`]).
     pub focus: isize,
     /// Un menu (contextuel, barre de menus, menu système) est ouvert dans ce thread.
     pub in_menu: bool,
@@ -103,13 +118,13 @@ pub fn target_details(w: &WindowInfo) -> TargetDetails {
             let menu = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
             return TargetDetails {
                 class,
-                focus: gui.hwndFocus.0 as isize,
+                focus: if champ_de_page { focus_de_page() } else { gui.hwndFocus.0 as isize },
                 in_menu: gui.flags.0 & menu.0 != 0,
                 champ_de_page,
             };
         }
     }
-    TargetDetails { class, focus: 0, in_menu: false, champ_de_page }
+    TargetDetails { class, focus: if champ_de_page { focus_de_page() } else { 0 }, in_menu: false, champ_de_page }
 }
 
 /// Faux si l'entrée clavier va à un autre bureau que « Default » : écran verrouillé, invite UAC

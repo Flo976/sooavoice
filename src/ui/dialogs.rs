@@ -1202,6 +1202,7 @@ mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let dpi = unsafe { GetDpiForSystem() }.max(96);
         let screen = theme::px(440, dpi);
         SMALL_SCREEN.with(|s| s.set(Some(screen)));
@@ -1221,6 +1222,7 @@ mod tests {
         paint::capture_png(h, &apercu_dir().join("dialogue-petit-ecran-clair.png")).unwrap();
         close_all();
         pump(50);
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
         assert!(win.bottom - win.top <= screen, "fenêtre de {} px pour {screen}", win.bottom - win.top);
         assert!(list.bottom < status.top && status.bottom <= ok.top + theme::px(FOCUS_MARGIN, dpi) && ok.bottom < win.bottom);
@@ -1328,6 +1330,7 @@ mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let (tx, rx) = crossbeam_channel::unbounded();
         open_add_word(None, &["Sooatek".to_string(), "Nosy Be".to_string()], EventSink::detached(tx));
         pump(100);
@@ -1344,6 +1347,7 @@ mod tests {
         assert_eq!(get_text(child(h, ID_STATUS)), "Retiré : Nosy Be");
         close_all();
         pump(50);
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
         let got: Vec<DialogResult> = rx.try_iter().filter_map(|e| if let AppEvent::Dialog(d) = e { Some(d) } else { None }).collect();
         assert_eq!(got, vec![DialogResult::AddWord("Antananarivo".into()), DialogResult::RemoveWord("Nosy Be".into())]);
@@ -1360,6 +1364,7 @@ mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let (tx, rx) = crossbeam_channel::unbounded();
         open_replacements(&[], EventSink::detached(tx));
         pump(100);
@@ -1379,6 +1384,7 @@ mod tests {
         close_all();
         pump(50);
         reponse_remplacement(true, "Ajouté"); // dialogue fermé entre-temps
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
         let got = rx.try_iter().filter(|e| matches!(e, AppEvent::Dialog(DialogResult::AddReplacement(r)) if r.from == "rose" && r.to == "Roze")).count();
         assert_eq!(got, 2);

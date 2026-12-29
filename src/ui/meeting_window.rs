@@ -429,7 +429,7 @@ struct Layout {
     pin: RECT,
     /// État à droite du titre : point éventuel, puis texte.
     status: Option<(RECT, Option<Rgb>, String)>,
-    /// « En pause », à gauche du chronomètre s'il y a la place.
+    /// « En pause », à gauche du chronomètre.
     paused: Option<RECT>,
     buttons: Vec<(HeadBtn, RECT)>,
     head_bottom: i32,
@@ -510,10 +510,9 @@ fn layout(c: &Canvas, rc: RECT, s: &State) -> Layout {
     let pen_w = if s.live() { bh + p(2) } else { 0 };
     let title_w = c.text_width(title_of(s), FontKind::Strong, size::TITLE);
     let paused = (s.phase == Phase::Paused)
-        .then(|| c.text_width(PAUSED, FontKind::Text, size::SMALL))
-        // Le titre passe avant : le bouton « Reprendre » dit déjà la pause.
-        .filter(|w| left + title_w + pen_w + gap + w <= end)
-        .map(|w| {
+        .then(|| {
+            // Le titre est coupé s'il le faut : la pause ne se dit pas par la seule couleur du point.
+            let w = c.text_width(PAUSED, FontKind::Text, size::SMALL);
             let r = row(end - w, end);
             end = r.left - gap;
             r
@@ -1168,6 +1167,7 @@ pub(crate) mod tests {
             return;
         }
         paint::OFFSCREEN.with(|o| o.set(true));
+        theme::force_dark(Some(false));
         let w = window("Point hebdo", 420, 500);
         let state = state_of(w.hwnd).unwrap();
         let button = || state.borrow().buttons.iter().find(|(b, _)| *b == Btn::Live).map(|(_, r)| *r);
@@ -1201,6 +1201,7 @@ pub(crate) mod tests {
         pump(50);
         assert!(state.borrow().drag.is_none() && button().is_some());
         drop(w);
+        theme::force_dark(None);
         paint::OFFSCREEN.with(|o| o.set(false));
     }
 
@@ -1306,6 +1307,8 @@ pub(crate) mod tests {
                     s.phase = phase.clone();
                     let rc = RECT { left: 0, top: 0, right: theme::px(width, dpi), bottom: theme::px(520, dpi) };
                     let l = paint::measuring(dpi, |c| layout(c, rc, &s));
+                    // La pause ne se dit jamais par la seule couleur du point.
+                    assert_eq!(l.paused.is_some(), *phase == Phase::Paused, "{phase:?}, {width} px, {dpi} ppp");
                     let mut parts = vec![("titre", l.title), ("épingle", l.pin)];
                     parts.extend(l.pen.map(|r| ("crayon", r)));
                     parts.extend(l.status.as_ref().map(|x| ("état", x.0)));

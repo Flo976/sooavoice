@@ -80,7 +80,8 @@ sooavoice-relais : tape sur cette machine le texte dicté sur le PC fixe (Sooavo
   sooavoice-relais [servir] [--dry-run] [--bind IP]... [--port N] [--log-texte]
       Écoute le PC fixe (service normal). --dry-run : journalise au lieu de taper.
   sooavoice-relais appairer <CODE> [--ecran NOM]
-      Enregistre le code affiché sur le PC fixe (menu « Appairer une machine Linux… »).
+      Enregistre le code affiché sur le PC fixe (Sooavoice : Réglages, Réglages
+      rares, Écrire sur un ordinateur Linux).
   sooavoice-relais etat
       Configuration, appairages, adresse d'écoute, session graphique, fenêtre active.
   sooavoice-relais essai-frappe

@@ -199,19 +199,23 @@ fn selon_casse(vu: &str, entendu: &str, bon: &str) -> String {
     }
 }
 
-/// Remplace `entendu` partout, en mots entiers, en suivant la casse. Renvoie le nombre de passages.
+/// Remplace `entendu` partout, en mots entiers, en suivant la casse. Renvoie aussi chaque passage : sa
+/// place dans `texte`, et la longueur de ce qui y est écrit.
 /// (`vocab::apply_replacements` ignore la casse : il ne convient pas à un compte rendu.)
-pub(super) fn remplacer_partout(texte: &str, entendu: &str, bon: &str) -> (String, usize) {
+pub(super) fn remplacer_partout(texte: &str, entendu: &str, bon: &str) -> (String, Vec<(Range<usize>, usize)>) {
     let places = occurrences(texte, entendu, false);
+    let mut faits = Vec::with_capacity(places.len());
     let mut out = String::with_capacity(texte.len());
     let mut i = 0;
-    for p in &places {
+    for p in places {
+        let ecrit = selon_casse(&texte[p.clone()], entendu, bon);
         out.push_str(&texte[i..p.start]);
-        out.push_str(&selon_casse(&texte[p.clone()], entendu, bon));
+        out.push_str(&ecrit);
         i = p.end;
+        faits.push((p, ecrit.len()));
     }
     out.push_str(&texte[i..]);
-    (out, places.len())
+    (out, faits)
 }
 
 /// Fins de phrase (après leur ponctuation), hors abréviations.
@@ -976,11 +980,12 @@ impl Etape {
             Ok(c) => c,
             Err(e) => return echec(&e),
         };
-        tracing::info!(passages = c.fois, "compte rendu corrigé");
-        if c.fois == 0 {
+        tracing::info!(passages = c.passages.len(), "compte rendu corrigé");
+        if c.passages.is_empty() {
             return self.traiter(id, Sort::Ignore, None, Suite::dire("Ce mot n'est plus dans le compte rendu.", ToastKind::Info));
         }
         self.places.remove(&id);
+        self.suivre_les_places(&doc, &c);
         self.relire_phrases(&c.doc);
 
         let mut suite = Suite::default();
@@ -1035,6 +1040,35 @@ impl Etape {
             suite.message = Some(("Le nom n'a pas pu être retenu.".into(), ToastKind::Warning));
         }
         self.traiter(id, Sort::Juste, None, suite)
+    }
+
+    /// Une correction a pu ajouter, retirer ou déplacer des écritures d'un autre mot : le rang de
+    /// chaque mot restant est recalculé dans le nouveau texte. Un mot dont le passage a lui-même été
+    /// réécrit n'a plus de place.
+    fn suivre_les_places(&mut self, ancien: &MeetingDoc, c: &output::Correction) {
+        for m in &self.liste.mots {
+            let Some(p) = self.places.get_mut(&m.id) else { continue };
+            if !c.passages.iter().any(|x| x.segment == p.segment) {
+                continue;
+            }
+            let texte = |d: &MeetingDoc| d.segments.get(p.segment).map(|s| occurrences(&s.text, &m.entendu, true)).unwrap_or_default();
+            let rang = texte(ancien).get(p.rang).and_then(|vu| {
+                let mut debut = vu.start;
+                for x in c.passages.iter().filter(|x| x.segment == p.segment && x.place.start < vu.end) {
+                    if x.place.end > vu.start {
+                        return None;
+                    }
+                    debut = debut + x.longueur - x.place.len();
+                }
+                texte(&c.doc).iter().position(|n| n.start == debut)
+            });
+            match rang {
+                Some(r) => p.rang = r,
+                None => {
+                    self.places.remove(&m.id);
+                }
+            }
+        }
     }
 
     /// Après une correction, les phrases montrées pour les autres mots suivent le compte rendu.
@@ -1494,6 +1528,29 @@ pub(crate) mod tests {
         b.vocab.remove_word("Tikéo").unwrap();
         b.ouvrir(0);
         assert!(b.v.liste().unwrap().mots.iter().any(|m| m.entendu == "Tikéo"));
+    }
+
+    /// Le nom complet, corrigé d'abord, contenait une des écritures du mot courant : le passage montré
+    /// reste le bon, et c'est lui seul qui est corrigé.
+    #[test]
+    fn passage_suivi_apres_une_autre_correction() {
+        let texte = "Rose Kervadeck présente le devis, puis Rose répond. Une Rose d'or.";
+        let mut b = Banc::new("rangs", &[texte], &["Roze Kervadec"]);
+        b.corriger("Rose Kervadeck", "Roze Kervadec", false);
+        let m = b.v.liste().unwrap().mots.iter().find(|m| m.entendu == "Rose").unwrap();
+        assert!(m.courant && m.avant.ends_with("devis, puis ") && m.apres == " répond.", "{m:?}");
+        assert!(b.agir(ActionMots::Ecouter { id: b.id("Rose") }).ecouter.is_some());
+        assert!(b.corriger("Rose", "Roze", false).traite.is_some_and(|t| t.sort == Sort::Corrige));
+        assert!(b.md().contains("Roze Kervadec présente le devis, puis Roze répond. Une Rose d'or."), "{}", b.md());
+    }
+
+    /// Une correction qui écrit elle-même le mot courant plus tôt dans la phrase décale aussi son rang.
+    #[test]
+    fn passage_suivi_quand_une_correction_ajoute_le_mot() {
+        let mut b = Banc::new("rangs2", &["Kervadeck présente le devis, puis Rose répond."], &["Roze", "Kervadec"]);
+        b.corriger("Kervadeck", "Rose Kervadec", false);
+        b.corriger("Rose", "Roze", false);
+        assert!(b.md().contains("Rose Kervadec présente le devis, puis Roze répond."), "{}", b.md());
     }
 
     #[test]

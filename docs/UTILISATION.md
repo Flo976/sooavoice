@@ -89,7 +89,8 @@ bouton flottant restent. Ses pages : Accueil, Dictée, Réunions, Vocabulaire, H
 Réglages ; **Ctrl+F** cherche un réglage. Un réglage change tout de suite (« Enregistré »), sauf trois
 réglages rares du mode pilote, qui attendent le **prochain démarrage** (la page le dit).
 Elle a besoin de Microsoft Edge WebView2 (livré avec Windows 11) ; sans lui, une bulle le dit et le menu de
-l'icône gagne un sous-menu **Réglages** qui garde toutes les fonctions.
+l'icône gagne un sous-menu **Réglages** avec les réglages les plus courants ; les autres restent dans
+`config.toml` (§ 8).
 
 Le Gestionnaire des tâches montre **deux** processus `sooavoice.exe` : un petit surveillant
 (quelques Mo) et l'appli elle-même. Si l'appli s'arrête brutalement (erreur du pilote NVIDIA,
@@ -106,14 +107,15 @@ le surveillant.
 | bleu clair | transcription d'une phrase |
 | rouge | erreur (micro absent, modèle introuvable…) : l'infobulle et l'Accueil disent pourquoi |
 | ardoise barrée | chargement du modèle |
-| cadre ambre autour | **mode CPU de secours** (GPU indisponible ou trop occupé) : plus lent, un peu moins précis |
+| cadre ambre autour | **le processeur remplace la carte graphique** (absente ou trop occupée) : plus lent, un peu moins précis |
 | violet | **mode pilote** : chaque phrase est un ordre (voir § 7 bis) |
 | violet clair | mode pilote, transcription d'un ordre |
 | violet + point ambre (coin haut-droit) | mode pilote, **tâche en cours** : Freefall agit sur l'écran |
 | violet + cadre ambre + point ambre | mode pilote, **confirmation demandée** : dites « Eny » (oui) ou « Tsia » (non) |
 | violet + point gris | mode pilote, **modèle non prêt** (Magnitude ne répond pas) |
 
-L'infobulle de l'icône dit l'état en toutes lettres (« Sooavoice — pilote : tâche en cours (GPU) »…).
+L'infobulle de l'icône dit l'état en toutes lettres (« Sooavoice — réunion en cours (carte graphique) »,
+« Sooavoice — pilote : tâche en cours (carte graphique) »…).
 
 ### Dicter
 
@@ -819,8 +821,11 @@ Une ligne s'ajoute en tête quand la transcription a un problème : **Réessayer
 peut démarrer). Pas pendant une réunion.
 
 Si la grande fenêtre ne peut pas s'ouvrir (WebView2 absent, ou arrêté sur une erreur), un sous-menu
-**Réglages** donne accès à toutes ses fonctions : micro, langue, commandes vocales, remplacements,
-historique, raccourcis, voix, réunions, démarrage, ordinateur Linux, dossier des données.
+**Réglages** reprend les réglages les plus courants : micro, langue, commandes vocales, remplacements,
+historique, raccourcis de la dictée et de l'ajout d'un mot, voix, réunions, démarrage, ordinateur Linux,
+dossier des données. Le reste se règle dans `config.toml` (§ 8), Sooavoice fermé : thème, taille du
+bouton, durée de l'historique, votre nom, dossier des réunions, touche et vitesse de voix du pilote,
+raccourcis des réunions et du pilote.
 
 ## 2 bis. Écrire sur une machine Linux via Synergy (relais)
 
@@ -2408,14 +2413,14 @@ Rien de personnel n'est écrit dans le dépôt.
 | Symptôme | Cause probable et solution |
 |---|---|
 | Rien ne se passe au double-clic, ou boîte « n'a pas pu démarrer » | Lire le message ; relancer `scripts\install.ps1`. |
-| Anneau orange « … cublas64_13.dll introuvable » | Les DLL cuBLAS manquent à côté de l'exe : relancer `scripts\install.ps1`. |
+| Anneau orange « un fichier nécessaire à la carte graphique manque » | Les DLL cuBLAS (`cublas64_13.dll`) manquent à côté de l'exe : relancer `scripts\install.ps1`. |
 | Sooavoice épinglé dans la barre des tâches : icône blanche ou vide | Les versions d'avant le 02/11/2026 n'avaient pas d'icône dans l'exe. Après la mise à jour : désépingler puis réépingler Sooavoice (Windows garde l'ancienne icône en cache) ; si elle reste blanche, `ie4uinit.exe -show` ou redémarrer l'Explorateur. |
 | Icône rouge, « modèle VAD introuvable » | Lancer `scripts\fetch-models.ps1`, puis réactiver l'écoute. |
-| Anneau orange « CPU de secours : VRAM insuffisante » | Un autre programme (ComfyUI, jeu…) occupe la carte. Libérer la VRAM puis menu **Réessayer la carte graphique** ; l'appli réessaie aussi seule après 10 min sans dictée, écoute coupée. |
-| Anneau orange « GPU trop occupé » | Pas de retour automatique (il ferait des va-et-vient) : menu **Réessayer la carte graphique** quand la carte est libre. |
+| Anneau orange « la carte graphique n'a pas assez de mémoire libre » | Un autre programme (ComfyUI, jeu…) occupe la carte. Libérer la VRAM puis menu **Réessayer la carte graphique** ; l'appli réessaie aussi seule après 10 min sans dictée, écoute coupée. |
+| Anneau orange « la carte graphique est trop occupée » | Pas de retour automatique (il ferait des va-et-vient) : menu **Réessayer la carte graphique** quand la carte est libre. |
 | Bulle « Sooavoice s'est arrêté brutalement… relancé » | Erreur CUDA ou pilote réinitialisé pendant une transcription : l'appli a été relancée par le surveillant, en CPU par prudence. Menu **Réessayer la carte graphique**. |
-| Anneau orange « … arrêté pendant une transcription GPU » | Le lancement précédent s'est arrêté pendant un calcul GPU (plantage, ou arrêt forcé du PC). Une fois en CPU par prudence ; menu **Réessayer la carte graphique**. |
-| Bulle « Transcription indisponible… Écoute coupée » | Ni GPU ni modèle CPU utilisables : vérifier les modèles, puis menu **Réessayer la transcription**. |
+| Anneau orange « Sooavoice s'est arrêté pendant un calcul de la carte graphique » | Le lancement précédent s'est arrêté pendant un calcul GPU (plantage, ou arrêt forcé du PC). Une fois en CPU par prudence ; menu **Réessayer la carte graphique**. |
+| Bulle « Transcription impossible… Écoute coupée » | Ni GPU ni modèle CPU utilisables : vérifier les modèles, puis menu **Réessayer la transcription**. |
 | « Accès au micro refusé » | Paramètres Windows > Confidentialité > Microphone > autoriser les applications de bureau. |
 | « Micro débranché » | Rebrancher : l'appli réessaie toutes les 2 s tant que l'écoute est active. |
 | Bulle « Transcription en retard » ou « blocs audio perdus » | Le PC est saturé (souvent en CPU de secours) : les phrases arrivent en retard ou dégradées. |

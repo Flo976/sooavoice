@@ -7,7 +7,7 @@
 use super::pont::{Pont, Recu, Refus};
 use super::{Evenement, Genre, etat};
 use crate::types::EventSink;
-use crate::win::foreground::CHAMP_DE_PAGE;
+use crate::win::foreground::{CHAMP_DE_PAGE, CURSEUR_DE_PAGE};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
@@ -20,7 +20,7 @@ use webview2_com::{
     PermissionRequestedEventHandler, ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_F4;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, VK_F4};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -318,6 +318,12 @@ impl Navigateur {
                 info!("grande fenêtre : page prête");
                 self.prete.set(true);
                 self.dernier_etat.borrow_mut().clear();
+                // La fenêtre a reçu le clavier avant que le navigateur existe : il lui revient. Si
+                // l'utilisateur est passé ailleurs, rien ne lui est repris.
+                // SAFETY : lecture sans effet de bord.
+                if unsafe { GetFocus() } == self.hwnd {
+                    self.focus();
+                }
                 self.envoyer(Evenement::Prete);
             }
             Ok(Recu::Champ(actif)) => self.champ(actif),
@@ -328,10 +334,12 @@ impl Navigateur {
         }
     }
 
-    /// Note que le curseur est dans un champ de cette fenêtre, ou n'y est plus (l'autre a pu le prendre).
+    /// Note que le curseur vient d'aller dans un champ de cette fenêtre (ou de bouger dans ce champ), ou
+    /// qu'il n'y est plus (l'autre a pu le prendre).
     fn champ(&self, actif: bool) {
         let moi = self.hwnd.0 as isize;
         if actif {
+            CURSEUR_DE_PAGE.fetch_add(1, Ordering::Relaxed);
             CHAMP_DE_PAGE.store(moi, Ordering::Relaxed);
         } else {
             let _ = CHAMP_DE_PAGE.compare_exchange(moi, 0, Ordering::Relaxed, Ordering::Relaxed);

@@ -74,12 +74,20 @@ pub enum Portee {
     Passage(Place),
 }
 
+/// Un passage corrigé : sa place dans l'ancien texte du segment, et la longueur de ce qui y est écrit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Passage {
+    pub segment: usize,
+    pub place: std::ops::Range<usize>,
+    pub longueur: usize,
+}
+
 /// Résultat d'une correction.
 #[derive(Debug, Clone)]
 pub struct Correction {
     pub doc: MeetingDoc,
     /// Passages corrigés dans la transcription.
-    pub fois: usize,
+    pub passages: Vec<Passage>,
     /// Le Markdown, retouché à la main, n'a pas permis de retrouver le passage : il est inchangé.
     pub md_inchange: bool,
 }
@@ -101,22 +109,20 @@ pub fn lire(dir: &Path) -> Result<MeetingDoc> {
 pub fn corriger(dir: &Path, entendu: &str, bon: &str, portee: Portee) -> Result<Correction> {
     let ancien = lire(dir)?;
     let mut doc = ancien.clone();
-    let mut fois = 0;
-    let mut passage = None;
+    let mut passages = Vec::new();
     match portee {
         Portee::Partout => {
-            for s in &mut doc.segments {
-                let (texte, n) = mots::remplacer_partout(&s.text, entendu, bon);
+            for (segment, s) in doc.segments.iter_mut().enumerate() {
+                let (texte, places) = mots::remplacer_partout(&s.text, entendu, bon);
                 s.text = texte;
-                fois += n;
+                passages.extend(places.into_iter().map(|(place, longueur)| Passage { segment, place, longueur }));
             }
         }
         Portee::Passage(p) => {
             let place = doc.segments.get(p.segment).and_then(|s| mots::occurrences(&s.text, entendu, true).into_iter().nth(p.rang));
             if let Some(place) = place {
                 doc.segments[p.segment].text.replace_range(place.clone(), bon);
-                passage = Some(place);
-                fois = 1;
+                passages.push(Passage { segment: p.segment, place, longueur: bon.len() });
             }
         }
     }
@@ -132,7 +138,7 @@ pub fn corriger(dir: &Path, entendu: &str, bon: &str, portee: Portee) -> Result<
         (Some(md), _) if *md == ancien.to_markdown() => Some(doc.to_markdown()),
         (Some(md), Portee::Partout) => Some(mots::remplacer_partout(md, entendu, &doc::escape_md(bon)).0),
         (Some(md), Portee::Passage(p)) => {
-            let r = passage.and_then(|place| corriger_passage(md, &ancien.segments[p.segment].text, place, &doc::escape_md(bon)));
+            let r = passages.first().and_then(|x| corriger_passage(md, &ancien.segments[p.segment].text, x.place.clone(), &doc::escape_md(bon)));
             md_inchange = r.is_none();
             r
         }
@@ -145,7 +151,7 @@ pub fn corriger(dir: &Path, entendu: &str, bon: &str, portee: Portee) -> Result<
     if doc != ancien {
         atomic_write(&dir.join(JSON_FILE), doc.to_json().as_bytes())?;
     }
-    Ok(Correction { doc, fois, md_inchange })
+    Ok(Correction { doc, passages, md_inchange })
 }
 
 /// Corrige un seul passage dans un Markdown retouché : cherché avec le plus possible de ce qui
@@ -226,7 +232,7 @@ mod tests {
             &["On voit ça avec Kervadeck. KERVADECK est d'accord.", "L'offre de l'Kervadeck, pas Kervadecks ni Kervadeck-Nord."],
         );
         let c = corriger(&dir, "Kervadeck", "Kervadec", Portee::Partout).unwrap();
-        assert_eq!(c.fois, 3);
+        assert_eq!(c.passages.len(), 3);
         assert!(!c.md_inchange);
         assert_eq!(c.doc.segments[0].text, "On voit ça avec Kervadec. KERVADEC est d'accord.");
         assert_eq!(c.doc.segments[1].text, "L'offre de l'Kervadec, pas Kervadecks ni Kervadeck-Nord.");
@@ -237,7 +243,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         // Plusieurs mots, espaces du texte compris.
         let c = corriger(&dir, "Kervadec est", "Yann Kervadec est", Portee::Partout).unwrap();
-        assert_eq!(c.fois, 1);
+        assert_eq!(c.passages.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -245,14 +251,14 @@ mod tests {
     fn mot_courant_un_seul_passage() {
         let (root, dir, _) = reunion("passage", &["Une rose, puis madame rose arrive.", "La rose est belle. La rose est belle."]);
         let c = corriger(&dir, "rose", "Roze", Portee::Passage(Place { segment: 0, rang: 1 })).unwrap();
-        assert_eq!(c.fois, 1);
+        assert_eq!(c.passages.len(), 1);
         assert_eq!(c.doc.segments[0].text, "Une rose, puis madame Roze arrive.");
         assert_eq!(c.doc.segments[1].text, "La rose est belle. La rose est belle.");
         assert_eq!(md(&dir), c.doc.to_markdown());
         // Passage disparu : rien n'est écrit.
         let avant = md(&dir);
-        assert_eq!(corriger(&dir, "rose", "Roze", Portee::Passage(Place { segment: 0, rang: 5 })).unwrap().fois, 0);
-        assert_eq!(corriger(&dir, "rose", "Roze", Portee::Passage(Place { segment: 9, rang: 0 })).unwrap().fois, 0);
+        assert_eq!(corriger(&dir, "rose", "Roze", Portee::Passage(Place { segment: 0, rang: 5 })).unwrap().passages.len(), 0);
+        assert_eq!(corriger(&dir, "rose", "Roze", Portee::Passage(Place { segment: 9, rang: 0 })).unwrap().passages.len(), 0);
         assert_eq!(md(&dir), avant);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -273,7 +279,7 @@ mod tests {
         let sans = md(&dir).replace("Oui. Une rose suffit.", "");
         std::fs::write(dir.join(MD_FILE), &sans).unwrap();
         let c = corriger(&dir, "rose", "Roze", Portee::Passage(Place { segment: 2, rang: 0 })).unwrap();
-        assert!(c.md_inchange && c.fois == 1);
+        assert!(c.md_inchange && c.passages.len() == 1);
         assert_eq!(md(&dir), sans);
         // Markdown supprimé : il n'est pas recréé.
         std::fs::remove_file(dir.join(MD_FILE)).unwrap();

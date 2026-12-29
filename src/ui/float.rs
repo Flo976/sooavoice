@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn coin_inactif_quand_le_mode_est_eteint() {
         use crate::types::{BackendState, ListenState};
-        let eteint = UiStatus { listen: ListenState::Listening, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false };
+        let eteint = UiStatus { listen: ListenState::Listening, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false, reunion: None };
         let allume = UiStatus { correction_auto: true, ..eteint.clone() };
         assert_eq!(click_event(icons::clic_sur_le_carre(44, 40, 48, &eteint)), FloatEvent::Clicked);
         assert_eq!(click_event(icons::clic_sur_le_carre(44, 40, 48, &allume)), FloatEvent::ToggleCorrectionAuto);

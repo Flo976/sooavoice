@@ -758,7 +758,7 @@ fn edition_masquee(hwnd: isize) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
     const ES_PASSWORD: isize = 0x20;
-    if hwnd == 0 || !foreground::class_name(hwnd).to_ascii_lowercase().contains("edit") {
+    if hwnd == 0 || foreground::est_focus_de_page(hwnd) || !foreground::class_name(hwnd).to_ascii_lowercase().contains("edit") {
         return false;
     }
     // SAFETY : lecture du style d'une fenêtre (0 si elle n'existe plus).
@@ -1279,6 +1279,16 @@ fn ouvrir_audio(
 ) -> Result<AudioHandle> {
     let opts = audio::AudioOptions { apercu: Some(apercu.clone()), ..Default::default() };
     AudioHandle::spawn_with(vad_path, cfg.vad.clone(), segments, sink, None, opts)
+}
+
+/// Fin des bulles d'un raccourci refusé. Sans la grande fenêtre, le dialogue « Raccourcis » ne règle que
+/// ceux de la dictée et de l'ajout d'un mot : les autres (`cle`) restent dans config.toml.
+fn ou_changer_le_raccourci(sans_fenetre: bool, cle: &str) -> String {
+    if sans_fenetre {
+        format!("Choisissez-en un autre dans config.toml ({cle}), puis relancez Sooavoice.")
+    } else {
+        "Choisissez-en un autre dans Sooavoice : Réglages, Raccourcis clavier.".into()
+    }
 }
 
 /// Bulle au changement d'état du mode « correction auto ».
@@ -2409,6 +2419,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     let msgwin = msgloop::MsgWindow::create()?;
     let (tx, rx) = unbounded::<AppEvent>();
     let sink = EventSink::new(tx, msgwin.waker());
+    history.prevenir({
+        let sink = sink.clone();
+        move || {
+            sink.send(AppEvent::HistoriqueAjout);
+        }
+    });
     {
         let s = sink.clone();
         msgwin.on_second_instance(Box::new(move || s.send(AppEvent::SecondInstance)));
@@ -2678,8 +2694,8 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     if let Some(code) = after_crash {
         toast::show(
             &format!(
-                "Sooavoice s'est arrêté brutalement (code 0x{code:08X}, erreur GPU probable) et a été relancé, \
-                 en CPU de secours si une transcription GPU était en cours. Écoute coupée."
+                "Sooavoice s'est arrêté brutalement (code 0x{code:08X}, erreur probable de la carte graphique) et a été \
+                 relancé, sur le processeur si la carte transcrivait à ce moment-là. Écoute coupée."
             ),
             ToastKind::Warning,
         );
@@ -3016,6 +3032,7 @@ impl App {
             error: self.error.clone(),
             pilot,
             correction_auto: self.cfg.correcteur.correction_auto,
+            reunion: self.meeting.live.as_ref().map(|l| l.is_paused()),
         }
     }
 
@@ -3198,6 +3215,7 @@ impl App {
             AppEvent::MeetingFinal(r) => self.on_meeting_final(r),
             AppEvent::MotsTrouves(o) => self.on_mots_trouves(&o),
             AppEvent::VoirMots => self.voir_les_mots(),
+            AppEvent::HistoriqueAjout => self.relire_dictees(),
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
                 // Un double-clic (geste courant sur une icône) ne doit basculer qu'une fois.
@@ -3523,9 +3541,9 @@ impl App {
             toast::show(&format!("Écoute impossible : {why}"), ToastKind::Error);
             return false;
         };
-        if let BackendState::Unavailable { reason } = &self.backend {
+        if matches!(self.backend, BackendState::Unavailable { .. }) {
             toast::show(
-                &format!("Transcription indisponible : {reason}. « Réessayer la transcription » est dans le menu de l'icône."),
+                &format!("Transcription impossible : {}. « Réessayer la transcription » est dans le menu de l'icône.", self.backend.motif()),
                 ToastKind::Error,
             );
             return false;
@@ -3880,13 +3898,13 @@ impl App {
                     BackendState::Gpu { device_name } => {
                         info!(gpu = %device_name, "modèle chargé sur GPU");
                         if matches!(self.backend, BackendState::CpuFallback { .. }) {
-                            toast::show("GPU de nouveau utilisé.", ToastKind::Info);
+                            toast::show("La carte graphique est de nouveau utilisée.", ToastKind::Info);
                         }
                     }
                     BackendState::CpuFallback { reason } => {
                         warn!("mode CPU de secours : {reason}");
                         if bubble {
-                            toast::show(&format!("Mode CPU de secours : {reason}"), ToastKind::Warning);
+                            toast::show(&format!("Transcription ralentie, le processeur est utilisé : {}.", s.motif()), ToastKind::Warning);
                         }
                     }
                     BackendState::Distant { nom } => info!(serveur = %nom, "phrases transcrites par un autre PC"),
@@ -3900,7 +3918,8 @@ impl App {
                         if bubble || stopped {
                             toast::show(
                                 &format!(
-                                    "Transcription indisponible : {reason}.{} « Réessayer la transcription » est dans le menu de l'icône.",
+                                    "Transcription impossible : {}.{} « Réessayer la transcription » est dans le menu de l'icône.",
+                                    s.motif(),
                                     if stopped { " Écoute coupée." } else { "" }
                                 ),
                                 ToastKind::Error,
@@ -3940,7 +3959,6 @@ impl App {
     }
 
     fn on_output(&mut self, o: OutputEvent) {
-        self.relire_dictees();
         let OutputEvent::Injected { outcome, .. } = o;
         if let InjectOutcome::NotTyped(n) = outcome {
             // Le message dépend de ce qui s'est réellement passé (partiel, presse-papiers ou non).
@@ -4259,8 +4277,9 @@ impl App {
             Err(e) => {
                 self.pilot_hotkey = String::new();
                 let msg = format!(
-                    "Raccourci du mode pilote indisponible ({}, {e}). Choisissez-en un autre dans Sooavoice : Réglages, Raccourcis clavier.",
-                    hotkey_label(&wanted)
+                    "Raccourci du mode pilote indisponible ({}, {e}). {}",
+                    hotkey_label(&wanted),
+                    ou_changer_le_raccourci(self.sans_webview2, "[pilot] hotkey")
                 );
                 warn!("{msg}");
                 toast::show(&msg, ToastKind::Warning);
@@ -4291,8 +4310,9 @@ impl App {
         }
         if !fails.is_empty() {
             let msg = format!(
-                "Raccourci de réunion indisponible : {}. Choisissez-en un autre dans Sooavoice : Réglages, Raccourcis clavier.",
-                fails.join(", ")
+                "Raccourci de réunion indisponible : {}. {}",
+                fails.join(", "),
+                ou_changer_le_raccourci(self.sans_webview2, "[meeting] hotkey_toggle et hotkey_pause")
             );
             warn!("{msg}");
             toast::show(&msg, ToastKind::Warning);
@@ -4345,8 +4365,8 @@ impl App {
     }
 
     fn start_meeting(&mut self) {
-        if let BackendState::Unavailable { reason } = &self.backend {
-            toast::show(&format!("Réunion impossible : transcription indisponible ({reason})."), ToastKind::Error);
+        if matches!(self.backend, BackendState::Unavailable { .. }) {
+            toast::show(&format!("Réunion impossible : {}.", self.backend.motif()), ToastKind::Error);
             return;
         }
         let Some(seg_tx) = self.seg_tx.clone() else { return };
@@ -5188,7 +5208,7 @@ mod tests {
         }
         let (tx, _rx) = unbounded();
         let status =
-            UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false };
+            UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false, reunion: None };
         let f = create_float_shown(Some((40, 40)), 48, &status, EventSink::detached(tx)).unwrap();
         let hwnd = windows::Win32::Foundation::HWND(f.hwnd() as *mut core::ffi::c_void);
         let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool();

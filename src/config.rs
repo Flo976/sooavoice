@@ -559,6 +559,16 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Une majuscule ou une faute de frappe ne doit pas faire rejeter tout le fichier.
+    #[test]
+    fn apparence_tolerante() {
+        use crate::types::Apparence;
+        for (ecrit, lu) in [("Sombre", Apparence::Sombre), (" windows ", Apparence::Windows), ("auto", Apparence::Clair)] {
+            let (c, _) = Config::from_toml_str(&format!("[ui]\napparence = \"{ecrit}\"\nfloat_size = 64\n")).unwrap();
+            assert_eq!((c.ui.apparence, c.ui.float_size), (lu, 64), "{ecrit}");
+        }
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "sooavoice-test-config-{tag}-{}-{}",

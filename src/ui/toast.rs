@@ -437,7 +437,7 @@ mod tests {
         paint::OFFSCREEN.with(|o| o.set(true));
         let cases = [
             ("info", "Écoute activée.", ToastKind::Info),
-            ("attention", "Mode CPU de secours : mémoire vidéo insuffisante pour le modèle large-v3-turbo.", ToastKind::Warning),
+            ("attention", "Transcription ralentie, le processeur est utilisé : la carte graphique n'a pas assez de mémoire libre.", ToastKind::Warning),
             ("bouton", "Phrase corrigée : « Je vous envoie les devis corrigés dans la journée. »", ToastKind::Info),
             ("chemin", "Dossier illisible : C:\\Users\\Quelquun\\Documents\\Sooavoice\\Reunions\\2026-12-29_Point_hebdo_produit_et_suivi", ToastKind::Warning),
             ("erreur", "Écoute impossible : micro débranché.", ToastKind::Error),

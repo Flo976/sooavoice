@@ -85,6 +85,13 @@ impl Parcours {
         self.v.quitter();
     }
 
+    /// Dossier qui contient la dernière réunion finie, si c'est elle : le dossier des réunions a pu
+    /// changer depuis, ou être sur un autre disque.
+    pub(crate) fn racine_de(&self, nom: &str) -> Option<PathBuf> {
+        let d = &self.fin.as_ref()?.dossier;
+        (nom_du_dossier(d) == nom && d.is_dir()).then(|| d.parent().map(Into::into))?
+    }
+
     // ------------------------------------------------------------------ fin de réunion
 
     /// Les noms viennent d'être validés. `cherche` : les mots douteux vont être cherchés.
@@ -528,7 +535,7 @@ impl App {
     }
 
     pub(super) fn reprendre_la_reunion(&mut self, nom: &str) -> Reponse {
-        let Ok(dossier) = donnees::dossier(&self.dossier_reunions(), nom) else {
+        let Ok(dossier) = donnees::dossier(&self.racine_de(nom), nom) else {
             return refus("Cette liste de mots n'est plus disponible.");
         };
         // La fenêtre de fin de réunion montre déjà une liste : elle ne doit pas changer sous les yeux.

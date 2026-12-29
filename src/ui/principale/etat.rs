@@ -228,11 +228,7 @@ pub fn mode(m: Mode) -> &'static str {
 }
 
 pub fn apparence(a: Apparence) -> &'static str {
-    match a {
-        Apparence::Clair => "clair",
-        Apparence::Sombre => "sombre",
-        Apparence::Windows => "windows",
-    }
+    a.as_str()
 }
 
 pub fn transcrire(e: &EngineSettings) -> &'static str {
@@ -247,7 +243,7 @@ pub fn transcrire(e: &EngineSettings) -> &'static str {
 pub fn apercu_empeche(b: &BackendState, malgache: bool, autre_pc: bool) -> &'static str {
     match b {
         _ if malgache => "Disponible seulement en français.",
-        _ if autre_pc => "Pas tant qu'un autre ordinateur est réglé pour transcrire.",
+        _ if autre_pc => "Indisponible quand un autre ordinateur fait la transcription.",
         BackendState::CpuFallback { .. } | BackendState::Unavailable { .. } | BackendState::Distant { .. } => "Demande la carte graphique de ce PC.",
         _ => "",
     }
@@ -256,13 +252,13 @@ pub fn apercu_empeche(b: &BackendState, malgache: bool, autre_pc: bool) -> &'sta
 impl From<&BackendState> for Moteur {
     fn from(b: &BackendState) -> Self {
         let (etat, detail) = match b {
-            BackendState::Loading => ("demarrage", ""),
-            BackendState::Gpu { device_name } => ("gpu", device_name.as_str()),
-            BackendState::CpuFallback { reason } => ("secours", reason.as_str()),
-            BackendState::Distant { nom } => ("distant", nom.as_str()),
-            BackendState::Unavailable { reason } => ("panne", reason.as_str()),
+            BackendState::Loading => ("demarrage", String::new()),
+            BackendState::Gpu { device_name } => ("gpu", device_name.trim().to_string()),
+            BackendState::CpuFallback { .. } => ("secours", b.motif()),
+            BackendState::Distant { nom } => ("distant", nom.trim().to_string()),
+            BackendState::Unavailable { .. } => ("panne", b.motif()),
         };
-        Self { etat, detail: detail.trim().trim_end_matches('.').to_string() }
+        Self { etat, detail }
     }
 }
 
@@ -273,6 +269,46 @@ impl Micro {
             absent: choisi.is_some_and(|c| !branches.iter().any(|d| d.id == *c)),
             liste: branches.iter().map(|d| UnMicro { id: d.id.0.clone(), nom: d.name.trim().to_string() }).collect(),
         }
+    }
+}
+
+/// Nom lisible d'un programme, d'après son fichier (« WINWORD.EXE » → « Word »). L'historique ne garde
+/// que ce fichier : hors des applications courantes, son nom prend seulement une majuscule.
+pub fn application(fichier: &str) -> String {
+    const CONNUES: [(&str, &str); 24] = [
+        ("winword", "Word"),
+        ("excel", "Excel"),
+        ("powerpnt", "PowerPoint"),
+        ("onenote", "OneNote"),
+        ("outlook", "Outlook"),
+        ("olk", "Outlook"),
+        ("ms-teams", "Teams"),
+        ("notepad", "Bloc-notes"),
+        ("notepad++", "Notepad++"),
+        ("wordpad", "WordPad"),
+        ("soffice.bin", "LibreOffice"),
+        ("msedge", "Edge"),
+        ("chrome", "Chrome"),
+        ("firefox", "Firefox"),
+        ("brave", "Brave"),
+        ("opera", "Opera"),
+        ("explorer", "Explorateur de fichiers"),
+        ("code", "Visual Studio Code"),
+        ("windowsterminal", "Terminal"),
+        ("powershell", "PowerShell"),
+        ("pwsh", "PowerShell"),
+        ("cmd", "Invite de commandes"),
+        ("whatsapp.root", "WhatsApp"),
+        ("sooavoice", "Sooavoice"),
+    ];
+    let nom = fichier.trim();
+    let nom = match nom.len().checked_sub(4).and_then(|i| nom.split_at_checked(i)) {
+        Some((n, ext)) if ext.eq_ignore_ascii_case(".exe") => n,
+        _ => nom,
+    };
+    match CONNUES.iter().find(|(f, _)| nom.eq_ignore_ascii_case(f)) {
+        Some((_, lisible)) => lisible.to_string(),
+        None => crate::vocab::upper_first(nom),
     }
 }
 
@@ -291,7 +327,7 @@ pub fn dictees(entrees: &[HistoryEntry], aujourdhui: chrono::NaiveDate) -> Vec<D
             cle: cle(e),
             heure: e.at.format(if e.at.date_naive() == aujourdhui { "%H:%M" } else { "%d/%m" }).to_string(),
             texte: crate::ui::icons::truncate_chars(e.text.trim(), TEXTE_MAX),
-            application: e.app.strip_suffix(".exe").unwrap_or(&e.app).to_string(),
+            application: application(&e.app),
         })
         .collect()
 }
@@ -392,7 +428,7 @@ pub(crate) mod tests {
         let e = [entree(14, 29, " Un "), entree(13, 29, "  "), entree(9, 28, &long), entree(8, 28, "x"), entree(7, 28, "y"), entree(6, 28, "z")];
         let d = dictees(&e, jour);
         assert_eq!(d.len(), DERNIERES);
-        assert_eq!((d[0].heure.as_str(), d[0].texte.as_str(), d[0].application.as_str()), ("14:05", "Un", "notepad"));
+        assert_eq!((d[0].heure.as_str(), d[0].texte.as_str(), d[0].application.as_str()), ("14:05", "Un", "Bloc-notes"));
         assert_eq!(d[1].heure, "28/12", "un autre jour montre sa date");
         assert!(d[1].texte.chars().count() <= TEXTE_MAX + 1);
         assert_eq!(d[0].cle, cle(&e[0]));
@@ -434,12 +470,19 @@ pub(crate) mod tests {
         let tous = [
             BackendState::Loading,
             BackendState::Gpu { device_name: "g".into() },
-            BackendState::CpuFallback { reason: "trop lente.".into() },
+            BackendState::CpuFallback { reason: "GPU trop occupé (médiane 1800 ms sur 5 phrases)".into() },
             BackendState::Distant { nom: "bureau".into() },
             BackendState::Unavailable { reason: "r".into() },
         ];
         let mut vus: Vec<_> = tous.iter().map(|b| Moteur::from(b).etat).collect();
-        assert_eq!(Moteur::from(&tous[2]).detail, "trop lente");
+        assert_eq!(Moteur::from(&tous[2]).detail, "la carte graphique est trop occupée");
+        let absent = BackendState::CpuFallback { reason: "Bureau ne répond pas, transcription sur ce PC".into() };
+        assert_eq!(Moteur::from(&absent).detail, "Bureau ne répond pas, transcription sur ce PC");
+        // Aucun motif technique n'arrive tel quel à l'écran.
+        for m in ["échec de l'inférence de chauffe GPU : x", "aucun GPU utilisable détecté", "erreur GPU pendant la transcription : CUDA", "CPU demandé", "VRAM insuffisante sur X : 1 Mo libres"] {
+            let d = Moteur::from(&BackendState::CpuFallback { reason: m.into() }).detail;
+            assert!(!d.is_empty() && !["GPU", "CPU", "VRAM", "CUDA"].iter().any(|x| d.contains(x)), "{m} : {d}");
+        }
         vus.sort();
         vus.dedup();
         assert_eq!(vus.len(), 5);

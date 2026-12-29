@@ -98,10 +98,10 @@ fn listes(long: &str) -> [(&'static str, serde_json::Value); 4] {
         (
             "historique",
             serde_json::json!([
-                phrase("4", "Aujourd'hui", "14:32", "Bonjour Tsiory, je vous envoie le devis corrigé avant ce soir.", "messagerie"),
-                phrase("3", "Aujourd'hui", "14:20", if long.is_empty() { "Pouvez-vous me confirmer la date de la visite ?" } else { long }, "messagerie"),
-                phrase("2", "Hier", "11:05", "Merci pour votre retour, la nouvelle page est en ligne.", "navigateur, non tapé, laissé dans le presse-papiers"),
-                phrase("1", "Vendredi 25 décembre", "10:41", "Penser à rappeler l'imprimeur pour les affiches.", "notepad"),
+                phrase("4", "Aujourd'hui", "14:32", "Bonjour Tsiory, je vous envoie le devis corrigé avant ce soir.", "Outlook"),
+                phrase("3", "Aujourd'hui", "14:20", if long.is_empty() { "Pouvez-vous me confirmer la date de la visite ?" } else { long }, "Outlook"),
+                phrase("2", "Hier", "11:05", "Merci pour votre retour, la nouvelle page est en ligne.", "Chrome, non tapé, laissé dans le presse-papiers"),
+                phrase("1", "Vendredi 25 décembre", "10:41", "Penser à rappeler l'imprimeur pour les affiches.", "Bloc-notes"),
             ]),
         ),
         (
@@ -362,7 +362,7 @@ fn apercu_principale() {
             let situations = [
                 ("demarrage", Etat { moteur: (&crate::types::BackendState::Loading).into(), ..e.clone() }),
                 ("panne", Etat { mode: "coupe", moteur: (&crate::types::BackendState::Unavailable { reason: "modèle introuvable".into() }).into(), ..e.clone() }),
-                ("secours", Etat { moteur: (&crate::types::BackendState::CpuFallback { reason: "carte graphique trop lente".into() }).into(), ..e.clone() }),
+                ("secours", Etat { moteur: (&crate::types::BackendState::CpuFallback { reason: "GPU trop occupé (médiane 1800 ms sur 5 phrases)".into() }).into(), ..e.clone() }),
                 ("reunion", Etat { mode: "coupe", reunion: Reunion { etat: "en_cours", titre: long.clone() }, ..e.clone() }),
                 (
                     "textes-longs",
@@ -580,6 +580,9 @@ fn parcours_des_mots() {
         assert!(corps.contains(attendu), "{attendu} : {corps}");
     }
     assert!(p.liste().is_none() && p.etat_mots().is_none() && p.etat_fin().unwrap().son_efface);
+    // Elle reste lisible là où elle est, même si le dossier des réunions a changé.
+    assert_eq!(p.racine_de(b.dossier.file_name().unwrap().to_str().unwrap()).as_deref(), b.dossier.parent());
+    assert_eq!(p.racine_de("autre"), None);
     assert_eq!(f.agir(&bouton("Lire le compte rendu")), Demande::Agir(Action::Fin(ActionFin::Lire)));
     assert_eq!(f.agir(&bouton("Ouvrir le dossier")), Demande::Agir(Action::Fin(ActionFin::OuvrirDossier)));
     assert_eq!(f.agir("[...document.querySelectorAll('#page button')].find((b) => b.textContent === 'Voir le mot restant').click()"), Demande::Agir(Action::Fin(ActionFin::Restants)));
@@ -671,6 +674,23 @@ fn page_aller_retour() {
     e.mode = "coupe";
     f.montrer(&e);
     assert_eq!(f.js("document.activeElement.value"), "Kergu");
+    // Le curseur a une place par champ et par clic : une commande vocale n'efface jamais ailleurs.
+    let ici = crate::types::WindowInfo { hwnd: f.fenetre().hwnd().0 as isize, pid: std::process::id(), process_name: String::new(), elevated: None };
+    let place = || {
+        pump(150);
+        let d = crate::win::foreground::target_details(&ici);
+        assert!(d.champ_de_page && crate::win::foreground::est_focus_de_page(d.focus));
+        d.focus
+    };
+    let p0 = place();
+    f.js("dessiner(); signalerChamp()");
+    assert_eq!(place(), p0, "un nouveau dessin ne bouge pas le curseur");
+    f.js("document.activeElement.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))");
+    let p1 = place();
+    assert_ne!(p1, p0, "clic dans le même champ");
+    f.js("champQ.focus(); signalerChamp()");
+    assert_ne!(place(), p1, "autre champ");
+    f.js("document.querySelector('[data-mot]').focus(); signalerChamp()");
     assert_eq!(f.js("document.querySelector('.hero h1').textContent"), "Micro coupé");
 
     // Recherche : le résultat ouvre sa page, déplie son bloc et prend le clavier.
@@ -680,6 +700,37 @@ fn page_aller_retour() {
     pump(100);
     assert!(!champ_de_page(), "le curseur n'est plus dans un champ");
     f.js("aller('accueil')");
+
+    // Au clavier : le nombre de résultats est annoncé, Bas y mène, Entrée ouvre le premier.
+    let q = |code: &str| f.js(&format!("{{ champQ.focus(); {code} }}"));
+    let touche_q = |t: &str| format!("champQ.dispatchEvent(new KeyboardEvent('keydown', {{ key: '{t}', bubbles: true, cancelable: true }}))");
+    q("champQ.value = 'linux'; champQ.dispatchEvent(new Event('input'))");
+    assert_eq!(f.js("document.getElementById('annonce').textContent"), "1 résultat pour « linux »");
+    q(&touche_q("ArrowDown"));
+    assert_eq!(f.js("document.activeElement.className"), "res");
+    q(&touche_q("Enter"));
+    assert_eq!(f.js("[document.querySelector('.ph h1').textContent, champQ.value]"), serde_json::json!(["Réglages", ""]));
+
+    // Moteur ralenti : « Réessayer » sur l'Accueil et dans Réglages, jamais pendant une réunion.
+    let essais = |e: &Etat| {
+        f.montrer(e);
+        ["accueil", "reglages"].map(|p| f.js(&format!("aller('{p}'); [...document.querySelectorAll('#page button')].filter((b) => b.textContent === 'Réessayer').length")))
+    };
+    let lent = Etat { moteur: super::etat::Moteur { etat: "secours", detail: String::new() }, ..e.clone() };
+    assert_eq!(essais(&lent), [1, 1]);
+    assert_eq!(essais(&Etat { reunion: Reunion { etat: "en_cours", titre: String::new() }, ..lent }), [0, 0]);
+    f.montrer(&e);
+
+    // Recliquer sur « Historique » vide la recherche et son champ.
+    f.donner("");
+    f.js("aller('historique'); { const c = document.querySelector('#page input[type=search]'); c.value = 'devis'; c.dispatchEvent(new Event('input')); }");
+    let vues = || f.js("[document.querySelector('#page input[type=search]').value, document.querySelectorAll('#page .line time').length]");
+    assert_eq!(vues(), serde_json::json!(["devis", 1]));
+    f.js("aller('historique')");
+    assert_eq!(vues(), serde_json::json!(["", 4]));
+    f.js("aller('accueil')");
+    pump(100);
+    let _ = f.recus.try_iter().count();
 
     // Chaque commande des pages envoie sa demande, validée par le pont.
     f.donner("");

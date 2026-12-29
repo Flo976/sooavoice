@@ -176,7 +176,8 @@ pub enum Demande {
 pub enum Recu {
     /// La page est chargée : elle attend l'état.
     Pret,
-    /// Un champ de texte de la page a le curseur (ou ne l'a plus).
+    /// Le curseur est allé dans un champ de texte de la page, ou a bougé dans ce champ ; faux : il n'est
+    /// plus dans un champ.
     Champ(bool),
     Vue(Vue),
     Demande { id: u64, quoi: Demande },
