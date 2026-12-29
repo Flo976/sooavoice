@@ -470,15 +470,19 @@ impl Grouping {
         regroup::count(&self.units.iter().map(|u| u.label).collect::<Vec<_>>())
     }
 
-    /// Calcule le regroupement : automatique (re-fusion + absorption) ou nombre fixé.
+    /// Calcule le regroupement : automatique (re-fusion, absorption, voix mémorisées) ou nombre fixé.
     fn compute(&self, remote: Option<usize>) -> Vec<usize> {
         let base: Vec<usize> = self.units.iter().map(|u| u.label).collect();
         if self.units.is_empty() {
             return base;
         }
         match remote {
-            Some(n) => regroup::fixed(&self.units, &base, n, self.settings.regroup.min_group_s),
-            None => regroup::auto(&self.units, &base, &self.settings.regroup),
+            Some(n) => regroup::imposed(&self.units, &base, n, self.settings.regroup.min_group_s),
+            None => {
+                let labels = regroup::auto(&self.units, &base, &self.settings.regroup);
+                let known: Vec<&[f32]> = self.prints.iter().filter(|p| p.model == self.embedding_model).map(|p| p.embedding.as_slice()).collect();
+                regroup::merge_known(&self.units, &labels, &known, regroup::KNOWN_VOICE_SIMILARITY.max(self.settings.voiceprint_threshold))
+            }
         }
     }
 
@@ -487,7 +491,7 @@ impl Grouping {
         let mode = match self.remote {
             Some(n) => format!("{n} interlocuteur{} distant{} imposé{}", s(n), s(n), s(n)),
             None => format!(
-                "regroupement automatique : fusion ≥ {:.2}, groupes < {:.0} s absorbés",
+                "regroupement automatique : fusion ≥ {:.2}, groupes < {:.0} s absorbés sauf voix nettement différente",
                 self.settings.regroup.merge_similarity, self.settings.regroup.min_group_s
             ),
         };
@@ -647,5 +651,48 @@ mod tests {
         assert_eq!(excerpt_text("court", 10), "court");
         let e = excerpt_text("un deux trois quatre cinq six sept", 20);
         assert_eq!(e, "un deux trois quatre…");
+    }
+
+    #[test]
+    fn regroupement_avec_une_voix_memorisee() {
+        // Une personne découpée en deux timbres (similarité 0,6) de 30 s chacun.
+        let unit = |start: f64, e: [f32; 3]| Unit { start, end: start + 30.0, label: 0, embedding: Some(e.to_vec()) };
+        let now = chrono::Local::now();
+        let print = |model: &str| Voiceprint { id: "a1".into(), name: "Personne".into(), model: model.into(), embedding: vec![0.95, 0.312, 0.0], count: 1, created: now, updated: now };
+        let diar = DiarSettings {
+            segmentation_model: PathBuf::new(),
+            embedding_model: PathBuf::new(),
+            cluster_threshold: 0.6,
+            num_clusters: None,
+            window_shift: 0.25,
+            threads: 1,
+        };
+        let mut g = Grouping {
+            units: vec![unit(0.0, [1.0, 0.0, 0.0]), unit(30.0, [0.6, 0.8, 0.0])],
+            sys_texts: vec![None, None],
+            mic_segs: Vec::new(),
+            timeline: Timeline::default(),
+            prints: Vec::new(),
+            settings: FinalSettings {
+                vad_model: PathBuf::new(),
+                diar,
+                voiceprint_threshold: 0.6,
+                self_name: String::new(),
+                regroup: RegroupSettings { min_group_s: 20.0, merge_similarity: 0.65 },
+                remote_speakers: None,
+            },
+            embedding_model: "m".into(),
+            remote: None,
+            labels: Vec::new(),
+        };
+        assert_eq!(g.compute(None), vec![0, 1]);
+        g.prints = vec![print("autre modèle")];
+        assert_eq!(g.compute(None), vec![0, 1], "empreintes d'un autre modèle : incomparables");
+        g.prints = vec![print("m")];
+        assert_eq!(g.compute(None), vec![0, 0]);
+        assert_eq!(g.compute(Some(2)), vec![0, 1], "« Ils étaient 2 » passe avant les voix mémorisées");
+        // Seuil de nommage réglé plus haut : la fusion ne se contente pas de moins.
+        g.settings.voiceprint_threshold = 0.9;
+        assert_eq!(g.compute(None), vec![0, 1]);
     }
 }

@@ -1318,6 +1318,9 @@ Si vous l'avez fermé par sa croix ou Échap, une bulle la propose (**Vérifier*
 - Reconnaissance : similarité cosinus ≥ **0,60** (`voiceprint_threshold`, réglage prudent : en
   dessous, « Intervenant N » ; le score est toujours affiché). Chaque empreinte n'est attribuée
   qu'à un seul intervenant par réunion.
+- En comptage automatique, si la même personne mémorisée a été découpée en deux et que les deux
+  morceaux lui ressemblent beaucoup (≥ 0,80), Sooavoice les réunit. **Ils étaient N** garde toujours
+  le nombre que vous donnez.
 
 ### Ce qui est écrit
 
@@ -1370,7 +1373,7 @@ rien n'est proposé.
 | `remote_speakers` | 0 | interlocuteurs distants au démarrage d'une réunion (0 = auto) ; modifiable dans la fenêtre réunion |
 | `cluster_threshold` | 0.6 | 1re étape de sherpa-onnx : distance cosinus maximale entre deux fenêtres d'un même groupe (plus petit = plus de groupes) ; sert surtout à couper aux changements de voix |
 | `merge_similarity` | 0.65 | regroupement des voix : similarité moyenne au-dessus de laquelle deux groupes sont la même personne (plus grand = plus d'intervenants) |
-| `min_group_seconds` | 20 | une voix de moins de N secondes de parole en tout est rattachée à la voix la plus proche (0 = jamais) |
+| `min_group_seconds` | 20 | une voix de moins de N secondes de parole en tout est rattachée à la voix la plus proche (0 = jamais), sauf si elle est nettement différente des autres et tient au moins 5 % de la parole (6 s au moins) : dans une réunion courte, chacun parle peu |
 | `segmentation_step` | 0.25 | pas de la segmentation (plus grand = plus rapide, moins précis) |
 | `voiceprint_threshold` | 0.6 | reconnaissance des voix mémorisées |
 | `live_threshold` | 0.5 | regroupement provisoire en direct |
