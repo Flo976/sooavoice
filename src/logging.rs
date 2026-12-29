@@ -9,9 +9,33 @@ use anyhow::{Context, Result};
 use std::path::Path;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer};
 use tracing_subscriber::fmt::time::ChronoLocal;
 use tracing_subscriber::prelude::*;
+
+fn horloge() -> ChronoLocal {
+    ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string())
+}
+
+/// Format des lignes du fichier : relu par `rapport::journal`.
+fn couche_fichier<S>(writer: tracing_appender::non_blocking::NonBlocking) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_target(false)
+        .with_thread_names(true)
+        .with_timer(horloge())
+}
+
+/// Le même journal, pour un seul fil d'essai.
+#[cfg(test)]
+pub fn abonne_de_fichier(logs_dir: &Path, level: &str) -> Result<(impl tracing::Subscriber + Send + Sync, WorkerGuard)> {
+    let (writer, guard) = tracing_appender::non_blocking(tracing_appender::rolling::never(logs_dir, "sooavoice.essai.log"));
+    Ok((tracing_subscriber::registry().with(EnvFilter::try_new(level)?).with(couche_fichier(writer)), guard))
+}
 
 /// Fichier tournant quotidien (7 fichiers) ; le garde doit vivre jusqu'à la fin de main.
 /// `console` : copie des journaux sur la sortie d'erreur (sous-commandes en console).
@@ -26,19 +50,13 @@ pub fn init(logs_dir: &Path, level: &str, console: bool) -> Result<WorkerGuard> 
     let (writer, guard) = tracing_appender::non_blocking(appender);
     let filter = EnvFilter::try_new(format!("{level},whisper_rs=warn"))
         .unwrap_or_else(|_| EnvFilter::new("info,whisper_rs=warn"));
-    let timer = || ChronoLocal::new("%Y-%m-%d %H:%M:%S%.3f".to_string());
-    let file_layer = tracing_subscriber::fmt::layer()
-        .with_writer(writer)
-        .with_ansi(false)
-        .with_target(false)
-        .with_thread_names(true)
-        .with_timer(timer());
+    let file_layer = couche_fichier(writer);
     let console_layer = console.then(|| {
         tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .with_target(false)
-            .with_timer(timer())
+            .with_timer(horloge())
     });
     tracing_subscriber::registry()
         .with(filter)

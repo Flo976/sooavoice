@@ -98,6 +98,7 @@ pub enum Cible {
     DossierDonnees,
     DossierReunions,
     DossierHistorique,
+    DossierRapports,
 }
 
 /// Page montrée, quand elle affiche une liste à tenir à jour.
@@ -122,6 +123,9 @@ pub enum Action {
     ReprendreInterrompue(String),
     OublierInterrompue(String),
     Maj(ActionMaj),
+    /// Rapport de problème : son texte pour la page, puis le fichier, avec ce que la personne a écrit.
+    PreparerRapport,
+    CreerRapport(String),
     /// Un mot du vocabulaire, et le remplacement de sa forme mal écrite s'il est donné.
     AjouterMot { mot: String, regle: Option<Replacement> },
     RetirerMot(String),
@@ -420,6 +424,11 @@ fn court(s: &str, max: usize) -> Result<String, String> {
     if s.trim().is_empty() || s.len() > max || s.chars().any(char::is_control) { Err(REFUSE.into()) } else { Ok(s.into()) }
 }
 
+/// Texte libre de « Que faisiez-vous ? » : lignes et tabulations comprises.
+fn commentaire(s: &str) -> Result<String, String> {
+    if s.encode_utf16().count() > crate::rapport::COMMENTAIRE_MAX { Err(REFUSE.into()) } else { Ok(s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()) }
+}
+
 fn action(nom: &str, arg: Value) -> Result<Action, String> {
     use crate::ui::dialogs::{validate_replacement, validate_word};
     Ok(match (nom, arg) {
@@ -448,6 +457,8 @@ fn action(nom: &str, arg: Value) -> Result<Action, String> {
         ("maj_plus_tard", Value::Null) => Action::Maj(ActionMaj::PlusTard),
         ("maj_montrer", Value::Null) => Action::Maj(ActionMaj::Montrer),
         ("maj_page", Value::Null) => Action::Maj(ActionMaj::Page),
+        ("rapport_preparer", Value::Null) => Action::PreparerRapport,
+        ("rapport_creer", Value::String(c)) => Action::CreerRapport(commentaire(&c)?),
         ("mots_reprendre", Value::String(d)) => Action::ReprendreMots(court(&d, DOSSIER_MAX)?),
         ("fin_terminer", Value::Null) => Action::Fin(ActionFin::Terminer),
         ("fin_lire", Value::Null) => Action::Fin(ActionFin::Lire),
@@ -498,6 +509,7 @@ fn action(nom: &str, arg: Value) -> Result<Action, String> {
             "dossier_donnees" => Cible::DossierDonnees,
             "dossier_reunions" => Cible::DossierReunions,
             "dossier_historique" => Cible::DossierHistorique,
+            "dossier_rapports" => Cible::DossierRapports,
             _ => return Err(REFUSE.into()),
         }),
         _ => return Err(REFUSE.into()),
@@ -593,6 +605,24 @@ mod tests {
         {
             assert!(matches!(Pont::default().lire(m), Err(Refus::Ignore(_))), "{m}");
         }
+    }
+
+    /// Le plus long texte que la page laisse écrire passe, même tout en accents ou en caractères échappés.
+    #[test]
+    fn rapport_de_probleme() {
+        assert_eq!(agir("rapport_preparer", Value::Null), Ok(Recu::Demande { id: 1, quoi: Demande::Agir(Action::PreparerRapport) }));
+        assert_eq!(
+            agir("rapport_creer", json!("Je dictais.\nPuis\u{7} plus rien.")),
+            Ok(Recu::Demande { id: 1, quoi: Demande::Agir(Action::CreerRapport("Je dictais.\nPuis plus rien.".into())) })
+        );
+        let max = crate::rapport::COMMENTAIRE_MAX;
+        for c in ["é", "\"", "\n", "語"] {
+            assert!(agir("rapport_creer", json!(c.repeat(max))).is_ok(), "{c}");
+        }
+        assert!(refuse(agir("rapport_creer", json!("a".repeat(max + 1)))));
+        assert!(refuse(agir("rapport_creer", Value::Null)));
+        let html = String::from_utf8_lossy(&super::super::webview::fichier("app.js", super::super::Genre::Principale, false).unwrap().0).into_owned();
+        assert!(html.contains(&format!("maxlength: \"{max}\"")), "la page et l'application ont la même limite");
     }
 
     #[test]

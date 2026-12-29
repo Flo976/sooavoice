@@ -801,6 +801,8 @@ pub enum AppEvent {
     LireReunion(String),
     /// Réunion interrompue : bouton de la bulle (nom de son dossier).
     ReprendreReunion(String),
+    /// « Signaler un problème » : bouton de la bulle qui suit un plantage.
+    SignalerProbleme,
     /// Formulaires du mode réunion (nommage, titre, empreintes).
     Form(crate::ui::forms::FormResult),
     /// Relais vers une autre machine (appairage, changement d'adresse).

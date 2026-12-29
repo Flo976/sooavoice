@@ -758,6 +758,8 @@ src/app/page.rs            grande fenêtre — demandes de la page appliquées p
 src/app/fin.rs             fin de réunion : mots à vérifier, dernière étape, listes en attente
 src/app/recherche.rs       recherche dans les réunions, côté App (questions passées au fil, réponses données à la page)
 src/meeting/recherche/     recherche dans les réunions : mots et racines, lecture de la question, index en mémoire, fil à part
+src/app/rapport.rs         « Signaler un problème » : demandes de la page et bouton de la bulle
+src/rapport/               rapport de problème — listes blanches (journal, réglages), minidumps lus par morceaux, zip
 src/app/reglages.rs        réglages appliqués à chaud (menu et grande fenêtre), raccourcis, remplacements risqués
 src/ui/principale/         grande fenêtre — fenêtre Win32, navigateur WebView2, pont validé, état envoyé
 assets/interface/          grande fenêtre — page servie depuis la mémoire (HTML, CSS, JavaScript)

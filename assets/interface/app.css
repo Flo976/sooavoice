@@ -208,6 +208,12 @@ table+.row{border-top:1px solid var(--line)}
 .bilan{margin-bottom:10px}
 .ici{background:var(--soft);border-radius:4px;box-shadow:0 0 0 4px var(--soft);-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .ici:focus-visible{outline:none}
+/* signaler un problème */
+textarea.f{display:block;width:100%;height:auto;min-height:76px;padding:8px 12px;resize:vertical;font:inherit;color:inherit}
+textarea.f::placeholder{color:var(--t3);opacity:1}
+textarea.f+.sp{margin-top:6px}
+.creer{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0}
+.rapport{font-variant-ligatures:none;margin:0;max-height:420px;overflow:auto;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--surface);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;cursor:auto}
 
 /* mots à vérifier */
 .word{border:1px solid var(--line);border-radius:12px;background:var(--surface);margin-bottom:8px}

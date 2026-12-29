@@ -2478,6 +2478,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Mise à jour en cours (supprimée ensuite) | `%TEMP%\sooavoice-maj-…\` ; en administrateur : `C:\ProgramData\sooavoice-maj-…\` |
 | Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |
 | Transcriptions de réunion | `Documents\Sooavoice\Réunions\` |
+| Rapports de problème (« Signaler un problème ») | `Documents\Sooavoice\Rapports\` |
 | Empreintes vocales (chiffrées) | `%LOCALAPPDATA%\Sooavoice\voix\` |
 | Audio temporaire d'une réunion (supprimé après « Mots à vérifier », 30 min au plus) | `%LOCALAPPDATA%\Sooavoice\reunion-temp\` |
 | Mode pilote : traces des tâches Freefall, état du modèle (`status.json`) | `%LOCALAPPDATA%\Sooavoice\pilote\` |
@@ -2530,6 +2531,8 @@ Rien de personnel n'est écrit dans le dépôt.
 | Correcteur : bulle « modèle … absent » | Menu Démarrer **Sooavoice - télécharger le correcteur**, ou `scripts\fetch-models.ps1 -Correcteur auto -CorrecteurSeul` ; pas besoin de relancer l'appli. |
 | Correcteur : bulle « modèle … abîmé ou incomplet » | Téléchargement interrompu ou fichier modifié : la même commande le remplace (taille et SHA-256 revérifiés). |
 | Correcteur : bulle « modèle indisponible (…) » | `llama\vulkan` ou `llama\cpu` absent ou incomplet : réinstaller. Sinon trop lent : voir `correcteur-serveur.log` dans les journaux ; `materiel = "cpu"` dans `[correcteur]` si la carte est trop occupée. |
+| Demander de l'aide | Réglages, À propos, **Signaler un problème** (ou le bouton de la bulle qui suit un arrêt brutal). La page montre tout ce que contient le rapport ; **Créer le fichier** fait un seul `.zip` dans `Documents\Sooavoice\Rapports`. Rien n'est envoyé : envoyez ce fichier à la personne qui vous aide. Il ne contient ni texte dicté, ni son, ni réunion, ni vocabulaire, ni nom, ni adresse ; une ligne de journal inconnue y est « (ligne masquée) ». |
+| Sooavoice ne démarre plus | `sooavoice.exe rapport` crée le même fichier (`--sortie DOSSIER` pour le mettre ailleurs). |
 | Arrêter l'appli depuis un script | `sooavoice.exe quitter` (arrêt propre, dans la même session Windows). |
 
 Lancé depuis WSL, l'exe tourne dans la session 0 de Windows (sans bureau) : ni icône, ni frappe,

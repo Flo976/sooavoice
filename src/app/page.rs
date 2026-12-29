@@ -586,6 +586,8 @@ impl App {
                 Ok(()) => fait("Compte rendu en préparation"),
                 Err(e) => refus(e),
             },
+            Action::PreparerRapport => return self.preparer_rapport(id),
+            Action::CreerRapport(commentaire) => return self.creer_rapport(id, commentaire),
             Action::OublierInterrompue(d) if self.oublier_interrompue(&d) => fait("Enregistrement supprimé"),
             Action::OublierInterrompue(_) => refus("Cette réunion n'est plus disponible."),
             Action::Maj(a) => return self.agir_maj(id, a),
@@ -706,6 +708,11 @@ impl App {
             Action::Ouvrir(Cible::DossierHistorique) => ouvert(self.history.dir()),
             Action::Ouvrir(Cible::DossierReunions) => {
                 let d = self.dossier_reunions();
+                let _ = std::fs::create_dir_all(&d);
+                ouvert(&d)
+            }
+            Action::Ouvrir(Cible::DossierRapports) => {
+                let d = crate::rapport::dossier();
                 let _ = std::fs::create_dir_all(&d);
                 ouvert(&d)
             }

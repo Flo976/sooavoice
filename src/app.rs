@@ -2328,6 +2328,8 @@ struct App {
     /// Remplacement risqué déjà signalé dans le dialogue « Remplacements ».
     regle_a_confirmer: Option<(Option<String>, Replacement)>,
     maj: crate::maj::suivi::Suivi,
+    /// Rapport de problème montré par la page.
+    rapport: Arc<crate::rapport::Atelier>,
 }
 
 pub(crate) mod fin;
@@ -2335,6 +2337,7 @@ mod maj;
 mod page;
 mod recherche;
 mod resume;
+mod rapport;
 mod reglages;
 
 use reglages::{Commande, ouvrir_dossier};
@@ -2666,6 +2669,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         sans_webview2: crate::ui::principale::version_installee().is_none(),
         regle_a_confirmer: None,
         maj: maj::suivi(),
+        rapport: Default::default(),
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -2702,12 +2706,14 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         toast::show(&w, ToastKind::Warning);
     }
     if let Some(code) = after_crash {
-        toast::show(
+        let sink = app.sink.clone();
+        toast::show_action(
             &format!(
                 "Sooavoice s'est arrêté brutalement (code 0x{code:08X}, erreur probable de la carte graphique) et a été \
                  relancé, sur le processeur si la carte transcrivait à ce moment-là. Écoute coupée."
             ),
             ToastKind::Warning,
+            ToastAction { label: "Signaler un problème".into(), run: Arc::new(move || sink.send(AppEvent::SignalerProbleme)) },
         );
     }
 
@@ -3236,6 +3242,7 @@ impl App {
                 }
             }
             AppEvent::Maj(e) => self.on_maj(e),
+            AppEvent::SignalerProbleme => self.signaler_un_probleme(),
             AppEvent::HistoriqueAjout => self.relire_dictees(),
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {

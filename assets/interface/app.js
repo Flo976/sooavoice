@@ -59,7 +59,7 @@ const id = () => "n" + numero++;
 /* ---------- échanges avec l'application ---------- */
 let E = null; // dernier état reçu
 // Listes reçues à part ; null : pas encore reçue.
-const L = { vocabulaire: null, historique: null, reunions: null, voix: null };
+const L = { vocabulaire: null, historique: null, reunions: null, voix: null, rapport: null, rapport_fichier: null };
 let envoi = 0;
 const attente = new Map(); // demandes sans réponse : numéro → clé
 function envoyer(cle, message) {
@@ -92,6 +92,7 @@ function recevoir(m) {
   } else if (m.type === "reponse") {
     const cle = attente.get(m.id) || "";
     attente.delete(m.id);
+    if (cle === "a:rapport_preparer:" && !m.ok) L.rapport = false;
     const saisie = ["ajouter_mot", "remplacer"].find((n) => cle.startsWith("a:" + n + ":"));
     if (saisie && m.ok) {
       avis = "";
@@ -825,10 +826,38 @@ const PAGES = {
       titre("À propos"),
       carte(
         ligne("Version", tag("", E.version), { mots: "numéro à propos" }),
+        ligne("Signaler un problème", contenu(bouton("Signaler…", () => aller("rapport"))), { aide: "Prépare un fichier à envoyer à la personne qui vous aide. Vous voyez d'abord ce qu'il contient.", mots: "aide bug erreur plantage panne rapport journal support" }),
         ligne("Licence", tag("", "Usage non commercial"), { aide: "Gratuit pour un usage personnel, associatif, scolaire ou public. Pour une entreprise : sooatek.com.", mots: "polyform droits entreprise à propos" })),
     ];
   },
 };
+// « Signaler un problème » : ouverte depuis les Réglages, ou depuis la bulle qui suit un plantage.
+PAGES.rapport = () => {
+  const pret = typeof L.rapport === "string";
+  const i = id();
+  return [
+    el("div", { class: "retour" }, el("button", { type: "button", class: "btn li sm", onclick: () => aller("reglages", "Signaler un problème") }, icone("retour", true), "Réglages")),
+    entete("Signaler un problème", "Sooavoice prépare un fichier. Rien n'est envoyé tout seul."),
+    titre("Que faisiez-vous ? (facultatif)"),
+    el("textarea", { class: "f", id: "faisiez", rows: "3", maxlength: "600", "aria-label": "Que faisiez-vous ? (facultatif)", placeholder: "Par exemple : je réduisais la fenêtre de réunion." }),
+    el("p", { class: "sp" }, "Ce que vous écrivez ici est ajouté au fichier tel quel."),
+    el("div", { class: "creer" }, bouton("Créer le fichier", () => agir("rapport_creer", document.getElementById("faisiez").value), "pr", { disabled: !pret }),
+      el("span", { class: "sp" }, "Un seul fichier .zip, dans vos Documents.")),
+    // Toujours là : le texte tapé au-dessus garde sa place, et l'arrivée du fichier est annoncée.
+    el("div", { role: "status" }, L.rapport_fichier && el("div", { class: "note" },
+      el("div", { class: "l" }, el("b", {}, "Le fichier est prêt"), "Envoyez ce fichier à la personne qui vous aide : « " + L.rapport_fichier + " ». Il est dans Documents, Sooavoice, Rapports."),
+      bouton("Ouvrir le dossier", ouvrir("dossier_rapports")))),
+    el("h2", { class: "sec", id: i }, "Ce que contient le fichier"),
+    pret ? el("pre", { class: "rapport mono", tabindex: "0", role: "region", "aria-labelledby": i }, L.rapport)
+      : L.rapport === false ? carte(vide("Le rapport n'a pas pu être préparé."), el("div", { class: "line" }, bouton("Réessayer", preparerRapport, "li sm")))
+      : carte(vide("Préparation…")),
+  ];
+};
+function preparerRapport() {
+  L.rapport = L.rapport_fichier = null;
+  agir("rapport_preparer");
+  dessiner();
+}
 const ACTIONS = {
   dictee: "Activer ou couper la dictée",
   ajout: "Ajouter le texte sélectionné au vocabulaire",
@@ -921,7 +950,7 @@ function dessinerPage() {
   const n = E.a_verifier.nombre;
   const nav = document.getElementById("rubriques");
   const neuve = el("div", {}, RUBRIQUES.map(([cle, nom]) =>
-    el("button", { type: "button", class: "it", "aria-current": page === cle && !q ? "page" : null, onclick: () => aller(cle) },
+    el("button", { type: "button", class: "it", "aria-current": (page === "rapport" ? "reglages" : page) === cle && !q ? "page" : null, onclick: () => aller(cle) },
       icone(cle), el("span", {}, nom), cle === "vocabulaire" && n > 0 && el("span", { class: "n", "aria-label": pluriel(n, "mot", "mots") + " à vérifier" }, String(n)))));
   [...neuve.childNodes].forEach((b, i) => (nav.childNodes[i] ? fondre(nav.childNodes[i], b) : nav.append(b)));
 
@@ -1053,6 +1082,7 @@ function aller(cle, nom) {
   const o = cle === "vocabulaire" && ONGLETS.find(([, n]) => n === nom);
   if (o) onglet = o[0];
   annoncerPage();
+  if (cle === "rapport") preparerRapport();
   dessiner();
   const l = nom && [...document.querySelectorAll("#page [data-nom]")].find((x) => x.dataset.nom === nom);
   if (l) {
@@ -1074,7 +1104,7 @@ function aller(cle, nom) {
 let champActif = null; // undefined : à signaler de nouveau
 function signalerChamp() {
   const a = document.activeElement;
-  const c = a && a.nodeName === "INPUT" && (a.type === "text" || a.type === "search") && !a.disabled ? a : null;
+  const c = a && ["text", "search", "textarea"].includes(a.type) && !a.disabled ? a : null;
   if (c !== champActif) {
     champActif = c;
     window.chrome.webview.postMessage({ type: "champ", actif: !!c });

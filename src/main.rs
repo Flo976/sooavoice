@@ -25,6 +25,7 @@ mod malgache;
 mod relay;
 mod meeting;
 mod pilot;
+mod rapport;
 mod reecriture;
 mod supervisor;
 mod types;
@@ -77,6 +78,13 @@ enum Cmd {
     Distant {
         #[command(subcommand)]
         action: distant::Action,
+    },
+    /// Rapport de problème dans un seul fichier .zip (Documents\Sooavoice\Rapports), même si l'application ne
+    /// démarre plus. Ni texte dicté, ni son, ni nom, ni adresse ; rien n'est envoyé
+    Rapport {
+        /// Dossier où créer le fichier
+        #[arg(long)]
+        sortie: Option<PathBuf>,
     },
     /// Liste les micros vus par Windows
     Micros,
@@ -562,6 +570,7 @@ fn real_main() -> Result<i32> {
                 return Ok(1);
             }
         }
+        Some(Cmd::Rapport { sortie }) => return rapport::commande(sortie),
         Some(Cmd::Micros) => {
             for d in audio::list_input_devices()? {
                 println!("{}{}\t{}", if d.is_default { "* " } else { "  " }, d.name, d.id.0);
