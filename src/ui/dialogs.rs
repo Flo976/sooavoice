@@ -1,11 +1,11 @@
 //! Dialogues Win32 non modaux (thread principal) : ajouter un mot, remplacements, historique,
-//! raccourcis, appairage du relais — aux couleurs de la charte Sooatek (`theme`, `paint`).
+//! raccourcis, association d'un ordinateur Linux — aux couleurs de la charte (`theme`, `paint`).
 //!
-//! - En-tête au dégradé nuit (logo, sur-titre, titre) dessiné sur la fenêtre ; fond, cadres des
-//!   champs et des listes dessinés aussi. Contrôles natifs : `STATIC` (textes), `EDIT` sans bordure
-//!   posés dans un cadre arrondi, `LISTBOX` dessinée (`LBS_OWNERDRAWFIXED`), boutons `BS_OWNERDRAW`
-//!   dessinés par `paint::Canvas::button`. Polices Inter / JetBrains Mono ; clair ou sombre selon
-//!   Windows (relu au changement de thème).
+//! - Titre, fond et cadres des champs dessinés sur la fenêtre. Contrôles natifs : `STATIC` dessinés
+//!   (`SS_OWNERDRAW` : hauteur de ligne de la charte, texte lisible par un lecteur d'écran), `EDIT`
+//!   sans bordure posés dans un cadre arrondi, `LISTBOX` dessinée (`LBS_OWNERDRAWFIXED`), boutons
+//!   `BS_OWNERDRAW` dessinés par `paint::Canvas::button`. Le thème est relu à chaque dessin.
+//! - Écran peu haut : la liste ou le texte rétrécit, les boutons du bas restent visibles.
 //! - Un seul exemplaire de chaque dialogue : rouvrir le ramène au premier plan.
 //! - Tab / Entrée / Échap via `IsDialogMessageW` (appelé par `msgloop::run` → `is_dialog_message`).
 //!   Entrée = `IDOK` (1) (réponse à `DM_GETDEFID`), Échap = `IDCANCEL` (2).
@@ -14,19 +14,18 @@
 //! - Ces fenêtres prennent le focus, c'est voulu : l'utilisateur les ouvre pour taper.
 
 use crate::types::{AppEvent, DialogResult, EventSink, HistoryEntry, HotkeySettings, Replacement};
-use crate::ui::paint::{self, ButtonStyle, Canvas, LINE};
-use crate::ui::theme::{self, FontKind, Palette, Rgb, brand, size, space};
+use crate::ui::paint::{self, ButtonStyle, Canvas, FOCUS_MARGIN, LINE};
+use crate::ui::theme::{self, FontKind, Palette, Rgb, size, space};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, SetBkColor,
-    SetTextColor,
+    HDC, InvalidateRect, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_LISTBOX, SetWindowTheme};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON, ODT_LISTBOX, ODT_STATIC};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -46,14 +45,16 @@ const ID_OPEN_DIR: i32 = 122;
 const ID_STATUS: i32 = 130;
 /// EM_SETSEL (Win32_UI_Controls), défini ici pour éviter une feature de plus.
 const EM_SETSEL: u32 = 0x00B1;
-/// SS_NOPREFIX : « & » affiché tel quel dans les textes STATIC.
-const SS_NOPREFIX: u32 = 0x0080;
+/// EM_SETRECT : marges du texte dans un champ de plusieurs lignes.
+const EM_SETRECT: u32 = 0x00B3;
+/// SS_OWNERDRAW : texte dessiné par la fenêtre (`WM_DRAWITEM`).
+const SS_OWNERDRAW: u32 = 0x000D;
 /// Premier identifiant des textes `STATIC` (couleur choisie par contrôle).
 const ID_TEXT_BASE: i32 = 200;
-/// Hauteur de l'en-tête nuit (px logiques), identique aux formulaires du mode réunion.
-const HEADER_H: i32 = 84;
 /// Hauteur d'une ligne de liste (px logiques).
-const LIST_ITEM_H: i32 = 28;
+const LIST_ITEM_H: i32 = 32;
+/// Hauteur minimale d'une liste ou d'un texte quand l'écran est peu haut (px logiques).
+const ELASTIC_MIN: i32 = 80;
 
 /// Nombre maximal d'entrées affichées dans l'historique.
 pub const HISTORY_MAX: usize = 200;
@@ -87,28 +88,49 @@ impl Kind {
 /// Fonction de validation d'un raccourci fournie par l'App.
 pub type HotkeyValidator = fn(&str) -> Result<(), String>;
 
-/// Rôle d'un contrôle texte : décide de ses couleurs (WM_CTLCOLOR*).
+/// Ton de la ligne d'état.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Tone {
+    #[default]
+    Info,
+    Done,
+    Error,
+}
+
+/// Rôle d'un contrôle texte : décide de sa police et de sa couleur.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
-    /// Libellé de champ (Inter 600, `text_2`).
+    /// Libellé de champ.
     Label,
-    /// Texte explicatif (Inter 400, `text_3`).
+    /// Texte sous le titre.
+    Intro,
+    /// Précision.
     Note,
-    /// Ligne d'état (Inter 400, `accent_text`).
+    /// Ligne d'état (couleur selon `Look::tone`).
     Status,
-    /// Champ (EDIT, y compris en lecture seule) : fond `surface`, texte `text`.
+    /// Champ (EDIT, y compris en lecture seule) : fond `bg`, texte `text`.
     Field,
+}
+
+impl Role {
+    fn font(self) -> (FontKind, i32) {
+        match self {
+            Role::Label => (FontKind::Strong, size::BODY),
+            Role::Intro | Role::Field => (FontKind::Text, size::BODY),
+            Role::Note | Role::Status => (FontKind::Text, size::SMALL),
+        }
+    }
 }
 
 /// Décor dessiné par la fenêtre (px logiques) et rôle des contrôles.
 #[derive(Debug, Clone, Default)]
 struct Look {
-    header_title: String,
-    header_sub: String,
-    /// Cadres arrondis des champs et listes.
-    frames: Vec<RECT>,
+    title: String,
+    /// Cadres arrondis des champs et listes, avec leur contrôle (contour de focus).
+    frames: Vec<(RECT, HWND)>,
     roles: Vec<(HWND, Role)>,
     buttons: HashMap<i32, ButtonStyle>,
+    tone: Tone,
     dpi: u32,
 }
 
@@ -227,27 +249,27 @@ pub fn open_add_word(prefill: Option<&str>, words: &[String], sink: EventSink) {
             let e = child(h, ID_EDIT1);
             set_text(e, p);
             select_all(e);
-            set_status(h, "Sélection capturée : Entrée pour l'ajouter, Échap pour annuler.");
+            set_status(h, Tone::Info, "Texte sélectionné : Entrée pour l'ajouter, Échap pour annuler.");
         }
         activate(h);
         return;
     }
-    let Some(mut d) = Builder::new(Kind::AddWord, "Sooavoice — vocabulaire", "Vocabulaire personnel", "DICTÉE · VOCABULAIRE", 460) else {
+    let Some(mut d) = Builder::new(Kind::AddWord, "Vocabulaire", 460) else {
         return;
     };
-    d.note("Mots et noms propres à faire reconnaître : ils sont passés à Whisper comme contexte.");
-    d.label("Mot ou nom propre");
+    d.intro("Sooavoice reconnaîtra ces mots dès la prochaine phrase.");
+    d.label("Mot ou nom");
     let edit = d.edit(ID_EDIT1, prefill.unwrap_or(""));
-    d.label("Votre vocabulaire (le plus récent en premier)");
+    d.label("Vos mots, le plus récent en premier");
     let list = d.listbox(ID_LIST, 172);
     d.status();
-    d.buttons(&[(IDOK, "Ajouter"), (ID_REMOVE, "Retirer"), (IDCANCEL, "Fermer")]);
+    d.buttons(&[(IDCANCEL, "Fermer"), (ID_REMOVE, "Retirer"), (IDOK, "Ajouter")]);
     let h = d.hwnd;
     d.finish_with_words(Some(sink), words.to_vec(), Some(edit));
     fill_words(list, words);
     select_all(edit);
     if prefill.is_some() {
-        set_status(h, "Sélection capturée : Entrée pour l'ajouter, Échap pour annuler.");
+        set_status(h, Tone::Info, "Texte sélectionné : Entrée pour l'ajouter, Échap pour annuler.");
     }
 }
 
@@ -268,17 +290,17 @@ pub fn open_replacements(rules: &[Replacement], sink: EventSink) {
         activate(h);
         return;
     }
-    let Some(mut d) = Builder::new(Kind::Replacements, "Sooavoice — remplacements", "Remplacements", "DICTÉE · CORRECTIONS", 500) else {
+    let Some(mut d) = Builder::new(Kind::Replacements, "Remplacements", 500) else {
         return;
     };
-    d.note("Après chaque phrase, la forme mal transcrite (mots entiers, casse ignorée) est remplacée par la bonne forme. Choisir une règle la recopie dans les champs.");
+    d.intro("Après chaque phrase, Sooavoice remplace la forme de gauche par celle de droite (mots entiers). Choisissez une ligne pour la corriger.");
     let list = d.listbox(ID_LIST, 200);
-    d.label("Mal transcrit");
+    d.label("Ce que Sooavoice écrit");
     let from = d.edit(ID_EDIT1, "");
-    d.label("Bonne forme");
+    d.label("Ce qu'il faut écrire");
     d.edit(ID_EDIT2, "");
     d.status();
-    d.buttons(&[(IDOK, "Ajouter"), (ID_REMOVE, "Supprimer"), (IDCANCEL, "Fermer")]);
+    d.buttons(&[(IDCANCEL, "Fermer"), (ID_REMOVE, "Supprimer"), (IDOK, "Ajouter")]);
     d.finish(Some(sink), rules.to_vec(), None, Some(from));
     fill_list(list, rules);
 }
@@ -301,10 +323,10 @@ pub fn open_history(entries: &[HistoryEntry]) {
         activate(h);
         return;
     }
-    let Some(mut d) = Builder::new(Kind::History, "Sooavoice — historique", "Historique des dictées", "DICTÉE · HISTORIQUE", 760) else {
+    let Some(mut d) = Builder::new(Kind::History, "Historique", 760) else {
         return;
     };
-    d.note(&format!("{} dernières dictées : texte seul, jamais d'audio ; effacées après la durée de rétention.", HISTORY_MAX));
+    d.intro(&format!("Vos {HISTORY_MAX} dernières dictées. Le texte seulement, jamais le son."));
     d.multiline(ID_HISTORY_TEXT, &text, 380);
     d.buttons(&[(ID_COPY_ALL, "Copier tout"), (ID_OPEN_DIR, "Ouvrir le dossier"), (IDCANCEL, "Fermer")]);
     d.finish(None, Vec::new(), None, None);
@@ -316,54 +338,54 @@ pub fn open_hotkeys(current: &HotkeySettings, validate: fn(&str) -> Result<(), S
         activate(h);
         return;
     }
-    let Some(mut d) = Builder::new(Kind::Hotkeys, "Sooavoice — raccourcis", "Raccourcis clavier", "DICTÉE · RACCOURCIS", 440) else {
+    let Some(mut d) = Builder::new(Kind::Hotkeys, "Raccourcis clavier", 440) else {
         return;
     };
-    d.note("Format : Ctrl+Alt+Space, Ctrl+Shift+F9, Win+Alt+D… (attention, Ctrl+Alt = AltGr en AZERTY).");
-    d.label("Activer / couper l'écoute");
-    let first = d.edit(ID_EDIT1, &current.toggle);
+    d.intro("Par exemple Ctrl+Alt+Space, Ctrl+Shift+F9 ou Win+Alt+D. Sur un clavier français, Ctrl+Alt équivaut à AltGr.");
+    d.label("Activer ou couper la dictée");
+    let first = d.edit_mono(ID_EDIT1, &current.toggle);
     d.label("Ajouter le texte sélectionné au vocabulaire");
-    d.edit(ID_EDIT2, &current.add_selection);
+    d.edit_mono(ID_EDIT2, &current.add_selection);
     d.status();
-    d.buttons(&[(IDOK, "Enregistrer"), (IDCANCEL, "Annuler")]);
+    d.buttons(&[(IDCANCEL, "Annuler"), (IDOK, "Enregistrer")]);
     d.finish(Some(sink), Vec::new(), Some(validate), Some(first));
     select_all(first);
 }
 
-/// « Appairer une machine Linux » : commande à lancer sur la machine (avec le code), champs
+/// « Associer un ordinateur Linux » : commande à lancer sur la machine (avec le code), champs
 /// facultatifs (adresse, écran Synergy), ligne d'état mise à jour par la recherche.
 pub fn open_pairing(code: &str, paired: &[String], sink: EventSink) {
     if let Some(h) = find(Kind::Pair) {
         activate(h);
         return;
     }
-    let Some(mut d) =
-        Builder::new(Kind::Pair, "Sooavoice — appairer une machine Linux (relais)", "Appairer une machine Linux", "RELAIS · APPAIRAGE", 580)
-    else {
+    let Some(mut d) = Builder::new(Kind::Pair, "Associer un ordinateur Linux", 580) else {
         return;
     };
-    d.note(
-        "Sur la machine Linux (portable, Ubuntu), après installation du relais (scripts/install-relais-linux.sh), \
-         lancez cette commande dans un terminal (bouton «\u{a0}Copier\u{a0}») :",
+    d.intro(
+        "Installez d'abord le relais sur l'autre ordinateur (scripts/install-relais-linux.sh), puis lancez-y cette commande. \
+         La recherche dure trois minutes au plus.",
     );
-    d.readonly(ID_EDIT3, &format!("sooavoice-relais appairer {code}"));
-    d.note("Le relais est ensuite cherché automatiquement sur le réseau local pendant 3 minutes.");
-    d.label("Adresse IP de la machine (facultatif, si elle n'est pas trouvée)");
-    d.edit(ID_EDIT1, "");
-    d.label("Écran Synergy de la machine (facultatif, ex. ubuntu-2823a28e)");
-    d.edit(ID_EDIT2, "");
+    d.readonly_with_button(ID_EDIT3, &format!("sooavoice-relais appairer {code}"), ID_COPY_ALL, "Copier");
+    d.label("Adresse, si la recherche ne trouve rien");
+    let host = d.edit(ID_EDIT1, "");
+    d.label("Écran Synergy, s'il y en a plusieurs");
+    let screen = d.edit(ID_EDIT2, "");
+    for e in [host, screen] {
+        paint::placeholder(e, "Facultatif", d.dpi);
+    }
     if !paired.is_empty() {
-        d.note(&format!("Déjà appairés : {}", paired.join(", ")));
+        d.note(&format!("Déjà associés : {}", paired.join(", ")));
     }
     d.status();
-    d.buttons(&[(ID_COPY_ALL, "Copier"), (IDOK, "Rechercher"), (IDCANCEL, "Fermer")]);
+    d.buttons(&[(IDCANCEL, "Fermer"), (IDOK, "Rechercher")]);
     d.finish(Some(sink), Vec::new(), None, None);
 }
 
-/// Ligne d'état du dialogue d'appairage (s'il est ouvert).
+/// Ligne d'état du dialogue d'association (s'il est ouvert).
 pub fn pairing_status(text: &str) {
     if let Some(h) = find(Kind::Pair) {
-        set_status(h, text);
+        set_status(h, Tone::Info, text);
     }
 }
 
@@ -467,26 +489,25 @@ struct Builder {
     y: i32,
     look: Look,
     next_text_id: i32,
+    /// Liste ou texte qui rétrécit si l'écran est peu haut : rang de son cadre.
+    elastic: Option<usize>,
 }
 
 /// Marge intérieure (px logiques).
 const MARGIN: i32 = space::S5;
+/// Haut du titre (px logiques).
+const TITLE_Y: i32 = 18;
 /// Hauteur d'un champ d'une ligne et des boutons (px logiques).
 const FIELD_H: i32 = 36;
 
-/// Mesure d'un texte replié (px logiques, DPI 96).
-fn measure(s: &str, width: i32, kind: FontKind, sz: i32) -> i32 {
-    unsafe {
-        let dc = windows::Win32::Graphics::Gdi::GetDC(None);
-        let c = Canvas { dc, dpi: 96, pal: *theme::current() };
-        let h = c.measure(s, width, kind, sz);
-        windows::Win32::Graphics::Gdi::ReleaseDC(None, dc);
-        h
-    }
+/// Hauteur retirée à la partie élastique (`elastic_h`) pour qu'un contenu de hauteur `wanted` tienne
+/// dans `avail`.
+fn shrink(wanted: i32, avail: i32, elastic_h: i32) -> i32 {
+    (wanted - avail).clamp(0, (elastic_h - ELASTIC_MIN).max(0))
 }
 
 impl Builder {
-    fn new(kind: Kind, caption: &str, title: &str, sub: &str, width: i32) -> Option<Self> {
+    fn new(kind: Kind, title: &str, width: i32) -> Option<Self> {
         theme::load_fonts();
         unsafe {
             let hinst = GetModuleHandleW(None).ok()?;
@@ -505,11 +526,10 @@ impl Builder {
                 };
                 RegisterClassExW(&wc);
             }
-            let t = wide(caption);
             let hwnd = CreateWindowExW(
                 WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
                 DIALOG_CLASS,
-                PCWSTR(t.as_ptr()),
+                w!("Sooavoice"),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -529,9 +549,10 @@ impl Builder {
                 hwnd,
                 dpi,
                 width,
-                y: HEADER_H + space::S5,
-                look: Look { header_title: title.into(), header_sub: sub.into(), dpi, ..Default::default() },
+                y: TITLE_Y + size::line(size::HEADING) + 2,
+                look: Look { title: title.into(), dpi, ..Default::default() },
                 next_text_id: ID_TEXT_BASE,
+                elastic: None,
             })
         }
     }
@@ -573,58 +594,74 @@ impl Builder {
         RECT { left: MARGIN, top: self.y, right: MARGIN + self.inner_width(), bottom: self.y + h }
     }
 
-    fn text(&mut self, text: &str, role: Role, font: (FontKind, i32), gap: i32) {
-        let h = measure(text, self.inner_width(), font.0, font.1).max(font.1 + 4);
+    fn text(&mut self, text: &str, role: Role, gap: i32) {
+        let (kind, sz) = role.font();
+        let h = paint::measuring(self.dpi, |c| theme::logical(c.measure(text, c.px(self.inner_width()), kind, sz), self.dpi));
         self.next_text_id += 1;
-        let c = self.control(w!("STATIC"), text, WINDOW_STYLE(SS_NOPREFIX), font, self.row(h), self.next_text_id);
+        let c = self.control(w!("STATIC"), text, WINDOW_STYLE(SS_OWNERDRAW), (kind, sz), self.row(h), self.next_text_id);
         self.look.roles.push((c, role));
         self.y += h + gap;
     }
 
-    /// Libellé d'un champ (une ligne, juste au-dessus).
-    fn label(&mut self, text: &str) {
-        self.text(text, Role::Label, (FontKind::Strong, size::SMALL), space::S1 + 2);
+    /// Phrase sous le titre.
+    fn intro(&mut self, text: &str) {
+        self.text(text, Role::Intro, space::S4);
     }
 
-    /// Texte explicatif (replié sur plusieurs lignes).
+    /// Libellé d'un champ (juste au-dessus).
+    fn label(&mut self, text: &str) {
+        self.text(text, Role::Label, space::S1);
+    }
+
+    /// Précision.
     fn note(&mut self, text: &str) {
-        self.text(text, Role::Note, (FontKind::Text, size::SMALL), space::S3);
+        self.text(text, Role::Note, space::S3);
     }
 
     /// Champ dans un cadre arrondi ; l'EDIT sans bordure est centré verticalement dedans.
-    fn field(&mut self, id: i32, text: &str, style: WINDOW_STYLE, font: (FontKind, i32)) -> HWND {
-        let fr = self.row(FIELD_H);
-        self.look.frames.push(fr);
-        let eh = font.1 + 6;
-        let er = RECT { left: fr.left + space::S3, top: fr.top + (FIELD_H - eh) / 2, right: fr.right - space::S3, bottom: fr.top + (FIELD_H - eh) / 2 + eh };
+    fn field(&mut self, id: i32, text: &str, style: WINDOW_STYLE, font: (FontKind, i32), fr: RECT) -> HWND {
+        let eh = theme::logical(paint::edit_line(font.0, font.1, self.dpi), self.dpi);
+        let top = fr.top + (FIELD_H - eh) / 2;
+        let er = RECT { left: fr.left + space::S3, top, right: fr.right - space::S3, bottom: top + eh };
         let c = self.control(w!("EDIT"), text, WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32) | style, font, er, id);
+        paint::prepare_edit(c, font.0, font.1, self.dpi);
+        self.look.frames.push((fr, c));
         self.look.roles.push((c, Role::Field));
-        self.y += FIELD_H + space::S4;
+        self.y += FIELD_H + space::S3;
         c
     }
 
     fn edit(&mut self, id: i32, text: &str) -> HWND {
-        self.field(id, text, WINDOW_STYLE(0), (FontKind::Text, size::BODY))
+        self.field(id, text, WINDOW_STYLE(0), (FontKind::Text, size::BODY), self.row(FIELD_H))
     }
 
-    /// Champ en lecture seule (sélectionnable, copiable), en chasse fixe (commande).
-    fn readonly(&mut self, id: i32, text: &str) -> HWND {
-        self.field(id, text, WINDOW_STYLE(ES_READONLY as u32), (FontKind::Mono, size::SMALL))
+    /// Champ d'un raccourci clavier.
+    fn edit_mono(&mut self, id: i32, text: &str) -> HWND {
+        self.field(id, text, WINDOW_STYLE(0), (FontKind::Mono, size::SMALL), self.row(FIELD_H))
+    }
+
+    /// Commande à copier : champ en lecture seule (sélectionnable), bouton à sa droite.
+    fn readonly_with_button(&mut self, id: i32, text: &str, button_id: i32, button: &str) {
+        let row = self.row(FIELD_H);
+        let w = self.button_width(button);
+        self.field(id, text, WINDOW_STYLE(ES_READONLY as u32), (FontKind::Mono, size::SMALL), RECT { right: row.right - w - 10, ..row });
+        self.button(button_id, button, RECT { left: row.right - w, ..row });
     }
 
     /// Contrôle à défilement (liste, texte multiligne) dans un cadre arrondi : retrait de quelques
     /// pixels pour laisser voir les coins.
     fn framed(&mut self, class: PCWSTR, id: i32, text: &str, style: WINDOW_STYLE, font: (FontKind, i32), h: i32) -> HWND {
         let fr = self.row(h);
-        self.look.frames.push(fr);
         let i = space::S1;
         let r = RECT { left: fr.left + i, top: fr.top + i, right: fr.right - i, bottom: fr.bottom - i };
         let c = self.control(class, text, WS_TABSTOP | style, font, r, id);
         if theme::current().dark {
-            dark_scrollbars(c, true);
+            paint::dark_scrollbars(c, true);
         }
+        self.elastic = Some(self.look.frames.len());
+        self.look.frames.push((fr, c));
         self.look.roles.push((c, Role::Field));
-        self.y += h + space::S4;
+        self.y += h + space::S3;
         c
     }
 
@@ -633,37 +670,83 @@ impl Builder {
         self.framed(w!("LISTBOX"), id, "", style, (FontKind::Text, size::BODY), h)
     }
 
+    /// Texte en lecture seule, replié : une longue dictée se lit sans défiler de côté.
     fn multiline(&mut self, id: i32, text: &str, h: i32) -> HWND {
-        let style = WS_VSCROLL | WS_HSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL) as u32);
-        self.framed(w!("EDIT"), id, text, style, (FontKind::Mono, size::LABEL), h)
+        let style = WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32);
+        self.framed(w!("EDIT"), id, text, style, (FontKind::Text, size::SMALL), h)
     }
 
     /// Ligne d'état (messages de validation, confirmations) : deux lignes réservées.
     fn status(&mut self) {
-        let h = 2 * (size::SMALL + 5);
-        let c = self.control(w!("STATIC"), "", WINDOW_STYLE(SS_NOPREFIX), (FontKind::Text, size::SMALL), self.row(h), ID_STATUS);
+        let h = 2 * size::line(size::SMALL);
+        let c = self.control(w!("STATIC"), "", WINDOW_STYLE(SS_OWNERDRAW), Role::Status.font(), self.row(h), ID_STATUS);
         self.look.roles.push((c, Role::Status));
         self.y += h + space::S2;
     }
 
+    fn button_width(&self, text: &str) -> i32 {
+        paint::measuring(self.dpi, |c| theme::logical(c.button_width(text, None, 16), self.dpi))
+    }
+
+    /// Le contrôle dépasse le bouton dessiné : place du contour de focus.
+    fn button(&mut self, id: i32, text: &str, r: RECT) {
+        let m = FOCUS_MARGIN;
+        let r = RECT { left: r.left - m, top: r.top - m, right: r.right + m, bottom: r.bottom + m };
+        self.control(w!("BUTTON"), text, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32), (FontKind::Strong, size::SMALL), r, id);
+        let style = match id {
+            IDOK => ButtonStyle::Primary,
+            ID_REMOVE => ButtonStyle::Danger,
+            _ => ButtonStyle::Secondary,
+        };
+        self.look.buttons.insert(id, style);
+    }
+
     /// Rangée de boutons alignée à droite ; `IDOK` = bouton principal (Entrée).
     fn buttons(&mut self, list: &[(i32, &str)]) {
-        let bw = 120;
-        let gap = space::S2;
-        let total = list.len() as i32 * bw + (list.len() as i32 - 1) * gap;
-        let mut x = self.width - MARGIN - total;
-        for (id, text) in list {
-            let style = match *id {
-                IDOK => ButtonStyle::Primary,
-                ID_REMOVE => ButtonStyle::Danger,
-                _ => ButtonStyle::Secondary,
-            };
-            let r = RECT { left: x, top: self.y, right: x + bw, bottom: self.y + FIELD_H };
-            self.control(w!("BUTTON"), text, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32), (FontKind::Strong, size::SMALL), r, *id);
-            self.look.buttons.insert(*id, style);
-            x += bw + gap;
+        let gap = 10;
+        let widths: Vec<i32> = list.iter().map(|(_, t)| self.button_width(t)).collect();
+        let mut x = self.width - MARGIN - widths.iter().sum::<i32>() - (list.len() as i32 - 1) * gap;
+        self.y += space::S1;
+        for ((id, text), w) in list.iter().zip(widths) {
+            self.button(*id, text, RECT { left: x, top: self.y, right: x + w, bottom: self.y + FIELD_H });
+            x += w + gap;
         }
-        self.y += FIELD_H + MARGIN;
+        self.y += FIELD_H + MARGIN - space::S1;
+    }
+
+    /// Écran peu haut : rétrécit la partie élastique et remonte tout ce qui est dessous.
+    fn fit(&mut self, avail: i32) {
+        let Some(k) = self.elastic else { return };
+        let (fr, ctl) = self.look.frames[k];
+        let cut = shrink(self.y, avail, fr.bottom - fr.top);
+        if cut == 0 {
+            return;
+        }
+        self.y -= cut;
+        self.look.frames[k].0.bottom -= cut;
+        for (r, _) in &mut self.look.frames {
+            if r.top >= fr.bottom {
+                r.top -= cut;
+                r.bottom -= cut;
+            }
+        }
+        unsafe {
+            let mut c = GetWindow(self.hwnd, GW_CHILD).ok();
+            while let Some(h) = c {
+                let mut r = [windows::Win32::Foundation::POINT::default(); 2];
+                let mut wr = RECT::default();
+                let _ = GetWindowRect(h, &mut wr);
+                (r[0].x, r[0].y, r[1].x, r[1].y) = (wr.left, wr.top, wr.right, wr.bottom);
+                windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(self.hwnd), &mut r);
+                let (w, height) = (r[1].x - r[0].x, r[1].y - r[0].y);
+                if h == ctl {
+                    let _ = SetWindowPos(h, None, 0, 0, w, height - self.s(cut), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                } else if r[0].y >= self.s(fr.bottom) {
+                    let _ = SetWindowPos(h, None, r[0].x, r[0].y - self.s(cut), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                c = GetWindow(h, GW_HWNDNEXT).ok();
+            }
+        }
     }
 
     fn finish_with_words(self, sink: Option<EventSink>, words: Vec<String>, focus: Option<HWND>) {
@@ -681,7 +764,7 @@ impl Builder {
     }
 
     fn finish_all(
-        self,
+        mut self,
         sink: Option<EventSink>,
         rules: Vec<Replacement>,
         words: Vec<String>,
@@ -689,11 +772,6 @@ impl Builder {
         focus: Option<HWND>,
     ) {
         unsafe {
-            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-            let mut rc = RECT { left: 0, top: 0, right: self.s(self.width), bottom: self.s(self.y) };
-            let _ = AdjustWindowRectEx(&mut rc, style, false, WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT);
-            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-            // Centré sur la zone de travail de l'écran principal.
             let mut work = RECT::default();
             let _ = SystemParametersInfoW(
                 SPI_GETWORKAREA,
@@ -701,6 +779,16 @@ impl Builder {
                 Some(&mut work as *mut RECT as *mut core::ffi::c_void),
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+            let mut frame = RECT::default();
+            let _ = AdjustWindowRectEx(&mut frame, style, false, WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT);
+            let avail = max_height(work.bottom - work.top) - (frame.bottom - frame.top);
+            self.fit((avail as i64 * 96 / self.dpi as i64) as i32);
+            if let Some(k) = self.elastic {
+                text_margins(self.look.frames[k].1, self.dpi);
+            }
+            let (w, h) = (self.s(self.width) + frame.right - frame.left, self.s(self.y) + frame.bottom - frame.top);
+            // Centré sur la zone de travail de l'écran principal.
             let x = work.left + ((work.right - work.left) - w).max(0) / 2;
             let y = work.top + ((work.bottom - work.top) - h).max(0) / 2;
             let _ = SetWindowPos(self.hwnd, None, paint::place_x(x), y, w, h, SWP_NOZORDER);
@@ -719,43 +807,54 @@ impl Builder {
     }
 }
 
-/// Barres de défilement sombres (thème « DarkMode_Explorer », Windows 10 1809+) ou normales.
-fn dark_scrollbars(h: HWND, dark: bool) {
+/// Marges d'un texte de plusieurs lignes dans son cadre (sans effet sur une liste).
+fn text_margins(edit: HWND, dpi: u32) {
+    let mut rc = RECT::default();
     unsafe {
-        let _ = if dark { SetWindowTheme(h, w!("DarkMode_Explorer"), PCWSTR::null()) } else { SetWindowTheme(h, PCWSTR::null(), PCWSTR::null()) };
+        if GetDlgCtrlID(edit) != ID_HISTORY_TEXT {
+            return;
+        }
+        let _ = GetClientRect(edit, &mut rc);
+        let (x, y) = (theme::px(space::S2, dpi), theme::px(6, dpi));
+        let r = RECT { left: x, top: y, right: rc.right - x, bottom: rc.bottom - y };
+        SendMessageW(edit, EM_SETRECT, None, Some(LPARAM(&r as *const RECT as isize)));
     }
 }
 
-// ------------------------------------------------------------------ dessin
-
+#[cfg(test)]
 thread_local! {
-    /// Pinceaux unis par couleur (peu nombreux, gardés pour la durée du processus).
-    static BRUSHES: RefCell<HashMap<u32, isize>> = RefCell::new(HashMap::new());
+    /// Hauteur d'écran imposée (essais d'un petit écran).
+    static SMALL_SCREEN: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
-fn brush(c: Rgb) -> HBRUSH {
-    let key = c.colorref().0;
-    BRUSHES.with(|b| {
-        let h = *b.borrow_mut().entry(key).or_insert_with(|| unsafe { CreateSolidBrush(c.colorref()) }.0 as isize);
-        HBRUSH(h as *mut core::ffi::c_void)
-    })
+/// Hauteur d'écran utilisable.
+fn max_height(work: i32) -> i32 {
+    #[cfg(test)]
+    if let Some(h) = SMALL_SCREEN.with(|s| s.get()) {
+        return h;
+    }
+    work
 }
+
+// ------------------------------------------------------------------ dessin
 
 fn look_of(h: HWND) -> Option<Look> {
     OPEN.with(|o| o.borrow().iter().find(|e| e.hwnd == h).map(|e| e.look.clone()))
 }
 
-/// Fond, en-tête nuit (logo, sur-titre, titre) et cadres des champs.
+/// Titre et cadres des champs.
 fn paint_dialog(c: &Canvas, rc: RECT, look: &Look) {
     let pal = c.pal;
     let p = |v: i32| c.px(v);
-    c.night_header(RECT { left: 0, top: 0, right: rc.right, bottom: p(HEADER_H) });
-    c.wordmark(p(MARGIN), p(16), 16);
-    c.text(&look.header_sub, RECT { left: p(MARGIN), top: p(40), right: rc.right - p(MARGIN), bottom: p(56) }, FontKind::Mono, size::LABEL, brand::ON_NIGHT_ACCENT, LINE);
-    c.text(&look.header_title, RECT { left: p(MARGIN), top: p(54), right: rc.right - p(MARGIN), bottom: p(HEADER_H - 6) }, FontKind::Strong, size::HEADING, brand::ON_NIGHT, LINE);
-    for r in &look.frames {
+    let title = RECT { left: p(MARGIN), top: p(TITLE_Y), right: rc.right - p(MARGIN), bottom: p(TITLE_Y + size::line(size::HEADING)) };
+    c.text(&look.title, title, FontKind::Strong, size::HEADING, pal.text, LINE);
+    let focus = unsafe { GetFocus() };
+    for (r, ctl) in &look.frames {
         let r = RECT { left: p(r.left), top: p(r.top), right: p(r.right), bottom: p(r.bottom) };
-        c.round_rect(r, theme::radius::SM, Some(pal.surface), Some(pal.line_strong));
+        c.round_rect(r, theme::radius::SM, Some(pal.bg), Some(pal.line_strong));
+        if *ctl == focus {
+            c.focus_ring(r, theme::radius::SM);
+        }
     }
 }
 
@@ -769,12 +868,19 @@ fn draw_item(hwnd: HWND, dis: &DRAWITEMSTRUCT) {
     if dis.CtlType == ODT_BUTTON {
         let style = look.buttons.get(&(dis.CtlID as i32)).copied().unwrap_or(ButtonStyle::Secondary);
         c.fill(r, pal.bg);
-        c.button(r, &window_text_of(dis.hwndItem), style, selected);
+        c.button(c.grow(r, -FOCUS_MARGIN), &get_text(dis.hwndItem), None, style, selected);
         if focused {
-            c.round_rect(r, theme::radius::SM, None, Some(pal.focus));
+            c.focus_ring(r, theme::radius::SM + FOCUS_MARGIN);
         }
+    } else if dis.CtlType == ODT_STATIC {
+        c.fill(r, pal.bg);
+        let role = look.roles.iter().find(|(h, _)| *h == dis.hwndItem).map_or(Role::Note, |(_, r)| *r);
+        let (kind, sz) = role.font();
+        // Un message d'état imprévu, trop long, finit par des points de suspension.
+        let max = (role == Role::Status).then_some(2);
+        c.paragraph(&get_text(dis.hwndItem), r, kind, sz, text_color(role, look.tone, &pal), max);
     } else if dis.CtlType == ODT_LISTBOX {
-        c.fill(r, pal.surface);
+        c.fill(r, pal.bg);
         if dis.itemID == u32::MAX {
             return;
         }
@@ -784,13 +890,9 @@ fn draw_item(hwnd: HWND, dis: &DRAWITEMSTRUCT) {
         if let Some(bg) = bg {
             c.round_rect(inner, theme::radius::XS, Some(bg), None);
         }
-        let tr = RECT { left: inner.left + c.px(space::S2), top: inner.top, right: inner.right - c.px(space::S2), bottom: inner.bottom };
+        let tr = RECT { left: r.left + c.px(space::S2), top: inner.top, right: r.right - c.px(space::S2), bottom: inner.bottom };
         c.text(&text, tr, if selected { FontKind::Strong } else { FontKind::Text }, size::BODY, fg, LINE);
     }
-}
-
-fn window_text_of(h: HWND) -> String {
-    get_text(h)
 }
 
 fn list_text(list: HWND, i: usize) -> String {
@@ -805,21 +907,29 @@ fn list_text(list: HWND, i: usize) -> String {
     }
 }
 
-/// Couleurs d'un contrôle texte selon son rôle : (texte, fond).
-fn ctl_colors(look: &Look, ctl: HWND, pal: &Palette) -> (Rgb, Rgb) {
-    match look.roles.iter().find(|(h, _)| *h == ctl).map(|(_, r)| *r) {
-        Some(Role::Label) => (pal.text_2, pal.bg),
-        Some(Role::Note) => (pal.text_3, pal.bg),
-        Some(Role::Status) => (pal.accent_text, pal.bg),
-        Some(Role::Field) => (pal.text, pal.surface),
-        None => (pal.text, pal.bg),
+fn text_color(role: Role, tone: Tone, pal: &Palette) -> Rgb {
+    match (role, tone) {
+        (Role::Label | Role::Field, _) => pal.text,
+        (Role::Intro, _) | (Role::Status, Tone::Info) => pal.text_2,
+        (Role::Note, _) => pal.text_3,
+        (Role::Status, Tone::Done) => pal.ok,
+        (Role::Status, Tone::Error) => pal.danger,
     }
 }
 
 // ------------------------------------------------------------------ procédure de fenêtre
 
-fn set_status(h: HWND, text: &str) {
-    set_text(child(h, ID_STATUS), text);
+fn set_status(h: HWND, tone: Tone, text: &str) {
+    OPEN.with(|o| {
+        if let Some(e) = o.borrow_mut().iter_mut().find(|e| e.hwnd == h) {
+            e.look.tone = tone;
+        }
+    });
+    let c = child(h, ID_STATUS);
+    set_text(c, text);
+    unsafe {
+        let _ = InvalidateRect(Some(c), None, false);
+    }
 }
 
 fn send(sink: &Option<EventSink>, r: DialogResult) {
@@ -846,12 +956,19 @@ fn snapshot(h: HWND) -> Option<(Option<EventSink>, Vec<Replacement>, Vec<String>
 }
 
 fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
+    if matches!((id, code), (ID_EDIT1..=ID_EDIT3 | ID_HISTORY_TEXT, EN_SETFOCUS | EN_KILLFOCUS) | (ID_LIST, LBN_SETFOCUS | LBN_KILLFOCUS)) {
+        // Contour de focus des cadres.
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+        }
+        return;
+    }
     let Some((sink, rules, words, validate)) = snapshot(h) else { return };
     match (kind, id) {
         (_, IDCANCEL) => close(h),
         (Kind::AddWord, IDOK) => match validate_word(&get_text(child(h, ID_EDIT1))) {
             Ok(word) => {
-                set_status(h, &format!("Ajouté : {word}"));
+                set_status(h, Tone::Done, &format!("Ajouté : {word}"));
                 send(&sink, DialogResult::AddWord(word));
                 let e = child(h, ID_EDIT1);
                 set_text(e, "");
@@ -859,23 +976,23 @@ fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
                     let _ = SetFocus(Some(e));
                 }
             }
-            Err(e) => set_status(h, &e),
+            Err(e) => set_status(h, Tone::Error, &e),
         },
         (Kind::AddWord, ID_REMOVE) => {
             let sel = unsafe { SendMessageW(child(h, ID_LIST), LB_GETCURSEL, None, None) }.0;
             match usize::try_from(sel).ok().and_then(|i| words.get(i)) {
                 Some(w) => {
-                    set_status(h, &format!("Retiré : {w}"));
+                    set_status(h, Tone::Done, &format!("Retiré : {w}"));
                     send(&sink, DialogResult::RemoveWord(w.clone()));
                 }
-                None => set_status(h, "Choisissez d'abord un mot dans la liste."),
+                None => set_status(h, Tone::Error, "Choisissez d'abord un mot dans la liste."),
             }
         }
         (Kind::Replacements, IDOK) => {
             let (fe, te) = (child(h, ID_EDIT1), child(h, ID_EDIT2));
             match validate_replacement(&get_text(fe), &get_text(te), &rules) {
                 Ok(r) => {
-                    set_status(h, &format!("Ajouté : {}", replacement_line(&r)));
+                    set_status(h, Tone::Done, &format!("Ajouté : {}", replacement_line(&r)));
                     send(&sink, DialogResult::AddReplacement(r));
                     set_text(fe, "");
                     set_text(te, "");
@@ -883,17 +1000,17 @@ fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
                         let _ = SetFocus(Some(fe));
                     }
                 }
-                Err(e) => set_status(h, &e),
+                Err(e) => set_status(h, Tone::Error, &e),
             }
         }
         (Kind::Replacements, ID_REMOVE) => {
             let sel = unsafe { SendMessageW(child(h, ID_LIST), LB_GETCURSEL, None, None) }.0;
             match usize::try_from(sel).ok().and_then(|i| rules.get(i)) {
                 Some(r) => {
-                    set_status(h, &format!("Supprimé : {}", replacement_line(r)));
+                    set_status(h, Tone::Done, &format!("Supprimé : {}", replacement_line(r)));
                     send(&sink, DialogResult::RemoveReplacement { from: r.from.clone() });
                 }
-                None => set_status(h, "Choisissez d'abord une règle dans la liste."),
+                None => set_status(h, Tone::Error, "Choisissez d'abord une règle dans la liste."),
             }
         }
         (Kind::Replacements, ID_LIST) if code == LBN_SELCHANGE => {
@@ -911,11 +1028,11 @@ fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
                     send(&sink, DialogResult::SetHotkeys(hk));
                     close(h);
                 }
-                Err(e) => set_status(h, &e),
+                Err(e) => set_status(h, Tone::Error, &e),
             }
         }
         (Kind::Pair, IDOK) => {
-            set_status(h, "Recherche relancée…");
+            set_status(h, Tone::Info, "Recherche relancée…");
             send(
                 &sink,
                 DialogResult::PairSearch { host: get_text(child(h, ID_EDIT1)).trim().to_string(), screen: get_text(child(h, ID_EDIT2)).trim().to_string() },
@@ -927,7 +1044,7 @@ fn on_command(h: HWND, kind: Kind, id: i32, code: u32) {
             unsafe {
                 SendMessageW(e, WM_COPY, None, None);
             }
-            set_status(h, "Commande copiée : collez-la dans un terminal de la machine Linux (Ctrl+Maj+V).");
+            set_status(h, Tone::Done, "Commande copiée. Dans le terminal Linux, collez-la avec Ctrl+Maj+V.");
         }
         (Kind::History, IDOK) => close(h),
         (Kind::History, ID_COPY_ALL) => {
@@ -973,19 +1090,14 @@ unsafe extern "system" fn dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             LRESULT(0)
         }
         (WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX, _) => {
-            let pal = *theme::current();
-            let look = look_of(hwnd).unwrap_or_default();
-            let (fg, bg) = if msg == WM_CTLCOLORLISTBOX {
-                (pal.text, pal.surface)
-            } else {
-                ctl_colors(&look, HWND(lparam.0 as *mut core::ffi::c_void), &pal)
-            };
+            // Champs (en lecture seule : STATIC) et listes ; les textes sont dessinés par WM_DRAWITEM.
+            let pal = theme::current();
             let dc = HDC(wparam.0 as *mut core::ffi::c_void);
             unsafe {
-                SetTextColor(dc, fg.colorref());
-                SetBkColor(dc, bg.colorref());
+                SetTextColor(dc, pal.text.colorref());
+                SetBkColor(dc, pal.bg.colorref());
             }
-            LRESULT(brush(bg).0 as isize)
+            LRESULT(paint::brush(pal.bg).0 as isize)
         }
         (WM_DRAWITEM, _) => {
             // SAFETY : lparam pointe sur un DRAWITEMSTRUCT valide pendant le message.
@@ -1009,7 +1121,7 @@ unsafe extern "system" fn dialog_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             if let Some(look) = look_of(hwnd) {
                 for (h, role) in &look.roles {
                     if *role == Role::Field {
-                        dark_scrollbars(*h, dark);
+                        paint::dark_scrollbars(*h, dark);
                     }
                 }
             }
@@ -1061,6 +1173,84 @@ mod tests {
         assert!(validate_replacement("SOATEK", "Sooatek", &existing).is_err());
         // Même forme fautive, nouvelle cible : autorisé (l'App remplace la règle).
         assert!(validate_replacement("soatek", "SOOATEK", &existing).is_ok());
+    }
+
+    #[test]
+    fn partie_elastique() {
+        assert_eq!(shrink(500, 600, 172), 0);
+        assert_eq!(shrink(560, 500, 172), 60);
+        // Jamais sous la hauteur minimale.
+        assert_eq!(shrink(900, 500, 172), 172 - ELASTIC_MIN);
+        assert_eq!(shrink(900, 500, 60), 0);
+    }
+
+    /// Écran peu haut : la liste rétrécit, les boutons restent dans la fenêtre et sous la liste.
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn petit_ecran_boutons_visibles() {
+        use crate::ui::meeting_window::tests::{apercu_dir, pump};
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        let screen = theme::px(440, dpi);
+        SMALL_SCREEN.with(|s| s.set(Some(screen)));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        open_add_word(None, &["Sooatek".to_string(), "Nosy Be".to_string()], EventSink::detached(tx));
+        SMALL_SCREEN.with(|s| s.set(None));
+        pump(150);
+        let h = find(Kind::AddWord).unwrap();
+        let rect = |c: HWND| {
+            let mut r = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(c, &mut r);
+            }
+            r
+        };
+        let (win, list, status, ok) = (rect(h), rect(child(h, ID_LIST)), rect(child(h, ID_STATUS)), rect(child(h, IDOK)));
+        paint::capture_png(h, &apercu_dir().join("dialogue-petit-ecran-clair.png")).unwrap();
+        close_all();
+        pump(50);
+        paint::OFFSCREEN.with(|o| o.set(false));
+        assert!(win.bottom - win.top <= screen, "fenêtre de {} px pour {screen}", win.bottom - win.top);
+        assert!(list.bottom < status.top && status.bottom <= ok.top + theme::px(FOCUS_MARGIN, dpi) && ok.bottom < win.bottom);
+    }
+
+    /// Thème changé fenêtre ouverte : même image qu'une fenêtre ouverte directement en sombre.
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn changement_de_theme_fenetre_ouverte() {
+        use crate::ui::meeting_window::tests::pump;
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let sink = EventSink::detached(tx);
+        let open = || {
+            open_add_word(None, &["Sooatek".to_string()], sink.clone());
+            pump(250);
+        };
+        theme::force_dark(Some(false));
+        open();
+        let clair = paint::capture_rgb(find(Kind::AddWord).unwrap());
+        theme::force_dark(Some(true));
+        unsafe { SendMessageW(find(Kind::AddWord).unwrap(), WM_THEMECHANGED, None, None) };
+        pump(250);
+        let change = paint::capture_rgb(find(Kind::AddWord).unwrap());
+        close_all();
+        pump(50);
+        open();
+        let sombre = paint::capture_rgb(find(Kind::AddWord).unwrap());
+        close_all();
+        pump(50);
+        theme::force_dark(None);
+        paint::OFFSCREEN.with(|o| o.set(false));
+        let ecart = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) > 8).count() * 1000 / a.len();
+        assert!(ecart(&clair.2, &sombre.2) > 800);
+        // Au plus quelques pixels : curseur de saisie, animation de la barre de titre.
+        assert!(ecart(&change.2, &sombre.2) <= 1, "{} pour mille", ecart(&change.2, &sombre.2));
     }
 
     fn ok_validator(s: &str) -> Result<(), String> {
@@ -1193,7 +1383,7 @@ mod tests {
                     unsafe {
                         SendMessageW(child(h, ID_LIST), LB_SETCURSEL, Some(WPARAM(1)), None);
                     }
-                    set_status(h, "Ajouté : so a tek  →  Sooatek");
+                    set_status(h, Tone::Done, "Ajouté : so a tek  →  Sooatek");
                     pump(100);
                 }
                 paint::capture_png(h, &apercu_dir().join(format!("{name}-{suffix}.png"))).unwrap();

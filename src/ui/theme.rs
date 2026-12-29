@@ -1,14 +1,10 @@
 //! Charte graphique Sooatek (sooatek.com) : valeurs centralisées pour toute l'interface.
 //!
-//! Source : `src/styles/tokens.css` du site (couleurs, rayons, espacements, polices). Le thème
-//! clair ou sombre suit le réglage Windows « mode des applications » (`AppsUseLightTheme`).
-//! Polices : Inter (texte) et JetBrains Mono (horodatages, étiquettes), embarquées et chargées
-//! en mémoire (`AddFontMemResourceEx`) ; repli Segoe UI / Consolas.
-//!
-//! Ce module ne dépend d'aucune fenêtre : les autres éléments de l'interface le réutiliseront.
+//! Clair (valeurs du site, par défaut), sombre ardoise ou comme Windows : réglage `[ui] apparence`.
+//! Polices : Inter (texte) et JetBrains Mono (heures, chronomètre, raccourcis, commande Linux),
+//! embarquées et chargées en mémoire (`AddFontMemResourceEx`) ; repli Segoe UI / Consolas.
 
-// Jetons complets de la charte : certains ne servent pas encore (passe de charte à venir sur le
-// reste de l'interface).
+// Jetons complets de la charte : certains ne servent pas encore.
 #![allow(dead_code)]
 
 use std::cell::RefCell;
@@ -56,22 +52,12 @@ pub fn contrast(a: Rgb, b: Rgb) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-/// Couleurs de marque, identiques dans les deux thèmes.
+/// Couleurs de marque, identiques dans les deux thèmes (`NIGHT_*` : tuile de l'icône seulement).
 pub mod brand {
     use super::Rgb;
     pub const BRAND: Rgb = Rgb::hex(0x3b82f6);
-    pub const NIGHT_0: Rgb = Rgb::hex(0x0a1b3d);
     pub const NIGHT_1: Rgb = Rgb::hex(0x13316e);
     pub const NIGHT_2: Rgb = Rgb::hex(0x2a5fcc);
-    /// Dégradé « nuit » des en-têtes : 160°, arrêts à 0 %, 55 %, 100 %.
-    pub const GRAD_NIGHT_ANGLE_DEG: f32 = 160.0;
-    pub const GRAD_NIGHT: [(f32, Rgb); 3] = [(0.0, NIGHT_0), (0.55, NIGHT_1), (1.0, NIGHT_2)];
-    /// Texte sur fond nuit.
-    pub const ON_NIGHT: Rgb = Rgb::hex(0xffffff);
-    pub const ON_NIGHT_2: Rgb = Rgb::hex(0xc3d2ee);
-    pub const ON_NIGHT_ACCENT: Rgb = Rgb::hex(0x8fb6ff);
-    /// Filet sur fond nuit (blanc à 14 % sur NIGHT_0).
-    pub const ON_NIGHT_LINE: Rgb = Rgb(0x2f, 0x3d, 0x5a);
 }
 
 /// Jeu de couleurs d'un thème.
@@ -93,7 +79,10 @@ pub struct Palette {
     pub btn_text: Rgb,
     pub ok: Rgb,
     pub ok_bg: Rgb,
+    pub warn: Rgb,
+    pub warn_bg: Rgb,
     pub danger: Rgb,
+    pub danger_bg: Rgb,
     pub focus: Rgb,
 }
 
@@ -114,28 +103,35 @@ pub const LIGHT: Palette = Palette {
     btn_text: Rgb::hex(0xffffff),
     ok: Rgb::hex(0x14774f),
     ok_bg: Rgb::hex(0xe8f6ef),
+    warn: Rgb::hex(0x8a4b00),
+    warn_bg: Rgb::hex(0xfff4e0),
     danger: Rgb::hex(0xb42318),
+    danger_bg: Rgb::hex(0xfdecea),
     focus: Rgb::hex(0x3b82f6),
 };
 
+/// Sombre ardoise.
 pub const DARK: Palette = Palette {
     dark: true,
-    bg: Rgb::hex(0x07122b),
-    bg_subtle: Rgb::hex(0x0b1a3a),
-    surface: Rgb::hex(0x10234b),
-    line: Rgb::hex(0x1a3263),
-    line_strong: Rgb::hex(0x5f7298),
-    text: Rgb::hex(0xeaf0fa),
-    text_2: Rgb::hex(0xb3c0d8),
-    text_3: Rgb::hex(0x8c9ab6),
+    bg: Rgb::hex(0x12151c),
+    bg_subtle: Rgb::hex(0x181c25),
+    surface: Rgb::hex(0x1e232d),
+    line: Rgb::hex(0x2c323e),
+    line_strong: Rgb::hex(0x6f7a8f),
+    text: Rgb::hex(0xeceff5),
+    text_2: Rgb::hex(0xbac2d0),
+    text_3: Rgb::hex(0x97a1b3),
     accent_text: Rgb::hex(0x7eaaff),
-    accent_soft: Rgb::hex(0x13295a),
+    accent_soft: Rgb::hex(0x22304d),
     btn: Rgb::hex(0x2a5fcc),
     btn_hover: Rgb::hex(0x3570e0),
     btn_text: Rgb::hex(0xffffff),
     ok: Rgb::hex(0x4fd39b),
-    ok_bg: Rgb::hex(0x0d2a24),
+    ok_bg: Rgb::hex(0x14291f),
+    warn: Rgb::hex(0xf5c26b),
+    warn_bg: Rgb::hex(0x2b2212),
     danger: Rgb::hex(0xff8a7a),
+    danger_bg: Rgb::hex(0x331c1c),
     focus: Rgb::hex(0x7eaaff),
 };
 
@@ -156,9 +152,12 @@ thread_local! {
 /// Réglage `[ui] apparence` : 0 clair, 1 sombre, 2 comme Windows.
 static APPARENCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Applique `[ui] apparence` (démarrage et changement du réglage).
+/// Applique `[ui] apparence` (démarrage et changement du réglage). Les fenêtres ouvertes se
+/// redessinent : à appeler depuis le thread principal.
 pub fn set_apparence(a: crate::types::Apparence) {
-    APPARENCE.store(a as u8, std::sync::atomic::Ordering::Relaxed);
+    if APPARENCE.swap(a as u8, std::sync::atomic::Ordering::Relaxed) != a as u8 {
+        crate::ui::paint::prevenir_du_theme();
+    }
 }
 
 /// Vrai si l'interface doit être sombre maintenant.
@@ -182,10 +181,6 @@ pub fn current() -> &'static Palette {
 
 // ======================================================================= intervenants
 
-/// Couleur de « Moi » : la marque. Comme texte courant, `--brand` n'a pas le contraste AA sur
-/// fond clair (3,68) : l'étiquette utilise alors `accent_text`, la pastille garde la marque.
-pub const SELF_CHIP: Rgb = brand::BRAND;
-
 /// Palette des autres intervenants (clair, sombre) : contraste AA (≥ 4,5) sur `bg`, `bg_subtle`
 /// et `surface` de chaque thème (vérifié par test). Ordre choisi pour que deux intervenants
 /// voisins se distinguent bien.
@@ -206,7 +201,7 @@ pub fn speaker_color(index: usize, p: &Palette) -> Rgb {
     if p.dark { d } else { l }
 }
 
-/// Couleur de texte de l'étiquette « Moi ».
+/// Couleur de « Moi » (la marque seule n'a pas le contraste AA sur fond clair : 3,68).
 pub fn self_label_color(p: &Palette) -> Rgb {
     p.accent_text
 }
@@ -236,13 +231,33 @@ pub mod size {
     pub const LABEL: i32 = 12; // --fs-label (0,8125 rem) ramené à l'échelle d'une appli
     pub const SMALL: i32 = 13;
     pub const BODY: i32 = 14;
+    /// Texte d'une réunion.
+    pub const TRANSCRIPT: i32 = 15;
     pub const TITLE: i32 = 16;
-    pub const HEADING: i32 = 19;
+    pub const HEADING: i32 = 22;
+
+    /// Hauteur de ligne d'une taille de texte (px logiques).
+    pub fn line(size: i32) -> i32 {
+        match size {
+            ..=12 => 18,
+            13 => 19,
+            14 => 21,
+            15 => 23,
+            16 => 22,
+            _ => size * 28 / 22,
+        }
+    }
 }
 
 /// Mise à l'échelle DPI d'une valeur logique.
 pub fn px(v: i32, dpi: u32) -> i32 {
     ((v as i64 * dpi.max(96) as i64 + 48) / 96) as i32
+}
+
+/// Valeur logique, arrondie vers le haut, d'une mesure en pixels physiques.
+pub fn logical(v: i32, dpi: u32) -> i32 {
+    let d = dpi.max(96) as i64;
+    ((v as i64 * 96 + d - 1) / d) as i32
 }
 
 // ======================================================================= polices
@@ -261,7 +276,7 @@ pub enum FontKind {
     Text,
     /// Inter 600.
     Strong,
-    /// JetBrains Mono 500 (horodatages, étiquettes).
+    /// JetBrains Mono 500 (heures, chronomètre, raccourcis, commandes).
     Mono,
 }
 
@@ -334,77 +349,52 @@ pub fn font(kind: FontKind, size_px: i32) -> HFONT {
     })
 }
 
-// ======================================================================= logo
-
-static WORDMARK: [(u32, &[u8]); 6] = [
-    (16, include_bytes!("../../assets/ui/wordmark-16.rgba")),
-    (20, include_bytes!("../../assets/ui/wordmark-20.rgba")),
-    (24, include_bytes!("../../assets/ui/wordmark-24.rgba")),
-    (28, include_bytes!("../../assets/ui/wordmark-28.rgba")),
-    (32, include_bytes!("../../assets/ui/wordmark-32.rgba")),
-    (40, include_bytes!("../../assets/ui/wordmark-40.rgba")),
-];
-
-/// Logo « sooatek » (wordmark) BLANC pour les fonds nuit, rastérisé à la hauteur disponible la
-/// plus proche (≤ `height_px` si possible) : (largeur, hauteur, pixels BGRA prémultipliés).
-pub fn wordmark_white(height_px: i32) -> (i32, i32, Vec<u8>) {
-    let pick = WORDMARK.iter().rev().find(|(h, _)| *h as i32 <= height_px).unwrap_or(&WORDMARK[0]);
-    let data = pick.1;
-    let w = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as i32;
-    let h = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as i32;
-    let mut out = Vec::with_capacity((w * h * 4) as usize);
-    for px in data[8..].chunks_exact(4) {
-        let a = px[3] as u32;
-        let pm = |c: u8| ((c as u32 * a + 127) / 255) as u8;
-        out.extend_from_slice(&[pm(px[2]), pm(px[1]), pm(px[0]), px[3]]);
-    }
-    (w, h, out)
-}
-
-// ======================================================================= dégradé
-
-/// Couleur du dégradé nuit (160°) au point (x, y) d'un rectangle w × h (géométrie CSS :
-/// longueur du dégradé = |w sin a| + |h cos a|, centré).
-pub fn night_gradient_at(x: f32, y: f32, w: f32, h: f32) -> Rgb {
-    let a = brand::GRAD_NIGHT_ANGLE_DEG.to_radians();
-    let (dx, dy) = (a.sin(), -a.cos()); // 0° = vers le haut, 90° = vers la droite
-    let len = (w * dx).abs() + (h * dy).abs();
-    let t = (((x - w / 2.0) * dx + (y - h / 2.0) * dy) / len + 0.5).clamp(0.0, 1.0);
-    let stops = brand::GRAD_NIGHT;
-    for k in 1..stops.len() {
-        let (p0, c0) = stops[k - 1];
-        let (p1, c1) = stops[k];
-        if t <= p1 {
-            return c0.mix(c1, (t - p0) / (p1 - p0));
-        }
-    }
-    stops[stops.len() - 1].1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn contrastes_aa_des_intervenants() {
+    fn contrastes_aa() {
         for p in [&LIGHT, &DARK] {
-            for (i, _) in SPEAKERS.iter().enumerate() {
-                let c = speaker_color(i + 1, p);
-                for bg in [p.bg, p.bg_subtle, p.surface] {
-                    let r = contrast(c, bg);
-                    assert!(r >= 4.5, "intervenant {} ({c:?}) sur {bg:?} (sombre : {}) : {r:.2}", i + 1, p.dark);
+            let aa = |quoi: &str, texte: Rgb, fond: Rgb, seuil: f64| {
+                let r = contrast(texte, fond);
+                assert!(r >= seuil, "{quoi} (sombre : {}) : {texte:?} sur {fond:?} = {r:.2}", p.dark);
+            };
+            for fond in [p.bg, p.bg_subtle, p.surface] {
+                for i in 1..=SPEAKERS.len() {
+                    aa(&format!("intervenant {i}"), speaker_color(i, p), fond, 4.5);
                 }
+                aa("« Moi »", self_label_color(p), fond, 4.5);
+                aa("texte", p.text, fond, 7.0);
+                aa("texte 2", p.text_2, fond, 4.5);
+                aa("texte 3", p.text_3, fond, 4.5);
+                aa("lien", p.accent_text, fond, 4.5);
+                aa("vert", p.ok, fond, 4.5);
+                aa("ambre", p.warn, fond, 4.5);
+                aa("rouge", p.danger, fond, 4.5);
+                // Contours utiles (champs, boutons, focus) : 3:1.
+                aa("contour", p.line_strong, fond, if fond == p.bg_subtle { 2.8 } else { 3.0 });
+                aa("focus", p.focus, fond, 3.0);
             }
-            for bg in [p.bg, p.bg_subtle, p.surface] {
-                assert!(contrast(self_label_color(p), bg) >= 4.5, "« Moi » (sombre : {})", p.dark);
-                assert!(contrast(p.text, bg) >= 7.0);
-                assert!(contrast(p.text_3, bg) >= 4.5, "text-3 (sombre : {})", p.dark);
+            for (quoi, texte, fond) in [
+                ("bouton", p.btn_text, p.btn),
+                ("bouton survolé", p.btn_text, p.btn_hover),
+                ("choix actif", p.accent_text, p.accent_soft),
+                ("bouton secondaire survolé", p.text, p.accent_soft),
+                ("segment survolé", p.text_2, p.accent_soft),
+                ("bouton rouge survolé", p.danger, p.accent_soft),
+                ("étiquette verte", p.ok, p.ok_bg),
+                ("étiquette ambre", p.warn, p.warn_bg),
+                ("étiquette rouge", p.danger, p.danger_bg),
+                ("bandeau", p.text, p.accent_soft),
+                ("bandeau vert", p.text, p.ok_bg),
+                ("bandeau rouge", p.text, p.danger_bg),
+            ] {
+                aa(quoi, texte, fond, 4.5);
             }
-            assert!(contrast(p.btn_text, p.btn) >= 4.5);
         }
         // La marque seule n'atteint pas l'AA en texte sur blanc (d'où accent_text pour « Moi »).
-        assert!(contrast(SELF_CHIP, LIGHT.bg) < 4.5);
-        assert!(contrast(brand::ON_NIGHT_2, brand::NIGHT_1) >= 4.5);
+        assert!(contrast(brand::BRAND, LIGHT.bg) < 4.5);
     }
 
     #[test]
@@ -414,22 +404,7 @@ mod tests {
         assert_eq!(radius::MD, 12);
         assert_eq!(space::S5, 24);
         assert_eq!(px(12, 144), 18);
-    }
-
-    #[test]
-    fn degrade_nuit() {
-        // haut-gauche : début ; bas-droite : fin (160° ≈ vers le bas, un peu à droite)
-        assert_eq!(night_gradient_at(0.0, 0.0, 400.0, 60.0), brand::NIGHT_0.mix(brand::NIGHT_1, 0.0));
-        let end = night_gradient_at(400.0, 60.0, 400.0, 60.0);
-        assert_eq!(end, brand::NIGHT_2);
-    }
-
-    #[test]
-    fn logo_premultiplie() {
-        let (w, h, px) = wordmark_white(22);
-        assert_eq!(h, 20);
-        assert_eq!(px.len(), (w * h * 4) as usize);
-        assert!(px.chunks_exact(4).all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
-        assert!(px.chunks_exact(4).any(|p| p[3] == 255));
+        assert_eq!((logical(18, 144), logical(19, 144), logical(19, 96)), (12, 13, 19));
+        assert_eq!((size::line(size::BODY), size::line(size::HEADING)), (21, 28));
     }
 }
