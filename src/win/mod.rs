@@ -8,13 +8,16 @@
 
 pub mod autostart;
 pub mod clipboard;
+pub mod admin;
 pub mod foreground;
 pub mod hotkeys;
 pub mod inject;
 pub mod instance;
+pub mod orthographe;
 pub mod selection;
 pub mod ptt;
 pub mod session;
+pub mod souris;
 pub mod synergy;
 pub mod userinput;
 

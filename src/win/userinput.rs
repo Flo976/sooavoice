@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
@@ -30,6 +30,8 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Comme `SEQ`, mais compte AUSSI les combinaisons avec Ctrl / Alt / Win (Ctrl+Z, Ctrl+←, Ctrl+V,
 /// Alt+Tab…) : tout ce qui a pu déplacer le curseur ou changer le texte. Sert à « Sooaclean ».
 static STRICT_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Clics seuls : ils peuvent changer de champ sans changer de fenêtre.
+static CLICS: AtomicU64 = AtomicU64::new(0);
 /// Dernière fenêtre au premier plan qui n'est ni à Sooavoice ni au shell (HWND en entier).
 static LAST_REAL_FG: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
@@ -46,6 +48,11 @@ pub fn seq() -> u64 {
 /// exclues). Tant qu'il ne change pas, l'utilisateur n'a rien tapé ni cliqué.
 pub fn strict_seq() -> u64 {
     STRICT_SEQ.load(Ordering::Relaxed)
+}
+
+/// Nombre de clics réels de l'utilisateur.
+pub fn clics() -> u64 {
+    CLICS.load(Ordering::Relaxed)
 }
 
 /// Vrai si le compteur fonctionne.
@@ -173,6 +180,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         // SAFETY : lparam pointe sur un MSLLHOOKSTRUCT pour WH_MOUSE_LL.
         let s = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if s.flags & LLMHF_INJECTED == 0 && !own_window_at(s.pt) {
+            CLICS.fetch_add(1, Ordering::Relaxed);
             SEQ.fetch_add(1, Ordering::Relaxed);
             STRICT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
@@ -181,9 +189,16 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 fn own_window_at(pt: POINT) -> bool {
+    // SAFETY : lecture sans effet de bord.
+    a_nous(unsafe { WindowFromPoint(pt) })
+}
+
+/// Fenêtre de Sooavoice ? On remonte à la fenêtre racine : la page de la grande fenêtre appartient
+/// au processus de WebView2 (`msedgewebview2.exe`).
+fn a_nous(h: HWND) -> bool {
     // SAFETY : lectures sans effet de bord.
     unsafe {
-        let h = WindowFromPoint(pt);
+        let h = GetAncestor(h, GA_ROOT);
         if h.is_invalid() {
             return false;
         }
@@ -194,7 +209,12 @@ fn own_window_at(pt: POINT) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// Pour l'essai de la grande fenêtre (fenêtre enfant d'un autre processus).
+    pub(crate) fn a_nous(h: windows::Win32::Foundation::HWND) -> bool {
+        super::a_nous(h)
+    }
+
     #[test]
     fn modificateurs() {
         for vk in [0x10, 0x11, 0x12, 0x5B, 0xA0, 0xA5] {

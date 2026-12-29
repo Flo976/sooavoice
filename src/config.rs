@@ -43,6 +43,8 @@ pub struct Config {
     pub meeting: MeetingSettings,
     /// Mode pilote (ordres vocaux exécutés sur l'écran).
     pub pilot: PilotSettings,
+    /// Correcteur local (« Amboary »).
+    pub correcteur: CorrectorSettings,
     /// Relais appairés (machines Linux atteintes par Synergy). Dernier champ : tableaux `[[relays]]`.
     pub relays: Vec<RelaySettings>,
     /// Vrai si `migrate` a modifié des réglages au chargement (à réenregistrer).
@@ -65,6 +67,7 @@ impl Default for Config {
             log: Default::default(),
             meeting: Default::default(),
             pilot: Default::default(),
+            correcteur: Default::default(),
             relays: Vec::new(),
             migrated: false,
         }
@@ -330,6 +333,15 @@ impl Config {
             e.language = d.engine.language.clone();
             w.push(fix("engine.language", &format!("doit être \"fr\" (trouvé « {was} »)"), &e.language));
         }
+        // Langue de la dictée : "fr" ou "mg" (mode malgache) ; toute autre valeur → "fr".
+        let lang = e.dictation_language.trim().to_ascii_lowercase();
+        if lang != "fr" && lang != "mg" {
+            let was = e.dictation_language.clone();
+            e.dictation_language = d.engine.dictation_language.clone();
+            w.push(fix("engine.dictation_language", &format!("attendu \"fr\" ou \"mg\" (trouvé « {was} »)"), &e.dictation_language));
+        } else if lang != e.dictation_language {
+            e.dictation_language = lang;
+        }
         clamp_u32(&mut e.gpu_beam_size, 1, 8, "engine.gpu_beam_size", &mut w);
         clamp_u32(&mut e.max_prompt_chars, 0, 2_000, "engine.max_prompt_chars", &mut w);
 
@@ -359,8 +371,20 @@ impl Config {
         c.fafao_daholo_variants =
             clean_variants(std::mem::take(&mut c.fafao_daholo_variants), "fafao_daholo_variants", 4, 28, &mut w);
         c.alefa_variants = clean_variants(std::mem::take(&mut c.alefa_variants), "alefa_variants", 3, 24, &mut w);
+        c.amboary_variants = clean_variants(std::mem::take(&mut c.amboary_variants), "amboary_variants", 3, 24, &mut w);
+        c.colle_variants = clean_variants(std::mem::take(&mut c.colle_variants), "colle_variants", 3, 24, &mut w);
+        c.efface_variants = clean_variants(std::mem::take(&mut c.efface_variants), "efface_variants", 3, 24, &mut w);
+        c.efface_tout_variants =
+            clean_variants(std::mem::take(&mut c.efface_tout_variants), "efface_tout_variants", 4, 28, &mut w);
+        c.envoie_variants = clean_variants(std::mem::take(&mut c.envoie_variants), "envoie_variants", 3, 24, &mut w);
         clamp_u32(&mut c.clean_words, 1, 10, "commands.clean_words", &mut w);
         clamp_u32(&mut c.enter_min_pause_ms, 0, 10_000, "commands.enter_min_pause_ms", &mut w);
+        let k = &mut self.correcteur;
+        clamp_u32(&mut k.arret_minutes, 0, 1_440, "correcteur.arret_minutes", &mut w);
+        if k.delai_ms != 0 {
+            clamp_u32(&mut k.delai_ms, 500, 30_000, "correcteur.delai_ms", &mut w);
+        }
+        clamp_u32(&mut k.delai_silence_s, 1, 10, "correcteur.delai_silence_s", &mut w);
 
         // Mode pilote.
         let p = &mut self.pilot;
@@ -534,6 +558,16 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une majuscule ou une faute de frappe ne doit pas faire rejeter tout le fichier.
+    #[test]
+    fn apparence_tolerante() {
+        use crate::types::Apparence;
+        for (ecrit, lu) in [("Sombre", Apparence::Sombre), (" windows ", Apparence::Windows), ("auto", Apparence::Clair)] {
+            let (c, _) = Config::from_toml_str(&format!("[ui]\napparence = \"{ecrit}\"\nfloat_size = 64\n")).unwrap();
+            assert_eq!((c.ui.apparence, c.ui.float_size), (lu, 64), "{ecrit}");
+        }
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -723,9 +757,11 @@ mod tests {
 
     #[test]
     fn mvp_limits_and_migration() {
-        let text = "[engine]\nlanguage = \"auto\"\n\n[history]\nretention_days = 365\n\n[injection]\ncontinuation_case = \"keep\"\n";
+        let text = "[engine]\nlanguage = \"auto\"\ndictation_language = \"MG\"\n\n[history]\nretention_days = 365\n\n[injection]\ncontinuation_case = \"keep\"\n";
         let (c, w) = Config::from_toml_str(text).unwrap();
         assert_eq!(c.engine.language, "fr");
+        // Dictée en malgache gardée (casse normalisée, sans avertissement) ; Whisper reste en français.
+        assert_eq!(c.engine.dictation_language, "mg");
         assert_eq!(c.history.retention_days, 30);
         assert_eq!(c.injection.continuation_case, "smart");
         assert!(c.migrated);
@@ -741,6 +777,18 @@ mod tests {
         let (c, w) = Config::from_toml_str(&text).unwrap();
         assert_eq!(c.injection.continuation_case, "keep");
         assert!(!c.migrated && w.is_empty(), "{w:?}");
+    }
+
+    #[test]
+    fn dictation_language_setting() {
+        assert_eq!(Config::default().engine.dictation_language, "fr");
+        // Ancien fichier sans le champ : français.
+        let (c, w) = Config::from_toml_str("version = 2\n\n[engine]\nuse_prompt = true\n").unwrap();
+        assert_eq!(c.engine.dictation_language, "fr");
+        assert!(w.iter().all(|m| !m.contains("dictation_language")), "{w:?}");
+        let (c, w) = Config::from_toml_str("[engine]\ndictation_language = \"en\"\n").unwrap();
+        assert_eq!(c.engine.dictation_language, "fr");
+        assert!(w.iter().any(|m| m.contains("engine.dictation_language")), "{w:?}");
     }
 
     #[test]
@@ -795,6 +843,7 @@ mod tests {
         let c = Config::default();
         assert!(!c.commands.legacy_sooa);
         assert!(c.commands.apetaho_variants.is_empty() && c.commands.alefa_variants.is_empty());
+        assert!(c.commands.correct_enabled && c.commands.amboary_variants.is_empty());
         // Config de Florent avant la migration : ses variantes « Sooa » sont gardées (inactives).
         let text = "[commands]\npaste_variants = [\"soit col\", \"so colle\"]\nclean_variants = [\"so clean\"]\n";
         let (c, w) = Config::from_toml_str(text).unwrap();
@@ -803,16 +852,36 @@ mod tests {
         assert_eq!(c.commands.paste_variants, vec!["soit col".to_string(), "so colle".to_string()]);
         let text = "[commands]\nlegacy_sooa = true\napetaho_variants = [\"Apetahou\", \"Apetahou\"]\n\
                     fafao_variants = [\"Fafaw\"]\nfafao_daholo_variants = [\"Fafa o da olo\", \"une phrase bien trop longue pour une commande\"]\n\
-                    alefa_variants = [\"Halefa\"]\n";
+                    alefa_variants = [\"Halefa\"]\namboary_variants = [\"Ambo ari\", \"Ambo ari\", \"une phrase bien trop longue pour une commande\"]\n";
         let (c, w) = Config::from_toml_str(text).unwrap();
         assert!(c.commands.legacy_sooa);
         assert_eq!(c.commands.apetaho_variants, vec!["Apetahou".to_string()]);
         assert_eq!(c.commands.fafao_variants, vec!["Fafaw".to_string()]);
         assert_eq!(c.commands.fafao_daholo_variants, vec!["Fafa o da olo".to_string()]);
         assert_eq!(c.commands.alefa_variants, vec!["Halefa".to_string()]);
-        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(c.commands.amboary_variants, vec!["Ambo ari".to_string()]);
+        assert_eq!(w.len(), 2, "{w:?}");
         let t = c.to_toml_string().unwrap();
-        assert!(t.contains("legacy_sooa = true") && t.contains("alefa_variants"), "{t}");
+        assert!(t.contains("legacy_sooa = true") && t.contains("alefa_variants") && t.contains("amboary_variants"), "{t}");
+    }
+
+    #[test]
+    fn variantes_du_mode_malgache_a_part() {
+        // Clés distinctes : les variantes malgaches (Apetaho…) ne sont pas touchées.
+        let text = "[commands]\napetaho_variants = [\"Apetahou\"]\ncolle_variants = [\"kaolah\", \"kaolah\"]\n\
+                    efface_variants = [\"efasah\"]\nefface_tout_variants = [\"efa sy toha\", \"une phrase bien trop longue pour une commande\"]\n\
+                    envoie_variants = [\"anvoah\"]\n";
+        let (c, w) = Config::from_toml_str(text).unwrap();
+        assert_eq!(c.commands.apetaho_variants, vec!["Apetahou".to_string()]);
+        assert_eq!(c.commands.colle_variants, vec!["kaolah".to_string()]);
+        assert_eq!(c.commands.efface_variants, vec!["efasah".to_string()]);
+        assert_eq!(c.commands.efface_tout_variants, vec!["efa sy toha".to_string()]);
+        assert_eq!(c.commands.envoie_variants, vec!["anvoah".to_string()]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let d = Config::default();
+        assert!(d.commands.colle_variants.is_empty() && d.commands.envoie_variants.is_empty());
+        let t = c.to_toml_string().unwrap();
+        assert!(t.contains("colle_variants") && t.contains("efface_tout_variants"), "{t}");
     }
 
     #[test]
@@ -834,6 +903,46 @@ mod tests {
     fn unknown_keys_are_ignored() {
         let (c, _) = Config::from_toml_str("[ui]\nfloat_size = 40\nancien_reglage = 3\n\n[inconnu]\nx = 1\n").unwrap();
         assert_eq!(c.ui.float_size, 40);
+    }
+
+    #[test]
+    fn apercu_direct_eteint_par_defaut_et_garde() {
+        assert!(!Config::default().ui.apercu_direct);
+        // Fichier d'une version antérieure : le réglage absent reste éteint.
+        let (c, _) = Config::from_toml_str("[ui]\nfloat_visible = true\n").unwrap();
+        assert!(!c.ui.apercu_direct);
+        let d = temp_dir("apercu-direct");
+        let p = d.join("config.toml");
+        let mut c = Config::default();
+        c.ui.apercu_direct = true;
+        c.save(&p).unwrap();
+        assert!(Config::load_or_default(&p).0.ui.apercu_direct);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    /// Mode « correction auto » : éteint et 2 s par défaut, délai borné de 1 à 10 s, gardé.
+    #[test]
+    fn correction_auto_reglages_et_persistance() {
+        let c = Config::default();
+        assert!(!c.correcteur.correction_auto);
+        assert_eq!(c.correcteur.delai_silence_s, 2);
+        let (c, w) = Config::from_toml_str("[correcteur]\ncorrection_auto = true\ndelai_silence_s = 0\n").unwrap();
+        assert!(c.correcteur.correction_auto);
+        assert_eq!(c.correcteur.delai_silence_s, 1);
+        assert_eq!(w.len(), 1, "{w:?}");
+        let (c, _) = Config::from_toml_str("[correcteur]\ndelai_silence_s = 60\n").unwrap();
+        assert_eq!(c.correcteur.delai_silence_s, 10);
+        let d = temp_dir("correction-auto");
+        let p = d.join("config.toml");
+        let mut c = Config::default();
+        c.correcteur.correction_auto = true;
+        c.correcteur.delai_silence_s = 7;
+        c.save(&p).unwrap();
+        let (back, w) = Config::load_or_default(&p);
+        assert!(w.is_empty(), "{w:?}");
+        assert!(back.correcteur.correction_auto);
+        assert_eq!(back.correcteur.delai_silence_s, 7);
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

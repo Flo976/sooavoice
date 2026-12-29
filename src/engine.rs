@@ -15,6 +15,7 @@ use crate::types::{
 };
 use crate::vocab;
 use anyhow::{Context, Result, anyhow, bail};
+use crate::apercu::{Apercu, Demande, Provisoire};
 use crossbeam_channel::{Receiver, Sender};
 use std::collections::VecDeque;
 use std::ffi::CStr;
@@ -285,9 +286,36 @@ struct RawOutput {
     no_speech: f32,
 }
 
-fn run_full(state: &mut WhisperState, samples: &[f32], opts: &DecodeOptions, language: &str) -> Result<RawOutput> {
+/// Interrompt l'inférence dès qu'elle répond vrai (consultée après l'encodeur et à chaque jeton).
+type Interruption<'a> = &'a dyn Fn() -> bool;
+
+/// Rappel C de whisper.cpp. (`FullParams::set_abort_callback_safe` de whisper-rs 0.16 relit son
+/// pointeur sous un autre type que celui enregistré : inutilisable.)
+unsafe extern "C" fn interrompre(data: *mut std::ffi::c_void) -> bool {
+    // SAFETY : `run_full` passe l'adresse d'une `Interruption` vivante pendant tout l'appel.
+    let stop = unsafe { &*(data as *const Interruption<'_>) };
+    stop()
+}
+
+fn run_full(
+    state: &mut WhisperState,
+    samples: &[f32],
+    opts: &DecodeOptions,
+    language: &str,
+    stop: Option<Interruption<'_>>,
+) -> Result<RawOutput> {
     let input = pad_min(samples);
-    let fp = full_params(opts, language, input.len());
+    let mut fp = full_params(opts, language, input.len());
+    if let Some(s) = &stop {
+        // Aperçu : un seul essai. Les suivants (température plus haute) tirent au sort dans le
+        // générateur de l'état, que partage le faisceau de la phrase finale.
+        fp.set_temperature_inc(0.0);
+        // SAFETY : `stop` vit jusqu'à la fin de cette fonction, donc après `state.full`.
+        unsafe {
+            fp.set_abort_callback(Some(interrompre));
+            fp.set_abort_callback_user_data(s as *const Interruption<'_> as *mut std::ffi::c_void);
+        }
+    }
     state.full(fp, &input).map_err(|e| anyhow!("whisper_full : {e:?}"))?;
     let mut text = String::new();
     let mut no_speech = 0.0f32;
@@ -409,9 +437,19 @@ impl Engine {
 
     /// Comme `transcribe`, avec la probabilité « pas de parole » de Whisper.
     pub fn transcribe_raw(&self, samples: &[f32], opts: &DecodeOptions) -> Result<(String, f32)> {
+        self.transcribe_raw_lang(samples, opts, "fr")
+    }
+
+    /// Comme `transcribe_raw`, dans une autre langue (banc : Whisper forcé en malgache, « mg »).
+    pub fn transcribe_raw_lang(
+        &self,
+        samples: &[f32],
+        opts: &DecodeOptions,
+        language: &str,
+    ) -> Result<(String, f32)> {
         // Un état par appel : simple, le coût de création est inclus dans les mesures du socle.
         let mut state = self.ctx.create_state().map_err(|e| anyhow!("create_state : {e:?}"))?;
-        let out = run_full(&mut state, samples, opts, "fr")?;
+        let out = run_full(&mut state, samples, opts, language, None)?;
         Ok((out.text, out.no_speech))
     }
 }
@@ -526,10 +564,10 @@ impl Model {
         }
     }
 
-    fn run(&mut self, samples: &[f32], prompt: &str, language: &str) -> Result<(RawOutput, String)> {
+    fn run(&mut self, samples: &[f32], prompt: &str, language: &str, stop: Option<Interruption<'_>>) -> Result<(RawOutput, String)> {
         let fitted = self.prompt_for(prompt);
         self.opts.prompt = (!fitted.is_empty()).then(|| fitted.clone());
-        let out = run_full(&mut self.state, samples, &self.opts, language)?;
+        let out = run_full(&mut self.state, samples, &self.opts, language, stop)?;
         Ok((out, fitted))
     }
 }
@@ -564,6 +602,17 @@ impl SlowMonitor {
     }
 }
 
+/// Moteur demandé pour un segment : choisi EXPLICITEMENT par l'appelant. Seule la dictée peut
+/// aller au modèle malgache ; réunions (direct et passe finale), pilote, banc et `OfflineEngine`
+/// restent en Whisper français.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Voie {
+    /// Whisper français, quel que soit le mode de la dictée.
+    Whisper,
+    /// Dictée : modèle malgache si ce mode est actif (malgache.rs), sinon Whisper français.
+    Dictee,
+}
+
 /// Résultat d'une transcription par le cœur.
 #[derive(Debug, Clone)]
 pub struct CoreOutput {
@@ -581,7 +630,7 @@ enum FallbackKind {
     /// VRAM insuffisante (jeu, autre appli) : retour automatique quand elle se libère.
     Vram,
     /// GPU trop lent (occupé), erreur CUDA, arrêt brutal précédent, GPU absent ou désactivé :
-    /// pas de retour automatique (menu « Réessayer le GPU »).
+    /// pas de retour automatique (menu « Réessayer la carte graphique »).
     Other,
 }
 
@@ -605,6 +654,14 @@ struct Core {
     /// Passe finale de réunion en cours : faisceau propre (GPU) et pas de bascule « GPU trop
     /// occupé » (des morceaux de 25 s sont normalement plus longs à transcrire qu'une phrase).
     job_beam: Option<i32>,
+    /// Modèle malgache : chargé au premier passage en malgache, puis gardé (emplacement à part,
+    /// `cpu` reste le repli du Whisper français).
+    mg: Option<crate::malgache::Malagasy>,
+    /// Dictée en malgache effective (mode demandé ET modèle chargé).
+    mg_on: bool,
+    /// Le dernier segment transcrit était un segment malgache coupé de force : le suivant
+    /// continue sa phrase (pas de majuscule, `malgache::postprocess`).
+    mg_prev_cut: bool,
 }
 
 impl Core {
@@ -623,7 +680,46 @@ impl Core {
             listening: false,
             discards: Default::default(),
             job_beam: None,
+            mg: None,
+            mg_on: false,
+            mg_prev_cut: false,
         }
+    }
+
+    /// Dictée en malgache (modèle chargé à la demande, puis gardé) ou en français. Échec du
+    /// chargement : la dictée reste en français, raison renvoyée.
+    fn set_dictation_malagasy(&mut self, on: bool) -> std::result::Result<(), String> {
+        if on && self.mg.is_none() {
+            match crate::malgache::Malagasy::load(&self.models_dir, crate::malgache::default_threads()) {
+                Ok(m) => {
+                    tracing::info!(fils = m.threads, chargement_ms = m.load_time.as_millis() as u64, "modèle malgache chargé");
+                    self.mg = Some(m);
+                }
+                Err(e) => {
+                    self.mg_on = false;
+                    crate::malgache::set_active(false);
+                    return Err(format!("{e:#}"));
+                }
+            }
+        }
+        self.mg_on = on;
+        self.settings.dictation_language = if on { crate::malgache::LANG_CODE } else { "fr" }.into();
+        crate::malgache::set_active(on);
+        Ok(())
+    }
+
+    /// Segment de dictée transcrit par le modèle malgache (CPU) et son post-traitement.
+    fn transcribe_malagasy(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, after_cut: bool) -> Result<CoreOutput> {
+        let m = self.mg.as_ref().context("modèle malgache non chargé")?;
+        let t0 = Instant::now();
+        let raw = m.transcribe(samples)?;
+        let inference_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let (text, discard_reason) = crate::malgache::postprocess(&raw, audio_ms(samples.len()), &vocab.replacements, forced_cut, after_cut);
+        if let Some(r) = &discard_reason {
+            let motive = r.split(" (").next().unwrap_or(r).to_string();
+            *self.discards.entry(motive).or_default() += 1;
+        }
+        Ok(CoreOutput { text, raw_text: raw, discard_reason, inference_ms, backend: BackendKind::Cpu })
     }
 
     fn model_path(&self, p: &Path) -> PathBuf {
@@ -672,7 +768,7 @@ impl Core {
         }
     }
 
-    /// Chargement initial (ou « Réessayer le GPU ») : GPU si possible, sinon CPU (§2.4).
+    /// Chargement initial (ou « Réessayer la carte graphique ») : GPU si possible, sinon CPU (§2.4).
     fn init(&mut self) {
         if let Some(reason) = self.why_not_gpu() {
             self.to_cpu(reason, FallbackKind::Other);
@@ -727,7 +823,7 @@ impl Core {
         if let Some(m) = &marker {
             let _ = std::fs::write(m, std::process::id().to_string());
         }
-        let r = model.run(&silence, "", &lang);
+        let r = model.run(&silence, "", &lang, None);
         if let Some(m) = &marker {
             let _ = std::fs::remove_file(m);
         }
@@ -738,7 +834,7 @@ impl Core {
         let limit = self.settings.gpu_slow_ms as u128;
         if probe.integrated && limit > 0 {
             let t = std::time::Instant::now();
-            let r = model.run(&silence, "", &lang);
+            let r = model.run(&silence, "", &lang, None);
             let ms = t.elapsed().as_millis();
             if r.is_err() || ms > limit {
                 return Err((
@@ -776,7 +872,7 @@ impl Core {
         let model = match self.active() {
             Some(BackendKind::Gpu) => self.gpu.as_ref().map(|m| m.path.clone()),
             Some(BackendKind::Cpu) => self.cpu.as_ref().map(|m| m.path.clone()),
-            None => None,
+            Some(BackendKind::Distant) | None => None,
         };
         let name = model.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
         format!("{name}, {}", self.state.label())
@@ -814,7 +910,7 @@ impl Core {
 
     /// Mode CPU de secours pour manque de VRAM, écoute coupée, inactif depuis longtemps et VRAM
     /// de nouveau disponible : retour au GPU. Jamais après un repli « GPU trop lent », une erreur
-    /// CUDA ou un arrêt brutal (va-et-vient, plantage répété) : menu « Réessayer le GPU ».
+    /// CUDA ou un arrêt brutal (va-et-vient, plantage répété) : menu « Réessayer la carte graphique ».
     fn maybe_auto_retry(&mut self) {
         if self.force_cpu
             || !self.settings.prefer_gpu
@@ -830,12 +926,19 @@ impl Core {
         }
     }
 
-    fn run_model(&mut self, kind: BackendKind, samples: &[f32], prompt: &str) -> Result<(RawOutput, String)> {
+    fn run_model(
+        &mut self,
+        kind: BackendKind,
+        samples: &[f32],
+        prompt: &str,
+        stop: Option<Interruption<'_>>,
+    ) -> Result<(RawOutput, String)> {
         let lang = self.settings.language.clone();
         let marker = (kind == BackendKind::Gpu).then(|| self.marker_path()).flatten();
         let model = match kind {
             BackendKind::Gpu => self.gpu.as_mut(),
             BackendKind::Cpu => self.cpu.as_mut(),
+            BackendKind::Distant => None,
         }
         .context("aucun modèle chargé")?;
         if let Some(m) = &marker {
@@ -845,7 +948,7 @@ impl Core {
         if let (Some(b), BackendKind::Gpu) = (self.job_beam, kind) {
             model.opts.beam_size = b;
         }
-        let r = model.run(samples, prompt, &lang);
+        let r = model.run(samples, prompt, &lang, stop);
         model.opts.beam_size = saved;
         if let Some(m) = &marker {
             let _ = std::fs::remove_file(m);
@@ -856,7 +959,13 @@ impl Core {
     /// Transcrit un segment avec le backend actif ; erreur GPU → bascule CPU et nouvel essai ;
     /// GPU trop lent → bascule CPU pour les segments suivants.
     /// `pilot` : segment du mode pilote, prompt précédé des mots de contrôle (Ajanony, Tsia).
-    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, pilot: bool) -> Result<CoreOutput> {
+    /// `voie` : Whisper, ou dictée (malgache si ce mode est actif).
+    fn transcribe(&mut self, samples: &[f32], vocab: &VocabSnapshot, forced_cut: bool, pilot: bool, voie: Voie) -> Result<CoreOutput> {
+        if voie == Voie::Dictee && self.mg_on {
+            let after_cut = std::mem::replace(&mut self.mg_prev_cut, forced_cut);
+            return self.transcribe_malagasy(samples, vocab, forced_cut, after_cut);
+        }
+        self.mg_prev_cut = false;
         let prompt = match (self.settings.use_prompt, pilot) {
             (false, _) => String::new(),
             (true, false) => vocab.prompt.clone(),
@@ -866,14 +975,14 @@ impl Core {
             bail!("{}", self.state.label());
         };
         let t0 = Instant::now();
-        let mut res = self.run_model(kind, samples, &prompt);
+        let mut res = self.run_model(kind, samples, &prompt, None);
         if let Err(e) = &res
             && kind == BackendKind::Gpu
         {
             let msg = format!("erreur GPU pendant la transcription : {e:#}");
             self.to_cpu(msg, FallbackKind::Other);
             kind = BackendKind::Cpu;
-            res = self.run_model(kind, samples, &prompt);
+            res = self.run_model(kind, samples, &prompt, None);
         }
         let inference_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let (raw, fitted) = res?;
@@ -893,6 +1002,39 @@ impl Core {
             *self.discards.entry(motive).or_default() += 1;
         }
         Ok(CoreOutput { text, raw_text: raw.text, discard_reason, inference_ms, backend: kind })
+    }
+
+    /// Texte provisoire de la phrase en cours, pour la frappe en direct : glouton, interrompu dès que
+    /// la demande est périmée. Ok(None) : rien à montrer ; Err : passe sautée, interrompue ou en
+    /// échec. N'a aucun effet sur la dictée (ni bascule sur le processeur, ni surveillance « GPU trop lent »).
+    fn apercu(&mut self, d: &Demande, vocab: &VocabSnapshot, a: &Apercu) -> Result<Option<String>> {
+        if self.mg_on || self.active() != Some(BackendKind::Gpu) {
+            bail!("pas d'aperçu sans carte graphique ni en malgache");
+        }
+        let prompt = if self.settings.use_prompt { vocab.prompt.as_str() } else { "" };
+        self.job_beam = Some(1);
+        let r = self.run_model(BackendKind::Gpu, &d.samples, prompt, Some(&|| a.perimee(d)));
+        self.job_beam = None;
+        let (raw, fitted) = r?;
+        // Même nettoyage que la phrase finale ; la phrase n'est pas finie, comme une coupe forcée.
+        Ok(postprocess(&raw.text, raw.no_speech, &fitted, vocab, raw.no_speech >= NO_SPEECH_SUSPECT, true).0)
+    }
+
+    /// Transcrit une phrase venue d'un autre PC (`distant`), avec le vocabulaire de celui-ci. Sa
+    /// durée ne compte pas dans la surveillance « GPU trop lent » de la dictée locale.
+    fn repondre(&mut self, d: crate::distant::Demande, vocab: &VocabSnapshot) {
+        if Instant::now() >= d.avant {
+            return; // le client l'a déjà transcrite chez lui
+        }
+        let busy = Transcribing::start();
+        self.job_beam = Some(self.settings.gpu_beam_size as i32);
+        let r = self.transcribe(&d.samples, vocab, d.coupe, d.pilote, Voie::Whisper);
+        self.job_beam = None;
+        drop(busy);
+        let _ = d.reponse.send(match r {
+            Ok(o) => Ok(sooavoice_proto::msg::Dictee { texte: o.text, brut: o.raw_text, motif: o.discard_reason, ms: o.inference_ms }),
+            Err(e) => Err(format!("{e:#}")),
+        });
     }
 }
 
@@ -972,6 +1114,7 @@ impl OfflineEngine {
         match self.core.active()? {
             BackendKind::Gpu => self.core.gpu.as_ref().map(|m| m.path.as_path()),
             BackendKind::Cpu => self.core.cpu.as_ref().map(|m| m.path.as_path()),
+            BackendKind::Distant => None,
         }
     }
 
@@ -980,6 +1123,7 @@ impl OfflineEngine {
         match self.core.active()? {
             BackendKind::Gpu => self.core.gpu.as_ref().map(|m| m.load_time),
             BackendKind::Cpu => self.core.cpu.as_ref().map(|m| m.load_time),
+            BackendKind::Distant => None,
         }
     }
 
@@ -991,7 +1135,7 @@ impl OfflineEngine {
         let model = match self.core.active() {
             Some(BackendKind::Gpu) => self.core.gpu.as_mut(),
             Some(BackendKind::Cpu) => self.core.cpu.as_mut(),
-            None => None,
+            Some(BackendKind::Distant) | None => None,
         };
         model.map(|m| m.prompt_for(&vocab.prompt)).unwrap_or_default()
     }
@@ -1000,9 +1144,14 @@ impl OfflineEngine {
     /// `beam` : faisceau sur GPU pour cette passe (None = réglage de la dictée).
     pub fn transcribe_piece(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot, beam: Option<i32>) -> Result<Option<String>> {
         self.core.job_beam = Some(beam.unwrap_or(self.core.settings.gpu_beam_size as i32));
-        let r = self.core.transcribe(samples_16k, vocab, false, false).map(|o| o.text);
+        let r = self.core.transcribe(samples_16k, vocab, false, false, Voie::Whisper).map(|o| o.text);
         self.core.job_beam = None;
         r
+    }
+
+    /// Transcrit une phrase d'un autre PC (`sooavoice distant servir`).
+    pub fn repondre(&mut self, d: crate::distant::Demande, vocab: &VocabSnapshot) {
+        self.core.repondre(d, vocab);
     }
 
     /// Modèle et backend actifs (« ggml-large-v3-turbo.bin, GPU (…) »).
@@ -1013,7 +1162,7 @@ impl OfflineEngine {
     /// Texte final dans `text` ; segment jeté (silence, hallucination) → `text` vide.
     pub fn transcribe(&mut self, samples_16k: &[f32], vocab: &VocabSnapshot) -> Result<Transcript> {
         let start = Instant::now();
-        let out = self.core.transcribe(samples_16k, vocab, false, false)?;
+        let out = self.core.transcribe(samples_16k, vocab, false, false, Voie::Whisper)?;
         Ok(Transcript {
             segment_id: 0,
             origin: AudioOrigin::Microphone,
@@ -1031,6 +1180,7 @@ impl OfflineEngine {
             meeting: false,
             pilot: false,
             ptt: false,
+            malagasy: false,
         })
     }
 }
@@ -1040,6 +1190,31 @@ fn audio_ms(n_samples: usize) -> u32 {
 }
 
 // ------------------------------------------------------------------ thread moteur
+
+/// Transcriptions de dictée en cours sur le thread moteur : le correcteur ne lance
+/// pas de phrase pendant ce temps quand il partage le calcul avec Whisper (`correct`).
+static TRANSCRIBING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Une transcription tourne-t-elle en ce moment ?
+pub fn transcription_en_cours() -> bool {
+    TRANSCRIBING.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// Compte une transcription tant qu'il vit (rendu même sur une erreur ou une panique).
+struct Transcribing;
+
+impl Transcribing {
+    fn start() -> Self {
+        TRANSCRIBING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Transcribing {
+    fn drop(&mut self) {
+        TRANSCRIBING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Arrêt de l'appli demandé : une passe finale de réunion en cours s'interrompt au morceau suivant.
 static JOB_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1053,12 +1228,18 @@ pub type EngineJob = Box<dyn FnOnce(&mut PieceFn<'_>, String) + Send>;
 
 enum Cmd {
     Job(EngineJob),
+    /// Phrase d'un autre PC à transcrire.
+    Distant(crate::distant::Demande),
     UpdateVocab(Arc<VocabSnapshot>),
     RetryGpu,
     ForceCpu(bool),
     SetSlowMs(u32),
     SetListening(bool),
     Shutdown,
+    /// Dictée en malgache (true) ou en français (false).
+    SetDictationMode(bool),
+    /// Aperçu en direct : source des phrases en cours.
+    BrancherApercu(Apercu),
 }
 
 /// À l'arrêt, délai maximal pour transcrire les phrases encore en file (la dernière phrase dictée
@@ -1081,11 +1262,24 @@ impl EngineHandle {
         out: Sender<Transcript>,
         events: EventSink,
     ) -> Result<Self> {
+        Self::spawn_avec(settings, models_dir, vocab, segments, out, events, crate::distant::Distant::nouveau())
+    }
+
+    /// `distant` : PC qui transcrit à la place de celui-ci quand il répond.
+    pub fn spawn_avec(
+        settings: EngineSettings,
+        models_dir: PathBuf,
+        vocab: Arc<VocabSnapshot>,
+        segments: Receiver<SpeechSegment>,
+        out: Sender<Transcript>,
+        events: EventSink,
+        distant: Option<crate::distant::Distant>,
+    ) -> Result<Self> {
         JOB_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<Cmd>();
         let thread = std::thread::Builder::new()
             .name("sv-engine".into())
-            .spawn(move || engine_thread(settings, models_dir, vocab, segments, out, events, cmd_rx))
+            .spawn(move || engine_thread(settings, models_dir, vocab, segments, out, events, cmd_rx, distant))
             .context("création du thread sv-engine")?;
         Ok(Self { cmd: cmd_tx, thread: Some(thread) })
     }
@@ -1095,7 +1289,7 @@ impl EngineHandle {
         let _ = self.cmd.send(Cmd::UpdateVocab(vocab));
     }
 
-    /// Nouvelle tentative GPU (menu « Réessayer le GPU »).
+    /// Nouvelle tentative GPU (menu « Réessayer la carte graphique »).
     pub fn retry_gpu(&self) {
         let _ = self.cmd.send(Cmd::RetryGpu);
     }
@@ -1113,6 +1307,17 @@ impl EngineHandle {
     /// L'écoute est-elle active ? (pas de rechargement automatique du GPU pendant la dictée)
     pub fn set_listening(&self, on: bool) {
         let _ = self.cmd.send(Cmd::SetListening(on));
+    }
+
+    /// Dictée en malgache ou en français (menu). Émet Backend(Loading) au premier chargement du
+    /// modèle malgache, puis l'état final et `EngineEvent::DictationMode` (avec l'erreur éventuelle).
+    pub fn set_dictation_mode(&self, malagasy: bool) {
+        let _ = self.cmd.send(Cmd::SetDictationMode(malagasy));
+    }
+
+    /// Aperçu en direct : le moteur transcrit aussi les phrases en cours que l'audio propose à `a`.
+    pub fn brancher_apercu(&self, a: Apercu) {
+        let _ = self.cmd.send(Cmd::BrancherApercu(a));
     }
 
     /// Envoi de tâches au thread moteur depuis un autre thread (passe finale de la réunion).
@@ -1142,6 +1347,11 @@ impl JobSender {
     pub fn submit(&self, job: EngineJob) -> bool {
         self.cmd.send(Cmd::Job(job)).is_ok()
     }
+
+    /// Phrase d'un autre PC ; faux si le moteur est arrêté.
+    pub fn transcrire_distant(&self, d: crate::distant::Demande) -> bool {
+        self.cmd.send(Cmd::Distant(d)).is_ok()
+    }
 }
 
 impl Drop for EngineHandle {
@@ -1150,6 +1360,7 @@ impl Drop for EngineHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn engine_thread(
     settings: EngineSettings,
     models_dir: PathBuf,
@@ -1158,6 +1369,7 @@ fn engine_thread(
     out: Sender<Transcript>,
     events: EventSink,
     cmd_rx: Receiver<Cmd>,
+    distant: Option<crate::distant::Distant>,
 ) {
     let emit = |e: EngineEvent| events.send(AppEvent::Engine(e));
     let flush = |core: &mut Core| {
@@ -1165,11 +1377,35 @@ fn engine_thread(
             emit(EngineEvent::Backend(s));
         }
     };
+    let start_mg = crate::malgache::wants_malagasy(&settings.dictation_language);
     let mut core = Core::new(settings, models_dir, false);
     emit(EngineEvent::Backend(BackendState::Loading));
     core.init();
     flush(&mut core);
     let mut last_activity = Instant::now();
+
+    // Langue de la dictée : Loading au premier chargement du modèle malgache, puis état final
+    // (comme RetryGpu) et langue effective ; échec → reste en français, erreur signalée.
+    let switch_dictation = |core: &mut Core, on: bool| {
+        let loading = on && core.mg.is_none();
+        if loading {
+            emit(EngineEvent::Backend(BackendState::Loading));
+        }
+        let error = core.set_dictation_malagasy(on).err();
+        if loading {
+            core.changed = true;
+        }
+        if let Some(e) = &error {
+            tracing::warn!("dictée en malgache impossible : {e}");
+        }
+        emit(EngineEvent::DictationMode { malagasy: core.mg_on, error });
+    };
+    if start_mg {
+        switch_dictation(&mut core, true);
+        flush(&mut core);
+    }
+
+    let apercu = std::cell::RefCell::new(None::<Apercu>);
 
     // Applique une commande ; false = arrêt demandé.
     let apply = |core: &mut Core, vocab: &mut Arc<VocabSnapshot>, cmd: Cmd| -> bool {
@@ -1184,11 +1420,54 @@ fn engine_thread(
             Cmd::ForceCpu(on) => core.set_force_cpu(on),
             Cmd::SetSlowMs(ms) => core.set_slow_ms(ms),
             Cmd::SetListening(on) => core.listening = on,
+            Cmd::SetDictationMode(on) => switch_dictation(core, on),
+            Cmd::BrancherApercu(a) => *apercu.borrow_mut() = Some(a),
             // Traitée dans la boucle (elle a besoin de la file des segments).
-            Cmd::Job(_) => {}
+            Cmd::Job(_) | Cmd::Distant(_) => {}
             Cmd::Shutdown => return false,
         }
         true
+    };
+
+    // Dictée à distance : un autre PC transcrit quand il répond, le modèle local sinon. L'état
+    // affiché ne change que quand on passe de l'un à l'autre.
+    let distant = std::cell::RefCell::new(distant);
+    let montre = std::cell::Cell::new(None::<bool>);
+    let montrer = |core: &Core, nom: Option<&str>, loin: bool| {
+        let nouveau = nom.map(|_| loin);
+        if montre.replace(nouveau) == nouveau {
+            return;
+        }
+        emit(EngineEvent::Backend(match (nom, &core.state) {
+            (Some(n), _) if loin => BackendState::Distant { nom: n.into() },
+            (Some(n), BackendState::CpuFallback { .. }) => {
+                BackendState::CpuFallback { reason: format!("{n} ne répond pas, transcription sur ce PC") }
+            }
+            (_, s) => s.clone(),
+        }));
+    };
+    let ecouter = |core: &mut Core, on: bool| {
+        core.listening = on;
+        if on && let Some(d) = distant.borrow_mut().as_mut() {
+            let loin = d.preparer();
+            montrer(core, d.nom(), loin);
+        }
+    };
+    let a_distance = |core: &Core, vocab: &VocabSnapshot, seg: &SpeechSegment| -> Option<CoreOutput> {
+        let mut d = distant.borrow_mut();
+        let d = d.as_mut()?;
+        d.nom()?;
+        let r = d.transcrire(&seg.samples, seg.forced_cut, seg.pilot);
+        montrer(core, d.nom(), r.is_some());
+        let r = r?;
+        Some(CoreOutput {
+            // Remplacements de ce PC, en plus de ceux du PC qui a transcrit.
+            text: r.texte.map(|t| vocab::apply_replacements(&t, &vocab.replacements)),
+            raw_text: r.brut,
+            discard_reason: r.motif,
+            inference_ms: r.ms,
+            backend: BackendKind::Distant,
+        })
     };
 
     // Transcrit un segment et envoie le résultat à la sortie.
@@ -1198,7 +1477,19 @@ fn engine_thread(
             return;
         }
         emit(EngineEvent::Busy { segment_id: seg.id });
-        match core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot) {
+        // Seule la dictée peut aller au malgache : réunion en direct et pilote restent en français.
+        let voie = if seg.meeting || seg.pilot { Voie::Whisper } else { Voie::Dictee };
+        // Langue de CE segment (la bascule n'a lieu qu'entre deux segments, dans ce thread).
+        let malagasy = voie == Voie::Dictee && core.mg_on;
+        let busy = Transcribing::start();
+        // Réunion et malgache : toujours sur ce PC.
+        let loin = if seg.meeting || malagasy { None } else { a_distance(core, vocab, &seg) };
+        let result = match loin {
+            Some(o) => Ok(o),
+            None => core.transcribe(&seg.samples, vocab, seg.forced_cut, seg.pilot, voie),
+        };
+        drop(busy);
+        match result {
             Ok(o) => {
                 flush(core);
                 match o.text {
@@ -1220,12 +1511,16 @@ fn engine_thread(
                             meeting: seg.meeting,
                             pilot: seg.pilot,
                             ptt: seg.ptt,
+                            malagasy,
                         });
                     }
                     None => {
                         let reason = o.discard_reason.unwrap_or_default();
                         tracing::info!(segment = seg.id, audio_ms = audio_ms(seg.samples.len()), motif = %reason, "segment jeté");
                         emit(EngineEvent::Discarded { segment_id: seg.id, reason });
+                        if let Some(a) = apercu.borrow().as_ref().filter(|_| !seg.meeting && !seg.pilot) {
+                            a.publier(Provisoire::Rejetee { debut: seg.speech_start_at, fin: seg.detected_at });
+                        }
                     }
                 }
             }
@@ -1264,7 +1559,7 @@ fn engine_thread(
                 process(&mut *core, vocab, seg);
             }
             core.job_beam = Some(beam.unwrap_or(core.settings.gpu_beam_size as i32));
-            let r = core.transcribe(samples, vocab, false, false).map(|o| o.text);
+            let r = core.transcribe(samples, vocab, false, false, Voie::Whisper).map(|o| o.text);
             core.job_beam = None;
             flush(&mut *core);
             r
@@ -1273,11 +1568,45 @@ fn engine_thread(
         emit(EngineEvent::Idle);
     };
 
+    // Phrase d'un autre PC : celles dictées ici passent d'abord.
+    let servir = |core: &mut Core, vocab: &Arc<VocabSnapshot>, d: crate::distant::Demande| {
+        let mut ici = false;
+        while let Ok(seg) = segments.try_recv() {
+            process(&mut *core, vocab, seg);
+            ici = true;
+        }
+        core.repondre(d, vocab);
+        flush(core);
+        if ici {
+            emit(EngineEvent::Idle);
+        }
+    };
+
+    // Phrase en cours, pour la frappe en direct : seulement si rien de définitif n'attend, et sur ce PC.
+    let montrer_apercu = |core: &mut Core, vocab: &VocabSnapshot, d: Demande| {
+        let a = apercu.borrow();
+        let Some(a) = a.as_ref() else { return };
+        let ici = distant.borrow().as_ref().is_none_or(|d| d.nom().is_none());
+        let t0 = Instant::now();
+        let passe = (ici && segments.is_empty() && !a.perimee(&d) && !d.trop_vieille()).then(|| core.apercu(&d, vocab, a));
+        a.finie(t0.elapsed(), matches!(passe, Some(Ok(_))));
+        if let Some(Ok(Some(text))) = passe
+            && !a.perimee(&d)
+        {
+            a.publier(Provisoire::Texte { phrase: d.phrase, prise: d.prise, text });
+        }
+    };
+
     loop {
         // Les commandes passent avant le segment suivant (vocabulaire à jour, arrêt).
         while let Ok(cmd) = cmd_rx.try_recv() {
             if let Cmd::SetListening(on) = cmd {
-                core.listening = on;
+                ecouter(&mut core, on);
+                continue;
+            }
+            if let Cmd::Distant(d) = cmd {
+                servir(&mut core, &vocab, d);
+                last_activity = Instant::now();
                 continue;
             }
             if let Cmd::Job(job) = cmd {
@@ -1292,9 +1621,17 @@ fn engine_thread(
             flush(&mut core);
         }
 
+        let phrases_en_cours = apercu.borrow().as_ref().map_or_else(crossbeam_channel::never, Apercu::demandes);
         crossbeam_channel::select! {
+            recv(phrases_en_cours) -> d => if let Ok(d) = d {
+                montrer_apercu(&mut core, &vocab, d);
+            },
             recv(cmd_rx) -> cmd => match cmd {
-                Ok(Cmd::SetListening(on)) => core.listening = on,
+                Ok(Cmd::SetListening(on)) => ecouter(&mut core, on),
+                Ok(Cmd::Distant(d)) => {
+                    servir(&mut core, &vocab, d);
+                    last_activity = Instant::now();
+                }
                 Ok(Cmd::Job(job)) => {
                     run_job(&mut core, &vocab, job);
                     last_activity = Instant::now();
@@ -1409,6 +1746,7 @@ mod tests {
         let vocab = VocabSnapshot {
             prompt: "Sooatek, Tsiaro, Milo, Symfony.".into(),
             words: vec![],
+            personnels: 0,
             replacements: vec![Replacement { from: "soatek".into(), to: "Sooatek".into() }],
         };
         let (t, r) = postprocess(" Je travaille chez Soatek. ", 0.01, &vocab.prompt, &vocab, false, false);
@@ -1505,6 +1843,76 @@ mod tests {
         );
         h.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dictee_malgache_sans_modele_reste_en_francais() {
+        let dir = tmp("engine-mg");
+        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+        let (_seg_tx, seg_rx) = crossbeam_channel::bounded::<SpeechSegment>(16);
+        let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+        let settings = EngineSettings { prefer_gpu: false, dictation_language: "mg".into(), ..Default::default() };
+        let h = EngineHandle::spawn(settings, dir.join("models"), Arc::new(VocabSnapshot::default()), seg_rx, out_tx, EventSink::detached(ev_tx)).unwrap();
+        // Démarrage en malgache, modèle absent : Loading, puis langue effective française avec l'erreur.
+        let next_mode = || loop {
+            match ev_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                AppEvent::Engine(EngineEvent::DictationMode { malagasy, error }) => return (malagasy, error),
+                _ => continue,
+            }
+        };
+        let (mg, err) = next_mode();
+        assert!(!mg);
+        assert!(err.as_deref().is_some_and(|e| e.contains("introuvable")), "{err:?}");
+        assert!(!crate::malgache::dictation_is_malagasy());
+        h.set_dictation_mode(false);
+        assert_eq!(next_mode(), (false, None));
+        h.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn voie_par_defaut_whisper_hors_dictee() {
+        // Sans modèle malgache chargé, la dictée reste sur Whisper même si la voie est « Dictee ».
+        let core = Core::new(EngineSettings { dictation_language: "mg".into(), ..Default::default() }, PathBuf::from("absent"), true);
+        assert!(!core.mg_on && core.mg.is_none());
+    }
+
+    /// Une passe d'aperçu périmée s'arrête vite et ne change rien à la transcription suivante.
+    #[test]
+    #[ignore = "nécessite les modèles et une carte graphique"]
+    fn apercu_interrompu_puis_phrase_finale_identique() {
+        let wav = std::env::var_os("SOOAVOICE_TEST_WAV").map(PathBuf::from).expect("SOOAVOICE_TEST_WAV");
+        let samples = crate::audio::load_wav_16k_mono(&wav).unwrap();
+        let samples = samples[..samples.len().min(SAMPLE_RATE as usize * 18)].to_vec();
+        let vocab = VocabSnapshot::default();
+        let mut core = Core::new(EngineSettings::default(), models_dir(), false);
+        core.init();
+        assert_eq!(core.active(), Some(BackendKind::Gpu), "{}", core.state.label());
+        core.transcribe(&samples, &vocab, false, false, Voie::Dictee).unwrap(); // échauffement
+        let avant = core.transcribe(&samples, &vocab, false, false, Voie::Dictee).unwrap();
+
+        let a = Apercu::new(true);
+        let demande = |a: &Apercu| Demande { phrase: a.phrase(), samples: samples.clone(), prise: Instant::now() };
+        let t0 = Instant::now();
+        let entier = core.apercu(&demande(&a), &vocab, &a).unwrap().expect("aperçu");
+        let complet = t0.elapsed();
+        assert!(!entier.is_empty());
+
+        let d = demande(&a);
+        let b = a.clone();
+        let fin = std::thread::spawn(move || {
+            std::thread::sleep(complet / 3);
+            b.phrase_close();
+            Instant::now()
+        });
+        assert!(core.apercu(&d, &vocab, &a).is_err(), "passe interrompue");
+        let retard = fin.join().unwrap().elapsed();
+        eprintln!("passe complète {complet:?}, arrêt {retard:?} après la fin de la phrase");
+        assert!(retard < complet / 2, "{retard:?} pour une passe de {complet:?}");
+
+        let apres = core.transcribe(&samples, &vocab, false, false, Voie::Dictee).unwrap();
+        assert_eq!(avant.text, apres.text);
+        assert_eq!(core.active(), Some(BackendKind::Gpu), "une interruption n'est pas une panne");
     }
 
     /// Test d'intégration avec les vrais modèles (%LOCALAPPDATA%\Sooavoice\models) et un WAV

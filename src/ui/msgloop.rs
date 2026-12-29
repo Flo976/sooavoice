@@ -77,6 +77,7 @@ impl MsgWindow {
             if hwnd.is_invalid() {
                 bail!("fenêtre de messages non créée");
             }
+            crate::win::instance::accepter_les_lancements_normaux(hwnd);
             SetTimer(Some(hwnd), TICK_TIMER_ID, TICK_MS, None);
             MSG_HWND.with(|h| h.set(hwnd.0 as isize));
             Ok(Self { hwnd, posted: Arc::new(AtomicBool::new(false)) })

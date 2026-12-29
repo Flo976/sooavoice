@@ -97,7 +97,7 @@ impl LiveSession {
             ctx.segments.clone(),
             ctx.sink.clone(),
             None,
-            AudioOptions { origin: AudioOrigin::Microphone, meeting: true, timeline_tap: Some(recorder.track_sender(Track::Mic)), wrap: wrap_mic },
+            AudioOptions { origin: AudioOrigin::Microphone, meeting: true, timeline_tap: Some(recorder.track_sender(Track::Mic)), wrap: wrap_mic, apercu: None },
         )?;
         let sys = AudioHandle::spawn_with(
             ctx.vad_model,
@@ -105,7 +105,7 @@ impl LiveSession {
             sys_tx,
             ctx.sink,
             None,
-            AudioOptions { origin: AudioOrigin::Loopback, meeting: true, timeline_tap: Some(recorder.track_sender(Track::Sys)), wrap: wrap_sys },
+            AudioOptions { origin: AudioOrigin::Loopback, meeting: true, timeline_tap: Some(recorder.track_sender(Track::Sys)), wrap: wrap_sys, apercu: None },
         )?;
         let sources = ctx.sources.unwrap_or((CaptureSource::Microphone(ctx.mic_device), CaptureSource::Loopback(None)));
         mic.start(sources.0.clone());

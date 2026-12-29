@@ -61,6 +61,7 @@ const MAX_CONFIRM_WAIT_S: u32 = 55;
 /// Délai avant la seconde lecture de la fenêtre au premier plan (confirmation d'office).
 const FOREGROUND_SETTLE: Duration = Duration::from_millis(150);
 use freefall::{FfLine, FfResult, RunMsg, Running};
+use outils::souris::capture;
 use quick::QuickCommand;
 
 /// Pas de la boucle du thread pendant une tâche (délais de confirmation, d'arrêt, fin du
@@ -611,6 +612,13 @@ impl PilotHandle {
         self.sans_touche.store(on, Ordering::SeqCst);
     }
 
+    /// Essais : ouvre (instant donné) ou ferme l'accord vu par la sortie, sans poser de question.
+    #[cfg(test)]
+    pub fn marquer_accord_pour_essai(&self, depuis: Option<Instant>) {
+        *self.accord_depuis.lock().unwrap_or_else(|e| e.into_inner()) = depuis;
+        self.accord_ouvert.store(depuis.is_some(), Ordering::SeqCst);
+    }
+
     /// Un accord vocal est en attente.
     pub fn accord_ouvert(&self) -> bool {
         self.accord_ouvert.load(Ordering::SeqCst)
@@ -684,6 +692,18 @@ impl PilotHandle {
         self.words.matches(text).is_some()
     }
 
+    /// Vrai si la phrase entière est « Ajanony » (arrêt) : en dictée malgache, seul ce mot de
+    /// contrôle va au pilote pendant une tâche (« Eny », « Tsia » y sont des mots ordinaires, mais
+    /// un « Ajanony » dit seul pendant une tâche veut bien dire « arrête »).
+    ///
+    /// Forme exacte seulement (« Ajanony », casse et ponctuation libres) : les formes approchées
+    /// de `PilotWords` sont réglées pour les erreurs de Whisper en français, et plusieurs sont de
+    /// vrais mots malgaches (« Asanay » serait pris pour « asanoy »). Le modèle malgache, lui,
+    /// écrit le mot correctement.
+    pub fn is_stop_word(&self, text: &str) -> bool {
+        crate::voicecmd::compact_form(text) == "ajanony"
+    }
+
     /// Arrête la tâche en cours, s'il y en a une (sortie du mode pilote, verrouillage…).
     pub fn stop_task(&self, why: &'static str) {
         let _ = self.tx.send(Msg::Stop(why));
@@ -734,6 +754,9 @@ struct Task {
     steps: VecDeque<String>,
     /// Geste non accordé par l'utilisateur (« Tsia » ou pas de réponse).
     refused: bool,
+    /// Témoin `freefall.temoin` du dossier de travail, enlevé quand la tâche est détruite :
+    /// `pilote-souris` ne fait aucun geste tant qu'il est là (deux souris à la fois).
+    _temoin: Option<freefall::Temoin>,
 }
 
 struct Worker {
@@ -2206,6 +2229,16 @@ impl Worker {
         let (program, args) = freefall::command_line(&self.s, text, &runs);
         self.next_id += 1;
         let id = self.next_id;
+        // Témoin pour `pilote-souris`, posé AVANT le lancement (pas d'instant où Freefall tourne
+        // sans lui) ; détruit, donc enlevé, si le lancement échoue. Un échec n'empêche pas la tâche
+        // (il est dit au journal).
+        let temoin = match freefall::Temoin::poser(&self.env.work_dir, std::process::id(), 0, id) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!(tache = id, "pilote : témoin de Freefall non posé ({e}) : la souris de Claude ne le verra pas");
+                None
+            }
+        };
         let run = match Running::spawn(&program, &args, &self.env.work_dir, id, self.run_tx.clone()) {
             Ok(r) => r,
             Err(e) => {
@@ -2222,6 +2255,10 @@ impl Worker {
         };
         self.set_phase(PilotPhase::Ready);
         info!(tache = id, pid = run.child.id(), caracteres = text.chars().count(), "pilote : tâche Freefall lancée");
+        if let Some(Err(e)) = temoin.as_ref().map(|t| t.completer(std::process::id(), run.child.id(), id)) {
+            // Le témoin posé reste vivant par l'application : la souris attend quand même.
+            warn!(tache = id, "pilote : numéro de Freefall non écrit dans le témoin ({e})");
+        }
         self.task = Some(Task {
             id,
             run,
@@ -2238,6 +2275,7 @@ impl Worker {
             last_line: String::new(),
             steps: VecDeque::new(),
             refused: false,
+            _temoin: temoin,
         });
         self.task_active.store(true, Ordering::SeqCst);
         self.set_phase(PilotPhase::Task);
@@ -2900,6 +2938,24 @@ fn resolveur_d_ordre<'a>(index: Option<&'a kb::Index>, s: &PilotSettings) -> qui
     quick::Resolver { start_menu_fallback: false, ..quick::Resolver::new(index, s).without_search() }
 }
 
+/// Ordre de `pilote-ordre` admis : Err(2) s'il n'est pas reconnu ou pas permis (rien n'est fait,
+/// Sooavoice n'est pas prévenu, le tampon reste valable) ; sinon `prevenir` (préavis de l'ordre,
+/// voir `capture::preavis_d_ordre`), appelé alors seulement : refusé, Err(1), rien n'est fait.
+fn admettre_ordre<G>(d: &Decision, freefall: bool, prevenir: impl FnOnce() -> std::result::Result<G, String>) -> std::result::Result<G, i32> {
+    if matches!(d, Decision::Quick(QuickCommand::Unknown { .. })) {
+        println!("nom inconnu : donne une adresse ou un nom de PC.md");
+        return Err(2);
+    }
+    if !allowed_order(d, freefall) {
+        println!("Ordre non reconnu : rien n'a été fait.");
+        return Err(2);
+    }
+    prevenir().map_err(|e| {
+        println!("échec : {e} ; rien n'a été fait");
+        1
+    })
+}
+
 /// Ordre permis à `pilote-ordre`. Le repli du menu Démarrer n'en est jamais un.
 fn allowed_order(d: &Decision, freefall: bool) -> bool {
     use QuickCommand as Q;
@@ -2979,6 +3035,8 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>, ptt: b
         None
     };
     let mut decision = "essai";
+    // Préavis de l'ordre (`pilote-ordre` hors `--sans-action`), tenu jusqu'à la fin de `dire`.
+    let mut _preavis = None;
     if let Some(freefall) = ordre {
         s.cerveau = PilotBrain::Freefall;
         // Tâche : ni ordre simple ni apprentissage.
@@ -2989,13 +3047,9 @@ fn dire(phrase: &str, faux: bool, sans_action: bool, ordre: Option<bool>, ptt: b
         let r = resolveur_d_ordre(index.as_deref(), &s);
         let d = classify_with(phrase, &PilotWords::from_settings(&s), s.quick_commands, &r);
         decision = decision_name(&d);
-        if matches!(d, Decision::Quick(QuickCommand::Unknown { .. })) {
-            println!("nom inconnu : donne une adresse ou un nom de PC.md");
-            return Ok((2, decision));
-        }
-        if !allowed_order(&d, freefall) {
-            println!("Ordre non reconnu : rien n'a été fait.");
-            return Ok((2, decision));
+        match admettre_ordre(&d, freefall, || if sans_action { Ok(None) } else { capture::preavis_d_ordre().map(Some) }) {
+            Ok(p) => _preavis = p,
+            Err(code) => return Ok((code, decision)),
         }
     }
     if lire {
@@ -3390,6 +3444,26 @@ mod tests {
         assert!(!ok("Claude, une idée", false) && !ok("fais une chose précise", false) && !ok("ferme la fenêtre", false));
         assert!(ok("clique sur le bouton bleu", true) && !ok("Claude, une idée", true));
         assert!(risky("Envoie le mail") && risky("puis supprime-le") && !risky("clique sur le bouton bleu"));
+    }
+
+    /// Relecture M4 : le préavis de `pilote-ordre` n'est demandé qu'une fois l'ordre reconnu ; un
+    /// ordre non reconnu rend 2 sans prévenir Sooavoice ; un préavis refusé rend 1, rien n'est fait.
+    #[test]
+    fn ordre_admis_avant_le_preavis() {
+        let w = PilotWords::from_settings(&PilotSettings::default());
+        let appels = std::cell::Cell::new(0);
+        let prevenir = |r: std::result::Result<u8, String>| {
+            appels.set(appels.get() + 1);
+            r
+        };
+        let non_reconnu = classify("fais une chose précise", &w, true);
+        assert_eq!(admettre_ordre(&non_reconnu, false, || prevenir(Ok(1))), Err(2));
+        assert_eq!(admettre_ordre(&Decision::Quick(QuickCommand::Unknown { name: "Spotify".into() }), false, || prevenir(Ok(1))), Err(2));
+        assert_eq!(appels.get(), 0, "préavis demandé pour un ordre non reconnu");
+        let reconnu = classify("ouvre Gmail", &w, true);
+        assert_eq!(admettre_ordre(&reconnu, false, || prevenir(Err("occupé".into()))), Err(1));
+        assert_eq!(admettre_ordre(&reconnu, false, || prevenir(Ok(7))), Ok(7));
+        assert_eq!(appels.get(), 2);
     }
 
     /// Délégation pendant une tâche Freefall : la tâche est arrêtée d'abord, la demande part à sa fin.

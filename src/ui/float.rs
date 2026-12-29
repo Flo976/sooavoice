@@ -7,6 +7,10 @@
 //! - Déplacement manuel (capture souris), pas de `HTCAPTION` : en dessous de 4 px c'est un clic
 //!   (`FloatEvent::Clicked`), au-delà un glisser (`FloatEvent::Moved` au relâchement).
 //! - Clic droit → `FloatEvent::ContextMenu` (l'App affiche le menu du tray à cet endroit).
+//! - Clic (pas un glisser) commencé sur le carré « correction auto » quand il est dessiné (mode
+//!   allumé, `icons::clic_sur_le_carre`) → `FloatEvent::ToggleCorrectionAuto` (il l'éteint) ;
+//!   ailleurs, et partout quand le mode est éteint, `Clicked`.
+//! - Point rouge pendant une réunion (`set_meeting`).
 //! - DPI : taille = `size` × facteur DPI du moniteur, recalculée sur `WM_DPICHANGED`.
 
 use crate::types::{AppEvent, EventSink, FloatEvent, UiStatus};
@@ -61,6 +65,13 @@ struct Drag {
     cursor_start: (i32, i32),
     window_start: (i32, i32),
     moved: bool,
+    /// Appui dans le coin du carré « correction auto ».
+    coin: bool,
+}
+
+/// Événement d'un relâchement sans glisser, selon l'endroit de l'appui.
+pub fn click_event(coin: bool) -> FloatEvent {
+    if coin { FloatEvent::ToggleCorrectionAuto } else { FloatEvent::Clicked }
 }
 
 /// État partagé avec la procédure de fenêtre (thread principal uniquement).
@@ -68,6 +79,7 @@ struct Drag {
 struct FloatState {
     sink: EventSink,
     status: RefCell<UiStatus>,
+    meeting: Cell<bool>,
     logical_size: u32,
     px_size: Cell<i32>,
     pressed: Cell<bool>,
@@ -100,6 +112,7 @@ impl FloatButton {
             let state = Box::into_raw(Box::new(FloatState {
                 sink,
                 status: RefCell::new(status.clone()),
+                meeting: Cell::new(false),
                 logical_size: size,
                 px_size: Cell::new(px),
                 pressed: Cell::new(false),
@@ -147,6 +160,14 @@ impl FloatButton {
         }
         *st.status.borrow_mut() = status.clone();
         render(self.hwnd, st);
+    }
+
+    /// Réunion en cours : point rouge sur le bouton.
+    pub fn set_meeting(&mut self, on: bool) {
+        let st = unsafe { &*self.state };
+        if st.meeting.replace(on) != on {
+            render(self.hwnd, st);
+        }
     }
 
     pub fn set_visible(&mut self, visible: bool) {
@@ -236,7 +257,7 @@ fn render(hwnd: HWND, st: &FloatState) {
     let size = st.px_size.get().max(1);
     let pixels = {
         let status = st.status.borrow();
-        icons::float_bgra(&status, size as u32, st.pressed.get())
+        icons::float_bgra(&status, size as u32, st.pressed.get(), st.meeting.get())
     };
     unsafe {
         let screen = GetDC(None);
@@ -311,7 +332,10 @@ unsafe extern "system" fn float_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_LBUTTONDOWN => {
-            st.drag.set(Some(Drag { cursor_start: cursor_pos(), window_start: window_pos(hwnd), moved: false }));
+            // Position de l'appui dans la fenêtre (coordonnées client signées, mot bas / mot haut).
+            let (x, y) = (get_low_word_signed(lparam.0), get_low_word_signed(lparam.0 >> 16));
+            let coin = icons::clic_sur_le_carre(x, y, st.px_size.get(), &st.status.borrow());
+            st.drag.set(Some(Drag { cursor_start: cursor_pos(), window_start: window_pos(hwnd), moved: false, coin }));
             st.pressed.set(true);
             unsafe { SetCapture(hwnd) };
             render(hwnd, st);
@@ -345,7 +369,7 @@ unsafe extern "system" fn float_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     let (x, y) = window_pos(hwnd);
                     st.sink.send(AppEvent::Float(FloatEvent::Moved { x, y }));
                 } else {
-                    st.sink.send(AppEvent::Float(FloatEvent::Clicked));
+                    st.sink.send(AppEvent::Float(click_event(d.coin)));
                 }
             }
             LRESULT(0)
@@ -391,6 +415,29 @@ mod tests {
         assert!(classify_release((100, 100), (103, 97)));
         assert!(!classify_release((100, 100), (104, 100)));
         assert!(!classify_release((100, 100), (100, 90)));
+    }
+
+    #[test]
+    fn clic_du_coin() {
+        assert_eq!(click_event(true), FloatEvent::ToggleCorrectionAuto);
+        assert_eq!(click_event(false), FloatEvent::Clicked);
+        // Coordonnées d'un WM_LBUTTONDOWN : mot bas = x, mot haut = y.
+        let lp: isize = (40 << 16) | 44;
+        assert_eq!((get_low_word_signed(lp), get_low_word_signed(lp >> 16)), (44, 40));
+        assert!(icons::dans_coin_correction(44, 40, 48));
+        assert!(!icons::dans_coin_correction(24, 24, 48));
+    }
+
+    /// Relecture I3 : mode éteint, rien n'est dessiné dans le coin : un clic y bascule l'écoute,
+    /// jamais la correction auto ; mode allumé, le carré dessiné l'éteint.
+    #[test]
+    fn coin_inactif_quand_le_mode_est_eteint() {
+        use crate::types::{BackendState, ListenState};
+        let eteint = UiStatus { listen: ListenState::Listening, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false, reunion: None };
+        let allume = UiStatus { correction_auto: true, ..eteint.clone() };
+        assert_eq!(click_event(icons::clic_sur_le_carre(44, 40, 48, &eteint)), FloatEvent::Clicked);
+        assert_eq!(click_event(icons::clic_sur_le_carre(44, 40, 48, &allume)), FloatEvent::ToggleCorrectionAuto);
+        assert_eq!(click_event(icons::clic_sur_le_carre(24, 24, 48, &allume)), FloatEvent::Clicked);
     }
 
     #[test]

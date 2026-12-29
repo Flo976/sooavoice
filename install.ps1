@@ -5,10 +5,13 @@
 # Etapes : telecharge Sooavoice-Setup-<version>.exe, verifie son SHA-256 (fichier .sha256 de la
 # meme version), l'installe en silence dans %LOCALAPPDATA%\Programs\Sooavoice (sans droits
 # administrateur), telecharge et verifie les modeles (1,9 Go), puis lance l'application.
+# Le correcteur (llama-server) est installe ; son modele (1,3 ou 2,7 Go) seulement sur demande.
 #
 # Reglages, a poser avant la commande :
 #   $env:SOOAVOICE_VERSION = 'v0.1.0'     version precise (defaut : la derniere)
 #   $env:SOOAVOICE_SANS_MODELES = '1'     ne telecharge pas les modeles
+#   $env:SOOAVOICE_CORRECTEUR = '1'       telecharge aussi le modele du correcteur : 2,7 Go avec
+#                                         une carte NVIDIA, 1,3 Go sinon ; '2B' ou '4B' pour forcer
 #   $env:SOOAVOICE_SANS_LANCEMENT = '1'   ne lance pas l'application a la fin
 #   $env:SOOAVOICE_SANS_DEMARRAGE = '1'   ne lance pas Sooavoice au demarrage de Windows
 #   $env:SOOAVOICE_VARIANTE = 'vulkan'   'cuda' (NVIDIA ou processeur) ou 'vulkan' (Radeon, Arc) ;
@@ -61,26 +64,41 @@ function Install-Sooavoice {
 
     Write-Host '[3/5] Installation (silencieuse, sans droits administrateur)'
     $app = if ($env:SOOAVOICE_DOSSIER) { $env:SOOAVOICE_DOSSIER } else { Join-Path $env:LOCALAPPDATA 'Programs\Sooavoice' }
-    $tasks = if ($env:SOOAVOICE_SANS_DEMARRAGE) { '!modeles,!demarrage' } else { '!modeles' }
+    $tasks = if ($env:SOOAVOICE_SANS_DEMARRAGE) { '!modeles,!correcteur,!demarrage' } else { '!modeles,!correcteur' }
     $p = Start-Process -FilePath $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/MERGETASKS=`"$tasks`"", "/DIR=`"$app`"" -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "L'installateur a rendu le code $($p.ExitCode)." }
     $bin = Join-Path $app 'sooavoice.exe'
     if (-not (Test-Path $bin)) { throw "Installation incomplete : $bin est absent." }
     Remove-Item -Force $exe
 
+    # Correcteur : 'auto' (selon la carte, comme l'application), sauf '2B' / '4B' forces.
+    $corr = @()
+    if ($env:SOOAVOICE_CORRECTEUR) {
+        $v = $env:SOOAVOICE_CORRECTEUR.Trim().ToUpper()
+        $corr = @('-Correcteur', $(if ($v -eq '2B' -or $v -eq '4B') { $v } else { 'auto' }))
+    }
+    $fetch = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $app 'scripts\fetch-models.ps1')) + $corr
     $models = $true
-    if ($env:SOOAVOICE_SANS_MODELES) {
+    if ($env:SOOAVOICE_SANS_MODELES -and $corr.Count -eq 0) {
         Write-Host '[4/5] Modeles : ignores (SOOAVOICE_SANS_MODELES)'
         $models = $false
     } else {
-        Write-Host '[4/5] Modeles (1,9 Go, taille et SHA-256 verifies)'
+        if ($env:SOOAVOICE_SANS_MODELES) {
+            Write-Host '[4/5] Modele du correcteur seul (SOOAVOICE_SANS_MODELES ; 1,3 ou 2,7 Go, verifie)'
+            $fetch += '-CorrecteurSeul'
+            $models = $false
+        } elseif ($corr.Count -gt 0) {
+            Write-Host '[4/5] Modeles (1,9 Go) et correcteur (1,3 ou 2,7 Go), taille et SHA-256 verifies'
+        } else {
+            Write-Host '[4/5] Modeles (1,9 Go, taille et SHA-256 verifies)'
+        }
         $ErrorActionPreference = 'Continue'
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $app 'scripts\fetch-models.ps1')
+        & powershell.exe @fetch
         $code = $LASTEXITCODE
         $ErrorActionPreference = 'Stop'
         if ($code -ne 0) {
             $models = $false
-            Write-Warning "Modeles incomplets. Relancez : powershell -ExecutionPolicy Bypass -File `"$app\scripts\fetch-models.ps1`""
+            Write-Warning "Modeles incomplets. Relancez : powershell -ExecutionPolicy Bypass -File `"$app\scripts\fetch-models.ps1`" $($corr -join ' ')"
         }
     }
 

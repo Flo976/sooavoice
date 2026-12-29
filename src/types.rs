@@ -96,6 +96,8 @@ pub enum AudioEvent {
 pub enum BackendKind {
     Gpu,
     Cpu,
+    /// Transcrit par un autre PC de l'utilisateur (`distant`).
+    Distant,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,16 +105,46 @@ pub enum BackendState {
     Loading,
     Gpu { device_name: String },
     CpuFallback { reason: String },
+    /// Les phrases sont transcrites par cet autre PC ; le modèle local reste prêt.
+    Distant { nom: String },
     Unavailable { reason: String },
 }
 
 impl BackendState {
-    /// Libellé français pour les bulles et le journal (jamais le format de débogage).
+    /// Pourquoi la carte graphique ne transcrit pas, ou pourquoi rien ne transcrit, en mots simples :
+    /// pour les bulles, l'infobulle et la page. Le motif technique reste au journal.
+    pub fn motif(&self) -> String {
+        const MOTIFS: [(&str, &str); 10] = [
+            ("VRAM insuffisante", "la carte graphique n'a pas assez de mémoire libre"),
+            ("GPU trop occupé", "la carte graphique est trop occupée"),
+            ("trop lent", "la carte graphique est trop lente"),
+            ("aucun GPU utilisable", "aucune carte graphique utilisable"),
+            ("compilé sans GPU", "cette version n'utilise pas la carte graphique"),
+            ("CPU demandé", "vous l'avez choisi dans les réglages"),
+            ("GPU désactivé", "vous l'avez choisi dans les réglages"),
+            ("arrêté pendant une transcription", "Sooavoice s'est arrêté pendant un calcul de la carte graphique"),
+            ("introuvable à côté de l'exécutable", "un fichier nécessaire à la carte graphique manque"),
+            ("modèle GPU illisible", "le modèle prévu pour la carte graphique est introuvable"),
+        ];
+        match self {
+            // Le nom de l'autre ordinateur aide à savoir lequel rallumer.
+            BackendState::CpuFallback { reason } if reason.contains("ne répond pas") => reason.clone(),
+            BackendState::CpuFallback { reason } => {
+                let connu = MOTIFS.iter().find(|(m, _)| reason.contains(m)).map(|(_, t)| *t);
+                connu.unwrap_or("la carte graphique a rencontré une erreur").into()
+            }
+            BackendState::Unavailable { .. } => "aucun modèle de transcription n'a pu être chargé".into(),
+            _ => String::new(),
+        }
+    }
+
+    /// Libellé français pour les erreurs et le journal (jamais le format de débogage).
     pub fn label(&self) -> String {
         match self {
             BackendState::Loading => "chargement du modèle en cours".into(),
             BackendState::Gpu { device_name } => format!("GPU ({})", device_name.trim()),
             BackendState::CpuFallback { reason } => format!("CPU de secours ({})", reason.trim()),
+            BackendState::Distant { nom } => format!("transcription par {nom}"),
             BackendState::Unavailable { reason } => format!("moteur indisponible ({})", reason.trim()),
         }
     }
@@ -146,6 +178,9 @@ pub struct Transcript {
     pub pilot: bool,
     /// Voir `SpeechSegment::ptt`.
     pub ptt: bool,
+    /// Segment de dictée transcrit par le modèle malgache : commandes vocales françaises du mode
+    /// malgache (`malgache::is_colle`…), jamais de mot de contrôle du pilote (Eny, Tsia, Ajanony).
+    pub malagasy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +193,9 @@ pub enum EngineEvent {
     /// Segment jeté (vide, hallucination, trop court) — pour le banc et les logs.
     Discarded { segment_id: u64, reason: String },
     Error(String),
+    /// Langue effective de la dictée après `EngineHandle::set_dictation_mode` (ou au démarrage) ;
+    /// `error` : le modèle malgache n'a pas pu être chargé, la dictée reste en français.
+    DictationMode { malagasy: bool, error: Option<String> },
 }
 
 /// Vocabulaire compilé, partagé en lecture par le moteur.
@@ -166,6 +204,9 @@ pub struct VocabSnapshot {
     /// Texte passé à `set_initial_prompt` (vide = pas de prompt).
     pub prompt: String,
     pub words: Vec<String>,
+    /// Les `personnels` premiers termes de `words` viennent des listes de l'utilisateur
+    /// (vocabulaire.txt, vocabulaire-prompt.txt) ; les suivants des listes de base livrées.
+    pub personnels: usize,
     pub replacements: Vec<Replacement>,
 }
 
@@ -332,7 +373,7 @@ impl NotTypedReason {
                 "curseur sur une autre machine (collage à distance désactivé dans config.toml)".into()
             }
             NotTypedReason::Terminal(exe) => format!(
-                "la fenêtre active est un terminal ({}) : rien n'y est tapé par sécurité (allow_terminals dans config.toml)",
+                "la fenêtre active est un terminal ({}) : rien n'y est tapé par sécurité (pour l'autoriser : Dictée, Réglages rares)",
                 if exe.is_empty() { "console" } else { exe }
             ),
             NotTypedReason::RemoteNoRelay(screen) => {
@@ -534,6 +575,10 @@ pub struct UiStatus {
     pub error: Option<String>,
     /// Phase du pilote, seulement en mode pilote.
     pub pilot: Option<PilotPhase>,
+    /// Mode « correction auto » allumé : petit carré dans le coin du bouton flottant.
+    pub correction_auto: bool,
+    /// Réunion enregistrée en ce moment ; vrai : en pause.
+    pub reunion: Option<bool>,
 }
 
 /// Contenu dynamique du menu (reconstruit par `Tray::set_menu_state`).
@@ -561,7 +606,8 @@ pub struct MenuState {
     pub selected_device: Option<DeviceId>,
     pub hotkey_toggle: String,
     pub backend: BackendState,
-    pub last_error: Option<String>,
+    /// La grande fenêtre ne peut pas s'ouvrir : le menu garde un sous-menu « Réglages ».
+    pub sans_fenetre: bool,
     /// Commande vocale « Apetaho » (coller) active.
     pub paste_command: bool,
     /// Commande vocale « Fafao » (effacer N mots) active.
@@ -570,6 +616,14 @@ pub struct MenuState {
     pub clean_all_command: bool,
     /// Commande vocale « Alefa » (Entrée) active.
     pub enter_command: bool,
+    /// Commande vocale « Amboary » (corriger) active.
+    pub correct_command: bool,
+    /// Mode « correction auto » (`[correcteur] correction_auto`).
+    pub correction_auto: bool,
+    /// Frappe en direct de la phrase en cours (`[ui] apercu_direct`).
+    pub apercu_direct: bool,
+    /// Silence (s) avant la correction auto (`[correcteur] delai_silence_s`).
+    pub delai_silence_s: u32,
     /// « Soit valide » accepté (anciennes commandes « Sooa »).
     pub enter_accept_soit: bool,
     /// Anciennes commandes « Sooa… » actives (`legacy_sooa`).
@@ -578,6 +632,9 @@ pub struct MenuState {
     pub clean_words: u32,
     /// Mode réunion.
     pub meeting: MeetingMenu,
+    /// Dictée en malgache demandée (`[engine] dictation_language = "mg"`) : case du menu, et mots
+    /// des commandes vocales affichés (Colle, Efface… au lieu d'Apetaho, Fafao…).
+    pub dictation_malagasy: bool,
 }
 
 /// Partie « réunion » du menu.
@@ -588,6 +645,8 @@ pub struct MeetingMenu {
     pub paused: bool,
     /// Passe finale ou nommage en cours : pas de nouvelle réunion.
     pub finishing: bool,
+    /// Dont : compte rendu prêt, intervenants à nommer.
+    pub naming: bool,
     pub hotkey_toggle: String,
     pub hotkey_pause: String,
 }
@@ -606,6 +665,8 @@ pub enum HotkeyAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
+    /// Ouvre la grande fenêtre, ou l'amène devant.
+    OuvrirFenetre,
     /// Un des trois choix exclusifs : micro coupé, dictée, mode pilote.
     SetMode(Mode),
     /// Pilote : touche maintenue ↔ mains libres.
@@ -619,6 +680,8 @@ pub enum MenuAction {
     History,
     Hotkeys,
     ToggleFloat,
+    /// « Frappe en direct ».
+    ToggleApercu,
     ToggleAutostart,
     /// « Utiliser le processeur (sans carte graphique) ».
     ToggleCpuOnly,
@@ -641,21 +704,33 @@ pub enum MenuAction {
     ToggleEnterCommand,
     /// Accepte / refuse « Soit valide » (anciennes commandes « Sooa »).
     ToggleEnterSoit,
+    /// Active / désactive « Amboary » (corriger).
+    ToggleCorrectCommand,
+    /// Allume / éteint le mode « correction auto ».
+    ToggleCorrectionAuto,
+    /// Silence (s) avant la correction auto.
+    SetDelaiSilence(u32),
     /// Apprentissage des commandes vocales (console `apprendre-commandes`).
     LearnCommands,
     Quit,
     /// Démarrer / arrêter une réunion.
     MeetingToggle,
     MeetingPause,
+    /// Rouvre l'écran des noms de la réunion terminée.
+    Nommer,
     /// Empreintes vocales mémorisées.
     Voiceprints,
     /// Ouvrir le dossier des transcriptions de réunion.
     OpenMeetingsDir,
+    /// « Dictée en malgache » : bascule de la langue de la dictée (`malgache::MenuSwitch`).
+    ToggleDictationMalagasy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatEvent {
     Clicked,
+    /// Clic dans le coin bas-droit (zone du carré « correction auto ») : bascule du mode.
+    ToggleCorrectionAuto,
     /// Fin d'un glisser : nouvelle position (coin haut-gauche, pixels écran).
     Moved { x: i32, y: i32 },
     ContextMenu { x: i32, y: i32 },
@@ -700,6 +775,8 @@ pub enum AppEvent {
     /// Message à afficher en bulle, envoyé par un thread de travail (ex. capture de la sélection).
     /// Ajout de l'intégrateur au §4.1.
     Notify { text: String, kind: ToastKind },
+    /// Bulle avec un bouton (« Annuler » d'une correction), envoyée par un thread de travail.
+    NotifyAction { text: String, kind: ToastKind, action: ToastAction },
     /// Texte sélectionné capturé par le raccourci : à confirmer dans le dialogue du vocabulaire.
     SelectionCaptured(String),
     /// Session verrouillée / déconnectée (true) ou rouverte (false).
@@ -714,6 +791,10 @@ pub enum AppEvent {
     MeetingProgress(String),
     /// Mode réunion : passe finale terminée (résultat opaque pour les modules d'interface).
     MeetingFinal(Result<Opaque, String>),
+    /// « Mots à vérifier » : recherche terminée (`meeting::mots::Trouves`, opaque).
+    MotsTrouves(Opaque),
+    /// « Mots à vérifier » : bouton de la bulle.
+    VoirMots,
     /// Formulaires du mode réunion (nommage, titre, empreintes).
     Form(crate::ui::forms::FormResult),
     /// Relais vers une autre machine (appairage, changement d'adresse).
@@ -722,6 +803,26 @@ pub enum AppEvent {
     Pilot(PilotEvent),
     /// Touche du pilote enfoncée (vrai) ou relâchée (faux, un peu après, voir `win::ptt`).
     PilotKey(bool),
+    /// Une phrase, une commande ou un ordre vient d'entrer dans l'historique.
+    HistoriqueAjout,
+    /// Grande fenêtre : demande de la page, fermeture, panne.
+    Principale(crate::ui::principale::Evenement),
+    /// Fenêtre de fin de réunion : de même.
+    Fin(crate::ui::principale::Evenement),
+}
+
+/// Bouton d'une bulle : libellé et action. L'action est appelée sur le thread principal, au plus
+/// une fois : elle doit rendre la main tout de suite (un travail long part sur son propre thread).
+#[derive(Clone)]
+pub struct ToastAction {
+    pub label: String,
+    pub run: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for ToastAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ToastAction({:?})", self.label)
+    }
 }
 
 /// Valeur transportée telle quelle entre threads (les modules d'interface n'en dépendent pas).
@@ -815,6 +916,9 @@ pub struct EngineSettings {
     pub flash_attn: bool,         // true
     pub use_prompt: bool,         // true
     pub max_prompt_chars: u32,    // 600
+    /// Langue de la DICTÉE seule : "fr" (Whisper) ou "mg" (modèle malgache, voir malgache.rs).
+    /// Réunions et pilote restent en français ; `language` (Whisper) reste "fr".
+    pub dictation_language: String, // "fr"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -843,12 +947,59 @@ pub struct InjectionSettings {
     pub allow_terminals: bool,        // false
 }
 
+/// Réglage texte à valeurs fixes : sans casse ; valeur inconnue = défaut (jamais tout le fichier
+/// rejeté pour une faute de frappe).
+macro_rules! text_setting {
+    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident => $text:literal $(| $alias:literal)*),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub enum $name { $($(#[$vm])* $v),+ }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$v => $text),+ }
+            }
+        }
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                Ok(match String::deserialize(d)?.trim().to_lowercase().as_str() {
+                    $($text $(| $alias)* => $name::$v,)+
+                    _ => $name::default(),
+                })
+            }
+        }
+    };
+}
+
+text_setting! {
+    /// Couleurs des fenêtres (`[ui] apparence`). Clair par défaut, quel que soit le réglage de Windows.
+    Apparence {
+        #[default]
+        Clair => "clair",
+        Sombre => "sombre",
+        /// Comme Windows (mode des applications).
+        Windows => "windows",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
+    pub apparence: Apparence,             // clair
     pub float_visible: bool,              // true
     pub float_pos: Option<(i32, i32)>,    // None = bas droite
     pub float_size: u32,                  // 48 (px à 100 %)
+    /// Phrase en cours tapée au curseur pendant qu'elle est dite.
+    pub apercu_direct: bool,              // false
+    /// Dernière place de la grande fenêtre (x, y, largeur, hauteur en pixels écran) ; None = centrée.
+    pub fenetre: Option<(i32, i32, i32, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -906,6 +1057,18 @@ pub struct CommandSettings {
     pub enter_min_pause_ms: u32,      // 1200
     /// Accepter « Soit valide » (si `legacy_sooa`), entre deux vraies pauses seulement.
     pub enter_accept_soit: bool,      // true
+    /// « Amboary » prononcé seul → corrige ce que Sooavoice vient de taper dans le champ
+    /// (correcteur local ; le sens ne change jamais).
+    pub correct_enabled: bool,        // true
+    /// Transcriptions supplémentaires de « Amboary », 3 mots au plus.
+    pub amboary_variants: Vec<String>, // []
+    /// Mode malgache : transcriptions supplémentaires (par le modèle malgache) des commandes
+    /// françaises « Colle », « Efface », « Efface tout » et « Envoie », qui y remplacent Apetaho,
+    /// Fafao, Fafao daholo et Alefa. Remplies par le mode apprentissage en mode malgache.
+    pub colle_variants: Vec<String>,  // []
+    pub efface_variants: Vec<String>, // []
+    pub efface_tout_variants: Vec<String>, // []
+    pub envoie_variants: Vec<String>, // []
 }
 
 /// Relais appairé (`[[relays]]` de config.toml) : machine qui tape le texte dicté quand le curseur
@@ -976,37 +1139,6 @@ pub const DEFAULT_TITRES_MESSAGERIE: &[&str] = &[
     "Facebook", "Skype", "Viber", "Paiement", "Payment", "Checkout", "PayPal", "Panier", "Banque", "Bank",
     "Connexion", "Se connecter", "Login", "Log in", "Sign in", "Mot de passe", "Password",
 ];
-
-/// Réglage texte à valeurs fixes : sans casse ; valeur inconnue = défaut (jamais tout le fichier
-/// rejeté pour une faute de frappe).
-macro_rules! text_setting {
-    ($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident => $text:literal $(| $alias:literal)*),+ $(,)? }) => {
-        $(#[$m])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-        pub enum $name { $($(#[$vm])* $v),+ }
-
-        impl $name {
-            pub fn as_str(self) -> &'static str {
-                match self { $($name::$v => $text),+ }
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                s.serialize_str(self.as_str())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                Ok(match String::deserialize(d)?.trim().to_lowercase().as_str() {
-                    $($text $(| $alias)* => $name::$v,)+
-                    _ => $name::default(),
-                })
-            }
-        }
-    };
-}
 
 text_setting! {
     /// Écoute du pilote (`[pilot] ecoute`).
@@ -1087,6 +1219,61 @@ pub const DEFAULT_CONSIGNES: &str = "Consignes : pour écrire dans un éditeur d
 /// Consigne de connexion (« ouvre Chrome avec le profil X et connecte-toi sur Y ») : Freefall
 /// clique, la saisie automatique de Chrome remplit, aucun mot de passe n'est jamais tapé.
 pub const DEFAULT_CONSIGNE_CONNEXION: &str = "Connexion : clique « Se connecter » ou « Continuer avec Google », choisis le compte proposé et laisse la saisie automatique de Chrome remplir les champs ; ne tape jamais de mot de passe ; si un mot de passe ou un code de validation (2FA) est demandé, arrête-toi (ask ou done) et laisse l'utilisateur le saisir.";
+
+text_setting! {
+    /// Matériel du correcteur (`[correcteur] materiel`).
+    CorrectorHardware {
+        /// Carte NVIDIA dédiée : Qwen3.5-4B sur la carte ; sinon Qwen3.5-2B sur le processeur.
+        #[default]
+        Auto => "auto",
+        /// Modèle sur la carte graphique, même un circuit intégré (Radeon 880M : non mesuré).
+        Gpu => "gpu" | "carte",
+        /// Modèle sur le processeur seul.
+        Cpu => "cpu" | "processeur",
+        /// Passe sans modèle seule (remplacements, vocabulaire, hésitations, doublons).
+        SansModele => "sans-modele" | "sans-modèle" | "sans_modele" | "aucun",
+    }
+}
+
+/// Correcteur local (`[correcteur]` de config.toml) : « Amboary » et mode correction auto.
+/// Contrat : docs/superpowers/specs/2026-12-21-correcteur-design.md.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CorrectorSettings {
+    /// « auto », « gpu », « cpu » ou « sans-modele ».
+    pub materiel: CorrectorHardware, // "auto"
+    /// Fichier .gguf dans le dossier des modèles (ou chemin complet) ; vide = selon le matériel
+    /// (Qwen3.5-4B-Q4_K_M.gguf sur NVIDIA, Qwen3.5-2B-Q4_K_M.gguf sinon).
+    pub modele: String,              // ""
+    /// Périphérique de llama-server (« Vulkan1 »…) ; vide = la carte choisie par Sooavoice.
+    pub carte: String,               // ""
+    /// Arrêt du serveur du modèle après ce nombre de minutes sans correction (0 = jamais).
+    pub arret_minutes: u32,          // 10
+    /// Abandon d'une correction au-delà de ce délai (ms) ; 0 = 2 s sur NVIDIA, 4 s sinon.
+    pub delai_ms: u32,               // 0
+    /// Dossier contenant vulkan\ et cpu\ (llama-server) ; vide = llama\ à côté de sooavoice.exe.
+    pub dossier_llama: String,       // ""
+    /// Mode « correction auto » : après `delai_silence_s` de silence qui suivent une phrase tapée,
+    /// corrige ce qui n'a pas encore été corrigé (carré du bouton flottant, case du menu).
+    pub correction_auto: bool,       // false
+    /// Silence (secondes, 1 à 10) avant la correction auto.
+    pub delai_silence_s: u32,        // 2
+}
+
+impl Default for CorrectorSettings {
+    fn default() -> Self {
+        Self {
+            materiel: CorrectorHardware::Auto,
+            modele: String::new(),
+            carte: String::new(),
+            arret_minutes: 10,
+            delai_ms: 0,
+            dossier_llama: String::new(),
+            correction_auto: false,
+            delai_silence_s: 2,
+        }
+    }
+}
 
 /// Mode pilote (`[pilot]` de config.toml) : ordres vocaux exécutés sur l'écran, simples par
 /// Sooavoice, complexes par Freefall avec le modèle local (Magnitude).
@@ -1286,6 +1473,8 @@ pub struct MeetingSettings {
     /// Faisceau de Whisper pour la passe finale sur GPU (1 = glouton, mesuré aussi juste et ~15 %
     /// plus rapide sur 1 h ; None ou 0 = celui de la dictée).
     pub final_beam_size: Option<u32>,
+    /// Après une réunion : proposer la liste facultative des noms et mots à vérifier.
+    pub verifier_mots: bool,
 }
 
 impl Default for MeetingSettings {
@@ -1308,6 +1497,7 @@ impl Default for MeetingSettings {
             live_threshold: 0.5,
             diarization_threads: 4,
             final_beam_size: Some(1),
+            verifier_mots: true,
         }
     }
 }
@@ -1392,6 +1582,7 @@ impl Default for EngineSettings {
             flash_attn: true,
             use_prompt: true,
             max_prompt_chars: 600,
+            dictation_language: "fr".into(),
         }
     }
 }
@@ -1414,7 +1605,7 @@ impl Default for InjectionSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { float_visible: true, float_pos: None, float_size: 48 }
+        Self { apparence: Apparence::Clair, float_visible: true, float_pos: None, float_size: 48, apercu_direct: false, fenetre: None }
     }
 }
 
@@ -1445,6 +1636,12 @@ impl Default for CommandSettings {
             enter_variants: Vec::new(),
             enter_min_pause_ms: 1_200,
             enter_accept_soit: true,
+            correct_enabled: true,
+            amboary_variants: Vec::new(),
+            colle_variants: Vec::new(),
+            efface_variants: Vec::new(),
+            efface_tout_variants: Vec::new(),
+            envoie_variants: Vec::new(),
         }
     }
 }

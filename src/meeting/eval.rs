@@ -349,7 +349,7 @@ pub fn run_files(a: &FileRunArgs) -> Result<i32> {
         eprintln!("Diarisation seule : pas de transcription (texte factice), WER non mesuré");
         Box::new(NoAsr)
     } else {
-        let vocab = crate::vocab::VocabStore::load(&crate::config::data_dir()?)?.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize);
+        let vocab = crate::vocab::VocabStore::load(&crate::config::data_dir()?)?.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize, cfg.commands.correct_enabled);
         let engine = crate::engine::OfflineEngine::load(&cfg.engine, &models_dir, a.cpu)?;
         eprintln!("Moteur : {} (chargement {:.1} s)", engine.describe(), t_load.elapsed().as_secs_f64());
         let beam = a.beam.or(ms.final_beam_size.filter(|b| *b > 0)).map(|b| b as i32);

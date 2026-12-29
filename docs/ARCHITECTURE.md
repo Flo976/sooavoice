@@ -92,7 +92,7 @@ Principes :
   `FftFixedIn::<f32>::new(48_000, 16_000, 480, 2, 1)`. Si la fréquence native est déjà 16 kHz, pas de
   rééchantillonnage. (rubato 5.0.1 existe, API `audioadapter` différente ; migration non nécessaire au MVP.)
 - Sélection du périphérique : `None` = périphérique par défaut de Windows (suivi dynamiquement, voir
-  ci-dessous), `Some(DeviceId)` = périphérique choisi dans le sous-menu « Micro ». La liste est
+  ci-dessous), `Some(DeviceId)` = périphérique choisi (page Dictée). La liste est
   rafraîchie à chaque ouverture du menu.
 - **Micro débranché** (trois signaux, n'importe lequel suffit) :
   1. `error_callback` reçoit une erreur de type `ErrorKind::DeviceNotAvailable` ;
@@ -184,7 +184,7 @@ Sur CPU (`small-q5_1`) : probablement 1-3 s, le critère < 1 s n'est **pas** vis
 
 ### 2.4 Bascule GPU → CPU et indicateurs
 
-Au démarrage (et sur « Réessayer le GPU ») :
+Au démarrage (et sur « Réessayer la carte graphique ») :
 
 1. Sonde NVML (`nvml-wrapper 0.13`, charge `nvml.dll` dynamiquement, aucun plantage si absent) :
    VRAM libre ≥ `min_free_vram_mb` (défaut 3000 pour f16, 2000 pour q8_0) ? Sinon → CPU, raison
@@ -197,12 +197,12 @@ En fonctionnement :
 - erreur de `full()` sur GPU → rechargement en CPU immédiat et retranscription du segment ;
 - « GPU trop occupé » : si la médiane des 5 dernières inférences GPU dépasse `gpu_slow_ms` (défaut 2000 ms)
   → bascule CPU (le modèle CPU est chargé paresseusement puis gardé en mémoire, ~200 Mo de RAM) ;
-- retour au GPU : élément de menu « Réessayer le GPU » + tentative automatique toutes les 10 min quand
+- retour au GPU : entrée de menu « Réessayer la carte graphique » + tentative automatique toutes les 10 min quand
   l'écoute est inactive et que la VRAM libre le permet.
 
 Événement `EngineEvent::Backend(BackendState)` → icône : cadre ambre « CPU de secours » sur l'icône de
-zone de notification et sur le bouton flottant, infobulle « Mode CPU de secours : <raison> », ligne
-d'information grisée en tête du menu.
+zone de notification et sur le bouton flottant, infobulle « processeur : <motif> » (`BackendState::motif`, en mots simples ; le motif technique va au journal),
+bandeau de l'Accueil.
 
 **Risque non couvert au MVP** : une erreur CUDA fatale *pendant* le calcul (ex. VRAM prise par un autre
 programme en cours d'inférence) fait appeler `abort()` à ggml, ce qui tue le processus. Parade légère : le
@@ -276,20 +276,21 @@ reportée (v2 si le cas se présente).
   `assets/ui/wordmark-40`), dessinée à la taille système (`SM_CXSMICON`) : bleu nuit barré = coupé,
   ardoise barrée = modèle en chargement, vert = écoute, bleu Sooatek = transcription, rouge = erreur,
   cadre ambre = CPU de secours (cumulable).
-- Menu clic droit :
+- Menu clic droit : `tray::lignes(&MenuState)` décrit les lignes, un test les compte par situation.
   ```
-  [info grisée : « GPU : RTX 5070 Ti » / « CPU de secours : <raison> » / « Erreur : … »]
-  ☐ Écoute active                       Ctrl+Alt+Espace
+  Réessayer la carte graphique | Réessayer la transcription   (seulement s'il y a lieu, hors réunion)
   ─────────
+  Ouvrir Sooavoice                      (en gras)
+  ─────────
+  ☑ Micro coupé
+  ☐ Dictée                              Ctrl+Alt+Espace      (grisé en réunion)
+  ☐ Mode pilote                         Ctrl+Alt+Maj+O       (grisé en réunion)
+  ─────────
+  Démarrer une réunion                  Ctrl+Alt+Maj+R
+    | Arrêter la réunion + Mettre en pause | Compte rendu en préparation… | Nommer les intervenants…
   Ajouter un mot…
-  Remplacements…
-  Historique…
-  Micro ▸ (● Par défaut (nom) / liste des périphériques)
-  Raccourcis…
-  ☐ Bouton flottant
-  ☐ Démarrer avec Windows
-  Réessayer le GPU            (visible seulement en mode CPU)
-  Ouvrir le dossier des données
+  ─────────
+  Réglages ▸                            (seulement si la grande fenêtre ne peut pas s'ouvrir)
   ─────────
   Quitter
   ```
@@ -318,7 +319,7 @@ reportée (v2 si le cas se présente).
 - DPI : processus `PerMonitorV2` (manifeste) ; taille 48 px × facteur DPI ; au démarrage, si la position
   sauvegardée n'est sur aucun écran (`MonitorFromPoint(.., MONITOR_DEFAULTTONULL)`), retour en bas à droite
   de l'écran principal.
-- Masquable : menu « Bouton flottant » ; l'état est persistant.
+- Masquable : Réglages, « Bouton flottant » ; l'état est persistant.
 
 ### 2.10 Dialogues (ajout de mot, remplacements, historique, raccourcis)
 
@@ -581,6 +582,120 @@ et de la fin de la question d'un accord sur la vraie voix. Les rapports des lots
 - L'état « session verrouillée » : ce qui reste possible, ce qui est refusé, et le dire.
 - Un journal consultable de ce qui a été fait et de ce qui a été vérifié.
 
+### 2.19 Mode pilote : la souris de Claude (état du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-pilote-souris-voix-design.md`)
+
+`pilote-souris` donne à Claude un vrai geste de souris (clic, double clic, clic droit, survol,
+défilement) sous le même verrou que `pilote-ui cliquer`. Le contrat, ses lots et leurs écarts font
+foi ; ce paragraphe en donne la carte. Phase 2 (ordres vocaux directs, moteur sans impression,
+trait `Bureau`) : pas commencée.
+
+- **Gestes** (`src/win/souris.rs`) : `geste(x, y, Geste, remettre_curseur) -> Result<Envoye, String>`,
+  un seul `SendInput` par geste (déplacement absolu sur le bureau virtuel, appui, relâchement ;
+  double clic en un lot ; bouton secondaire selon `SM_SWAPBUTTON`), `Molette(n)` bornée à −15..=15.
+  `Envoye` remet le curseur à sa destruction (même sur une erreur ou un panic) ou par
+  `remettre()` après le constat ; relâchement renvoyé si le lot part en partie. Mutex
+  `Local\sooavoice-souris` (`MUTEX_SOURIS`, `Verrou`) pris par `geste` et par la commande.
+  `pilote-ui pointer` passe par `geste_sans_verrou` (comportement inchangé).
+- **Commande** (`src/pilot/outils/souris/`) : `mod.rs` (arguments `SourisArgs`, contrôles dans
+  l'ordre du contrat, sortie `Sortie` imprimée à la fin : fenêtre, cible, ligne `geste :`, détails,
+  `ligne_durees`), `cherche.rs` (correspondance par nom, visibilité, ordre de lecture,
+  `contexte_plat`, `texte_voisin`, pur), `surete.rs` (refus propres à la souris, verrou des
+  gestes, `question_sans_nom`, calme, constat limité, pur), `lecture.rs` (lecture à plat en vue
+  brute avec surgissantes, chaîne sous le point par `RawViewWalker`, voisinage), `defile.rs`
+  (choix de la zone, constat du défilement, pur), `capture.rs` (fiche, conversion image → écran,
+  validité dans le temps, grille d'empreintes, réduction à deux bornes, pur).
+- **Captures numérotées** (`src/pilot/outils/reperes.rs`, `pilote-ecran --reperes --fenetre`) :
+  lecture à plat, points qui touchent vraiment chaque élément (`Session::touche`), dessin pur des
+  cadres, numéros et règle, fiche `ecran-<horodatage>.json` à côté du PNG dans
+  `%TEMP%\sooavoice-pilote-ecran`, empreinte SHA-256 de la fiche et instant du dernier geste par
+  fenêtre dans `%LOCALAPPDATA%\Sooavoice\pilote\captures` (protégé par le verrou).
+- **Verrou** (`verrou.rs`, `verrou_hook.rs`) : `pilote-souris` écrit en clair passe libre (le
+  jugement est dans l'outil) ; `verrou_hook::oublier_les_onglets` vide l'état des onglets de Chrome
+  de toutes les conversations avant et après tout geste de `pilote-souris`, `pilote-ui cliquer`,
+  `pointer` et `ecrire` (et, en secours, le hook l'oublie pour toute commande qui les contient) ;
+  `ACTIVATIONS_DU_PILOTE` refuse un geste aveugle enchaîné dans le même appel ; fiches `.json`
+  réservées ; `MOTIF_AVEUGLE` renvoie vers `pilote-souris`.
+- **Accord** : `outils::question` reçoit le verbe, `demander_accord` son `resume` ; élément sans
+  nom en contexte sensible : `surete::question_sans_nom(programme, texte_voisin)`, construite par
+  Sooavoice seul. Même chemin que `pilote-ui` (canal, un accord à la fois).
+- **Freefall** : l'application pose `freefall.temoin` (`freefall::Temoin`) dans
+  `%LOCALAPPDATA%\Sooavoice\pilote` pendant une tâche ; `pilote-souris` refuse tant qu'il est vivant.
+- **Mesure** : dernière ligne de chaque sortie (`ligne_durees` : lecture, premier plan, geste,
+  constat, total, en ms) ; `scripts\mesure-souris.ps1` en tire médiane et 95e centile
+  (`docs/MESURES.md`). Rien au journal.
+
+Non vérifié sur un vrai bureau à la date de ce texte : tout geste réel (clic, double clic, clic
+droit, survol, molette), une question d'accord réelle, `pilote-ecran --reperes`, la précision du
+pointage de Claude sur une capture (essai 4 du contrat). Seules des lectures à blanc
+(`--sans-action`) ont tourné.
+
+### 2.20 Mode malgache (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-mode-malgache-design.md`)
+
+Réglage « Langue de la dictée » : la DICTÉE (et elle seule) passe par le modèle w2v-BERT
+malgache (`src/malgache.rs`, sherpa-onnx 2.0.4, CPU), sans relancer. Points à respecter lors d'une
+fusion (`coach-en-direct` réécrit `enum Cmd`, `apply` et `run_job` ; `souris-voix` et
+`pilote-0.1.3` touchent `app.rs`) :
+
+- **Choix explicite du moteur par l'appelant** : chaque appel à `Core::transcribe` passe une
+  `engine::Voie`. Seule la dictée prend `Voie::Dictee` (malgache si le mode est actif) ; les
+  segments de réunion et du pilote (`seg.meeting || seg.pilot`), la passe finale des réunions,
+  `OfflineEngine` et le banc passent `Voie::Whisper`. Un nouvel appel à `transcribe` doit
+  choisir sa voie ; en cas de doute, `Voie::Whisper`.
+- **Emplacement à part** : `Core::mg` (`Option<malgache::Malagasy>`), distinct de `cpu` (le
+  repli du Whisper français). Chargé au premier passage en malgache, gardé en mémoire ensuite.
+- **Bascule** : `Cmd::SetDictationMode(bool)` (sur le modèle de `SetSlowMs`), réponse
+  `EngineEvent::DictationMode { malagasy, error }` ; un échec de chargement ramène
+  `[engine] dictation_language` à "fr" (`malgache::MenuSwitch`). Au démarrage, le moteur charge
+  le malgache tout seul si le réglage vaut "mg".
+- **Drapeau `Transcript::malagasy`** : vrai pour un segment transcrit par le modèle malgache. Les
+  commandes vocales (`voicecmd::*::matches_in(texte, malagasy)`) prennent alors les mots français
+  « Colle », « Efface », « Efface tout », « Envoie » et coupent Apetaho, Fafao, Alefa ; le pilote
+  ne reçoit de ces segments que « Ajanony » dit seul pendant une tâche (forme exacte,
+  `PilotHandle::is_stop_word` : un arrêt, jamais un oui) ; Eny et Tsia sont du malgache
+  ordinaire et ne lui vont jamais. La casse « intelligente » française est coupée ; la jonction
+  d'une phrase coupée de force (pas de point, pas de majuscule à la suite) se fait dans
+  `malgache::postprocess`. **Toute nouvelle branche de `app::deliver` qui oriente un segment
+  vers le pilote doit tester `t.malagasy`** : l'exclure, ou n'y laisser passer que l'arrêt
+  exact, comme la branche « tâche en cours ».
+- **Réglage et arrêt brutal** : pendant un chargement du modèle malgache (menu ou démarrage),
+  `App::save_config` écrit `dictation_language = "fr"` ; "mg" n'est écrit qu'à la réponse
+  `DictationMode` réussie. Un arrêt du processus pendant le chargement ne se répète donc pas à
+  chaque relance.
+- **Sûreté de sherpa** : il termine le processus sur un modèle invalide ou une DLL d'une autre
+  version. `Malagasy::load` vérifie taille et SHA-256 des fichiers, appelle `sherpa_status`,
+  puis compare `sherpa_onnx::version()` à `malgache::SHERPA_VERSION` avant tout appel.
+
+### 2.21 Correcteur « Amboary » et correction auto (ajout du 21/12/2026, spec `docs/superpowers/specs/2026-12-21-correcteur-design.md`)
+
+- **Crate `crates/sooavoice-correcteur`** (pur, sauf `llama`) : `garde` (le gardien du sens :
+  alignement mot à mot, liste blanche des éditions, invariants nombres / négations / noms / dates /
+  pronoms / « ? », point final ajouté retiré), `passe` (passe sans modèle : remplacements,
+  vocabulaire, hésitations, doublons), `phrases` (découpe et recollage à l'identique), `llama`
+  (`Client::lancer` / `distant`, `corriger_texte`). Banc `banc-correcteur` et jeu
+  `testdata/pieges.tsv` : [`docs/MESURES-correcteur.md`](MESURES-correcteur.md).
+- **`src/correct.rs`**, fil `sv-correct` (à part de `sv-output`) : palier selon la sonde de
+  `engine` (NVIDIA dédiée → Qwen3.5-4B sur la carte, llama-server Vulkan, délai 2 s ; sinon
+  Qwen3.5-2B sur le processeur, llama-server CPU, 4 s), lancement à la demande sur 127.0.0.1 dans
+  un job Windows KILL_ON_JOB_CLOSE, chauffe, arrêt après inactivité, repli sur la passe seule
+  (modèle absent ou abîmé, serveur en panne, trop lent), annulation, coexistence avec Whisper
+  (pas de requête pendant une transcription quand le calcul est partagé). **Intégrité** : avant
+  le premier chargement, taille puis SHA-256 contre `empreinte_connue` (mêmes valeurs que
+  `fetch-models.ps1`, vérifié par un test), mémorisés dans `<modèle>.verifie` avec la taille
+  et la date (`verifier_modele`, `memo_valide`) ; un fichier refusé n'est pas recalculé tant
+  qu'il ne change pas.
+- **`src/reecriture.rs`** : écart minimal (fin effacée par Retour arrière puis retapée), mêmes
+  garde-fous que `erase` (même champ, aucune saisie depuis), annulation, reprise d'un échec à
+  mi-chemin. **`src/correction_auto.rs`** : minuterie de silence (temps injecté), branchée dans
+  `app::output_loop` ; carré du coin du bouton flottant (`ui::float`) et case du menu.
+- **Livraison** : llama.cpp b13559 officiel, archives Vulkan et CPU vérifiées par SHA-256 et
+  réduites à `llama-server.exe` et ses DLL par `scripts/paquet-llama.ps1` (appelé par
+  `package.ps1`), dans `llama\vulkan` et `llama\cpu` des deux installateurs (~25 Mo
+  compressés). Modèle à la demande : tâche `correcteur` de l'installateur (décochée),
+  raccourci « Sooavoice - télécharger le correcteur », `fetch-models.ps1 -Correcteur
+  auto|2B|4B [-CorrecteurSeul]`, `SOOAVOICE_CORRECTEUR` pour `install.ps1`. Licences :
+  llama.cpp MIT (`installer/LICENCE-llama.cpp.txt`), Qwen3.5 Apache 2.0
+  (`installer/LICENCES-TIERS.txt`).
+
 ## 3. Arborescence et répartition
 
 ```
@@ -610,6 +725,13 @@ src/win/instance.rs        agent 3
 src/win/synergy.rs         ajout « Sooa colle » — écran Synergy actif
 src/voicecmd.rs            ajout « Sooa colle » / « Sooaclean » — reconnaissance des commandes
 src/erase.rs               ajout « Sooaclean » — tampon de ce qui a été tapé, calcul de l'effacement
+src/correct.rs             correcteur — fil sv-correct, palier, llama-server, intégrité du modèle
+src/reecriture.rs          correcteur — réécriture sûre dans le champ et « Annuler »
+src/apercu.rs              frappe en direct — lien audio → moteur → sortie : rythme, demandes périmées
+src/en_direct.rs           frappe en direct — mots sûrs, correction de la fin, garde-fous (logique pure)
+src/correction_auto.rs     correcteur — minuterie du mode « correction auto »
+crates/sooavoice-correcteur correcteur — gardien du sens, passe sans modèle, client llama-server
+scripts/paquet-llama.ps1   correcteur — llama-server dans le paquet (archives vérifiées)
 src/voix.rs                mode pilote — réponses à voix haute (Supertonic-3, secours SAPI)
 src/pilot/mod.rs           mode pilote — fil du pilote, classement des phrases, tâche Freefall
 src/pilot/quick.rs         mode pilote — ordres simples (touches, molette, « ouvre X »)
@@ -624,9 +746,19 @@ src/pilot/kb/              mode pilote — base de connaissance du PC, PC.md
 src/pilot/confirm.rs       mode pilote — politique des confirmations de Freefall
 src/pilot/canal.rs         mode pilote — tube nommé local : essai par la voie réelle, accord vocal
 src/pilot/verrou.rs        mode pilote — classement pur des appels d'outil de Claude (verrous)
-src/pilot/outils/          mode pilote — pilote-ecran, pilote-ui, pilote-fichier (outils de Claude)
+src/pilot/outils/          mode pilote — pilote-ecran, pilote-ui, pilote-fichier, pilote-souris (outils de Claude)
+src/pilot/outils/reperes.rs  mode pilote — pilote-ecran --reperes : capture numérotée et sa fiche
+src/pilot/outils/souris/   mode pilote — pilote-souris : visée, sûreté, lecture sous le point, défilement, captures
+src/win/souris.rs          mode pilote — gestes de souris par SendInput, retour du curseur, mutex
+scripts/mesure-souris.ps1  mode pilote — médiane et 95e centile des durées de pilote-souris
 src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
+src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), empreintes, rejet du bruit, commandes françaises, case du menu
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
+src/app/page.rs            grande fenêtre — demandes de la page appliquées par App, état affiché
+src/app/fin.rs             fin de réunion : mots à vérifier, dernière étape, listes en attente
+src/app/reglages.rs        réglages appliqués à chaud (menu et grande fenêtre), raccourcis, remplacements risqués
+src/ui/principale/         grande fenêtre — fenêtre Win32, navigateur WebView2, pont validé, état envoyé
+assets/interface/          grande fenêtre — page servie depuis la mémoire (HTML, CSS, JavaScript)
 src/ui/mod.rs              agent 4
 src/ui/msgloop.rs          agent 4
 src/ui/icons.rs            agent 4
@@ -889,7 +1021,9 @@ pub struct MenuState {
     pub selected_device: Option<DeviceId>,
     pub hotkey_toggle: String,
     pub backend: BackendState,
-    pub last_error: Option<String>,
+    /// La grande fenêtre ne peut pas s'ouvrir : sous-menu « Réglages ».
+    pub sans_fenetre: bool,
+    /// …
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1054,6 +1188,7 @@ pub struct UiSettings {
     pub float_visible: bool,              // true
     pub float_pos: Option<(i32, i32)>,    // None = bas droite
     pub float_size: u32,                  // 48 (px à 100 %)
+    pub apercu_direct: bool,              // false
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1189,7 +1324,7 @@ impl EngineHandle {
     ) -> anyhow::Result<Self>;
     /// Pris en compte à partir du segment suivant.
     pub fn update_vocab(&self, vocab: Arc<VocabSnapshot>);
-    /// Nouvelle tentative GPU (menu « Réessayer le GPU »).
+    /// Nouvelle tentative GPU (menu « Réessayer la carte graphique »).
     pub fn retry_gpu(&self);
     /// Forcer le CPU (banc `--cpu`).
     pub fn force_cpu(&self, on: bool);
@@ -1397,9 +1532,10 @@ pub fn quit();
 use crate::types::UiStatus;
 /// RGBA 32×32 pour tray_icon::Icon::from_rgba.
 pub fn tray_rgba(status: &UiStatus) -> (Vec<u8>, u32, u32);
-/// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic.
-pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8>;
-/// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »…
+/// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic,
+/// `meeting` = réunion en cours (point rouge).
+pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool, meeting: bool) -> Vec<u8>;
+/// Infobulle : « Sooavoice — écoute (carte graphique) », « Sooavoice — coupé (processeur : …) »…
 pub fn tooltip(status: &UiStatus) -> String;
 
 // ---------------- src/ui/tray.rs
@@ -1421,6 +1557,8 @@ impl FloatButton {
     /// Fenêtre WS_EX_NOACTIVATE|TOPMOST|TOOLWINDOW|LAYERED ; `pos` None = bas droite de l'écran principal.
     pub fn create(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sink: EventSink) -> anyhow::Result<Self>;
     pub fn set_status(&mut self, status: &UiStatus);
+    /// Réunion en cours, pause comprise : point rouge (`App::refresh_ui`).
+    pub fn set_meeting(&mut self, on: bool);
     pub fn set_visible(&mut self, visible: bool);
     pub fn position(&self) -> (i32, i32);
     pub fn hwnd(&self) -> isize;
@@ -1588,13 +1726,48 @@ a été suivie ; ce qui a été réellement fait :
   morceau ; faisceau propre, pas de bascule « GPU trop occupé » pendant la tâche, annulation à
   l'arrêt. Diarisation sherpa-onnx (CPU) lancée en premier, en parallèle du VAD et de la
   transcription micro ; morceaux d'un seul intervenant ≤ 25 s.
-- **sherpa-onnx** : crate officiel `sherpa-onnx 2.0.1`, variante DLL (l'archive statique est en
+- **sherpa-onnx** : crate officiel `sherpa-onnx 2.0.4` (2.0.1 jusqu'au mode malgache, qui a besoin de
+  `OfflineW2vBertCtcModelConfig` ; mêmes DLL livrées, onnxruntime 1.28.2), variante DLL (l'archive statique est en
   /MT, incompatible avec whisper.cpp en /MD), `/DELAYLOAD`, onnxruntime chargé par chemin complet
   avant sherpa (`diarize::sherpa_status`).
 - **Empreintes** (`meeting/voiceprint.rs`) : DPAPI utilisateur + entropie applicative, un fichier
   par personne, appariement cosinus un-pour-un avec seuil.
-- **Interface** : `ui/meeting_window.rs` (aucun contrôle enfant, `WS_EX_NOACTIVATE`),
-  `ui/forms.rs` (EDIT natifs + boutons `BS_OWNERDRAW`), `ui/paint.rs` et `ui/theme.rs` (charte).
+- **Interface** : `ui/meeting_window.rs` (aucun contrôle enfant, `WS_EX_NOACTIVATE` ; barre de
+  défilement dessinée), `ui/forms.rs` (EDIT natifs + boutons `BS_OWNERDRAW` dans une fenêtre enfant qui
+  défile seule : les boutons du bas restent visibles sur un petit écran), `ui/paint.rs` et `ui/theme.rs`
+  (charte : couleurs claires et sombres vérifiées en contraste AA par test).
+- **Formes lissées** : GDI crénelle les arrondis. `paint` calcule l'opacité de chaque pixel d'après sa
+  distance à la forme et pose une petite image par `AlphaBlend` (coins, points, icônes) ; les parties
+  droites restent des `FillRect`. Les lignes sont coupées par `paint::couper_lignes`, la même fonction
+  servant à mesurer et à dessiner. Changement de thème : `WM_THEMECHANGED` posté aux fenêtres ouvertes.
+- **Grande fenêtre** (`ui/principale/`, `app/page.rs`) : une fenêtre Win32 et un contrôle WebView2,
+  créés à l'ouverture et détruits à la fermeture. Le fil principal est en COM STA pour lui ; ses
+  rappels n'empruntent jamais `App`, ils envoient `AppEvent::Principale`. La page est servie depuis
+  la mémoire (`WebResourceRequested`, origine `.invalid`, CSP sans réseau) ; toute autre navigation
+  est refusée. `pont.rs` valide chaque message (longueur, type, valeur, numéro croissant) ; la page
+  envoie une valeur voulue, `App` répond par l'état réel puis le résultat. La fenêtre n'est pas
+  inscrite aux dialogues (`IsDialogMessage` prendrait Tab et Échap à la page). La page appartient au
+  processus msedgewebview2.exe : `userinput` reconnaît ses clics par la fenêtre racine, et
+  `foreground::CHAMP_DE_PAGE` (la fenêtre dont un champ de texte a le curseur) permet d'y dicter.
+  La page signale aussi chaque changement de champ et chaque clic dans un champ : `TargetDetails::focus`
+  en tient compte (`CURSEUR_DE_PAGE`), donc rien n'est joint ni effacé d'un champ à l'autre.
+  - *Fin de réunion* (`Genre::Fin`) : la même page et le même pont dans une petite fenêtre, dont les
+    messages arrivent en `AppEvent::Fin`. Voir § 6.2.
+  - *Historique* : `History::append` prévient l'App (`AppEvent::HistoriqueAjout`), quelle que soit
+    l'origine de la phrase ; l'Accueil et la page Historique sont alors relus.
+  - *Listes* (`donnees.rs`) : vocabulaire, historique, réunions, voix et compte rendu ne sont pas dans
+    l'état ; ils partent à part, quand la page les montre ou quand ils changent. Réunions et comptes
+    rendus sont lus sur un autre fil ; la page les désigne par un nom de dossier, jamais un chemin.
+  - *Réglages à chaud* (`app/reglages.rs`) : une fonction par réglage, commune au menu et à la page.
+    Le fil de sortie relit `[injection]` avant chaque texte. Seuls `confirmations`, `cerveau` et
+    `connaissance` attendent le prochain démarrage : le fil du pilote les copie à sa création.
+  - *Saisie d'un raccourci* : l'état est dans `App` (`page::Suivi`), pas dans la page. Les raccourcis
+    globaux et la touche du pilote sont rendus à Windows pendant la saisie, et repris quelle que soit
+    sa fin (validée, annulée, page rechargée, fenêtre quittée, fermée ou en panne).
+    `Hotkeys::set_all` change tout ou rien : l'ancien raccourci reste actif en cas d'échec.
+  - *Remplacement risqué* (mot courant du dictionnaire de Windows, commande vocale, règle déjà
+    présente) : refusé une première fois avec la raison, accepté si la même demande revient. Le
+    dialogue natif passe par le même contrôle (`Evenement::Controle` sans numéro de demande).
 
 ### 6.1 Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 
@@ -1630,7 +1803,35 @@ Ce qui est fait maintenant (`meeting/regroup.rs`, `final_pass::Grouping`) :
 Calibration : `scripts\make-reunion-degradee.ps1` + `reunion-fichier --diarisation-seule
 --balayage …`, résultats dans docs/MESURES.md.
 
-### 6.2 Icône et identité de l'exe
+### 6.2 Mots à vérifier (`meeting/mots.rs`, `app/fin.rs`)
+
+Conception : docs/superpowers/specs/2026-12-29-interface-design.md, partie 6.
+
+- `App::apply_naming` écrit le compte rendu puis `chercher_mots` lance le fil `sv-mots` ; le résultat
+  revient en `AppEvent::MotsTrouves`.
+- `app::fin::Parcours` est l'étape vue par la page, sans fenêtre : liste ouverte et mots déjà traités,
+  dernière étape, réunions en attente. L'essai `parcours_des_mots` le pilote avec une vraie page hors
+  écran. Une seule liste est ouverte à la fois ; la fenêtre de fin et Vocabulaire > À vérifier montrent
+  la même.
+- Noms validés par le bouton (`NamingResult::suite`) : la fenêtre de fin s'ouvre à la place de l'écran
+  des noms (« recherche », « mots », « fini »). Écran fermé autrement : une bulle « Vérifier »
+  (`AppEvent::VoirMots`). WebView2 absent, ou nouvelle réunion commencée : la liste est remise à plus
+  tard. Fermer la fenêtre qui la montre aussi.
+- Les réunions en attente sont relues sur le disque hors du fil principal (`Evenement::Restes`) ; le
+  compteur de la liste ouverte suit chaque action. Le compte rendu arrive coupé autour des mots douteux
+  (`mots::souligner`).
+- `mots::Verification` porte tout l'état (liste, son, délai), sans interface : c'est elle qui est testée.
+  Elle ne compte pas dans `MeetingState::finishing` : rien n'est bloqué.
+- Un passage est désigné par `output::Place` (segment, rang parmi les écritures identiques), stable
+  quand d'autres mots du segment sont corrigés.
+- `output::corriger` écrit le Markdown avant le JSON : si la seconde écriture échoue, un nouvel essai
+  retrouve le mot.
+- Le dictionnaire de Windows est lu par `orthographe::Patient`, hors de la borne de la dictée.
+- Probabilité par mot de Whisper (`WhisperToken::token_probability`) : déjà calculée par whisper.cpp,
+  donc sans coût, mais pas encore lue. `PieceTranscriber` ne rend que du texte nettoyé, à réaligner, et
+  aucun seuil ne peut être choisi sans réunions d'essai annotées (lot 8).
+
+### 6.3 Icône et identité de l'exe
 
 `res/sooavoice.ico` (16 à 256 px, rendu de `ui::icons::app_rgba`, régénéré par le test
 `genere_icone_exe`, vérifié par `icone_exe_a_jour`) est compilée par `build.rs` (`.rc` généré

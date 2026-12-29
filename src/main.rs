@@ -6,18 +6,25 @@
 // Pas de console en mode application ; les sous-commandes s'attachent à celle du terminal.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod apercu;
+mod en_direct;
 mod app;
 mod apprendre;
 mod audio;
 mod bench;
 mod config;
+mod correct;
+mod correction_auto;
+mod distant;
 mod engine;
 mod erase;
 mod history;
 mod logging;
+mod malgache;
 mod relay;
 mod meeting;
 mod pilot;
+mod reecriture;
 mod supervisor;
 mod types;
 mod ui;
@@ -55,12 +62,17 @@ enum Cmd {
     Bench(BenchArgs),
     /// Demande à l'instance en cours de s'arrêter proprement
     Quitter,
-    /// Apprentissage des commandes vocales (Apetaho, Fafao, Fafao daholo, Alefa) : 5 essais par
+    /// Apprentissage des commandes vocales (Apetaho, Fafao, Fafao daholo, Alefa, Amboary) : 5 essais par
     /// mot au micro, transcription comme en dictée, variantes proposées pour config.toml
     ApprendreCommandes {
         /// Lancé depuis le menu de l'application (qui est alors arrêtée sans confirmation)
         #[arg(long, hide = true)]
         depuis_menu: bool,
+    },
+    /// Dictée à distance : un PC puissant transcrit pour un autre, qui garde son modèle en secours
+    Distant {
+        #[command(subcommand)]
+        action: distant::Action,
     },
     /// Liste les micros vus par Windows
     Micros,
@@ -115,6 +127,12 @@ enum Cmd {
         #[command(subcommand)]
         action: pilot::outils::UiAction,
     },
+    /// Vrai geste de souris (clic, double, droit, survol) sur un élément nommé d'une fenêtre, ou
+    /// désigné par son numéro sur une capture pilote-ecran --reperes, pour Claude Code : la fenêtre passe au premier plan, le curseur revient (sauf survol). L'élément
+    /// sous le point est jugé par le verrou des gestes. defiler : une zone, la page ou le centre de
+    /// la fenêtre, par l'accessibilité sinon par la molette. Codes : 0 fait et constaté, 1 non fait ou effet non
+    /// constaté, 2 ambigu ou introuvable, 3 refusé (accord non donné, mot de passe…)
+    PiloteSouris(pilot::outils::SourisArgs),
     /// Fichiers de l'utilisateur, pour Claude Code : recherche par le nom (lecture seule),
     /// ouverture constatée. Codes : 0 fait, 1 échec, 2 introuvable, 3 refusé (exécutable, script)
     PiloteFichier {
@@ -185,6 +203,10 @@ enum Cmd {
         /// N'afficher que le résumé
         #[arg(long)]
         quiet: bool,
+        /// Moteur : whisper (défaut), malgache (modèle w2v-bert ; --threads pris en compte) ou
+        /// whisper-mg (Whisper forcé en malgache, pour comparer)
+        #[arg(long, default_value = "whisper", value_parser = ["whisper", "malgache", "whisper-mg"])]
+        moteur: String,
     },
     /// Liste les périphériques de calcul vus par ggml (CPU, GPU CUDA, VRAM libre)
     Devices,
@@ -376,6 +398,10 @@ struct BenchArgs {
     /// Attente (secondes) entre le chargement du modèle et le rejeu : latence après inactivité
     #[arg(long)]
     attente: Option<u64>,
+    /// Moteur de la dictée : whisper (défaut) ou malgache (modèle w2v-bert ; textes à donner par
+    /// --textes ou --replay, ceux du banc intégré sont en français)
+    #[arg(long, default_value = "whisper", value_parser = ["whisper", "malgache"])]
+    moteur: String,
 }
 
 impl BenchArgs {
@@ -391,6 +417,7 @@ impl BenchArgs {
             model: self.model.clone(),
             limite: self.limite,
             attente_s: self.attente,
+            malgache: self.moteur == "malgache",
         }
     }
 }
@@ -436,6 +463,9 @@ fn main() -> std::process::ExitCode {
     // Mode application : ce processus surveille une copie de lui-même (relance après un abort CUDA).
     // Le surveillant ne crée aucune fenêtre : pas d'entrée séparée dans la barre des tâches.
     if app_mode && supervisor::should_supervise() {
+        if win::admin::relayer(&args) {
+            return std::process::ExitCode::SUCCESS;
+        }
         let code = supervisor::run(&args);
         return std::process::ExitCode::from((code as u32).min(255) as u8);
     }
@@ -482,7 +512,10 @@ fn real_main() -> Result<i32> {
         }
     };
     match cli.cmd {
-        None | Some(Cmd::Run) => return app::run(cli.autostart, cli.apres_plantage),
+        None | Some(Cmd::Run) => {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            return app::run(cli.autostart, cli.apres_plantage, win::admin::demande_la_fenetre(&args));
+        }
         Some(Cmd::Quitter) => {
             if win::instance::ask_running_to_quit() {
                 println!("Arrêt demandé à Sooavoice.");
@@ -500,9 +533,22 @@ fn real_main() -> Result<i32> {
         Some(Cmd::PiloteEssai { phrase, faux, sans_action, touche, attendre, local }) => {
             return pilot::essai(&phrase, faux, sans_action, touche, attendre, local);
         }
+        // Un ordre agit dans ce processus (frappes injectées, raccourcis, tâche de Freefall) :
+        // Sooavoice en est prévenu comme d'un geste, une fois l'ordre reconnu (voir
+        // `capture::preavis_d_ordre`, pris dans `pilot::ordre`).
         Some(Cmd::PiloteOrdre { ordre, freefall, sans_action, lire }) => return pilot::ordre(&ordre, freefall, sans_action, lire),
         Some(Cmd::PiloteEcran(a)) => return Ok(pilot::outils::ecran::executer(&a)),
-        Some(Cmd::PiloteUi { action }) => return Ok(pilot::outils::ui::executer(&action)),
+        // Les gestes annoncés à Sooavoice sont dits finis à la sortie (voir `capture::fin_des_gestes`).
+        Some(Cmd::PiloteUi { action }) => {
+            let code = pilot::outils::ui::executer(&action);
+            pilot::outils::souris::capture::fin_des_gestes();
+            return Ok(code);
+        }
+        Some(Cmd::PiloteSouris(a)) => {
+            let code = pilot::outils::souris::executer(&a);
+            pilot::outils::souris::capture::fin_des_gestes();
+            return Ok(code);
+        }
         Some(Cmd::PiloteFichier { action }) => return Ok(pilot::outils::fichier::executer(&action)),
         Some(Cmd::ClaudeEcrire { session, quoi }) => pilot::claude::write_console(&session, &quoi).map_err(|e| anyhow::anyhow!(e))?,
         Some(Cmd::ClaudeReponse { dossier }) => pilot::claude::hook_reply(&dossier)?,
@@ -517,6 +563,7 @@ fn real_main() -> Result<i32> {
                 return Ok(1);
             }
         }
+        Some(Cmd::Distant { action }) => return distant::executer(action),
         Some(Cmd::Devices) => {
             for d in engine::list_devices() {
                 println!(
@@ -533,7 +580,7 @@ fn real_main() -> Result<i32> {
             let (eng, mut opts) = engine.load()?;
             // --vocab : même post-traitement que l'appli (engine::postprocess)
             let snap = if vocab {
-                let s = vocab::VocabStore::load(&vocab::default_data_dir())?.snapshot(true, 600);
+                let s = vocab::VocabStore::load(&vocab::default_data_dir())?.snapshot(true, 600, true);
                 if opts.prompt.is_none() {
                     opts.prompt = Some(eng.fit_prompt(&s.prompt));
                 }
@@ -616,12 +663,20 @@ fn real_main() -> Result<i32> {
             engine,
             repeat,
             quiet,
-        }) => bench_files(&refs, &engine, repeat, quiet)?,
+            moteur,
+        }) if moteur == "malgache" => bench::bench_files_malagasy(&refs, engine.threads, repeat, quiet)?,
+        Some(Cmd::BenchFichiers {
+            refs,
+            engine,
+            repeat,
+            quiet,
+            moteur,
+        }) => bench_files(&refs, &engine, repeat, quiet, if moteur == "whisper-mg" { "mg" } else { "fr" })?,
     }
     Ok(0)
 }
 
-fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) -> Result<()> {
+fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool, language: &str) -> Result<()> {
     let content = std::fs::read_to_string(refs)
         .with_context(|| format!("lecture de {}", refs.display()))?;
     let base = refs.parent().map(PathBuf::from).unwrap_or_default();
@@ -645,7 +700,7 @@ fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) ->
     let (eng, opts) = args.load()?;
     // Échauffement (premier appel CUDA plus lent : allocation, compilation des noyaux)
     let t0 = Instant::now();
-    eng.transcribe(&items[0].2, &opts)?;
+    eng.transcribe_raw_lang(&items[0].2, &opts, language)?;
     eprintln!("Échauffement : {} ms", t0.elapsed().as_millis());
 
     let mut latencies: Vec<Duration> = Vec::new();
@@ -654,7 +709,7 @@ fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool) ->
     for pass in 0..repeat {
         for (file, reference, samples) in &items {
             let t = Instant::now();
-            let hyp = eng.transcribe(samples, &opts)?;
+            let hyp = eng.transcribe_raw_lang(samples, &opts, language)?.0;
             let dt = t.elapsed();
             latencies.push(dt);
             if pass == 0 {

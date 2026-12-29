@@ -9,6 +9,7 @@ pub mod icons;
 pub mod meeting_window;
 pub mod msgloop;
 pub mod paint;
+pub mod principale;
 pub mod theme;
 pub mod toast;
 pub mod tray;

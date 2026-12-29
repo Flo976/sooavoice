@@ -15,10 +15,15 @@ use crate::relay::{self, RelayHub, SendResult};
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
+use crate::correct::{Annulation, CorrectHandle, CorrectService, Moteur, Reponse};
+use crate::apercu::{Apercu, Provisoire};
+use crate::en_direct::{self, EnDirect, Suite};
+use crate::correction_auto::{self, Action as AutoAction, Minuterie, Observation};
+use crate::reecriture::{self, Demande};
 use crate::erase::{self, EraseScope, TypedBuffer, TypingContext};
 use crate::voicecmd::{
-    CleanCommand, CleanKind, Command, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext, EnterRefusal,
-    PasteCommand, check_enter,
+    CleanCommand, CleanKind, Command, CorrectCommand, ENTER_MIN_PAUSE_AFTER_MS, EnterCommand, EnterContext,
+    EnterRefusal, PasteCommand, check_enter,
 };
 use crate::voix::{Reglage, Voix};
 use crate::win::{self, autostart, foreground, hotkeys, inject, instance, selection, session, synergy, userinput};
@@ -59,6 +64,8 @@ pub struct OutputCtx {
     pub remote_copy: Mutex<Option<RemoteCopy>>,
     /// Commandes « Sooaclean » / « Sooaclean full » (None = jamais reconnues).
     pub clean: Option<Arc<CleanCtx>>,
+    /// Commande « Amboary » (corriger ; None = jamais reconnue, ex. banc d'essai).
+    pub correct: Option<Arc<CorrectCtx>>,
     /// Mode pilote : reçoit les phrases marquées pilote ; rien n'est tapé pendant une tâche.
     pub pilot: Option<PilotHandle>,
 }
@@ -136,13 +143,13 @@ impl PasteCtx {
         if t.forced_cut || after_cut {
             return None;
         }
-        if self.enabled.load(Ordering::Relaxed) && self.matcher.matches(&t.text) {
+        if self.enabled.load(Ordering::Relaxed) && self.matcher.matches_in(&t.text, t.malagasy) {
             return Some(Ok(Command::Paste));
         }
         if !self.enter_enabled.load(Ordering::Relaxed) {
             return None;
         }
-        let form = self.enter_matcher.form(&t.text)?;
+        let form = self.enter_matcher.form_in(&t.text, t.malagasy)?;
         let mut c = EnterContext {
             form,
             min_pause_ms: self.enter_min_pause_ms,
@@ -198,8 +205,15 @@ pub struct CleanCtx {
     pub fallback_ctrl_backspace: bool,
     /// Numéro d'activation de l'écoute (l'App l'incrémente à chaque mise en route).
     pub epoch: Arc<AtomicU64>,
+    /// Gestes injectés des sous-commandes du pilote (voir [`Gestes`]), sur le même epoch.
+    gestes: Arc<Gestes>,
     typed: Mutex<TypedBuffer>,
+    /// Phrase en cours de frappe en direct (thread de sortie seul, sous `INPUT_LOCK`).
+    direct: Mutex<Option<EnDirect>>,
     prev_forced_cut: AtomicBool,
+    /// Jonction après une réécriture de « Amboary » (autre thread) : reprise par `deliver`, sous
+    /// `INPUT_LOCK`, dans le `*last` de `sv-output`.
+    last_pending: Mutex<Option<Option<LastInjection>>>,
 }
 
 impl CleanCtx {
@@ -216,10 +230,23 @@ impl CleanCtx {
             all_enabled,
             words,
             fallback_ctrl_backspace: settings.clean_fallback_ctrl_backspace,
+            gestes: Arc::new(Gestes::new(epoch.clone())),
             epoch,
             typed: Mutex::new(TypedBuffer::default()),
+            direct: Mutex::new(None),
             prev_forced_cut: AtomicBool::new(false),
+            last_pending: Mutex::new(None),
         }
+    }
+
+    /// Nouvelle jonction après une réécriture (à appeler sous `INPUT_LOCK`).
+    fn set_last(&self, last: Option<LastInjection>) {
+        *self.last_pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(last);
+    }
+
+    /// Jonction laissée par une réécriture depuis la dernière phrase, s'il y en a une.
+    fn take_last(&self) -> Option<Option<LastInjection>> {
+        self.last_pending.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// Avec les réglages de la configuration, tout activé (tests, essais).
@@ -241,7 +268,7 @@ impl CleanCtx {
         if t.forced_cut || after_cut {
             return None;
         }
-        match self.matcher.matches(&t.text)? {
+        match self.matcher.matches_in(&t.text, t.malagasy)? {
             CleanKind::Words if self.enabled.load(Ordering::Relaxed) => {
                 Some(Command::Clean { words: self.words.load(Ordering::Relaxed).clamp(1, 10) })
             }
@@ -252,11 +279,20 @@ impl CleanCtx {
 
     /// Contexte de frappe actuel pour cette fenêtre et ce contrôle.
     fn context(&self, hwnd: isize, focus: isize) -> TypingContext {
-        TypingContext { hwnd, focus, input_seq: userinput::strict_seq(), epoch: self.epoch.load(Ordering::Relaxed) }
+        TypingContext { hwnd, focus, input_seq: userinput::strict_seq(), epoch: self.gestes.epoch_de_contexte() }
+    }
+
+    /// Les gestes des sous-commandes du pilote, pour le canal.
+    pub fn gestes(&self) -> Arc<Gestes> {
+        self.gestes.clone()
     }
 
     fn buffer(&self) -> std::sync::MutexGuard<'_, TypedBuffer> {
         self.typed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn direct(&self) -> std::sync::MutexGuard<'_, Option<EnDirect>> {
+        self.direct.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Plus rien d'effaçable (le curseur a bougé : collage, frappe interrompue…).
@@ -265,24 +301,1156 @@ impl CleanCtx {
     }
 
     /// Après une phrase : le texte envoyé entre dans le tampon s'il a été entièrement tapé ou collé
-    /// et si l'utilisateur n'a rien tapé ni cliqué pendant ; sinon le tampon est vidé.
-    fn after_delivery(&self, sent: &str, delivered: bool, before: TypingContext, prev: Option<&LastInjection>) {
+    /// et si l'utilisateur n'a rien tapé ni cliqué pendant ; sinon le tampon est vidé. `malgache` :
+    /// phrase dictée en malgache, que le correcteur (français) ne reprendra jamais.
+    fn after_delivery(&self, sent: &str, delivered: bool, before: TypingContext, prev: Option<&LastInjection>, malgache: bool) {
         let mut b = self.buffer();
         if !delivered || userinput::strict_seq() != before.input_seq {
             b.clear();
             return;
         }
-        b.record(before, sent, prev.filter(|p| p.hwnd == before.hwnd));
+        b.record_langue(before, sent, prev.filter(|p| p.hwnd == before.hwnd), malgache);
+    }
+
+    /// Le champ va changer par des frappes ou des clics injectés (ordre du pilote, tâche de
+    /// Freefall), que `userinput` ne compte pas : plus rien de ce qui a été tapé n'est effaçable
+    /// ni corrigeable (comme après un collage ou une Entrée).
+    pub fn invalider(&self) {
+        self.reset();
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Attente au plus du verrou des saisies pour un geste annoncé (le client du canal attend 4 s,
+/// ouverture du tube comprise : il n'abandonne jamais un préavis que l'application accepte).
+const ATTENTE_GESTE: Duration = Duration::from_millis(2500);
+/// Un geste annoncé et jamais dit fini (sous-commande tuée) cesse d'être attendu au bout de ce
+/// délai. Chaque préavis le relance (`pilote-ordre` renouvelle le sien toutes les 5 s).
+const DUREE_MAX_GESTE: Duration = Duration::from_secs(15);
+
+/// Gestes injectés par `pilote-souris`, `pilote-ui` ou `pilote-ordre` (processus à part, requête `geste` du canal),
+/// que `userinput` ne compte pas (clic injecté, `SetValue`). Du préavis à la fin du geste (requête
+/// `geste` avec `fin`, envoyée à la sortie de la sous-commande, ou `DUREE_MAX_GESTE` passée),
+/// chaque lecture du contexte de frappe change l'epoch : une phrase tapée pendant ce temps n'est
+/// jamais effaçable ni corrigeable, et « Fafao » ou « Amboary » lancés pendant ce temps ne trouvent
+/// aucun tampon valable. La fin change encore l'epoch : rien de ce qui précède ne reste valable.
+pub struct Gestes {
+    epoch: Arc<AtomicU64>,
+    /// Gestes annoncés et pas encore finis, l'instant où on cesse de les attendre, et les
+    /// identifiants des ordres de `pilote-ordre` en cours (leurs renouvellements).
+    en_cours: Mutex<EnCours>,
+}
+
+/// Voir [`Gestes::en_cours`].
+type EnCours = (usize, Option<Instant>, Vec<String>);
+
+/// Ordres de `pilote-ordre` suivis à la fois, et longueur d'un identifiant d'ordre, au plus.
+const ORDRES_MAX: usize = 16;
+const ORDRE_ID_MAX: usize = 64;
+
+impl Gestes {
+    pub fn new(epoch: Arc<AtomicU64>) -> Self {
+        Self { epoch, en_cours: Mutex::new((0, None, Vec::new())) }
+    }
+
+    fn etat(&self) -> std::sync::MutexGuard<'_, EnCours> {
+        self.en_cours.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Requête `geste` (préavis) : SOUS le verrou des saisies, donc après une phrase, un « Fafao »
+    /// ou un « Amboary » en train d'écrire, et avant que le geste parte (le client attend la
+    /// réponse) : la fin d'un effacement ne peut pas tomber dans le champ où Claude va cliquer.
+    /// Verrou tenu au-delà de `attente` : le geste est refusé (l'agent le refait un instant plus
+    /// tard) et RIEN ne change : la réécriture en cours, qui relit l'epoch à chaque étape, n'est
+    /// pas interrompue pour un geste qui n'a pas lieu.
+    /// Renouvellement d'un ordre de `pilote-ordre` déjà en cours (`ordre` : son identifiant, déjà
+    /// annoncé sous le verrou) : compté tout de suite, sans le verrou ; il ne peut pas être refusé
+    /// pendant qu'une longue phrase s'écrit, ce qui laisserait l'échéance tomber au milieu de
+    /// l'ordre. Tout autre préavis (une autre sous-commande, même pendant un geste en cours)
+    /// attend le verrou : son geste ne part pas pendant que `deliver` tape.
+    pub fn annoncer(&self, verrou: &Mutex<()>, attente: Duration, ordre: Option<&str>) -> std::result::Result<(), String> {
+        if ordre.is_some_and(|o| self.prolonger(o)) {
+            return Ok(());
+        }
+        let limite = Instant::now() + attente;
+        loop {
+            match verrou.try_lock() {
+                Ok(_g) => {
+                    self.debut(ordre);
+                    return Ok(());
+                }
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    let _g = p.into_inner();
+                    self.debut(ordre);
+                    return Ok(());
+                }
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= limite => {
+                    return Err("Sooavoice est en train d'écrire dans le champ ; refais le geste dans un instant".into());
+                }
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// L'ordre `ordre` est-il en cours, échéance pas encore passée ? Alors un préavis de plus est
+    /// compté et l'échéance relancée.
+    fn prolonger(&self, ordre: &str) -> bool {
+        let mut e = self.etat();
+        match e.1 {
+            Some(t) if Instant::now() < t && e.2.iter().any(|o| o == ordre) => {
+                e.0 += 1;
+                e.1 = Some(Instant::now() + DUREE_MAX_GESTE);
+                self.epoch.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn debut(&self, ordre: Option<&str>) {
+        let mut e = self.etat();
+        if let Some(o) = ordre.filter(|o| o.len() <= ORDRE_ID_MAX)
+            && e.2.len() < ORDRES_MAX
+            && !e.2.iter().any(|x| x == o)
+        {
+            e.2.push(o.to_string());
+        }
+        e.0 += 1;
+        e.1 = Some(Instant::now() + DUREE_MAX_GESTE);
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Requête `geste` avec `fin` : la sous-commande a fini ses gestes.
+    pub fn finir(&self) {
+        let mut e = self.etat();
+        e.0 = e.0.saturating_sub(1);
+        if e.0 == 0 {
+            e.1 = None;
+            e.2.clear();
+        }
+        self.epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// L'epoch d'un contexte de frappe lu maintenant : pendant un geste, un nouveau à chaque
+    /// lecture (deux lectures ne se ressemblent jamais).
+    fn epoch_de_contexte(&self) -> u64 {
+        let mut e = self.etat();
+        if let Some(t) = e.1 {
+            if Instant::now() < t {
+                return self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            *e = (0, None, Vec::new());
+            self.epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn expirer_maintenant(&self) {
+        let mut e = self.etat();
+        if e.1.is_some() {
+            e.1 = Some(Instant::now());
+        }
+    }
+}
+
+/// Commande « Amboary » (corriger ce que Sooavoice vient de taper) : réglages vus par le thread
+/// de sortie.
+pub struct CorrectCtx {
+    pub matcher: CorrectCommand,
+    /// Partagé avec l'App (case du menu).
+    pub enabled: Arc<AtomicBool>,
+    /// Service de correction (thread `sv-correct`) ; None = indisponible (tests, banc).
+    pub service: Option<CorrectHandle>,
+    /// Mode « correction auto » (partagé avec l'App).
+    pub auto: AutoPartage,
+    prev_forced_cut: AtomicBool,
+}
+
+/// Mode « correction auto » : réglages et blocage, écrits par l'App, lus par `sv-output`.
+#[derive(Clone, Default)]
+pub struct AutoPartage {
+    /// Mode allumé (`[correcteur] correction_auto`).
+    pub actif: Arc<AtomicBool>,
+    /// Silence (s) avant la correction (`[correcteur] delai_silence_s`).
+    pub delai_s: Arc<AtomicU32>,
+    /// Mode pilote ou réunion : jamais de correction auto.
+    pub bloque: Arc<AtomicBool>,
+}
+
+impl AutoPartage {
+    pub fn new(s: &CorrectorSettings) -> Self {
+        Self {
+            actif: Arc::new(AtomicBool::new(s.correction_auto)),
+            delai_s: Arc::new(AtomicU32::new(s.delai_silence_s)),
+            bloque: Arc::default(),
+        }
+    }
+}
+
+impl CorrectCtx {
+    pub fn new(settings: &CommandSettings, enabled: Arc<AtomicBool>, service: Option<CorrectHandle>, auto: AutoPartage) -> Self {
+        Self { matcher: CorrectCommand::from_settings(settings), enabled, service, auto, prev_forced_cut: AtomicBool::new(false) }
+    }
+
+    /// Avec les réglages de la configuration, activée, sans service ni mode auto (tests).
+    #[cfg(test)]
+    pub fn for_tests(settings: &CommandSettings) -> Self {
+        Self::new(settings, Arc::new(AtomicBool::new(true)), None, AutoPartage::default())
+    }
+
+    /// La correction auto peut tourner : mode allumé, hors pilote et réunion, service présent.
+    fn auto_possible(&self) -> bool {
+        self.auto.actif.load(Ordering::Relaxed)
+            && !self.auto.bloque.load(Ordering::Relaxed)
+            && !crate::vad::pilot_capture()
+            && self.service.is_some()
+    }
+
+    /// `Correct` si ce segment est « Amboary » prononcé seul entre deux pauses, et si la commande
+    /// est activée. À appeler pour CHAQUE segment (suivi des coupes forcées).
+    fn command(&self, t: &Transcript) -> Option<Command> {
+        let after_cut = self.prev_forced_cut.swap(t.forced_cut, Ordering::Relaxed);
+        if t.forced_cut || after_cut {
+            return None;
+        }
+        (self.enabled.load(Ordering::Relaxed) && self.matcher.matches_in(&t.text, t.malagasy)).then_some(Command::Correct)
+    }
+}
+
+/// Libellés de « Amboary » dans l'historique.
+pub const CORRECT_COMMAND_LABEL: &str = "[Amboary]";
+pub const CORRECT_UNDO_LABEL: &str = "[Amboary annulé]";
+/// Longueur maximale de chaque côté de l'écart montré dans la bulle.
+const ECART_MAX_CHARS: usize = 60;
+
+/// Correction lancée : son jeton d'annulation, et « la réponse est traitée ».
+struct Lancee {
+    annulation: Annulation,
+    fini: Arc<AtomicBool>,
+}
+
+/// « Amboary » reconnu : la correction est demandée tout de suite.
+fn correction_demandee(t: &Transcript, ctx: &OutputCtx) {
+    let _ = lancer_correction(ctx, t.segment_id, t.backend, false);
+}
+
+/// Capture, sous le verrou du tampon, ce que Sooavoice a tapé dans ce champ depuis la dernière
+/// correction (et depuis la dernière frappe ou le dernier clic de l'utilisateur), l'envoie au
+/// service (thread `sv-correct`, hors `INPUT_LOCK` : la dictée continue), qui garde au plus les 3
+/// dernières phrases. La réponse est écrite par [`Ecrivain::ecrire`]. « Amboary » (`auto` faux) :
+/// une bulle le confirme tout de suite. Mode auto : rien n'est dit tant que rien n'est corrigé.
+/// None si rien n'a été demandé.
+fn lancer_correction(ctx: &OutputCtx, segment: u64, backend: BackendKind, auto: bool) -> Option<Lancee> {
+    let nom = if auto { "correction auto" } else { "commande « Amboary »" };
+    let (Some(service), Some(cc)) = (ctx.correct.as_ref().and_then(|c| c.service.as_ref()), ctx.clean.as_ref()) else {
+        info!(segment, "{nom} : correcteur indisponible");
+        return None;
+    };
+    let fg = foreground::foreground_window();
+    let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
+    if ctx.only_into.is_some_and(|h| h != hwnd) {
+        return None;
+    }
+    let focus = fg.as_ref().map(foreground::target_details).map_or(0, |d| d.focus);
+    let tctx = cc.context(hwnd, focus);
+    let notify = |text: &str, kind| {
+        if !auto {
+            ctx.events.send(AppEvent::Notify { text: text.into(), kind });
+        }
+    };
+    // Curseur Synergy sur une autre machine : la correction n'existe pas pour le relais, et les
+    // frappes partiraient dans la fenêtre Windows restée au premier plan (comme « Fafao » : refus).
+    if let Some(reecriture::Refus::EcranDistant(ecran)) = reecriture::bloque(false, false, &synergy::active_screen().screen) {
+        info!(segment, ecran = %ecran, "{nom} : curseur sur un autre écran, rien corrigé");
+        notify(&format!("« Amboary » : curseur sur l'écran {ecran}, rien corrigé."), ToastKind::Info);
+        return None;
+    }
+    // Sans suivi des frappes, impossible de savoir si le curseur a bougé : rien.
+    let capture = if userinput::active() {
+        let b = cc.buffer();
+        b.a_corriger(&tctx).map(|(debut, reste)| {
+            (b.text_in(&tctx).unwrap_or_default().to_string(), debut, reste.to_string(), b.segments_depuis(debut))
+        })
+    } else {
+        None
+    };
+    let Some((attendu, debut, texte, segments)) = capture else {
+        if auto {
+            debug!(segment, "{nom} : rien de nouveau à corriger dans ce champ");
+        } else {
+            info!(segment, "{nom} : rien de nouveau à corriger dans ce champ");
+        }
+        notify("« Amboary » : rien de nouveau à corriger ici.", ToastKind::Info);
+        return None;
+    };
+    // Champ de mot de passe : texte masqué, jamais réécrit ni montré dans une bulle. Il ne sera
+    // plus repris. Nature illisible : rien non plus, mais rien de marqué.
+    match champ_mot_de_passe(focus) {
+        NatureChamp::Ordinaire => {}
+        NatureChamp::MotDePasse => {
+            cc.buffer().marquer_corrige(usize::MAX, &tctx);
+            info!(segment, "{nom} : champ de mot de passe, rien corrigé");
+            notify("« Amboary » : champ de mot de passe, rien corrigé.", ToastKind::Info);
+            return None;
+        }
+        NatureChamp::Inconnue => {
+            info!(segment, "{nom} : nature du champ illisible (UI Automation), rien corrigé");
+            notify(
+                "« Amboary » : le champ ne se laisse pas lire (application qui ne répond pas, ou lancée en administrateur), rien corrigé.",
+                ToastKind::Info,
+            );
+            return None;
+        }
+    }
+    // Emojis, accents décomposés : le nombre de Retour arrière serait incertain.
+    if erase::composed_risk(&texte) {
+        cc.buffer().marquer_corrige(usize::MAX, &tctx);
+        info!(segment, "{nom} : caractères composés, pas de correction");
+        notify("« Amboary » : emojis ou caractères composés, texte laissé tel quel.", ToastKind::Info);
+        return None;
+    }
+    info!(segment, segments, chars = texte.chars().count(), "{nom} : correction demandée");
+    notify("« Amboary » : correction…", ToastKind::Info);
+    let ecrivain = Ecrivain {
+        clean: cc.clone(),
+        injection: ctx.injection.clone(),
+        history: ctx.history.clone(),
+        events: ctx.events.clone(),
+        only_into: ctx.only_into,
+        backend,
+        auto,
+        pilot: ctx.pilot.clone(),
+    };
+    let jeton: Arc<std::sync::OnceLock<Annulation>> = Arc::default();
+    let fini = Arc::new(AtomicBool::new(false));
+    let (j, f) = (jeton.clone(), fini.clone());
+    // Fragment au milieu d'une phrase : le modèle le juge seul, il n'y met pas de majuscule.
+    let suite = crate::correct::continue_une_phrase(&attendu[..debut]);
+    let a = service.corriger(texte, suite, Some(tctx), move |r| {
+        ecrivain.ecrire(r, attendu, debut, &|| j.get().is_some_and(Annulation::est_annulee), segment);
+        f.store(true, Ordering::SeqCst);
+    });
+    let _ = jeton.set(a.clone());
+    Some(Lancee { annulation: a, fini })
+}
+
+/// Mode « correction auto » sur le thread `sv-output` : la minuterie de silence
+/// ([`correction_auto::Minuterie`]) et la correction qu'elle a lancée.
+#[derive(Default)]
+struct AutoCorrection {
+    minuterie: Minuterie,
+    lancee: Option<Lancee>,
+    /// Dernière phrase tapée (journal, historique).
+    derniere: Option<(u64, BackendKind)>,
+}
+
+impl AutoCorrection {
+    /// L'état du monde : frappes et clics, paroles.
+    fn observer() -> Observation {
+        Observation {
+            saisie: userinput::strict_seq(),
+            parole: crate::vad::last_dictation_onset(),
+            parle: crate::vad::user_speaking(),
+        }
+    }
+
+    /// Après chaque phrase : une phrase tapée arme la minuterie (et prépare le modèle), toute
+    /// autre la désarme.
+    fn apres_phrase(&mut self, t: &Transcript, envoye: &str, ctx: &OutputCtx) {
+        let Some(cc) = ctx.correct.as_ref().filter(|c| c.auto_possible()) else {
+            return;
+        };
+        // Dictée en malgache : jamais de correction auto (le correcteur est français).
+        if envoye.is_empty() || t.pilot || t.meeting || t.malagasy {
+            self.minuterie.autre_phrase();
+            return;
+        }
+        self.minuterie.phrase_tapee(Instant::now(), Self::observer());
+        self.derniere = Some((t.segment_id, t.backend));
+        if let Some(s) = cc.service.as_ref() {
+            s.prechauffer();
+        }
+    }
+
+    /// Un tic : lance ou annule la correction. Renvoie l'attente avant le prochain tic (None :
+    /// attendre la prochaine phrase).
+    fn tic(&mut self, ctx: &OutputCtx) -> Option<Duration> {
+        let cc = ctx.correct.as_ref()?;
+        if self.lancee.as_ref().is_some_and(|l| l.fini.load(Ordering::SeqCst)) {
+            self.lancee = None;
+            self.minuterie.terminee();
+        }
+        // Tâche du pilote en cours (lancée à sa touche, hors mode pilote) : rien n'est tapé.
+        if !cc.auto_possible() || ctx.pilot.as_ref().is_some_and(PilotHandle::task_active) {
+            if self.minuterie.couper() {
+                self.annuler("mode coupé ou bloqué");
+            }
+            return None;
+        }
+        let delai = correction_auto::delai(cc.auto.delai_s.load(Ordering::Relaxed));
+        match self.minuterie.tic(Instant::now(), Self::observer(), delai) {
+            AutoAction::Attendre(d) => d,
+            AutoAction::Lancer => {
+                let (segment, backend) = self.derniere.unwrap_or((0, BackendKind::Gpu));
+                // Comme « Amboary » (appelé depuis `deliver`) : capture sous `INPUT_LOCK`.
+                self.lancee = {
+                    let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    lancer_correction(ctx, segment, backend, true)
+                };
+                if self.lancee.is_none() {
+                    self.minuterie.terminee();
+                    return None;
+                }
+                Some(correction_auto::SONDE)
+            }
+            AutoAction::Annuler => {
+                self.annuler("parole, frappe ou clic");
+                None
+            }
+        }
+    }
+
+    fn annuler(&mut self, pourquoi: &str) {
+        if let Some(l) = self.lancee.take() {
+            l.annulation.annuler();
+            info!(motif = pourquoi, "correction auto : abandonnée");
+        }
+    }
+}
+
+/// Nature du champ qui a le focus, pour la correction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NatureChamp {
+    Ordinaire,
+    /// Texte masqué : jamais corrigé, plus jamais repris.
+    MotDePasse,
+    /// UI Automation n'a pas pu dire si c'est un mot de passe (application qui ne répond pas,
+    /// fenêtre d'un processus élevé) : rien n'est corrigé, mais rien n'est marqué (ce n'est pas un
+    /// mot de passe connu, une correction plus tard reste possible).
+    Inconnue,
+}
+
+/// `masquee` : contrôle d'édition Win32 au style `ES_PASSWORD` ; `uia` : `IsPassword` selon UI
+/// Automation (None : lecture impossible).
+fn nature_champ(masquee: bool, uia: Option<bool>) -> NatureChamp {
+    match (masquee, uia) {
+        (true, _) | (_, Some(true)) => NatureChamp::MotDePasse,
+        (false, Some(false)) => NatureChamp::Ordinaire,
+        (false, None) => NatureChamp::Inconnue,
+    }
+}
+
+/// Champ de mot de passe : le contrôle qui a le focus est un contrôle d'édition Win32 au style
+/// `ES_PASSWORD`, ou UI Automation dit de l'élément qui a le focus qu'il est un mot de passe
+/// (navigateurs, applications modernes). Lecture impossible : nature inconnue, pas corrigé non
+/// plus (comme le pilote, `pilot/outils/ui.rs`), mais annoncé comme tel.
+fn champ_mot_de_passe(focus: isize) -> NatureChamp {
+    if edition_masquee(focus) {
+        return NatureChamp::MotDePasse;
+    }
+    nature_champ(false, focus_uia_mot_de_passe())
+}
+
+/// Contrôle d'édition Win32 (Edit, RichEdit, leurs dérivés) au style `ES_PASSWORD` ; ce bit n'a
+/// ce sens que pour ces classes.
+fn edition_masquee(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
+    const ES_PASSWORD: isize = 0x20;
+    if hwnd == 0 || foreground::est_focus_de_page(hwnd) || !foreground::class_name(hwnd).to_ascii_lowercase().contains("edit") {
+        return false;
+    }
+    // SAFETY : lecture du style d'une fenêtre (0 si elle n'existe plus).
+    let style = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut core::ffi::c_void), GWL_STYLE) };
+    style & ES_PASSWORD != 0
+}
+
+/// `IsPassword` de l'élément qui a le focus selon UI Automation (lu en direct, délais bornés : une
+/// application qui ne répond pas ne retient pas la dictée). None : lecture impossible.
+fn focus_uia_mot_de_passe() -> Option<bool> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2};
+    use windows::core::Interface;
+    // Déclaré d'abord : libéré après les interfaces COM.
+    let _com = crate::pilot::arrange::tabs::Com::init();
+    // SAFETY : objets COM du système, lectures sur un élément valide.
+    unsafe {
+        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
+            Ok(a) => a,
+            Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?,
+        };
+        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+            let _ = a2.SetTransactionTimeout(800);
+            let _ = a2.SetConnectionTimeout(800);
+        }
+        let el = auto.GetFocusedElement().ok()?;
+        el.CurrentIsPassword().ok().map(|b| b.as_bool())
+    }
+}
+
+/// Le clavier réel de la réécriture : la fenêtre relevée au moment d'écrire.
+struct ClavierReel<'a> {
+    cc: &'a CleanCtx,
+    injection: &'a InjectionSettings,
+    cible: Option<WindowInfo>,
+    details: foreground::TargetDetails,
+    /// Une frappe interrompue a laissé son reste au presse-papiers (`inject::leave_in_clipboard`) :
+    /// la copie de l'utilisateur est remplacée.
+    presse_papiers: bool,
+}
+
+impl reecriture::Clavier for ClavierReel<'_> {
+    fn contexte(&self) -> TypingContext {
+        let fg = foreground::foreground_window();
+        let focus = fg.as_ref().map(foreground::target_details).map_or(0, |d| d.focus);
+        self.cc.context(fg.as_ref().map_or(0, |w| w.hwnd), focus)
+    }
+
+    fn modificateurs_relaches(&mut self) -> bool {
+        foreground::wait_modifiers_released(Duration::from_millis(self.injection.modifier_wait_ms as u64))
+    }
+
+    fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)> {
+        let hwnd = self.cible.as_ref().map_or(0, |w| w.hwnd);
+        inject::send_backspaces(n, false, hwnd, self.injection)
+    }
+
+    fn taper(&mut self, texte: &str) -> Result<(), (usize, NotTypedReason)> {
+        let Some(w) = self.cible.as_ref() else {
+            return Err((0, NotTypedReason::NoWindow));
+        };
+        match inject::inject_into(texte, self.injection, w, &self.details) {
+            o if o.delivered() => Ok(()),
+            InjectOutcome::NotTyped(n) => {
+                self.presse_papiers |= n.in_clipboard;
+                Err((n.typed_chars, n.reason))
+            }
+            _ => Err((0, NotTypedReason::NoWindow)),
+        }
+    }
+
+    fn lire_champ(&mut self, n: usize) -> Option<reecriture::Champ> {
+        champ_uia(n)
+    }
+
+    /// L'application traite les frappes à son rythme : relu jusqu'à ce que le champ soit conforme,
+    /// pendant 1 s au plus (une application lente n'est pas prise pour une application qui a
+    /// changé le texte). Arrêté dès que l'utilisateur tape ou clique.
+    fn relire(&mut self, attendu: &str) -> reecriture::Relecture {
+        let n = attendu.chars().count() + 2;
+        let debut = Instant::now();
+        let avant = reecriture::Clavier::contexte(self);
+        let mut r = reecriture::relecture(champ_uia(n).as_ref(), attendu);
+        while r != reecriture::Relecture::Conforme
+            && debut.elapsed() < Duration::from_millis(1000)
+            && reecriture::Clavier::contexte(self) == avant
+        {
+            std::thread::sleep(Duration::from_millis(80));
+            r = reecriture::relecture(champ_uia(n).as_ref(), attendu);
+        }
+        r
+    }
+}
+
+/// Le clavier de la frappe en direct : frappe sans presse-papiers, terminal jamais relu (UI
+/// Automation y donne l'écran entier, pas la ligne de saisie).
+struct ClavierDirect<'a> {
+    reel: ClavierReel<'a>,
+    terminal: bool,
+}
+
+impl<'a> ClavierDirect<'a> {
+    fn nouveau(cc: &'a CleanCtx, injection: &'a InjectionSettings, cible: WindowInfo, details: foreground::TargetDetails) -> Self {
+        let terminal = foreground::is_terminal(&cible.process_name, &details.class);
+        Self { reel: ClavierReel { cc, injection, cible: Some(cible), details, presse_papiers: false }, terminal }
+    }
+}
+
+impl reecriture::Clavier for ClavierDirect<'_> {
+    fn contexte(&self) -> TypingContext {
+        self.reel.contexte()
+    }
+    fn modificateurs_relaches(&mut self) -> bool {
+        self.reel.modificateurs_relaches()
+    }
+    fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)> {
+        self.reel.effacer(n)
+    }
+    fn taper(&mut self, texte: &str) -> Result<(), (usize, NotTypedReason)> {
+        inject::taper_provisoire(texte, self.reel.injection, self.reel.cible.as_ref().map_or(0, |w| w.hwnd))
+    }
+    fn lire_champ(&mut self, n: usize) -> Option<reecriture::Champ> {
+        if self.terminal { None } else { champ_uia(n) }
+    }
+}
+
+/// Le champ qui a le focus selon UI Automation (délais bornés) : par TextPattern, les `n`
+/// caractères qui précèdent le curseur et s'il y a une sélection ; sinon (ou sans curseur lisible)
+/// la valeur entière par ValuePattern, comme `pilot/chatgpt.rs`. None : illisible.
+fn champ_uia(n: usize) -> Option<reecriture::Champ> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern, IUIAutomationValuePattern,
+        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
+    };
+    use windows::core::Interface;
+    // Déclaré d'abord : libéré après les interfaces COM.
+    let _com = crate::pilot::arrange::tabs::Com::init();
+    // SAFETY : objets COM du système, lectures sur un élément valide.
+    unsafe {
+        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
+            Ok(a) => a,
+            Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?,
+        };
+        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
+            let _ = a2.SetTransactionTimeout(800);
+            let _ = a2.SetConnectionTimeout(800);
+        }
+        let el = auto.GetFocusedElement().ok()?;
+        let avant_curseur = || -> Option<reecriture::Champ> {
+            let tp: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let sel = tp.GetSelection().ok()?;
+            // Aucune ou plusieurs sélections : position du curseur inconnue.
+            if sel.Length().ok()? != 1 {
+                return None;
+            }
+            let r = sel.GetElement(0).ok()?;
+            let selection = r.CompareEndpoints(TextPatternRangeEndpoint_Start, &r, TextPatternRangeEndpoint_End).ok()? != 0;
+            let avant = r.Clone().ok()?;
+            avant.MoveEndpointByRange(TextPatternRangeEndpoint_End, &r, TextPatternRangeEndpoint_Start).ok()?;
+            avant.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(n.min(i32::MAX as usize) as i32)).ok()?;
+            let texte = avant.GetText(-1).ok()?.to_string();
+            Some(reecriture::Champ::AvantCurseur { texte, selection })
+        };
+        if let Some(c) = avant_curseur() {
+            return Some(c);
+        }
+        let vp: IUIAutomationValuePattern = el.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
+        vp.CurrentValue().ok().map(|b| reecriture::Champ::Valeur(b.to_string()))
+    }
+}
+
+/// Écriture d'une correction (thread `sv-correct`) et de son annulation (thread `sv-annuler`).
+#[derive(Clone)]
+struct Ecrivain {
+    clean: Arc<CleanCtx>,
+    injection: InjectionSettings,
+    history: Option<Arc<History>>,
+    events: EventSink,
+    only_into: Option<isize>,
+    backend: BackendKind,
+    /// Lancée par le mode auto : bulle seulement quand le texte a été touché.
+    auto: bool,
+    /// Rien n'est écrit pendant une tâche du pilote (comme la dictée, `deliver`).
+    pilot: Option<PilotHandle>,
+}
+
+/// Libellé de la correction auto dans l'historique.
+pub const CORRECT_AUTO_LABEL: &str = "[Correction auto]";
+
+impl Ecrivain {
+    fn notify(&self, text: String, kind: ToastKind) {
+        self.events.send(AppEvent::Notify { text, kind });
+    }
+
+    /// Début des bulles : « « Amboary » » ou « Correction auto ».
+    fn nom(&self) -> &'static str {
+        if self.auto { "Correction auto" } else { "« Amboary »" }
+    }
+
+    fn label(&self) -> &'static str {
+        if self.auto { CORRECT_AUTO_LABEL } else { CORRECT_COMMAND_LABEL }
+    }
+
+    fn historique(&self, app: String, text: String, delivered: bool, latency_ms: u32) {
+        if let Some(h) = &self.history {
+            let entry = HistoryEntry {
+                at: chrono::Local::now(),
+                app,
+                text,
+                delivered,
+                in_clipboard: false,
+                latency_ms,
+                backend: self.backend,
+                dest: None,
+            };
+            if let Err(e) = h.append(&entry) {
+                warn!("historique : {e:#}");
+            }
+        }
+    }
+
+    /// Sous `INPUT_LOCK` : annulation (relue une fois le verrou obtenu : une phrase ou un ordre du
+    /// pilote a pu passer pendant l'attente), tâche du pilote, garde-fous de la dictée, puis
+    /// réécriture sous le verrou du tampon ; la jonction de la phrase suivante (`*last` de
+    /// `sv-output`) suit. Renvoie aussi l'application cible (historique) et « le presse-papiers a
+    /// été remplacé ».
+    fn appliquer(&self, d: &Demande, ecrit: bool, annulee: &dyn Fn() -> bool) -> (reecriture::Resultat, String, bool) {
+        let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // L'écran Synergy a pu changer pendant le calcul : relu ici.
+        let ecran = synergy::active_screen().screen;
+        if let Some(refus) = reecriture::bloque(annulee(), self.pilot.as_ref().is_some_and(PilotHandle::task_active), &ecran) {
+            return (reecriture::Resultat::Refuse(refus), String::new(), false);
+        }
+        let fg = foreground::foreground_window();
+        let details = fg.as_ref().map(foreground::target_details);
+        let app = fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default();
+        let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
+        if self.only_into.is_some_and(|h| h != hwnd) {
+            return (reecriture::Resultat::NonEcrit(NotTypedReason::TestWindowLost), app, false);
+        }
+        if ecrit && let Err(r) = inject::erase_guards(fg.as_ref(), details.as_ref(), &self.injection) {
+            return (reecriture::Resultat::NonEcrit(r), app, false);
+        }
+        // Champ de mot de passe (le focus a pu changer de champ dans la même fenêtre) : jamais
+        // réécrit, plus jamais repris.
+        if ecrit {
+            match champ_mot_de_passe(details.as_ref().map_or(0, |x| x.focus)) {
+                NatureChamp::Ordinaire => {}
+                NatureChamp::MotDePasse => {
+                    self.clean.buffer().marquer_corrige(usize::MAX, &d.ctx);
+                    return (reecriture::Resultat::Refuse(reecriture::Refus::MotDePasse), app, false);
+                }
+                NatureChamp::Inconnue => {
+                    return (reecriture::Resultat::Refuse(reecriture::Refus::NatureInconnue), app, false);
+                }
+            }
+        }
+        let mut clavier = ClavierReel {
+            cc: &self.clean,
+            injection: &self.injection,
+            cible: fg,
+            details: details.unwrap_or_default(),
+            presse_papiers: false,
+        };
+        let mut buf = self.clean.buffer();
+        let res = reecriture::reecrire(&mut clavier, &mut buf, d);
+        match &res {
+            reecriture::Resultat::Reecrit { suivi: true, .. } | reecriture::Resultat::Restaure(_) => {
+                self.clean.set_last(buf.last_injection(d.ctx, Instant::now(), userinput::seq()));
+            }
+            reecriture::Resultat::Reecrit { suivi: false, .. } | reecriture::Resultat::Perdu { .. } | reecriture::Resultat::Different { .. } => {
+                self.clean.set_last(None)
+            }
+            _ => {}
+        }
+        (res, app, clavier.presse_papiers)
+    }
+
+    /// Réponse du service : écrit la correction si rien n'a changé depuis la demande, sinon rien
+    /// (et le dit). Une bulle montre l'écart avec « Annuler ».
+    /// `annulee` : le jeton de la requête (relu sous `INPUT_LOCK`).
+    fn ecrire(&self, r: Reponse, attendu: String, debut: usize, annulee: &dyn Fn() -> bool, segment: u64) {
+        let latency_ms = r.duree.as_millis().min(u32::MAX as u128) as u32;
+        if r.annulee || annulee() {
+            info!(segment, requete = r.id, auto = self.auto, "commande « Amboary » : correction abandonnée (le texte a changé)");
+            if !self.auto {
+                self.notify("« Amboary » : correction abandonnée, le texte a changé.".into(), ToastKind::Info);
+            }
+            return;
+        }
+        let Some(ctx) = r.contexte else { return };
+        // Phrases que le modèle n'a pas jugées (délai, erreur, modèle absent) : jamais marquées
+        // « corrigé », et la bulle le dit.
+        let (non_jugees, non_jugee) = non_jugees(&r);
+        let d = Demande {
+            ctx,
+            attendu,
+            debut: debut + r.debut,
+            source: r.source.clone(),
+            nouveau: r.texte.clone(),
+            non_jugee,
+            relecture_exigee: self.auto,
+        };
+        let (res, app, presse_papiers) = self.appliquer(&d, r.change(), annulee);
+        let editions: usize = r.phrases.iter().map(|p| p.editions.len()).sum();
+        info!(
+            segment,
+            requete = r.id,
+            editions,
+            refusees = r.refus(),
+            non_jugees,
+            ms = latency_ms,
+            resultat = %resultat_label(&res),
+            auto = self.auto,
+            "commande « Amboary » (corriger)"
+        );
+        let sans_modele = sans_modele(&r.moteur, non_jugees, r.phrases.iter().filter(|p| !p.source.trim().is_empty()).count());
+        use reecriture::Resultat as R;
+        match res {
+            R::Reecrit { garde, avant, apres, suivi, relu, .. } => {
+                let ecart = reecriture::resume(&r.source, &r.texte, ECART_MAX_CHARS);
+                self.historique(
+                    app,
+                    format!("{} « {} » → « {} »", self.label(), r.source.trim(), r.texte.trim()),
+                    true,
+                    latency_ms,
+                );
+                // « Corrigé » seulement si le modèle a tout jugé et que le champ relu montre le
+                // texte attendu ; sinon la bulle le dit.
+                let text = match (&sans_modele, relu) {
+                    (None, true) => format!("Corrigé : {ecart}"),
+                    (None, false) => format!("Corrigé, champ non relu (vérifiez) : {ecart}"),
+                    (Some(pourquoi), true) => format!("Correction simple seulement ({pourquoi}) : {ecart}"),
+                    (Some(pourquoi), false) => format!("Correction simple seulement ({pourquoi}), champ non relu (vérifiez) : {ecart}"),
+                };
+                if suivi {
+                    let annul = reecriture::annulation(&d, garde, &avant, &apres);
+                    let moi = self.clone();
+                    let fait = Arc::new(AtomicBool::new(false));
+                    let run = Arc::new(move || {
+                        if fait.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        let (moi, annul) = (moi.clone(), annul.clone());
+                        let r = std::thread::Builder::new().name("sv-annuler".into()).spawn(move || moi.annuler(&annul));
+                        if let Err(e) = r {
+                            warn!("thread sv-annuler : {e}");
+                        }
+                    });
+                    self.events.send(AppEvent::NotifyAction {
+                        text,
+                        kind: ToastKind::Info,
+                        action: ToastAction { label: "Annuler".into(), run },
+                    });
+                } else {
+                    self.notify(text, ToastKind::Info);
+                }
+            }
+            // Mode auto : rien n'est dit ni gardé quand rien ne change (chaque pause en ferait une
+            // ligne).
+            R::Inchange if self.auto => {}
+            R::Inchange => {
+                let refus = match r.refus() {
+                    0 => String::new(),
+                    1 => " (une proposition refusée par le gardien)".into(),
+                    n => format!(" ({n} propositions refusées par le gardien)"),
+                };
+                match &sans_modele {
+                    None => {
+                        self.historique(app, format!("{CORRECT_COMMAND_LABEL} rien à corriger"), true, latency_ms);
+                        self.notify(format!("« Amboary » : rien à corriger{refus}."), ToastKind::Info);
+                    }
+                    // Pas un « rien à corriger » : le modèle n'a pas vu ces phrases, elles restent
+                    // à corriger (marque non posée).
+                    Some(pourquoi) => {
+                        self.historique(app, format!("{CORRECT_COMMAND_LABEL} non vérifié ({pourquoi})"), true, latency_ms);
+                        self.notify(format!("« Amboary » : rien de vérifié, {pourquoi}{refus}."), ToastKind::Info);
+                    }
+                }
+            }
+            res => self.echec(&res, app, latency_ms, "rien corrigé", false, presse_papiers),
+        }
+    }
+
+    /// « Annuler » : retape l'original par le même mécanisme, tant que rien n'a changé.
+    fn annuler(&self, d: &Demande) {
+        let (res, app, presse_papiers) = self.appliquer(d, true, &|| false);
+        info!(resultat = %resultat_label(&res), "commande « Amboary » : annulation");
+        match res {
+            reecriture::Resultat::Reecrit { .. } => {
+                self.historique(
+                    app,
+                    format!("{CORRECT_UNDO_LABEL} « {} » → « {} »", d.source.trim(), d.nouveau.trim()),
+                    true,
+                    0,
+                );
+                self.notify("Correction annulée : texte d'origine rétabli.".into(), ToastKind::Info);
+            }
+            reecriture::Resultat::Inchange => {}
+            res => self.echec(&res, app, 0, "annulation impossible", true, presse_papiers),
+        }
+    }
+
+    /// Bulle et historique d'une réécriture non faite ou interrompue.
+    /// `demande` : l'utilisateur a cliqué (« Annuler ») : il a une réponse, même en mode auto.
+    /// `presse_papiers` : une frappe interrompue y a laissé son reste (copie de l'utilisateur
+    /// remplacée), ce que la bulle dit.
+    fn echec(&self, res: &reecriture::Resultat, app: String, latency_ms: u32, quoi: &str, demande: bool, presse_papiers: bool) {
+        use reecriture::{Refus, Resultat as R};
+        // Mode auto : un refus ou un champ protégé ne se dit pas (rien n'a été touché) ; seule une
+        // réécriture interrompue se dit, comme pour « Amboary ».
+        if self.auto && !demande && matches!(res, R::Refuse(_) | R::NonEcrit(_)) {
+            return;
+        }
+        let nom = self.nom();
+        let (text, kind) = match res {
+            R::Refuse(Refus::ContexteChange) => (format!("{nom} : {quoi}, le curseur a pu bouger (frappe, clic ou autre fenêtre)."), ToastKind::Info),
+            R::Refuse(Refus::TexteChange | Refus::Incoherente | Refus::Annulee) => (format!("{nom} : {quoi}, le texte a changé entre-temps."), ToastKind::Info),
+            R::Refuse(Refus::TachePilote) => (format!("{nom} : {quoi}, tâche du pilote en cours."), ToastKind::Info),
+            R::Refuse(Refus::Composes) => (format!("{nom} : {quoi}, emojis ou caractères composés."), ToastKind::Info),
+            R::Refuse(Refus::EcranDistant(ecran)) => (format!("{nom} : {quoi}, curseur sur l'écran {ecran}."), ToastKind::Info),
+            R::Refuse(Refus::MotDePasse) => (format!("{nom} : {quoi}, champ de mot de passe."), ToastKind::Info),
+            R::Refuse(Refus::NatureInconnue) => (
+                format!("{nom} : {quoi}, le champ ne se laisse pas lire (application qui ne répond pas, ou lancée en administrateur)."),
+                ToastKind::Info,
+            ),
+            R::Refuse(Refus::ChampDifferent) => (
+                format!("{nom} : {quoi}, le champ ne finit pas par ce que Sooavoice a tapé (complétion, sélection ou mise en forme de l'application)."),
+                ToastKind::Info,
+            ),
+            R::Refuse(Refus::ChampIllisible) => (format!("{nom} : {quoi}, le champ ne se relit pas."), ToastKind::Info),
+            R::Refuse(Refus::PositionIncertaine) => (
+                format!("{nom} : {quoi}, le champ contient le texte mais le curseur n'est peut-être pas juste après (complétion ou texte qui suit) : rien n'est effacé."),
+                ToastKind::Info,
+            ),
+            R::Different { original } => {
+                let copie = crate::win::clipboard::set_text_private(original).is_ok();
+                let fin = if copie { " La fin d'origine est dans le presse-papiers (Ctrl+V), à la place de votre copie." } else { "" };
+                (format!("{nom} : correction tapée, mais le champ ne montre pas le texte attendu (l'application l'a modifié ?) : vérifiez le texte.{fin}"), ToastKind::Warning)
+            }
+            R::NonEcrit(r) => (format!("{nom} : {quoi}, {}.", r.describe()), ToastKind::Warning),
+            R::Restaure(r) => (texte_restaure(nom, quoi, r, presse_papiers), ToastKind::Warning),
+            R::Perdu { original, raison } => {
+                let copie = crate::win::clipboard::set_text_private(original).is_ok();
+                let fin = if copie { " La fin d'origine est dans le presse-papiers (Ctrl+V)." } else { "" };
+                (format!("{nom} : réécriture interrompue ({}), vérifiez le texte.{fin}", raison.describe()), ToastKind::Warning)
+            }
+            R::Reecrit { .. } | R::Inchange => return,
+        };
+        let interrompu = matches!(res, R::Perdu { .. } | R::Restaure(_) | R::Different { .. });
+        if interrompu || matches!(res, R::NonEcrit(_)) {
+            self.historique(app, format!("{} {quoi} : {}", self.label(), resultat_label(res)), false, latency_ms);
+        }
+        self.notify(text, kind);
+    }
+}
+
+/// Phrases que le modèle n'a pas jugées (délai dépassé, erreur, modèle absent ; phrases vides
+/// exclues) : leur nombre, et le début de la première (octets dans `source`, puis dans `texte`).
+fn non_jugees(r: &Reponse) -> (usize, Option<(usize, usize)>) {
+    use sooavoice_correcteur::Issue;
+    let (mut s, mut n, mut nombre, mut premiere) = (0, 0, 0, None);
+    for p in &r.phrases {
+        if !p.source.trim().is_empty() && matches!(p.issue, Issue::Erreur(_) | Issue::SansModele) {
+            nombre += 1;
+            premiere.get_or_insert((s, n));
+        }
+        s += p.source.len() + p.separateur.len();
+        n += p.finale.len() + p.separateur.len();
+    }
+    (nombre, premiere)
+}
+
+/// Pourquoi le modèle n'a pas tout jugé (bulles), ou None s'il a tout jugé. `non_jugees` sur
+/// `phrases` (non vides).
+fn sans_modele(moteur: &Moteur, non_jugees: usize, phrases: usize) -> Option<String> {
+    match moteur {
+        Moteur::PasseSeule(raison) => Some(format!("sans modèle : {raison}")),
+        Moteur::Modele(_) if non_jugees == 0 => None,
+        Moteur::Modele(_) if non_jugees >= phrases => Some("le modèle n'a pas répondu à temps".into()),
+        Moteur::Modele(_) if non_jugees == 1 => Some(format!("le modèle n'a pas répondu à temps pour 1 phrase sur {phrases}")),
+        Moteur::Modele(_) => Some(format!("le modèle n'a pas répondu à temps pour {non_jugees} phrases sur {phrases}")),
+    }
+}
+
+/// Bulle d'une frappe interrompue puis défaite (original retapé). Le reste non tapé a pu être
+/// laissé au presse-papiers par l'injection : on le dit, la copie de l'utilisateur est perdue.
+fn texte_restaure(nom: &str, quoi: &str, raison: &NotTypedReason, presse_papiers: bool) -> String {
+    let pp = if presse_papiers {
+        " Le presse-papiers contient maintenant un morceau de la correction (votre copie précédente a été remplacée)."
+    } else {
+        ""
+    };
+    format!("{nom} : {quoi} ({}), texte d'origine rétabli.{pp}", raison.describe())
+}
+
+/// Bulle affichée quand la frappe en direct change d'état.
+fn texte_apercu(on: bool, backend: &BackendState, malgache: bool, autre_pc: bool) -> &'static str {
+    match (on, backend) {
+        (false, _) => "Frappe en direct éteinte.",
+        (true, _) if malgache => "Frappe en direct allumée. Elle marche en français seulement, pas en malgache.",
+        (true, _) if autre_pc => "Frappe en direct allumée. Elle ne marche pas tant qu'un autre PC est réglé pour transcrire vos phrases.",
+        (true, BackendState::CpuFallback { .. } | BackendState::Distant { .. }) => {
+            "Frappe en direct allumée. Elle ne marche que quand la carte graphique de ce PC transcrit, ce qui n'est pas le cas en ce moment."
+        }
+        (true, _) => "Frappe en direct allumée : vos mots s'écrivent pendant que vous parlez.",
+    }
+}
+
+/// Audio de la dictée, relié à la frappe en direct.
+fn ouvrir_audio(
+    vad_path: PathBuf,
+    cfg: &Config,
+    segments: Sender<SpeechSegment>,
+    sink: EventSink,
+    apercu: &Apercu,
+) -> Result<AudioHandle> {
+    let opts = audio::AudioOptions { apercu: Some(apercu.clone()), ..Default::default() };
+    AudioHandle::spawn_with(vad_path, cfg.vad.clone(), segments, sink, None, opts)
+}
+
+/// Fin des bulles d'un raccourci refusé. Sans la grande fenêtre, le dialogue « Raccourcis » ne règle que
+/// ceux de la dictée et de l'ajout d'un mot : les autres (`cle`) restent dans config.toml.
+fn ou_changer_le_raccourci(sans_fenetre: bool, cle: &str) -> String {
+    if sans_fenetre {
+        format!("Choisissez-en un autre dans config.toml ({cle}), puis relancez Sooavoice.")
+    } else {
+        "Choisissez-en un autre dans Sooavoice : Réglages, Raccourcis clavier.".into()
+    }
+}
+
+/// Bulle au changement d'état du mode « correction auto ».
+fn texte_correction_auto(on: bool, delai_s: u32) -> String {
+    if on {
+        let s = if delai_s == 1 { "1 seconde".to_string() } else { format!("{delai_s} secondes") };
+        format!("Correction automatique allumée : après {s} de silence, Sooavoice corrige ce qu'il vient de taper.")
+    } else {
+        "Correction automatique éteinte.".into()
+    }
+}
+
+/// Résumé court d'une réécriture pour le journal (sans texte).
+fn resultat_label(r: &reecriture::Resultat) -> String {
+    use reecriture::Resultat as R;
+    match r {
+        R::Reecrit { efface, apres, suivi, .. } => {
+            format!("{efface} Retour arrière, {} caractères tapés{}", apres.chars().count(), if *suivi { "" } else { " (saisie pendant)" })
+        }
+        R::Inchange => "inchangé".into(),
+        R::Refuse(f) => format!("refusé : {f:?}"),
+        R::NonEcrit(r) => format!("non écrit : {}", r.describe()),
+        R::Restaure(r) => format!("frappe interrompue, original retapé : {}", r.describe()),
+        R::Perdu { raison, .. } => format!("interrompu : {}", raison.describe()),
+        R::Different { .. } => "tapé, champ relu différent".into(),
     }
 }
 
 /// Boucle du thread `sv-output` : se termine quand le moteur ferme son canal.
-pub fn output_loop(rx: Receiver<Transcript>, ctx: OutputCtx) {
+/// Entre deux phrases, la minuterie du mode « correction auto » est sondée (`AutoCorrection`).
+/// Les textes provisoires de la frappe en direct passent après les phrases finales en attente, qui
+/// sont toujours celles d'avant.
+///
+/// `injection` : réglages de saisie partagés avec l'App, relus avant chaque texte (ils changent dans
+/// la page Dictée sans relancer l'application).
+pub fn output_loop(rx: Receiver<Transcript>, mut ctx: OutputCtx, apercu: Apercu, injection: Arc<Mutex<InjectionSettings>>) {
     let mut last: Option<LastInjection> = None;
-    for t in rx {
-        deliver(&t, &ctx, &mut last);
+    let mut auto = AutoCorrection::default();
+    let textes = apercu.textes();
+    let relire = |ctx: &mut OutputCtx| ctx.injection.clone_from(&injection.lock().unwrap_or_else(|e| e.into_inner()));
+    let livrer = |t: Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>, auto: &mut AutoCorrection| {
+        let envoye = deliver(&t, ctx, last);
+        auto.apres_phrase(&t, &envoye, ctx);
+    };
+    loop {
+        let attente = auto.tic(&ctx).map_or_else(crossbeam_channel::never, crossbeam_channel::after);
+        crossbeam_channel::select! {
+            recv(rx) -> t => match t {
+                Ok(t) => {
+                    relire(&mut ctx);
+                    livrer(t, &ctx, &mut last, &mut auto);
+                }
+                Err(_) => break,
+            },
+            recv(textes) -> p => {
+                relire(&mut ctx);
+                while let Ok(t) = rx.try_recv() {
+                    livrer(t, &ctx, &mut last, &mut auto);
+                }
+                match p {
+                    Ok(Provisoire::Texte { phrase, prise, text }) => {
+                        taper_en_direct(&ctx, &mut last, phrase, prise, &text, &|| apercu.actif() && apercu.phrase() == phrase);
+                    }
+                    Ok(Provisoire::Rejetee { debut, fin }) => {
+                        let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        oublier_autre_phrase(&ctx, debut, fin);
+                        retirer_direct(&ctx);
+                    }
+                    Err(_) => {}
+                }
+            },
+            recv(attente) -> _ => {}
+        }
     }
     debug!("sv-output terminé");
+}
+
+/// Frappe en direct : tape les mots sûrs de la phrase en cours. Sans effet, et sans message, là où
+/// la dictée ne taperait pas ; la phrase finale s'en charge.
+pub fn taper_en_direct(
+    ctx: &OutputCtx,
+    last: &mut Option<LastInjection>,
+    phrase: u64,
+    prise: Instant,
+    texte: &str,
+    en_cours: &dyn Fn() -> bool,
+) {
+    let Some(cc) = ctx.clean.as_ref() else { return };
+    // Saisie en cours ailleurs (correction, pilote) : ce texte est sauté, le suivant le remplacera.
+    let Ok(_guard) = INPUT_LOCK.try_lock() else { return };
+    if !en_cours() || !userinput::active() {
+        return;
+    }
+    if ctx.pilot.as_ref().is_some_and(|p| p.task_active() || p.accord_ouvert_avant(Instant::now())) {
+        return;
+    }
+    if route(&synergy::active_screen().screen, ctx.relays.as_deref()) != Route::Local {
+        return;
+    }
+    let Some(fg) = foreground::foreground_window() else { return };
+    let details = foreground::target_details(&fg);
+    if ctx.only_into.is_some_and(|h| h != fg.hwnd) || !inject::provisoire_possible(&ctx.injection, &fg, &details) {
+        return;
+    }
+    let mut direct = cc.direct();
+    let commence = direct.as_ref().is_some_and(|e| e.phrase == phrase);
+    let Some(sur) = en_direct::mots_surs(texte, commence) else { return };
+    if !commence {
+        // « Amboary » a réécrit la fin du texte depuis la dernière phrase : la jonction suit.
+        if let Some(l) = cc.take_last() {
+            *last = l;
+        }
+        annuler_corrections(ctx);
+        let prev = last.as_ref().filter(|l| l.hwnd == fg.hwnd && l.focus == details.focus && l.input_seq == userinput::seq());
+        *direct = Some(EnDirect::nouveau(phrase, cc.context(fg.hwnd, details.focus), prev.cloned(), prise));
+        direct.as_mut().unwrap().clics = userinput::clics();
+    }
+    let Some(e) = direct.as_mut() else { return };
+    let cible = joindre(ctx, sur, e.prev.as_ref(), fg.hwnd, e.debut, false);
+    e.avancer(&mut ClavierDirect::nouveau(cc, &ctx.injection, fg, details), &mut cc.buffer(), &cible);
+}
+
+/// Frappe en direct d'une autre phrase que celle dite de `debut` à `fin`, jamais conclue (erreur de
+/// transcription, session verrouillée) : elle reste comme elle est dans le champ.
+fn oublier_autre_phrase(ctx: &OutputCtx, debut: Instant, fin: Instant) {
+    if let Some(cc) = ctx.clean.as_ref() {
+        cc.direct().take_if(|e| !e.est(debut, fin));
+    }
+}
+
+/// Retire ce que la frappe en direct a tapé pour la phrase en cours. Faux : c'est resté dans le
+/// champ (l'utilisateur a tapé, cliqué ou changé de fenêtre). À appeler sous `INPUT_LOCK`.
+fn retirer_direct(ctx: &OutputCtx) -> bool {
+    let Some(cc) = ctx.clean.as_ref() else { return true };
+    let Some(mut e) = cc.direct().take() else { return true };
+    let Some(fg) = foreground::foreground_window() else { return e.tape.is_empty() };
+    let details = foreground::target_details(&fg);
+    if ctx.only_into.is_some_and(|h| h != fg.hwnd) {
+        return e.tape.is_empty();
+    }
+    e.retirer(&mut ClavierDirect::nouveau(cc, &ctx.injection, fg, details), &mut cc.buffer())
+}
+
+/// Comme [`retirer_direct`], avant une commande vocale : faux, et une bulle, si le texte est resté
+/// (la commande agirait sur un champ qui n'est pas celui que l'utilisateur croit).
+fn place_a_la_commande(ctx: &OutputCtx) -> bool {
+    let fait = retirer_direct(ctx);
+    if !fait {
+        ctx.events.send(AppEvent::Notify {
+            text: "Commande non exécutée : elle a été écrite dans le texte et n'a pas pu en être retirée.".into(),
+            kind: ToastKind::Warning,
+        });
+    }
+    fait
+}
+
+/// Jonction d'une phrase avec la précédente (espace, casse).
+fn joindre(ctx: &OutputCtx, texte: &str, prev: Option<&LastInjection>, hwnd: isize, quand: Instant, malgache: bool) -> String {
+    let mots = ctx.vocab.lock().map(|v| v.words.clone()).unwrap_or_default();
+    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
+    let smart = !malgache && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    vocab::join_with_previous(texte, prev, hwnd, quand, Duration::from_secs(ctx.injection.join_window_s as u64), smart, &mots)
 }
 
 /// Début de la parole d'une phrase : sa fin réelle moins la durée de son son.
@@ -299,13 +1467,21 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         return String::new();
     }
     let _guard = INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // « Amboary » a réécrit la fin du texte depuis la dernière phrase : la jonction suit.
+    if let Some(l) = ctx.clean.as_ref().and_then(|cc| cc.take_last()) {
+        *last = l;
+    }
     // Session verrouillée pendant la transcription : rien n'est tapé ni gardé.
     if crate::vad::is_discarded(t.segment_id) {
         debug!(segment = t.segment_id, "phrase annulée (session verrouillée)");
         return String::new();
     }
-    // Mode pilote (marqué au début de la parole) : un ordre, JAMAIS tapé.
+    oublier_autre_phrase(ctx, t.speech_start_at, t.detected_at);
+    // Mode pilote (marqué au début de la parole) : un ordre, JAMAIS tapé. Il abandonne une
+    // correction en cours et invalide le tampon : l'ordre (Ctrl+V, Ctrl+Z, Entrée…) changera le
+    // champ par des frappes injectées, que ni le contexte ni le tampon ne voient.
     if t.pilot {
+        ordre_du_pilote(ctx);
         match ctx.pilot.as_ref() {
             Some(p) => p.utterance(Utterance {
                 segment_id: t.segment_id,
@@ -328,11 +1504,16 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     // tapé dans la fenêtre active (le pilote n'accepte le oui que touche maintenue). Seulement si
     // sa parole a commencé après l'ouverture de l'accord : un mot dicté juste avant reste de la
     // dictée (il n'est ni avalé, ni pris pour un refus).
+    // Dictée en malgache : jamais (« Eny », « Tsia » y sont des mots ordinaires) ; l'accord se
+    // donne touche maintenue, et ce segment-là passe par Whisper (`malagasy` faux).
     if let Some(p) = ctx.pilot.as_ref().filter(|p| p.accord_ouvert_avant(debut_parole(t)))
         && !t.forced_cut
+        && !t.malagasy
         && p.mot_d_accord(&t.text)
     {
         info!(segment = t.segment_id, "réponse transmise au pilote (accord en attente)");
+        retirer_direct(ctx);
+        ordre_du_pilote(ctx);
         p.utterance(Utterance {
             segment_id: t.segment_id,
             text: t.text.clone(),
@@ -350,11 +1531,15 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     }
     // Tâche du pilote en cours hors du mode pilote (sortie pendant la tâche) : « Ajanony »,
     // « Eny », « Tsia » dits seuls vont au pilote, jamais tapés.
+    // Dictée en malgache : « Ajanony » seul (l'arrêt), jamais « Eny » ni « Tsia » (mots ordinaires
+    // en malgache, qui ne doivent rien confirmer ; ils passent par le mode pilote).
     if let Some(p) = ctx.pilot.as_ref().filter(|p| p.task_active())
         && !t.forced_cut
-        && p.is_control_word(&t.text)
+        && if t.malagasy { p.is_stop_word(&t.text) } else { p.is_control_word(&t.text) }
     {
         info!(segment = t.segment_id, "mot de contrôle transmis au pilote (tâche en cours)");
+        retirer_direct(ctx);
+        ordre_du_pilote(ctx);
         p.utterance(Utterance {
             segment_id: t.segment_id,
             text: t.text.clone(),
@@ -395,18 +1580,29 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         });
         return String::new();
     }
-    // Les deux reconnaisseurs voient chaque segment (suivi des coupes forcées).
+    // Les reconnaisseurs voient chaque segment (suivi des coupes forcées), avant la sortie
+    // anticipée d'Apetaho et d'Alefa.
     let clean_cmd = ctx.clean.as_ref().and_then(|cc| cc.command(t));
+    let correct_cmd = ctx.correct.as_ref().and_then(|c| c.command(t));
+    // Toute autre phrase (dictée ou commande) abandonne une correction en cours : le texte va
+    // changer, rien ne doit être réécrit par-dessus (contrat §1 bis).
+    if correct_cmd.is_none() {
+        annuler_corrections(ctx);
+    }
     if let Some(pc) = ctx.paste.as_ref()
         && let Some(cmd) = pc.key_command(t)
     {
+        if !place_a_la_commande(ctx) {
+            return String::new();
+        }
         let cmd = match cmd {
             Ok(cmd) => cmd,
             Err(r) => {
                 // Jamais tapé non plus (« Soit valide » au milieu du texte serait du bruit).
                 info!(segment = t.segment_id, motif = %r.describe(), "commande Entrée ignorée (pause insuffisante)");
                 ctx.events.send(AppEvent::Notify {
-                    text: "Dites « Alefa » seul, après une pause.".into(),
+                    text: if t.malagasy { "Dites « Envoie » seul, après une pause." } else { "Dites « Alefa » seul, après une pause." }
+                        .into(),
                     kind: ToastKind::Info,
                 });
                 return String::new();
@@ -423,12 +1619,25 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         return String::new();
     }
     if let (Some(cc), Some(cmd)) = (ctx.clean.as_ref(), clean_cmd) {
-        run_clean_command(t, ctx, cc, cmd, last);
+        if place_a_la_commande(ctx) {
+            run_clean_command(t, ctx, cc, cmd, last);
+        }
+        return String::new();
+    }
+    if correct_cmd == Some(Command::Correct) {
+        if !place_a_la_commande(ctx) {
+            return String::new();
+        }
+        correction_demandee(t, ctx);
         return String::new();
     }
     // Curseur Synergy sur une autre machine : JAMAIS de frappe ici (le 02/11/2026, 4 phrases
     // dictées pour le portable sont arrivées dans Windows Terminal). Relais ou presse-papiers.
     let det = synergy::active_screen();
+    // Tests (garde-fou `only_into: Some(-1)`) : jamais le vrai presse-papiers, même si le
+    // curseur Synergy est sur une autre machine pendant `cargo test`.
+    #[cfg(test)]
+    let det = if ctx.only_into == Some(-1) { synergy::Detection { screen: ActiveScreen::Local, ..det } } else { det };
     match route(&det.screen, ctx.relays.as_deref()) {
         Route::Local => {}
         Route::Relay(name) | Route::CopyOnly(name) => {
@@ -440,42 +1649,64 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     let details = fg.as_ref().map(foreground::target_details).unwrap_or_default();
     let hwnd = fg.as_ref().map_or(0, |w| w.hwnd);
     let app = fg.as_ref().map(|w| w.process_name.clone()).unwrap_or_default();
-    let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
-    let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     // Jonction (espace, casse) seulement si le curseur n'a pas pu bouger : même fenêtre, même
     // contrôle avec le focus, et aucune frappe ni aucun clic de l'utilisateur depuis.
     let input_seq = userinput::seq();
     let typing_ctx = ctx.clean.as_ref().map(|cc| cc.context(hwnd, details.focus));
     let prev = last.as_ref().filter(|l| l.focus == details.focus && l.input_seq == input_seq);
     let prev_owned = prev.cloned();
-    let text = vocab::join_with_previous(
-        &t.text,
-        prev,
-        hwnd,
-        Instant::now(),
-        Duration::from_secs(ctx.injection.join_window_s as u64),
-        smart,
-        &snap.words,
-    );
+    let text = joindre(ctx, &t.text, prev, hwnd, Instant::now(), t.malagasy);
     // Terminal (autorisé par allow_terminals) : jamais d'Entrée ni de Tab, le texte dicté ne
     // s'exécute pas tout seul. Le tampon de « Sooaclean » garde le texte réellement envoyé.
     let terminal = fg.as_ref().is_some_and(|w| foreground::is_terminal(&w.process_name, &details.class));
     let text = if terminal { inject::terminal_safe(&text).into_owned() } else { text };
-    let outcome = match (ctx.only_into, fg.as_ref()) {
-        (Some(h), _) if h != hwnd => InjectOutcome::not_typed(NotTypedReason::TestWindowLost, false),
-        (_, Some(w)) => inject::inject_into(&text, &ctx.injection, w, &details),
-        (_, None) => inject::inject_text(&text, &ctx.injection),
+    // Frappe en direct : le début est déjà dans le champ ; la fin qui diffère vient d'être effacée,
+    // il reste `a_taper`.
+    let mut direct = ctx.clean.as_ref().and_then(|cc| cc.direct().take()).filter(|e| !e.tape.is_empty());
+    let suite = match (direct.as_mut(), ctx.clean.as_ref(), fg.as_ref()) {
+        (Some(e), Some(cc), Some(w)) if ctx.only_into.is_none_or(|h| h == hwnd) => {
+            let finale = joindre(ctx, &t.text, e.prev.as_ref(), e.ctx.hwnd, e.debut, t.malagasy);
+            let finale = if terminal { inject::terminal_safe(&finale).into_owned() } else { finale };
+            let mut cl = ClavierDirect::nouveau(cc, &ctx.injection, w.clone(), details.clone());
+            let s = e.conclure(&mut cl, &mut cc.buffer(), &finale, userinput::clics() != e.clics);
+            Some((s, finale))
+        }
+        _ => None,
+    };
+    let suite_label = suite.as_ref().map_or("non", |(s, _)| match s {
+        Suite::Corrige(_) => "oui",
+        Suite::Reste(_) => "fin ajoutée sans correction",
+        Suite::Entier => "commencée dans une autre fenêtre",
+        Suite::Perdu(_) => "correction interrompue",
+    });
+    // Même si rien n'est ajouté, la phrase suivante se joint à la fin de celle-ci.
+    let dernier = suite.as_ref().map_or(text.as_str(), |(_, finale)| finale).chars().last();
+    // `text` : ce que le champ montre pour cette phrase ; `a_taper` : ce qu'il y manque.
+    let (text, a_taper, corrige) = match suite {
+        Some((Suite::Corrige(r), finale)) => (finale, Ok(r), true),
+        Some((Suite::Reste(r), _)) => (r.clone(), Ok(r), false),
+        Some((Suite::Perdu(r), finale)) => (finale, Err(r), false),
+        Some((Suite::Entier, _)) | None => (text.clone(), Ok(text), false),
+    };
+    let outcome = match (ctx.only_into, fg.as_ref(), &a_taper) {
+        (Some(h), _, _) if h != hwnd => InjectOutcome::not_typed(NotTypedReason::TestWindowLost, false),
+        (_, _, Err(r)) => inject::leave_in_clipboard(&t.text, r.clone(), 0, 0),
+        (_, Some(w), Ok(s)) => inject::inject_into(s, &ctx.injection, w, &details),
+        (_, None, Ok(s)) => inject::inject_text(s, &ctx.injection),
     };
     let done = Instant::now();
     let latency_ms = ms_between(t.detected_at, done);
     let delivered = outcome.delivered();
     if let (Some(cc), Some(before)) = (ctx.clean.as_ref(), typing_ctx) {
-        cc.after_delivery(&text, delivered, before, prev_owned.as_ref());
+        match direct.as_ref().filter(|_| corrige && delivered && userinput::strict_seq() == before.input_seq) {
+            Some(e) => e.finie(&mut cc.buffer(), &text),
+            None => cc.after_delivery(&text, delivered && !corrige, before, prev_owned.as_ref(), t.malagasy),
+        }
     }
     *last = delivered.then(|| LastInjection {
         hwnd,
         at: done,
-        last_char: text.chars().last(),
+        last_char: dernier,
         focus: details.focus,
         input_seq: userinput::seq(),
     });
@@ -488,6 +1719,7 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
         latence_totale_ms = latency_ms,
         backend = ?t.backend,
         resultat = %outcome_label(&outcome),
+        en_direct = suite_label,
         "phrase livrée"
     );
     // L'application cible est une trace d'activité : seulement au niveau debug.
@@ -519,6 +1751,23 @@ pub fn deliver(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInjection>
     text
 }
 
+/// Abandonne les corrections en file ou en cours (rien ne sera réécrit par-dessus).
+fn annuler_corrections(ctx: &OutputCtx) {
+    if let Some(s) = ctx.correct.as_ref().and_then(|c| c.service.as_ref()) {
+        s.annuler_tout();
+    }
+}
+
+/// Phrase confiée au pilote : correction en cours abandonnée, tampon invalidé (le pilote agira
+/// par des saisies injectées). L'App invalide encore à la fin de l'action (`PilotEvent::Handled`,
+/// `TaskEnded`) : ce qui est dicté entre la phrase et l'action ne reste pas effaçable.
+fn ordre_du_pilote(ctx: &OutputCtx) {
+    annuler_corrections(ctx);
+    if let Some(cc) = ctx.clean.as_ref() {
+        cc.invalider();
+    }
+}
+
 /// Destination d'une phrase selon l'écran Synergy actif.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
@@ -545,7 +1794,8 @@ fn deliver_remote(t: &Transcript, ctx: &OutputCtx, screen: &str, source: synergy
     // Le curseur de ce PC n'a pas bougé, mais la phrase suivante ici ne continue pas celle-ci.
     *last = None;
     let snap = ctx.vocab.lock().map(|v| v.clone()).unwrap_or_default();
-    let smart = ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
+    // Casse « intelligente » : règle française, coupée pour une phrase en malgache (contrat, D3).
+    let smart = !t.malagasy && ctx.injection.continuation_case.eq_ignore_ascii_case("smart");
     let window = Duration::from_secs(ctx.injection.join_window_s as u64);
     let epoch = ctx.clean.as_ref().map(|c| c.epoch.load(Ordering::Relaxed));
     let result = match ctx.relays.as_ref() {
@@ -707,7 +1957,7 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
     if let Err(r) = result {
         let mut text = format!("« Apetaho » (coller) non exécuté : {}.", r.describe());
         if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
-            text.push_str(" Collez avec Ctrl+V sur cette machine, ou appairez son relais (menu).");
+            text.push_str(" Collez avec Ctrl+V sur cette machine, ou associez-la à Sooavoice (Réglages, Réglages rares).");
         }
         if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
             text.push_str(" Cliquez dans la fenêtre où coller.");
@@ -779,7 +2029,7 @@ fn run_enter_command(t: &Transcript, ctx: &OutputCtx, last: &mut Option<LastInje
     if let Err(r) = result {
         let mut text = format!("« Alefa » (Entrée) non exécuté : {}.", r.describe());
         if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
-            text.push_str(" Appuyez sur Entrée sur cette machine, ou appairez son relais (menu).");
+            text.push_str(" Appuyez sur Entrée sur cette machine, ou associez-la à Sooavoice (Réglages, Réglages rares).");
         }
         if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
             text.push_str(" Cliquez dans la fenêtre à valider.");
@@ -983,6 +2233,8 @@ struct App {
     vocab: VocabStore,
     shared_vocab: SharedVocab,
     history: Arc<History>,
+    /// Réglages de saisie lus par le thread de sortie avant chaque texte.
+    injection: Arc<Mutex<InjectionSettings>>,
     engine: Option<EngineHandle>,
     audio: Option<AudioHandle>,
     /// Pourquoi l'audio est indisponible (modèle VAD absent…).
@@ -1047,17 +2299,54 @@ struct App {
     clean_enabled: Arc<AtomicBool>,
     clean_all_enabled: Arc<AtomicBool>,
     clean_words: Arc<AtomicU32>,
+    /// « Amboary » (corriger), partagé avec le thread de sortie.
+    correct_enabled: Arc<AtomicBool>,
+    /// Service de correction (thread `sv-correct` et serveur du modèle).
+    correct_service: Option<CorrectService>,
+    /// Mode « correction auto », partagé avec le thread de sortie.
+    correction_auto: AutoPartage,
+    /// Frappe en direct (partagée avec l'audio, le moteur et la sortie).
+    apercu: Apercu,
     /// Incrémenté à chaque mise en route de l'écoute : ce qui a été tapé avant n'est plus effaçable.
     listen_epoch: Arc<AtomicU64>,
     /// Mode réunion.
     meeting: MeetingState,
+    /// Case « Dictée en malgache » : bascule en cours, bulles.
+    mg_menu: crate::malgache::MenuSwitch,
+    /// Grande fenêtre (None : fermée, rien en mémoire).
+    fenetre: Option<crate::ui::principale::Fenetre>,
+    /// Lus à l'ouverture de la grande fenêtre seulement : dernières dictées, et ordinateur qui
+    /// transcrit à la place de celui-ci.
+    dernieres: Vec<HistoryEntry>,
+    autre_pc: Option<String>,
+    page: page::Suivi,
+    destination: Option<fin::Destination>,
+    /// Fenêtre de fin de réunion (mots à vérifier, puis terminé).
+    fin: Option<crate::ui::principale::Fenetre>,
+    /// WebView2 absent, ou grande fenêtre en panne : le menu de l'icône garde tous les réglages.
+    sans_webview2: bool,
+    /// Remplacement risqué déjà signalé dans le dialogue « Remplacements ».
+    regle_a_confirmer: Option<(Option<String>, Replacement)>,
 }
 
-/// Lance l'application (mode normal). Renvoie le code de sortie.
-pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
+pub(crate) mod fin;
+mod page;
+mod reglages;
+
+use reglages::{Commande, ouvrir_dossier};
+
+/// Lance l'application (mode normal). Renvoie le code de sortie. `ouvrir` : lancée par l'utilisateur,
+/// elle montre sa grande fenêtre.
+pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Result<i32> {
     // 1. Instance unique : la 2e instance prévient la 1re (bulle) et s'arrête.
-    let Some(_instance) = instance::acquire()? else {
+    let Some(_instance) = instance::acquire(!autostart_flag)? else {
         return Ok(0);
+    };
+    // WebView2 exige COM en STA sur le fil de sa fenêtre : fait avant tout autre usage de COM ici.
+    // SAFETY : premier appel de ce fil, gardé jusqu'à la fin du processus.
+    let com = unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
     };
 
     // 2. Configuration, journaux, historique.
@@ -1072,6 +2361,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     for w in &cfg_warnings {
         warn!("configuration : {w}");
     }
+    if com.is_err() {
+        warn!("COM sur le fil principal : {com:?} (la grande fenêtre peut ne pas s'ouvrir)");
+    }
+    crate::ui::theme::set_apparence(cfg.ui.apparence);
     if cfg.migrated {
         match Config::backup(&cfg_path) {
             Ok(Some(b)) => info!("configuration : copie de sauvegarde {}", b.display()),
@@ -1101,6 +2394,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         Err(e) => warn!("déplacement de l'historique vers %LOCALAPPDATA% : {e:#}"),
     }
     let history = Arc::new(History::open(&config::local_data_dir()?, cfg.history.retention_days)?);
+    history.set_actif(cfg.history.enabled);
     match history.purge() {
         Ok(n) if n > 0 => info!("historique : {n} fichier(s) de plus de {} jours supprimé(s)", cfg.history.retention_days),
         Ok(_) => {}
@@ -1125,6 +2419,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     let msgwin = msgloop::MsgWindow::create()?;
     let (tx, rx) = unbounded::<AppEvent>();
     let sink = EventSink::new(tx, msgwin.waker());
+    history.prevenir({
+        let sink = sink.clone();
+        move || {
+            sink.send(AppEvent::HistoriqueAjout);
+        }
+    });
     {
         let s = sink.clone();
         msgwin.on_second_instance(Box::new(move || s.send(AppEvent::SecondInstance)));
@@ -1132,7 +2432,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
 
     // 4. Vocabulaire et canaux du pipeline.
     let vocab = VocabStore::load(&data_dir).context("chargement du vocabulaire")?;
-    let snap = vocab.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize);
+    let snap = vocab.snapshot(cfg.engine.use_prompt, cfg.engine.max_prompt_chars as usize, cfg.commands.correct_enabled);
     info!(
         mots = snap.words.len(),
         remplacements = snap.replacements.len(),
@@ -1146,8 +2446,12 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 5. Moteur (chargement en arrière-plan) et audio (inactif).
     let models_dir = config::models_dir()?;
     let engine = EngineHandle::spawn(cfg.engine.clone(), models_dir.clone(), snap, seg_rx, tr_tx, sink.clone())?;
+    let apercu = Apercu::new(cfg.ui.apercu_direct);
+    engine.brancher_apercu(apercu.clone());
+    // Dictée à distance : ce PC transcrit pour les appareils autorisés (aucun port ouvert sinon).
+    crate::distant::lancer_service(engine.job_sender());
     let vad_path = model_path(&models_dir, &cfg.engine.vad_model);
-    let (audio, audio_unavailable) = match AudioHandle::spawn(vad_path.clone(), cfg.vad.clone(), seg_tx.clone(), sink.clone(), None) {
+    let (audio, audio_unavailable) = match ouvrir_audio(vad_path.clone(), &cfg, seg_tx.clone(), sink.clone(), &apercu) {
         Ok(a) => (Some(a), None),
         Err(e) => {
             let msg = format!(
@@ -1167,6 +2471,16 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     let clean_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_enabled));
     let clean_all_enabled = Arc::new(AtomicBool::new(cfg.commands.clean_all_enabled));
     let clean_words = Arc::new(AtomicU32::new(cfg.commands.clean_words));
+    let correct_enabled = Arc::new(AtomicBool::new(cfg.commands.correct_enabled));
+    let correction_auto = AutoPartage::new(&cfg.correcteur);
+    // Correcteur : thread `sv-correct` (serveur du modèle lancé à la première correction).
+    let correct_service = match CorrectService::spawn(cfg.correcteur.clone(), shared_vocab.clone(), sink.clone()) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            error!("correcteur indisponible : {e:#}");
+            None
+        }
+    };
     let listen_epoch = Arc::new(AtomicU64::new(0));
     // Suivi du bord de sortie du curseur : nomme l'écran Synergy distant (relais, historique).
     synergy::start_tracker();
@@ -1181,7 +2495,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     if purged > 0 {
         info!(traces = purged, "pilote : traces de Freefall de plus de {} jours supprimées", cfg.history.retention_days);
     }
-    let record: Option<Recorder> = cfg.history.enabled.then(|| {
+    let record: Option<Recorder> = Some({
         let h = history.clone();
         Box::new(move |e: HistoryEntry| {
             if let Err(err) = h.append(&e) {
@@ -1235,14 +2549,26 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
             None
         }
     };
+    let clean = Arc::new(CleanCtx::new(&cfg.commands, clean_enabled.clone(), clean_all_enabled.clone(), clean_words.clone(), listen_epoch.clone()));
     // Canal local du pilote (essais par la voie réelle, accords vocaux, hooks de Claude).
     if let Some(p) = pilot.as_ref() {
-        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone());
+        // Geste injecté par `pilote-souris` ou `pilote-ui` (processus à part) : ce qui a été dicté
+        // avant, et pendant, n'est plus effaçable ni corrigeable (voir [`Gestes`]).
+        let gestes = clean.gestes();
+        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone(), move |fin, ordre| {
+            if fin {
+                gestes.finir();
+                Ok(())
+            } else {
+                gestes.annoncer(&INPUT_LOCK, ATTENTE_GESTE, ordre)
+            }
+        });
     }
     let ctx = OutputCtx {
         pilot: pilot.clone(),
         injection: cfg.injection.clone(),
-        history: cfg.history.enabled.then(|| history.clone()),
+        // Toujours donné : l'historique sait lui-même s'il est actif (réglable sans relancer).
+        history: Some(history.clone()),
         vocab: shared_vocab.clone(),
         log_text: cfg.log.log_text,
         events: sink.clone(),
@@ -1254,19 +2580,23 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         )),
         relays: Some(relays.clone()),
         remote_copy: Mutex::new(None),
-        clean: Some(Arc::new(CleanCtx::new(
+        clean: Some(clean),
+        correct: Some(Arc::new(CorrectCtx::new(
             &cfg.commands,
-            clean_enabled.clone(),
-            clean_all_enabled.clone(),
-            clean_words.clone(),
-            listen_epoch.clone(),
+            correct_enabled.clone(),
+            correct_service.as_ref().map(CorrectService::handle),
+            correction_auto.clone(),
         ))),
     };
+    let textes = apercu.clone();
+    let injection = Arc::new(Mutex::new(cfg.injection.clone()));
+    let saisie = injection.clone();
     let output = std::thread::Builder::new()
         .name("sv-output".into())
-        .spawn(move || output_loop(tr_rx, ctx))
+        .spawn(move || output_loop(tr_rx, ctx, textes, saisie))
         .context("création du thread sv-output")?;
 
+    let mg_menu = crate::malgache::MenuSwitch::at_startup(&cfg.engine.dictation_language);
     let mut app = App {
         cfg,
         cfg_path,
@@ -1275,6 +2605,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         vocab,
         shared_vocab,
         history,
+        injection,
         engine: Some(engine),
         audio,
         audio_unavailable: audio_unavailable.clone(),
@@ -1315,8 +2646,21 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
         clean_enabled,
         clean_all_enabled,
         clean_words,
+        correct_enabled,
+        correct_service,
+        correction_auto,
+        apercu,
         listen_epoch,
         meeting: MeetingState::default(),
+        mg_menu,
+        fenetre: None,
+        dernieres: Vec::new(),
+        autre_pc: None,
+        page: Default::default(),
+        destination: None,
+        fin: None,
+        sans_webview2: crate::ui::principale::version_installee().is_none(),
+        regle_a_confirmer: None,
     };
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
@@ -1338,17 +2682,27 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>) -> Result<i32> {
     // 7. Raccourcis, icône, bouton flottant.
     app.init_ui();
     app.maj_voix_possible();
+    // Démarrage en malgache : "fr" sur le disque pendant le chargement du modèle (`save_config`),
+    // "mg" de nouveau à sa réussite. Un arrêt brutal pendant ce chargement ne se répète pas à
+    // chaque relance.
+    if app.mg_menu.awaiting_load() {
+        app.save_config();
+    }
     for w in cfg_warnings {
         toast::show(&w, ToastKind::Warning);
     }
     if let Some(code) = after_crash {
         toast::show(
             &format!(
-                "Sooavoice s'est arrêté brutalement (code 0x{code:08X}, erreur GPU probable) et a été relancé, \
-                 en CPU de secours si une transcription GPU était en cours. Écoute coupée."
+                "Sooavoice s'est arrêté brutalement (code 0x{code:08X}, erreur probable de la carte graphique) et a été \
+                 relancé, sur le processeur si la carte transcrivait à ce moment-là. Écoute coupée."
             ),
             ToastKind::Warning,
         );
+    }
+
+    if ouvrir && !win::in_service_session() {
+        app.ouvrir_fenetre();
     }
 
     // Essai du surveillant (scripts\essai-appli.ps1 -Plantage N) : simule, au premier lancement
@@ -1587,7 +2941,7 @@ impl App {
                     }
                     Err(e) => {
                         warn!("raccourcis : {e}");
-                        toast::show(&format!("Aucun raccourci actif : {e}. Menu Raccourcis… pour en choisir."), ToastKind::Warning);
+                        toast::show(&format!("Aucun raccourci actif : {e}. Choisissez-en un dans Sooavoice : Réglages, Raccourcis clavier."), ToastKind::Warning);
                     }
                 }
                 self.apply_meeting_hotkeys(&mut hk);
@@ -1634,13 +2988,13 @@ impl App {
             self.cfg.hotkeys = persisted;
             self.save_config();
             format!(
-                "Raccourci par défaut déjà pris sur ce PC : {} / {} enregistrés à la place (modifiables dans Raccourcis…).",
+                "Raccourci par défaut déjà pris sur ce PC : {} / {} enregistrés à la place (modifiables dans Réglages, Raccourcis clavier).",
                 hotkey_label(&used.toggle),
                 hotkey_label(&used.add_selection)
             )
         } else {
             format!(
-                "Raccourci déjà pris par une autre application : {} / {} utilisés pour cette session (menu Raccourcis… pour choisir).",
+                "Raccourci déjà pris par une autre application : {} / {} utilisés pour cette session. Pour en choisir un autre : Réglages, Raccourcis clavier.",
                 hotkey_label(&used.toggle),
                 hotkey_label(&used.add_selection)
             )
@@ -1672,7 +3026,14 @@ impl App {
         // Une tâche du pilote se voit (point ambre) même hors du mode pilote.
         let task = matches!(self.pilot_phase, PilotPhase::Task | PilotPhase::Confirm);
         let pilot = (self.mode == Mode::Pilote || self.ptt_held || task).then_some(self.pilot_phase);
-        UiStatus { listen, backend: self.backend.clone(), error: self.error.clone(), pilot }
+        UiStatus {
+            listen,
+            backend: self.backend.clone(),
+            error: self.error.clone(),
+            pilot,
+            correction_auto: self.cfg.correcteur.correction_auto,
+            reunion: self.meeting.live.as_ref().map(|l| l.is_paused()),
+        }
     }
 
     fn menu_state(&self) -> MenuState {
@@ -1695,11 +3056,15 @@ impl App {
                 hotkeys::display_hotkey(&self.active_hotkeys.toggle)
             },
             backend: self.backend.clone(),
-            last_error: self.error.clone(),
+            sans_fenetre: self.sans_webview2,
             paste_command: self.cfg.commands.paste_enabled,
             clean_command: self.cfg.commands.clean_enabled,
             clean_all_command: self.cfg.commands.clean_all_enabled,
             enter_command: self.cfg.commands.enter_enabled,
+            correct_command: self.cfg.commands.correct_enabled,
+            correction_auto: self.cfg.correcteur.correction_auto,
+            apercu_direct: self.cfg.ui.apercu_direct,
+            delai_silence_s: self.cfg.correcteur.delai_silence_s,
             enter_accept_soit: self.cfg.commands.enter_accept_soit,
             legacy_sooa: self.cfg.commands.legacy_sooa,
             clean_words: self.cfg.commands.clean_words,
@@ -1707,13 +3072,18 @@ impl App {
                 active: self.meeting.live.is_some(),
                 paused: self.meeting.live.as_ref().is_some_and(|l| l.is_paused()),
                 finishing: self.meeting.finishing(),
+                naming: self.meeting.finished.is_some(),
                 hotkey_toggle: self.meeting.hotkey_toggle.clone(),
                 hotkey_pause: self.meeting.hotkey_pause.clone(),
             },
+            dictation_malagasy: crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language),
         }
     }
 
     fn refresh_ui(&mut self) {
+        // Jamais de correction auto en mode pilote ni pendant une réunion.
+        let bloque = self.mode == Mode::Pilote || self.meeting.live.is_some();
+        self.correction_auto.bloque.store(bloque, Ordering::Relaxed);
         let status = self.ui_status();
         let menu = self.menu_state();
         if let Some(t) = self.tray.as_mut() {
@@ -1722,14 +3092,98 @@ impl App {
         }
         if let Some(f) = self.float.as_mut() {
             f.set_status(&status);
+            f.set_meeting(self.meeting.live.is_some());
         }
+        self.montrer_etat();
     }
 
-    fn save_config(&self) {
-        if let Err(e) = self.cfg.save(&self.cfg_path) {
+    /// Carré du bouton flottant ou case du menu : allume ou éteint le mode « correction auto ».
+    fn toggle_correction_auto(&mut self) {
+        let on = !self.cfg.correcteur.correction_auto;
+        self.regler_correction_auto(on);
+        toast::show(&texte_correction_auto(on, self.cfg.correcteur.delai_silence_s), ToastKind::Info);
+        self.refresh_ui();
+    }
+
+    /// Vrai si le réglage est enregistré (de même pour les autres `regler_…`).
+    fn regler_correction_auto(&mut self, on: bool) -> bool {
+        self.cfg.correcteur.correction_auto = on;
+        self.correction_auto.actif.store(on, Ordering::Relaxed);
+        info!(actif = on, "mode correction auto");
+        let enregistre = self.save_config();
+        if on && let Some(s) = self.correct_service.as_ref() {
+            // Le modèle se charge pendant que l'utilisateur dicte sa première phrase.
+            s.handle().prechauffer();
+        }
+        enregistre
+    }
+
+    fn montrer_bouton(&mut self, on: bool) -> bool {
+        self.cfg.ui.float_visible = on;
+        if on {
+            self.ensure_float();
+        } else if let Some(f) = self.float.as_mut() {
+            f.set_visible(false);
+        }
+        self.save_config()
+    }
+
+    fn regler_demarrage(&mut self, on: bool) -> Result<(), String> {
+        autostart::set_enabled(on).map_err(|e| format!("Démarrage avec Windows : {e:#}"))?;
+        self.autostart = autostart::is_enabled().unwrap_or(on);
+        info!(actif = self.autostart, "démarrage avec Windows");
+        Ok(())
+    }
+
+    fn choisir_micro(&mut self, d: Option<DeviceId>) -> bool {
+        self.cfg.audio.device = d.clone();
+        let enregistre = self.save_config();
+        if self.mode.listening()
+            && let Some(a) = self.audio.as_ref()
+        {
+            a.start(CaptureSource::Microphone(d));
+        }
+        enregistre
+    }
+
+    fn regler_priorite_qualite(&mut self, on: bool) -> bool {
+        self.cfg.engine.gpu_slow_ms = if on { 0 } else { crate::types::EngineSettings::default().gpu_slow_ms };
+        let enregistre = self.save_config();
+        if let Some(e) = self.engine.as_ref() {
+            e.set_slow_ms(self.cfg.engine.gpu_slow_ms);
+        }
+        info!(actif = on, "priorité à la qualité");
+        enregistre
+    }
+
+    fn regler_processeur_seul(&mut self, cpu: bool) -> bool {
+        self.cfg.engine.prefer_gpu = !cpu;
+        let enregistre = self.save_config();
+        if let Some(e) = self.engine.as_ref() {
+            e.force_cpu(cpu);
+        }
+        info!(processeur = cpu, "choix du processeur ou de la carte graphique");
+        enregistre
+    }
+
+    /// Enregistre config.toml. Pendant un chargement du modèle malgache (menu ou démarrage),
+    /// `dictation_language` y est écrit "fr" quoi que dise la mémoire : si sherpa termine le
+    /// processus pendant ce chargement, le lancement suivant repart en français au lieu de
+    /// replanter. "mg" n'est écrit qu'à la réponse `DictationMode` réussie. Faux (et une bulle) si
+    /// l'écriture échoue.
+    fn save_config(&self) -> bool {
+        let saved = if self.mg_menu.awaiting_load() && !self.cfg.engine.dictation_language.eq_ignore_ascii_case("fr") {
+            let mut c = self.cfg.clone();
+            c.engine.dictation_language = "fr".into();
+            c.save(&self.cfg_path)
+        } else {
+            self.cfg.save(&self.cfg_path)
+        };
+        if let Err(e) = &saved {
             warn!("sauvegarde de la configuration : {e:#}");
             toast::show(&format!("Configuration non enregistrée : {e:#}"), ToastKind::Error);
         }
+        saved.is_ok()
     }
 
     fn handle(&mut self, ev: AppEvent) {
@@ -1759,6 +3213,9 @@ impl App {
                 }
             }
             AppEvent::MeetingFinal(r) => self.on_meeting_final(r),
+            AppEvent::MotsTrouves(o) => self.on_mots_trouves(&o),
+            AppEvent::VoirMots => self.voir_les_mots(),
+            AppEvent::HistoriqueAjout => self.relire_dictees(),
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
                 // Un double-clic (geste courant sur une icône) ne doit basculer qu'une fois.
@@ -1781,6 +3238,7 @@ impl App {
             AppEvent::SessionLocked(locked) => self.on_session_lock(locked),
             AppEvent::Hotkey(HotkeyAction::AddSelectionToVocab) => self.capture_selection(),
             AppEvent::Menu(m) => self.on_menu(m),
+            AppEvent::Float(FloatEvent::ToggleCorrectionAuto) => self.toggle_correction_auto(),
             AppEvent::Float(FloatEvent::Moved { x, y }) => {
                 self.cfg.ui.float_pos = Some((x, y));
                 self.save_config();
@@ -1799,14 +3257,15 @@ impl App {
             AppEvent::Engine(e) => self.on_engine(e),
             AppEvent::Output(o) => self.on_output(o),
             AppEvent::Dialog(d) => self.on_dialog(d),
-            AppEvent::SecondInstance => {
-                toast::show("Sooavoice tourne déjà (icône dans la zone de notification).", ToastKind::Info)
-            }
+            AppEvent::SecondInstance => self.ouvrir_fenetre(),
+            AppEvent::Principale(e) => self.on_principale(e),
+            AppEvent::Fin(e) => self.on_fin(e),
             AppEvent::Housekeeping => self.housekeeping(),
             AppEvent::Notify { text, kind } => {
                 toast::show(&text, kind);
                 self.derniere_bulle = Some((text, kind, Instant::now()));
             }
+            AppEvent::NotifyAction { text, kind, action } => toast::show_action(&text, kind, action),
             AppEvent::Relay(r) => self.on_relay(r),
         }
     }
@@ -1862,7 +3321,7 @@ impl App {
     /// si c'est l'écoute choisie. Sans touche utilisable, il reste mains libres.
     fn apply_pilot_key(&mut self) {
         let name = self.cfg.pilot.touche.trim().to_string();
-        self.ptt_key = None;
+        self.lacher_la_touche();
         if self.pilot.is_some() && !name.is_empty() {
             match crate::win::ptt::PttKey::spawn(&name, self.sink.clone()) {
                 Ok(k) => {
@@ -1873,6 +3332,16 @@ impl App {
             }
         }
         self.apply_pilot_listen();
+    }
+
+    /// N'écoute plus la touche. Si elle est enfoncée, son relâchement ne sera plus vu : le micro
+    /// ouvert pour elle seule est refermé ici.
+    fn lacher_la_touche(&mut self) {
+        self.ptt_key = None;
+        if self.ptt_held {
+            self.on_pilot_key(false);
+            self.ptt_held = false;
+        }
     }
 
     fn apply_pilot_listen(&self) {
@@ -1889,6 +3358,9 @@ impl App {
             return;
         }
         if down {
+            // Touche du pilote (Ctrl droit par défaut, touche de modification que `userinput` ne
+            // compte pas) : un ordre va suivre, ce qui a été tapé n'est plus effaçable.
+            self.listen_epoch.fetch_add(1, Ordering::Relaxed);
             if !self.mode.listening() && !self.ptt_mic {
                 if !self.start_listening() {
                     return;
@@ -2049,7 +3521,13 @@ impl App {
             PilotEvent::Dire(t) => self.dire(&t),
             PilotEvent::Lire(t) => self.prononcer(&t, true),
             PilotEvent::Taire => crate::voix::poignee().couper(),
-            PilotEvent::Progress(_) | PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
+            // Ordre exécuté, tâche finie : le pilote a pu changer le champ par des saisies
+            // injectées, que `userinput` ne compte pas. Ce qui a été tapé n'est plus effaçable ni
+            // corrigeable (« Fafao », « Amboary », correction auto).
+            PilotEvent::Handled { .. } | PilotEvent::TaskEnded { .. } => {
+                self.listen_epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            PilotEvent::Progress(_) | PilotEvent::AutoConfirmed(_) | PilotEvent::Resultat { .. } => {}
         }
     }
 
@@ -2063,9 +3541,9 @@ impl App {
             toast::show(&format!("Écoute impossible : {why}"), ToastKind::Error);
             return false;
         };
-        if let BackendState::Unavailable { reason } = &self.backend {
+        if matches!(self.backend, BackendState::Unavailable { .. }) {
             toast::show(
-                &format!("Transcription indisponible : {reason}. Menu > Réessayer le GPU."),
+                &format!("Transcription impossible : {}. « Réessayer la transcription » est dans le menu de l'icône.", self.backend.motif()),
                 ToastKind::Error,
             );
             return false;
@@ -2095,7 +3573,7 @@ impl App {
     /// Le modèle VAD manquait au lancement : nouvel essai (après scripts\fetch-models.ps1).
     fn retry_audio(&mut self) {
         let Some(tx) = self.seg_tx.clone() else { return };
-        match AudioHandle::spawn(self.vad_path.clone(), self.cfg.vad.clone(), tx, self.sink.clone(), None) {
+        match ouvrir_audio(self.vad_path.clone(), &self.cfg, tx, self.sink.clone(), &self.apercu) {
             Ok(a) => {
                 info!("audio disponible (modèle VAD chargé)");
                 self.audio = Some(a);
@@ -2170,10 +3648,14 @@ impl App {
 
     fn on_menu(&mut self, m: MenuAction) {
         match m {
-            MenuAction::SetMode(_) if self.meeting.live.is_some() => {
-                self.dictation_blocked();
+            MenuAction::SetMode(m) if self.meeting.live.is_some() => {
+                // Seul « Micro coupé » reste cliquable : c'est déjà le cas.
+                if m != self.mode {
+                    self.dictation_blocked();
+                }
                 userinput::restore_foreground_after_menu();
             }
+            MenuAction::OuvrirFenetre => self.ouvrir_fenetre(),
             MenuAction::MeetingToggle => {
                 self.meeting_toggle();
                 userinput::restore_foreground_after_menu();
@@ -2182,12 +3664,13 @@ impl App {
                 self.meeting_pause_toggle();
                 userinput::restore_foreground_after_menu();
             }
+            MenuAction::Nommer => self.nommer(),
             MenuAction::Voiceprints => self.open_voiceprints(),
             MenuAction::OpenMeetingsDir => {
-                let dir = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+                let dir = self.dossier_reunions();
                 let _ = std::fs::create_dir_all(&dir);
-                if let Err(e) = std::process::Command::new("explorer.exe").arg(&dir).spawn() {
-                    toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
+                if let Err(e) = ouvrir_dossier(&dir) {
+                    toast::show(&e, ToastKind::Error);
                 }
             }
             MenuAction::Quit if !self.confirm_quit_meeting() => {}
@@ -2198,10 +3681,7 @@ impl App {
             }
             MenuAction::TogglePilotHandsFree => {
                 let free = self.cfg.pilot.ecoute != PilotListen::MainsLibres;
-                self.cfg.pilot.ecoute = if free { PilotListen::MainsLibres } else { PilotListen::Touche };
-                self.apply_pilot_listen();
-                self.save_config();
-                info!(ecoute = self.cfg.pilot.ecoute.as_str(), "écoute du pilote");
+                self.regler_ecoute(free);
                 let key = self.ptt_key.as_ref().map_or("la touche", |k| k.label.as_str());
                 let msg = if free {
                     "Pilote mains libres : en mode pilote, tout ce que vous dites est un ordre.".to_string()
@@ -2212,82 +3692,50 @@ impl App {
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleVoix => {
-                self.cfg.pilot.voix = !self.cfg.pilot.voix;
-                self.apply_voix();
-                self.save_config();
-                info!(actif = self.cfg.pilot.voix, "réponses à voix haute");
-                let msg = if self.cfg.pilot.voix { "Réponses à voix haute activées." } else { "Réponses à voix haute coupées." };
-                toast::show(msg, ToastKind::Info);
+                let on = !self.cfg.pilot.voix;
+                self.regler_voix(on);
+                toast::show(if on { "Réponses à voix haute activées." } else { "Réponses à voix haute coupées." }, ToastKind::Info);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::SetVoix(nom) => {
-                info!(voix = %nom, "voix du pilote");
-                self.cfg.pilot.voix_nom = nom;
-                crate::voix::poignee().couper();
-                self.apply_voix();
-                self.dire(VOIX_EXEMPLE);
-                self.save_config();
+                self.regler_voix_nom(nom);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::AddWord => {
                 let words: Vec<String> = self.vocab.words().iter().rev().cloned().collect();
                 dialogs::open_add_word(None, &words, self.sink.clone())
             }
-            MenuAction::Replacements => dialogs::open_replacements(self.vocab.replacements(), self.sink.clone()),
+            MenuAction::Replacements => {
+                self.regle_a_confirmer = None;
+                dialogs::open_replacements(self.vocab.replacements(), self.sink.clone())
+            }
             MenuAction::History => match self.history.recent(dialogs::HISTORY_MAX) {
                 Ok(entries) => dialogs::open_history(&entries),
                 Err(e) => toast::show(&format!("Historique illisible : {e:#}"), ToastKind::Error),
             },
             MenuAction::Hotkeys => dialogs::open_hotkeys(&self.active_hotkeys, validate_hotkey, self.sink.clone()),
             MenuAction::ToggleFloat => {
-                self.cfg.ui.float_visible = !self.cfg.ui.float_visible;
-                if self.cfg.ui.float_visible {
-                    self.ensure_float();
-                } else if let Some(f) = self.float.as_mut() {
-                    f.set_visible(false);
-                }
-                self.save_config();
+                self.montrer_bouton(!self.cfg.ui.float_visible);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleAutostart => {
-                let want = !self.autostart;
-                match autostart::set_enabled(want) {
-                    Ok(()) => {
-                        self.autostart = autostart::is_enabled().unwrap_or(want);
-                        info!(actif = self.autostart, "démarrage avec Windows");
-                    }
-                    Err(e) => toast::show(&format!("Démarrage avec Windows : {e:#}"), ToastKind::Error),
+                if let Err(e) = self.regler_demarrage(!self.autostart) {
+                    toast::show(&e, ToastKind::Error);
                 }
             }
             MenuAction::SelectDevice(d) => {
-                self.cfg.audio.device = d.clone();
-                self.save_config();
-                if self.mode.listening()
-                    && let Some(a) = self.audio.as_ref()
-                {
-                    a.start(CaptureSource::Microphone(d));
-                }
+                self.choisir_micro(d);
             }
             MenuAction::ToggleQualityFirst => {
                 let on = self.cfg.engine.gpu_slow_ms != 0;
-                self.cfg.engine.gpu_slow_ms = if on { 0 } else { crate::types::EngineSettings::default().gpu_slow_ms };
-                self.save_config();
-                if let Some(e) = self.engine.as_ref() {
-                    e.set_slow_ms(self.cfg.engine.gpu_slow_ms);
-                }
-                info!(actif = on, "priorité à la qualité");
+                self.regler_priorite_qualite(on);
                 let msg = if on { "Priorité à la qualité : la carte graphique est gardée, même lente." } else { "Priorité à la vitesse : repli sur le processeur si la carte est lente." };
                 toast::show(msg, ToastKind::Info);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCpuOnly => {
                 let cpu = self.cfg.engine.prefer_gpu;
-                self.cfg.engine.prefer_gpu = !cpu;
-                self.save_config();
-                if let Some(e) = self.engine.as_ref() {
-                    e.force_cpu(cpu);
-                }
-                info!(processeur = cpu, "choix du processeur ou de la carte graphique");
+                self.regler_processeur_seul(cpu);
                 let msg = if cpu { "Transcription sur le processeur." } else { "Transcription sur la carte graphique, si elle convient." };
                 toast::show(msg, ToastKind::Info);
                 userinput::restore_foreground_after_menu();
@@ -2298,39 +3746,43 @@ impl App {
                 }
             }
             MenuAction::TogglePasteCommand => {
-                let on = !self.cfg.commands.paste_enabled;
-                self.cfg.commands.paste_enabled = on;
-                self.paste_enabled.store(on, Ordering::Relaxed);
-                if on {
-                    synergy::start_tracker();
-                }
-                info!(actif = on, "commande vocale « Apetaho » (coller)");
-                self.save_config();
+                self.regler_commande(Commande::Colle, !self.cfg.commands.paste_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::PairRelay => self.open_pairing(),
             MenuAction::ToggleCleanCommand => {
-                let on = !self.cfg.commands.clean_enabled;
-                self.cfg.commands.clean_enabled = on;
-                self.clean_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Fafao » (effacer)");
-                self.save_config();
+                self.regler_commande(Commande::Efface, !self.cfg.commands.clean_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleCleanAllCommand => {
-                let on = !self.cfg.commands.clean_all_enabled;
-                self.cfg.commands.clean_all_enabled = on;
-                self.clean_all_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Fafao daholo » (tout effacer)");
-                self.save_config();
+                self.regler_commande(Commande::EffaceTout, !self.cfg.commands.clean_all_enabled);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleEnterCommand => {
-                let on = !self.cfg.commands.enter_enabled;
-                self.cfg.commands.enter_enabled = on;
-                self.enter_enabled.store(on, Ordering::Relaxed);
-                info!(actif = on, "commande vocale « Alefa » (Entrée)");
-                self.save_config();
+                self.regler_commande(Commande::Entree, !self.cfg.commands.enter_enabled);
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleCorrectCommand => {
+                self.regler_commande(Commande::Corrige, !self.cfg.commands.correct_enabled);
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleApercu => {
+                let on = !self.cfg.ui.apercu_direct;
+                self.regler_apercu(on);
+                let malgache = crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
+                let autre_pc = on && crate::distant::Distant::nouveau().is_some_and(|d| d.nom().is_some());
+                toast::show(texte_apercu(on, &self.backend, malgache, autre_pc), ToastKind::Info);
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::ToggleCorrectionAuto => {
+                self.toggle_correction_auto();
+                userinput::restore_foreground_after_menu();
+            }
+            MenuAction::SetDelaiSilence(n) => {
+                self.regler_delai_silence(n);
+                if self.cfg.correcteur.correction_auto {
+                    toast::show(&texte_correction_auto(true, self.cfg.correcteur.delai_silence_s), ToastKind::Info);
+                }
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::ToggleEnterSoit => {
@@ -2342,19 +3794,16 @@ impl App {
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::SetCleanWords(n) => {
-                let n = n.clamp(1, 10);
-                self.cfg.commands.clean_words = n;
-                self.clean_words.store(n, Ordering::Relaxed);
-                info!(mots = n, "« Fafao » : nombre de mots");
-                self.save_config();
+                self.regler_mots_effaces(n);
                 userinput::restore_foreground_after_menu();
             }
             MenuAction::OpenDataDir => {
-                if let Err(e) = std::process::Command::new("explorer.exe").arg(&self.data_dir).spawn() {
-                    toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
+                if let Err(e) = ouvrir_dossier(&self.data_dir) {
+                    toast::show(&e, ToastKind::Error);
                 }
             }
             MenuAction::LearnCommands => self.learn_commands(),
+            MenuAction::ToggleDictationMalagasy => self.toggle_dictation_malagasy(),
             MenuAction::Quit => msgloop::quit(),
         }
     }
@@ -2371,6 +3820,40 @@ impl App {
         match r {
             Ok(_) => info!("apprentissage des commandes lancé"),
             Err(e) => toast::show(&format!("Apprentissage des commandes impossible : {e}"), ToastKind::Error),
+        }
+    }
+
+    /// Case « Dictée en malgache » (logique : `malgache::MenuSwitch`). Refusée pendant une réunion :
+    /// le moteur la transcrit en français et ne doit pas charger 1 Go à ce moment ; la case revient
+    /// à son état au rafraîchissement du menu.
+    fn toggle_dictation_malagasy(&mut self) {
+        let on = !crate::malgache::wants_malagasy(&self.cfg.engine.dictation_language);
+        match self.regler_malgache(on) {
+            Ok(Some((msg, kind))) => toast::show(msg, kind),
+            Ok(None) => {}
+            Err(msg) => toast::show(msg, ToastKind::Warning),
+        }
+        userinput::restore_foreground_after_menu();
+    }
+
+    /// Demande la langue de la dictée. Rend la bulle à montrer, ou pourquoi c'est refusé.
+    fn regler_malgache(&mut self, on: bool) -> Result<Option<(&'static str, ToastKind)>, &'static str> {
+        if self.meeting.live.is_some() || self.meeting.finishing() {
+            Err(crate::malgache::MSG_MEETING)
+        } else if self.pilot.as_ref().is_some_and(|p| p.task_active() || p.accord_ouvert()) {
+            // Tâche du pilote ou accord vocal en cours : ses mots (Ajanony, Eny, Tsia) changeraient
+            // de sens en pleine attente.
+            Err(crate::malgache::MSG_PILOT_BUSY)
+        } else {
+            let bubble = self.mg_menu.request(on, &mut self.cfg.engine.dictation_language);
+            // Pendant le chargement, `save_config` écrit "fr" (voir sa note) : "mg" n'atteint
+            // config.toml qu'une fois le modèle chargé.
+            self.save_config();
+            if let Some(e) = self.engine.as_ref() {
+                e.set_dictation_mode(on);
+            }
+            info!(malagasy = on, "langue de la dictée demandée");
+            Ok(bubble)
         }
     }
 
@@ -2408,18 +3891,23 @@ impl App {
     fn on_engine(&mut self, e: EngineEvent) {
         match e {
             EngineEvent::Backend(s) => {
+                // Pas de bulle répétée pour l'état renvoyé après le chargement du modèle malgache.
+                let bubble = self.mg_menu.backend_toast(&self.backend, &s);
                 match &s {
                     BackendState::Loading => info!("chargement du modèle"),
                     BackendState::Gpu { device_name } => {
                         info!(gpu = %device_name, "modèle chargé sur GPU");
                         if matches!(self.backend, BackendState::CpuFallback { .. }) {
-                            toast::show("GPU de nouveau utilisé.", ToastKind::Info);
+                            toast::show("La carte graphique est de nouveau utilisée.", ToastKind::Info);
                         }
                     }
                     BackendState::CpuFallback { reason } => {
                         warn!("mode CPU de secours : {reason}");
-                        toast::show(&format!("Mode CPU de secours : {reason}"), ToastKind::Warning);
+                        if bubble {
+                            toast::show(&format!("Transcription ralentie, le processeur est utilisé : {}.", s.motif()), ToastKind::Warning);
+                        }
                     }
+                    BackendState::Distant { nom } => info!(serveur = %nom, "phrases transcrites par un autre PC"),
                     BackendState::Unavailable { reason } => {
                         error!("transcription indisponible : {reason}");
                         let stopped = self.mode.listening();
@@ -2427,23 +3915,45 @@ impl App {
                             // Sinon chaque phrase finirait en erreur, avec une bulle à chaque fois.
                             self.set_mode(Mode::Coupe);
                         }
-                        toast::show(
-                            &format!(
-                                "Transcription indisponible : {reason}.{} Menu > Réessayer le GPU.",
-                                if stopped { " Écoute coupée." } else { "" }
-                            ),
-                            ToastKind::Error,
-                        );
+                        if bubble || stopped {
+                            toast::show(
+                                &format!(
+                                    "Transcription impossible : {}.{} « Réessayer la transcription » est dans le menu de l'icône.",
+                                    s.motif(),
+                                    if stopped { " Écoute coupée." } else { "" }
+                                ),
+                                ToastKind::Error,
+                            );
+                        }
                     }
                 }
                 self.backend = s;
             }
             EngineEvent::Busy { .. } => self.busy = true,
             EngineEvent::Idle => self.busy = false,
-            EngineEvent::Discarded { segment_id, reason } => debug!(segment = segment_id, "segment jeté : {reason}"),
+            EngineEvent::Discarded { segment_id, reason } => {
+                debug!(segment = segment_id, "segment jeté : {reason}");
+            }
             EngineEvent::Error(e) => {
                 error!("moteur : {e}");
                 toast::show(&format!("Erreur de transcription : {e}"), ToastKind::Error);
+            }
+            // Langue effective de la dictée (mode malgache) ; échec : la dictée reste en français.
+            EngineEvent::DictationMode { malagasy, error } => {
+                info!(malagasy, "langue de la dictée");
+                if let Some(e) = &error {
+                    error!("mode malgache : {e}");
+                }
+                let (bubble, changed) =
+                    self.mg_menu.on_engine(malagasy, error.as_deref(), &mut self.cfg.engine.dictation_language);
+                if changed || (malagasy && error.is_none()) {
+                    // Échec : la case se décoche, le réglage revient au français. Réussite :
+                    // « mg » est enregistré maintenant seulement (voir `save_config`).
+                    self.save_config();
+                }
+                if let Some((msg, kind)) = bubble {
+                    toast::show(&msg, kind);
+                }
             }
         }
     }
@@ -2474,15 +3984,8 @@ impl App {
                 Err(e) => toast::show(&format!("Vocabulaire : {e:#}"), ToastKind::Error),
             },
             DialogResult::AddReplacement(r) => {
-                let label = format!("{} → {}", r.from, r.to);
-                match self.vocab.add_replacement(r) {
-                    Ok(()) => {
-                        self.push_vocab();
-                        dialogs::refresh_replacements(self.vocab.replacements());
-                        info!(regles = self.vocab.replacements().len(), "remplacement ajouté");
-                        toast::show(&format!("Remplacement ajouté : {label}"), ToastKind::Info);
-                    }
-                    Err(e) => toast::show(&format!("Remplacement : {e:#}"), ToastKind::Error),
+                if let Some((ok, texte)) = self.demander_remplacement(None, None, r) {
+                    dialogs::reponse_remplacement(ok, &texte);
                 }
             }
             DialogResult::RemoveReplacement { from } => match self.vocab.remove_replacement(&from) {
@@ -2580,36 +4083,38 @@ impl App {
     }
 
     fn add_word(&mut self, raw: &str) {
-        let word = match dialogs::validate_word(raw) {
-            Ok(w) => w,
-            Err(msg) => {
-                toast::show(&format!("Non ajouté : {msg}"), ToastKind::Warning);
-                return;
-            }
-        };
-        match self.vocab.add_word(&word) {
-            Ok(AddOutcome::Added) => {
+        match self.ajouter_mot(raw) {
+            Ok(AddOutcome::Added) => {}
+            Ok(AddOutcome::AlreadyPresent) => toast::show(&format!("Déjà dans le vocabulaire : {}", raw.trim()), ToastKind::Info),
+            Err(msg) => toast::show(&format!("Non ajouté : {msg}"), ToastKind::Warning),
+        }
+    }
+
+    fn ajouter_mot(&mut self, raw: &str) -> Result<AddOutcome, String> {
+        let word = dialogs::validate_word(raw)?;
+        let r = self.vocab.add_word(&word).map_err(|e| format!("{e:#}"))?;
+        match r {
+            AddOutcome::Added => {
                 self.push_vocab();
                 info!(caracteres = word.chars().count(), "mot ajouté au vocabulaire");
                 let words: Vec<String> = self.vocab.words().iter().rev().cloned().collect();
                 dialogs::refresh_words(&words);
             }
-            Ok(AddOutcome::AlreadyPresent) => {
-                toast::show(&format!("Déjà dans le vocabulaire : {word}"), ToastKind::Info)
-            }
-            Err(e) => toast::show(&format!("Vocabulaire : {e:#}"), ToastKind::Error),
+            AddOutcome::AlreadyPresent => {}
         }
+        Ok(r)
     }
 
     /// Nouveau vocabulaire → moteur (segment suivant) et thread de sortie.
     fn push_vocab(&mut self) {
-        let snap = self.vocab.snapshot(self.cfg.engine.use_prompt, self.cfg.engine.max_prompt_chars as usize);
+        let snap = self.vocab.snapshot(self.cfg.engine.use_prompt, self.cfg.engine.max_prompt_chars as usize, self.cfg.commands.correct_enabled);
         if let Some(e) = self.engine.as_ref() {
             e.update_vocab(snap.clone());
         }
         if let Ok(mut v) = self.shared_vocab.lock() {
             *v = snap;
         }
+        self.donner_vocabulaire();
     }
 
     fn refresh_devices(&mut self) {
@@ -2621,21 +4126,26 @@ impl App {
 
     fn housekeeping(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
+        self.meeting.mots.tic(Instant::now());
         self.refresh_devices();
         if let Ok(on) = autostart::is_enabled() {
             self.autostart = on;
         }
         if self.ticks % PURGE_EVERY_TICKS == 0 {
-            match self.history.purge() {
-                Ok(n) if n > 0 => info!("historique : {n} fichier(s) purgé(s)"),
-                Ok(_) => {}
-                Err(e) => warn!("purge de l'historique : {e:#}"),
-            }
-            if let Ok(dir) = config::local_data_dir() {
-                let n = crate::pilot::purge_runs(&dir.join("pilote").join("runs"), self.cfg.history.retention_days);
-                if n > 0 {
-                    info!(traces = n, "pilote : traces de Freefall purgées");
-                }
+            self.purger_historique();
+        }
+    }
+
+    fn purger_historique(&self) {
+        match self.history.purge() {
+            Ok(n) if n > 0 => info!("historique : {n} fichier(s) purgé(s)"),
+            Ok(_) => {}
+            Err(e) => warn!("purge de l'historique : {e:#}"),
+        }
+        if let Ok(dir) = config::local_data_dir() {
+            let n = crate::pilot::purge_runs(&dir.join("pilote").join("runs"), self.cfg.history.retention_days);
+            if n > 0 {
+                info!(traces = n, "pilote : traces de Freefall purgées");
             }
         }
     }
@@ -2649,6 +4159,7 @@ impl App {
         }
         info!("arrêt demandé");
         self.meeting_shutdown();
+        self.fermer_fenetre();
         dialogs::close_all();
         toast::close();
         if let Some(f) = self.float.as_ref()
@@ -2682,12 +4193,17 @@ impl App {
         if let Some(o) = self.output.take() {
             let _ = o.join();
         }
+        // Après la sortie : plus aucune correction ne peut être demandée ; le serveur est arrêté.
+        if let Some(c) = self.correct_service.take() {
+            c.shutdown();
+        }
         info!("arrêt terminé");
     }
 }
 
 // ======================================================================= mode réunion
 
+use crate::meeting::mots::{self, ActionMots};
 use crate::meeting::{self, session::LiveSession};
 use crate::ui::forms::{self, FormResult, NamingData, NamingSpeaker, VoiceprintRow};
 use crate::ui::meeting_window::{LiveSpeaker, MeetingUiAction, MeetingWindow, Phase as MeetingPhase};
@@ -2714,6 +4230,9 @@ struct MeetingState {
     live_names: std::collections::HashMap<usize, String>,
     /// Interlocuteurs distants annoncés pour la réunion en cours (None = automatique).
     remote: Option<usize>,
+    /// « Mots à vérifier » de la dernière réunion. Hors de `finishing` : n'empêche jamais une
+    /// nouvelle réunion.
+    mots: fin::Parcours,
 }
 
 impl MeetingState {
@@ -2758,8 +4277,9 @@ impl App {
             Err(e) => {
                 self.pilot_hotkey = String::new();
                 let msg = format!(
-                    "Raccourci du mode pilote indisponible ({}, {e}). Le menu de l'icône reste utilisable ; changez-le dans config.toml ([pilot] hotkey).",
-                    hotkey_label(&wanted)
+                    "Raccourci du mode pilote indisponible ({}, {e}). {}",
+                    hotkey_label(&wanted),
+                    ou_changer_le_raccourci(self.sans_webview2, "[pilot] hotkey")
                 );
                 warn!("{msg}");
                 toast::show(&msg, ToastKind::Warning);
@@ -2790,8 +4310,9 @@ impl App {
         }
         if !fails.is_empty() {
             let msg = format!(
-                "Raccourci de réunion indisponible : {}. Le menu de l'icône reste utilisable ; changez-le dans config.toml ([meeting]).",
-                fails.join(", ")
+                "Raccourci de réunion indisponible : {}. {}",
+                fails.join(", "),
+                ou_changer_le_raccourci(self.sans_webview2, "[meeting] hotkey_toggle et hotkey_pause")
             );
             warn!("{msg}");
             toast::show(&msg, ToastKind::Warning);
@@ -2808,7 +4329,12 @@ impl App {
         if self.meeting.live.is_some() {
             self.stop_meeting();
         } else if self.meeting.finishing() {
-            toast::show("La réunion précédente est en cours de finalisation : nommez ses intervenants d'abord.", ToastKind::Info);
+            if self.meeting.finished.is_some() {
+                toast::show("Nommez d'abord les intervenants de la réunion précédente.", ToastKind::Info);
+                self.nommer();
+                return;
+            }
+            toast::show("Le compte rendu de la réunion précédente est en préparation.", ToastKind::Info);
             if let Some(w) = &self.meeting.window {
                 w.show();
             }
@@ -2839,8 +4365,8 @@ impl App {
     }
 
     fn start_meeting(&mut self) {
-        if let BackendState::Unavailable { reason } = &self.backend {
-            toast::show(&format!("Réunion impossible : transcription indisponible ({reason})."), ToastKind::Error);
+        if matches!(self.backend, BackendState::Unavailable { .. }) {
+            toast::show(&format!("Réunion impossible : {}.", self.backend.motif()), ToastKind::Error);
             return;
         }
         let Some(seg_tx) = self.seg_tx.clone() else { return };
@@ -2874,8 +4400,11 @@ impl App {
             sources: None,
         };
         crate::voix::poignee().couper();
+        // Un extrait en cours d'écoute serait enregistré avec le son de l'ordinateur.
+        self.stop_sound();
         match LiveSession::start(ctx, title.clone()) {
             Ok(live) => {
+                self.meeting.mots.nouvelle_reunion();
                 self.meeting.live = Some(live);
                 self.meeting.folder = None;
                 self.meeting.live_names.clear();
@@ -3017,11 +4546,7 @@ impl App {
                 forms::open_title(&t, self.sink.clone());
             }
             MeetingUiAction::TogglePin => {
-                self.cfg.meeting.always_on_top = !self.cfg.meeting.always_on_top;
-                if let Some(w) = &self.meeting.window {
-                    w.set_pinned(self.cfg.meeting.always_on_top);
-                }
-                self.save_config();
+                self.regler_reunion_dessus(!self.cfg.meeting.always_on_top);
             }
             MeetingUiAction::OpenFolder => {
                 if let Some(d) = &self.meeting.folder
@@ -3084,6 +4609,13 @@ impl App {
             w.set_phase(MeetingPhase::Naming);
         }
         toast::show("Transcription finale prête : nommez les intervenants (fenêtre ouverte à côté).", ToastKind::Info);
+    }
+
+    /// Montre l'écran de nommage, sans perdre ce qui y est déjà saisi.
+    fn nommer(&self) {
+        if !forms::montrer_nommage() {
+            self.open_naming_screen(None);
+        }
     }
 
     /// Ouvre (ou rouvre, après « Ils étaient N ») l'écran de nommage. `title` : titre déjà saisi.
@@ -3171,15 +4703,17 @@ impl App {
 
     /// Écoute d'un court extrait (audio temporaire, avant sa suppression).
     fn play_excerpt(&mut self, id: &str) {
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
         let Some(fin) = &self.meeting.finished else { return };
         let Some((a, b)) = fin.out.details.iter().find(|d| d.id == id).and_then(|d| d.excerpt_audio) else { return };
-        let wav = match crate::audio::load_wav_16k_mono(&fin.recorded.sys) {
-            Ok(s) => {
-                let sr = SAMPLE_RATE as f64;
-                let (i, j) = (((a * sr) as usize).min(s.len()), ((b * sr) as usize).min(s.len()));
-                wav_bytes(&s[i..j])
-            }
+        let piste = fin.recorded.sys.clone();
+        self.jouer(&piste, a, b);
+    }
+
+    /// Joue un passage d'une piste enregistrée (secondes).
+    fn jouer(&mut self, piste: &std::path::Path, debut: f64, fin: f64) {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+        let wav = match mots::lire_extrait(piste, debut, fin) {
+            Ok(s) => wav_bytes(&s),
             Err(e) => {
                 toast::show(&format!("Extrait illisible : {e:#}"), ToastKind::Error);
                 return;
@@ -3205,7 +4739,7 @@ impl App {
     }
 
     /// Validation du nommage : noms, empreintes des personnes qui ont accepté, réécriture des
-    /// fichiers, suppression de l'audio temporaire.
+    /// fichiers, puis recherche des mots à vérifier (l'audio temporaire est gardé jusque-là).
     fn apply_naming(&mut self, res: forms::NamingResult) {
         self.stop_sound();
         let Some(mut fin) = self.meeting.finished.take() else { return };
@@ -3233,24 +4767,36 @@ impl App {
             info!(fusionnes = applied.merged, "intervenants de même nom fusionnés");
         }
         let root = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
+        let mut ecrit = None;
         match crate::meeting::output::write(&fin.out.doc, &root, self.meeting.folder.as_deref()) {
             Ok(d) => {
+                ecrit = Some(d.clone());
                 info!(empreintes = remembered, "transcription de la réunion enregistrée");
                 self.meeting.folder = Some(d.clone());
                 if let Some(w) = &self.meeting.window {
                     w.set_title(&fin.out.doc.meeting.title);
                     w.set_phase(MeetingPhase::Done(d));
                 }
-                let extra = if remembered > 0 { format!(" {remembered} voix mémorisée(s).") } else { String::new() };
-                toast::show(&format!("Transcription enregistrée (Documents › Sooavoice › Réunions).{extra}"), ToastKind::Info);
             }
             Err(e) => {
                 error!("écriture de la transcription : {e:#}");
                 toast::show(&format!("Transcription non enregistrée : {e:#}"), ToastKind::Error);
             }
         }
-        // Plus d'audio conservé.
-        crate::meeting::recorder::delete_recording(&fin.recorded.dir);
+        match ecrit {
+            Some(dossier) => {
+                let voix = match remembered {
+                    0 => "",
+                    1 => " Une voix mémorisée.",
+                    _ => " Voix mémorisées.",
+                };
+                // La fenêtre qui s'ouvre dit déjà que le compte rendu est prêt.
+                if !self.apres_les_noms(fin, dossier, res.suite) {
+                    toast::show(&format!("Compte rendu enregistré (Documents › Sooavoice › Réunions).{voix}"), ToastKind::Info);
+                }
+            }
+            None => crate::meeting::recorder::delete_recording(&fin.recorded.dir),
+        }
     }
 
     fn open_voiceprints(&self) {
@@ -3287,13 +4833,16 @@ impl App {
         if self.meeting.live.is_none() && !self.meeting.finishing() {
             return true;
         }
+        let texte = if self.meeting.finished.is_some() && self.meeting.live.is_none() {
+            "Les intervenants de la réunion ne sont pas encore nommés. Le compte rendu est déjà enregistré, mais sans leurs noms.\n\nQuitter quand même ?"
+        } else {
+            "Une réunion est en cours, ou son compte rendu est en préparation. Si vous quittez maintenant, le son est effacé et aucun compte rendu n'est fait.\n\nQuitter quand même ?"
+        };
         // SAFETY : chaînes valides pendant l'appel.
         let r = unsafe {
             MessageBoxW(
                 None,
-                &windows::core::HSTRING::from(
-                    "Une réunion est en cours (ou en cours de finalisation). Quitter maintenant supprime son audio : la transcription finale ne sera pas faite (ou les noms pas enregistrés).\n\nQuitter quand même ?",
-                ),
+                &windows::core::HSTRING::from(texte),
                 &windows::core::HSTRING::from("Sooavoice"),
                 MB_YESNO | MB_ICONWARNING,
             )
@@ -3311,6 +4860,8 @@ impl App {
         }
         self.meeting.finished = None;
         self.meeting.window = None;
+        self.fin = None;
+        self.meeting.mots.quitter();
         crate::meeting::recorder::purge_temp();
     }
 }
@@ -3342,6 +4893,154 @@ fn create_float_shown(pos: Option<(i32, i32)>, size: u32, status: &UiStatus, sin
     let mut f = FloatButton::create(pos, size, status, sink)?;
     f.set_visible(true);
     Ok(f)
+}
+
+#[cfg(test)]
+mod tests_geste {
+    use super::*;
+
+    /// Contre-relecture (B1) : un geste annoncé par le canal attend la fin de ce que Sooavoice est
+    /// en train d'écrire, et change l'epoch (le tampon n'est plus valable) avant de partir.
+    /// Contre-relecture V1 : au-delà de l'attente, le geste est refusé et l'epoch ne change pas (la
+    /// réécriture en cours n'est pas coupée entre ses Retour arrière et sa frappe).
+    #[test]
+    fn geste_attend_l_ecriture_en_cours() {
+        let verrou = Arc::new(Mutex::new(()));
+        let epoch = Arc::new(AtomicU64::new(7));
+        let g = Gestes::new(epoch.clone());
+        // Verrou libre : epoch changé, geste permis.
+        assert_eq!(g.annoncer(&verrou, Duration::from_millis(50), None), Ok(()));
+        assert_eq!(epoch.load(Ordering::SeqCst), 8);
+        g.finir();
+        assert_eq!(epoch.load(Ordering::SeqCst), 9);
+        // Écriture en cours (verrou tenu 150 ms) : le geste attend, puis part.
+        let (v, pris) = (verrou.clone(), Arc::new(AtomicBool::new(false)));
+        let p = pris.clone();
+        let t = std::thread::spawn(move || {
+            let _g = v.lock().unwrap();
+            p.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        while !pris.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let t0 = Instant::now();
+        assert_eq!(g.annoncer(&verrou, Duration::from_secs(2), None), Ok(()));
+        assert!(t0.elapsed() >= Duration::from_millis(100), "le geste n'a pas attendu");
+        assert_eq!(epoch.load(Ordering::SeqCst), 10);
+        t.join().unwrap();
+        g.finir();
+        // Verrou tenu trop longtemps : geste refusé, epoch inchangé, aucun geste en cours.
+        let _v = verrou.lock().unwrap();
+        let avant = epoch.load(Ordering::SeqCst);
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), None).is_err());
+        assert_eq!(epoch.load(Ordering::SeqCst), avant);
+        assert_eq!(g.epoch_de_contexte(), g.epoch_de_contexte());
+    }
+
+    /// Contre-relecture V2 : du préavis à la fin du geste, aucun contexte lu n'en vaut un autre (une
+    /// phrase tapée entre le préavis et le clic n'est jamais effaçable ni corrigeable), et après la
+    /// fin rien de ce qui a été lu pendant ne vaut plus. Un geste jamais dit fini expire.
+    #[test]
+    fn contexte_jamais_valable_pendant_un_geste() {
+        let verrou = Mutex::new(());
+        let epoch = Arc::new(AtomicU64::new(0));
+        let g = Gestes::new(epoch.clone());
+        let stable = g.epoch_de_contexte();
+        assert_eq!(g.epoch_de_contexte(), stable);
+        g.annoncer(&verrou, Duration::from_millis(50), None).unwrap();
+        let pendant: Vec<u64> = (0..4).map(|_| g.epoch_de_contexte()).collect();
+        assert!(pendant.windows(2).all(|w| w[0] != w[1]) && !pendant.contains(&stable));
+        // Deux sous-commandes : la fin de l'une laisse l'autre en cours.
+        g.annoncer(&verrou, Duration::from_millis(50), None).unwrap();
+        g.finir();
+        assert_ne!(g.epoch_de_contexte(), g.epoch_de_contexte());
+        g.finir();
+        let apres = g.epoch_de_contexte();
+        assert_eq!(g.epoch_de_contexte(), apres);
+        assert!(!pendant.contains(&apres));
+        // Sous-commande tuée sans fin : le geste expire, l'epoch change une dernière fois.
+        g.annoncer(&verrou, Duration::from_millis(50), None).unwrap();
+        let dans = g.epoch_de_contexte();
+        g.expirer_maintenant();
+        let fini = g.epoch_de_contexte();
+        assert_ne!(fini, dans);
+        assert_eq!(g.epoch_de_contexte(), fini);
+    }
+
+    /// Relecture I2 : un préavis d'une AUTRE sous-commande, pendant qu'un geste est en cours et que
+    /// Sooavoice écrit (verrou des saisies tenu), attend le verrou et, au-delà, est refusé : seul
+    /// le renouvellement du même ordre passe sans attendre.
+    #[test]
+    fn geste_d_une_autre_sous_commande_attend_le_verrou() {
+        let verrou = Mutex::new(());
+        let g = Gestes::new(Arc::new(AtomicU64::new(0)));
+        g.annoncer(&verrou, Duration::from_millis(50), Some("12-1")).unwrap();
+        let tenu = verrou.lock().unwrap();
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), None).is_err(), "geste parti pendant la frappe");
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), Some("13-1")).is_err(), "un autre ordre attend aussi");
+        // Le renouvellement du même ordre passe sans attendre.
+        assert_eq!(g.annoncer(&verrou, Duration::from_millis(60), Some("12-1")), Ok(()));
+        drop(tenu);
+        // Plus aucun geste en cours : l'identifiant ne vaut plus rien, le verrou est de nouveau attendu.
+        g.finir();
+        g.finir();
+        let _tenu = verrou.lock().unwrap();
+        assert!(g.annoncer(&verrou, Duration::from_millis(60), Some("12-1")).is_err());
+    }
+
+    /// Quatrième relecture (V1, V4) : le compte du client (`capture::prevenir_par`, `fins_par`)
+    /// et celui de l'application (`Gestes`) s'accordent, préavis répétés compris (`defiler` en
+    /// envoie deux) ; le renouvellement d'un ordre en cours est compté sans attendre le
+    /// verrou des saisies (une longue phrase ne fait pas tomber l'échéance d'un ordre) ; le geste
+    /// expiré, un préavis attend de nouveau le verrou.
+    #[test]
+    fn compte_du_client_et_gestes_d_accord() {
+        use crate::pilot::outils::souris::capture;
+        use std::sync::atomic::AtomicUsize;
+        let verrou = Arc::new(Mutex::new(()));
+        let g = Arc::new(Gestes::new(Arc::new(AtomicU64::new(0))));
+        let (gv, vv) = (g.clone(), verrou.clone());
+        let canal = move |req: &serde_json::Value, _: Duration| -> std::result::Result<serde_json::Value, String> {
+            if req.get("fin").and_then(serde_json::Value::as_bool) == Some(true) {
+                gv.finir();
+                Ok(serde_json::json!({}))
+            } else {
+                gv.annoncer(&vv, Duration::from_millis(60), req.get("ordre").and_then(serde_json::Value::as_str))
+                    .map(|()| serde_json::json!({}))
+                    .or_else(|e| Ok(serde_json::json!({ "erreur": e })))
+            }
+        };
+        let compte = AtomicUsize::new(0);
+        let stable = g.epoch_de_contexte();
+        capture::prevenir_par(&canal, || true, &compte, Some("40-1")).unwrap();
+        capture::prevenir_par(&canal, || true, &compte, None).unwrap();
+        assert_eq!(compte.load(Ordering::SeqCst), 2);
+        assert_ne!(g.epoch_de_contexte(), g.epoch_de_contexte());
+        // Une longue phrase s'écrit (verrou tenu) : le renouvellement de l'ordre passe quand même,
+        // pas le geste d'une autre sous-commande (relecture I2).
+        let tenu = verrou.lock().unwrap();
+        capture::prevenir_par(&canal, || true, &compte, Some("40-1")).unwrap();
+        assert!(capture::prevenir_par(&canal, || true, &compte, None).is_err());
+        assert_eq!(compte.load(Ordering::SeqCst), 3);
+        capture::fins_par(&canal, &compte);
+        assert_eq!(compte.load(Ordering::SeqCst), 0);
+        let apres = g.epoch_de_contexte();
+        assert_eq!(g.epoch_de_contexte(), apres);
+        assert_ne!(apres, stable);
+        // Plus de geste en cours, verrou tenu : le préavis attend, puis est refusé, rien compté.
+        assert!(capture::prevenir_par(&canal, || true, &compte, None).is_err());
+        assert_eq!(compte.load(Ordering::SeqCst), 0);
+        // Un geste expiré (sous-commande tuée) ne se prolonge pas sans le verrou.
+        drop(tenu);
+        capture::prevenir_par(&canal, || true, &compte, None).unwrap();
+        g.expirer_maintenant();
+        let tenu = verrou.lock().unwrap();
+        assert!(capture::prevenir_par(&canal, || true, &compte, None).is_err());
+        drop(tenu);
+        capture::fins_par(&canal, &compte);
+        assert_eq!(g.epoch_de_contexte(), g.epoch_de_contexte());
+    }
 }
 
 #[cfg(test)]
@@ -3461,6 +5160,36 @@ mod tests {
     /// Le bouton flottant doit être VISIBLE dès sa création par l'App (défaut float_visible = true).
     /// Crée une petite fenêtre ~0,1 s dans la session de l'utilisateur
     /// (scripts/test-interactive.ps1 -Filter bouton_flottant -IncludeIgnored).
+    /// L'étape des mots n'est pas une réunion « en cours de finalisation » : la suivante peut
+    /// commencer, et quitter ne demande rien.
+    #[test]
+    fn mots_a_verifier_ne_bloquent_pas_une_nouvelle_reunion() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-mots-app-{}", std::process::id()));
+        let son = dir.join("son");
+        std::fs::create_dir_all(&son).unwrap();
+        let rec = meeting::recorder::Recorded { mic: son.join("m"), sys: son.join("s"), dir: son.clone(), timeline: Default::default(), seconds: 1.0 };
+        let mut m = MeetingState::default();
+        let tour = m.mots.garder_son(rec, Instant::now());
+        assert!(!m.finishing(), "pendant la recherche");
+        let mot = mots::Mot {
+            id: 1,
+            entendu: "Kervadeck".into(),
+            proposition: None,
+            fois: 2,
+            avant: String::new(),
+            apres: String::new(),
+            courant: false,
+            deja_corrige: false,
+            remplacable: true,
+        };
+        let place = meeting::output::Place { segment: 0, rang: 0 };
+        assert!(m.mots.ouvrir(mots::Trouves { titre: "Essai".into(), dossier: dir.clone(), mots: vec![(mot, place)], tour }));
+        assert!(!m.finishing(), "liste ouverte");
+        m.mots.nouvelle_reunion();
+        assert!(!son.exists() && m.mots.liste().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn wav_en_memoire() {
         let w = wav_bytes(&[0.0, 0.5, -1.0]);
@@ -3478,7 +5207,8 @@ mod tests {
             return;
         }
         let (tx, _rx) = unbounded();
-        let status = UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None };
+        let status =
+            UiStatus { listen: ListenState::Off, backend: BackendState::Loading, error: None, pilot: None, correction_auto: false, reunion: None };
         let f = create_float_shown(Some((40, 40)), 48, &status, EventSink::detached(tx)).unwrap();
         let hwnd = windows::Win32::Foundation::HWND(f.hwnd() as *mut core::ffi::c_void);
         let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }.as_bool();
@@ -3525,6 +5255,7 @@ mod tests {
             meeting: false,
             pilot: false,
             ptt: false,
+            malagasy: false,
         }
     }
 
@@ -3578,6 +5309,298 @@ mod tests {
         let cc = CleanCtx::for_tests(&s);
         assert_eq!(cc.command(&transcript("Fafaille.", false)), Some(Command::Clean { words: 5 }));
         assert_eq!(cc.command(&transcript("Fafaille dolo.", false)), Some(Command::CleanAll));
+    }
+
+    /// « Amboary » : seulement prononcé seul, jamais après une coupe forcée, et si activé.
+    #[test]
+    fn amboary_reconnaissance_et_activation() {
+        let k = CorrectCtx::for_tests(&CommandSettings::default());
+        assert_eq!(k.command(&transcript("Amboary.", false)), Some(Command::Correct));
+        assert_eq!(k.command(&transcript("Amboarny.", false)), Some(Command::Correct));
+        assert_eq!(k.command(&transcript("Amboary le texte.", false)), None);
+        assert_eq!(k.command(&transcript("Une très longue phrase sans pause", true)), None);
+        assert_eq!(k.command(&transcript("Amboary.", false)), None, "suite d'un segment coupé de force");
+        assert_eq!(k.command(&transcript("Amboary.", false)), Some(Command::Correct));
+        k.enabled.store(false, Ordering::Relaxed);
+        assert_eq!(k.command(&transcript("Amboary.", false)), None, "désactivée dans le menu");
+        // Les autres reconnaisseurs ne la prennent pas pour eux.
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("Amboary.", false)), None);
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        assert_eq!(cc.command(&transcript("Amboary.", false)), None);
+        // Variantes apprises.
+        let s = CommandSettings { amboary_variants: vec!["En bois rit".into()], ..Default::default() };
+        assert_eq!(CorrectCtx::for_tests(&s).command(&transcript("En bois, rit !", false)), Some(Command::Correct));
+    }
+
+    #[test]
+    fn textes_de_l_apercu() {
+        assert_eq!(texte_apercu(false, &BackendState::Loading, true, true), "Frappe en direct éteinte.");
+        assert!(texte_apercu(true, &BackendState::CpuFallback { reason: "x".into() }, false, false).contains("pas le cas"));
+        let gpu = BackendState::Gpu { device_name: "x".into() };
+        assert!(texte_apercu(true, &gpu, false, false).contains("pendant que vous parlez"));
+        assert!(texte_apercu(true, &gpu, true, false).contains("malgache"));
+        assert!(texte_apercu(true, &gpu, false, true).contains("autre PC"));
+    }
+
+    /// Mode auto : seulement allumé, hors pilote et réunion, avec un service ; sinon la minuterie
+    /// ne s'arme pas et rien n'est sondé.
+    #[test]
+    fn correction_auto_conditions() {
+        let mut k = CorrectCtx::for_tests(&CommandSettings::default());
+        assert!(!k.auto_possible(), "éteint par défaut");
+        k.auto.actif.store(true, Ordering::Relaxed);
+        assert!(!k.auto_possible(), "sans service");
+        let auto = AutoPartage::new(&CorrectorSettings { correction_auto: true, delai_silence_s: 4, ..Default::default() });
+        assert!(auto.actif.load(Ordering::Relaxed) && !auto.bloque.load(Ordering::Relaxed));
+        assert_eq!(auto.delai_s.load(Ordering::Relaxed), 4);
+        k.auto = auto;
+        let (tx, _rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: None,
+            injection: InjectionSettings::default(),
+            history: None,
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(k)),
+        };
+        let mut a = AutoCorrection::default();
+        a.apres_phrase(&transcript("Bonjour.", false), "Bonjour.", &ctx);
+        assert!(!a.minuterie.armee(), "sans service, rien n'est armé");
+        assert_eq!(a.tic(&ctx), None);
+        assert_eq!(texte_correction_auto(false, 2), "Correction automatique éteinte.");
+        assert!(texte_correction_auto(true, 1).contains("après 1 seconde de silence"));
+        assert!(texte_correction_auto(true, 3).contains("après 3 secondes de silence"));
+    }
+
+    /// Un ordre du pilote abandonne la correction en cours (il changera le champ par des frappes
+    /// injectées que ni le contexte ni le tampon ne voient) ; une frappe interrompue qui a laissé
+    /// son reste au presse-papiers le dit.
+    #[test]
+    fn ordre_du_pilote_abandonne_la_correction() {
+        let service = CorrectHandle::detachee();
+        let k = CorrectCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)), Some(service.clone()), AutoPartage::default());
+        let (tx, _rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: None,
+            injection: InjectionSettings::default(),
+            history: None,
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(k)),
+        };
+        let a = service.corriger(" il viens demain".into(), false, None, |_| {});
+        assert!(!a.est_annulee());
+        let mut last = None;
+        let t = Transcript { segment_id: u64::MAX / 2 + 950, pilot: true, ..transcript("Colle.", false) };
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert!(a.est_annulee(), "l'ordre du pilote annule la correction");
+        // … et invalide le tampon : le Ctrl+V injecté n'est vu ni par le contexte ni par le
+        // tampon, rien de ce qui précède n'est plus effaçable ni corrigeable.
+        let cc = Arc::new(CleanCtx::for_tests(&CommandSettings::default()));
+        let ctx = OutputCtx { clean: Some(cc.clone()), ..ctx };
+        let avant = cc.context(5, 6);
+        cc.after_delivery(" il viens demain", true, avant, None, false);
+        assert!(cc.buffer().a_corriger(&cc.context(5, 6)).is_some());
+        let t = Transcript { segment_id: u64::MAX / 2 + 952, ..t };
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert_eq!(cc.buffer().a_corriger(&cc.context(5, 6)), None, "tampon invalidé par l'ordre du pilote");
+        assert_eq!(cc.buffer().a_corriger(&avant), None, "même dans l'ancien contexte");
+        // Bulle d'une frappe interrompue puis défaite.
+        let r = NotTypedReason::ModifiersHeld;
+        let sans = texte_restaure("Correction auto", "rien corrigé", &r, false);
+        assert!(sans.ends_with("texte d'origine rétabli."), "{sans}");
+        let avec = texte_restaure("Correction auto", "rien corrigé", &r, true);
+        assert!(avec.contains("presse-papiers") && avec.contains("remplacée"), "{avec}");
+    }
+
+    /// Un oui ou un non dit hors du mode pilote pendant un accord vocal va au pilote ET abandonne
+    /// la correction en cours (contrat §1 bis : le pilote va agir sur le champ).
+    #[test]
+    fn reponse_a_l_accord_abandonne_la_correction() {
+        use crate::pilot::{Desktop, PilotEnv, PilotHandle, fake_command};
+        use crate::pilot::quick::QuickCommand;
+        struct NoDesk;
+        impl Desktop for NoDesk {
+            fn quick(&mut self, _c: &QuickCommand) -> Result<crate::pilot::quick::Effet, String> {
+                Ok(crate::pilot::quick::Effet::default())
+            }
+            fn escape_twice(&mut self) {}
+        }
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-accord-correction-{}", std::process::id()));
+        let (ptx, _prx) = unbounded();
+        let s = PilotSettings { command: fake_command(), check_model: false, stop_grace_s: 1, cerveau: PilotBrain::Freefall, ..Default::default() };
+        let env = PilotEnv { desktop: Box::new(NoDesk), record: None, work_dir: dir.join("pilote"), status_file: None, freefall_config: None, log_text: false, kb: None };
+        let pilot = PilotHandle::spawn(s, env, EventSink::detached(ptx)).unwrap();
+        let service = CorrectHandle::detachee();
+        let k = CorrectCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)), Some(service.clone()), AutoPartage::default());
+        let (tx, _rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: Some(pilot.clone()),
+            injection: InjectionSettings::default(),
+            history: None,
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(k)),
+        };
+        let fin = Instant::now();
+        pilot.marquer_accord_pour_essai(Some(fin - Duration::from_secs(5)));
+        let a = service.corriger(" il viens demain".into(), false, None, |_| {});
+        assert!(!a.est_annulee());
+        let t = Transcript { segment_id: u64::MAX / 2 + 951, speech_end_at: fin, audio_ms: 500, ..transcript("Oui.", false) };
+        assert!(pilot.accord_ouvert_avant(debut_parole(&t)) && pilot.mot_d_accord(&t.text));
+        let mut last = None;
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert!(a.est_annulee(), "la réponse à l'accord annule la correction");
+        pilot.marquer_accord_pour_essai(None);
+        pilot.shutdown();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Le modèle n'a pas répondu (délai, erreur) ou est absent : jamais « Corrigé » ni « rien à
+    /// corriger », et la marque « corrigé jusqu'ici » s'arrête à la première phrase non jugée.
+    #[test]
+    fn reponse_sans_modele_jamais_annoncee_corrigee() {
+        use crate::correct::{Palier, PhraseCorrigee};
+        use sooavoice_correcteur::Issue;
+        let ph = |source: &str, finale: &str, sep: &str, issue| PhraseCorrigee {
+            source: source.into(),
+            finale: finale.into(),
+            separateur: sep.into(),
+            editions: Vec::new(),
+            issue,
+        };
+        let reponse = |phrases: Vec<PhraseCorrigee>, moteur| Reponse {
+            id: 1,
+            contexte: None,
+            debut: 0,
+            source: phrases.iter().map(|p| format!("{}{}", p.source, p.separateur)).collect(),
+            texte: phrases.iter().map(|p| format!("{}{}", p.finale, p.separateur)).collect(),
+            phrases,
+            moteur,
+            duree: Duration::ZERO,
+            annulee: false,
+        };
+        // Première phrase jugée (et raccourcie), seconde hors délai : la marque s'arrête à son début.
+        let r = reponse(
+            vec![
+                ph("", "", " ", Issue::SansModele),
+                ph("Bonjour bonjour.", "Bonjour.", " ", Issue::Accepte),
+                ph("Il viens.", "Il viens.", "", Issue::Erreur("délai dépassé".into())),
+            ],
+            Moteur::Modele(Palier::Processeur),
+        );
+        assert_eq!(non_jugees(&r), (1, Some((18, 10))));
+        assert_eq!(&r.source[18..], "Il viens.");
+        assert_eq!(&r.texte[10..], "Il viens.");
+        let pourquoi = sans_modele(&r.moteur, 1, 2).expect("pas tout jugé");
+        assert!(pourquoi.contains("pas répondu") && pourquoi.contains("1 phrase sur 2"), "{pourquoi}");
+        // Tout hors délai, ou sans modèle : rien n'est annoncé vérifié.
+        assert_eq!(sans_modele(&r.moteur, 2, 2).as_deref(), Some("le modèle n'a pas répondu à temps"));
+        let r = reponse(vec![ph("Il viens.", "Il viens.", "", Issue::SansModele)], Moteur::PasseSeule("modèle absent".into()));
+        assert_eq!(non_jugees(&r), (1, Some((0, 0))));
+        assert_eq!(sans_modele(&r.moteur, 1, 1).as_deref(), Some("sans modèle : modèle absent"));
+        // Tout jugé : « Corrigé » permis, marque jusqu'au bout.
+        let r = reponse(vec![ph("Il viens.", "Il vient.", "", Issue::Accepte)], Moteur::Modele(Palier::Nvidia));
+        assert_eq!(non_jugees(&r), (0, None));
+        assert_eq!(sans_modele(&r.moteur, 0, 1), None);
+    }
+
+    /// Une phrase dictée en malgache entre dans le tampon (« Fafao » peut l'effacer) mais le
+    /// correcteur, français, ne la reprend jamais : seule la phrase française qui suit est corrigée.
+    #[test]
+    fn correction_ne_prend_pas_le_malgache() {
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        let ctx = cc.context(5, 6);
+        cc.after_delivery("Tsara tsara ny andro.", true, ctx, None, true);
+        assert_eq!(cc.buffer().a_corriger(&ctx), None);
+        cc.after_delivery(" Il viens demain.", true, ctx, None, false);
+        assert_eq!(cc.buffer().a_corriger(&ctx), Some((21, " Il viens demain.")));
+        assert_eq!(cc.buffer().text_in(&ctx), Some("Tsara tsara ny andro. Il viens demain."), "toujours effaçable");
+    }
+
+    /// Contre-relecture : un champ dont UI Automation ne dit pas s'il est un mot de passe n'est pas
+    /// annoncé « mot de passe » (et n'est donc pas marqué jugé).
+    #[test]
+    fn nature_du_champ() {
+        assert_eq!(nature_champ(true, None), NatureChamp::MotDePasse);
+        assert_eq!(nature_champ(true, Some(false)), NatureChamp::MotDePasse);
+        assert_eq!(nature_champ(false, Some(true)), NatureChamp::MotDePasse);
+        assert_eq!(nature_champ(false, Some(false)), NatureChamp::Ordinaire);
+        assert_eq!(nature_champ(false, None), NatureChamp::Inconnue);
+    }
+
+    /// Champ de mot de passe Win32 (style `ES_PASSWORD`) reconnu ; un champ ordinaire, non. Fenêtres
+    /// cachées créées par le test, jamais affichées.
+    #[test]
+    fn champ_mot_de_passe_win32() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE};
+        use windows::core::w;
+        const ES_PASSWORD: u32 = 0x20;
+        let creer = |style: u32| {
+            // SAFETY : fenêtre d'édition cachée (sans WS_VISIBLE), détruite plus bas.
+            unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WINDOW_STYLE(style), 0, 0, 10, 10, None, None, None, None) }
+        };
+        let (Ok(masque), Ok(clair)) = (creer(ES_PASSWORD), creer(0)) else {
+            eprintln!("création des champs impossible : test ignoré");
+            return;
+        };
+        assert!(edition_masquee(masque.0 as isize));
+        assert!(!edition_masquee(clair.0 as isize));
+        assert!(!edition_masquee(0));
+        // SAFETY : fenêtres créées ci-dessus par ce fil.
+        unsafe {
+            let _ = DestroyWindow(masque);
+            let _ = DestroyWindow(clair);
+        }
+    }
+
+    /// « Amboary » n'est jamais tapé ni mis dans l'historique (point d'entrée du correcteur).
+    #[test]
+    fn amboary_jamais_tape() {
+        let dir = std::env::temp_dir().join(format!("sooavoice-test-amboary-{}", std::process::id()));
+        let history = Arc::new(History::open(&dir, 30).unwrap());
+        let (tx, rx) = unbounded();
+        let ctx = OutputCtx {
+            pilot: None,
+            injection: InjectionSettings::default(),
+            history: Some(history.clone()),
+            vocab: SharedVocab::default(),
+            log_text: false,
+            events: EventSink::detached(tx),
+            // Garde-fou du test : aucune fenêtre ne correspond, rien ne peut être tapé.
+            only_into: Some(-1),
+            paste: None,
+            relays: None,
+            remote_copy: Mutex::new(None),
+            clean: None,
+            correct: Some(Arc::new(CorrectCtx::for_tests(&CommandSettings::default()))),
+        };
+        let mut last = None;
+        let t = Transcript { segment_id: u64::MAX / 2 + 900, ..transcript("Amboary.", false) };
+        assert_eq!(deliver(&t, &ctx, &mut last), "");
+        assert!(rx.try_iter().next().is_none(), "aucune bulle");
+        assert!(history.recent(10).unwrap().is_empty(), "rien dans l'historique");
+        assert!(last.is_none());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// « Alefa » (et « Alpha ») : garde-fous complets de la touche Entrée.
@@ -3685,6 +5708,7 @@ mod tests {
             relays: Some(hub),
             remote_copy: Mutex::new(None),
             clean: None,
+            correct: None,
         };
         let mut last = None;
         deliver_remote(&transcript("Bonjour.", false), &ctx, "ubuntu-2823a28e", synergy::Source::DeskWindow, &mut last);
@@ -3729,6 +5753,7 @@ mod tests {
             relays: None,
             remote_copy: Mutex::new(None),
             clean: None,
+            correct: None,
         };
         // Identifiants hors de portée de `discard_all_pending` (appelé par d'autres tests en parallèle).
         let seg = |text: &str, id: u64, pilot: bool| Transcript { segment_id: u64::MAX / 2 + id, pilot, ..transcript(text, false) };
@@ -3770,14 +5795,74 @@ mod tests {
         assert_eq!(h[0].dest.as_deref(), Some("→ non tapée (tâche du pilote en cours)"));
         assert!(!h[0].delivered);
         assert!(rx.try_iter().any(|e| matches!(e, AppEvent::Notify { .. })));
-        // « Ajanony » dit en dictée pendant la tâche : transmis au pilote (arrêt), pas tapé.
-        assert_eq!(deliver(&seg("Ajanony !", 4, false), &ctx, &mut last), "");
+        // Dictée en malgache : « Eny », « Tsia » y sont des mots ordinaires, jamais transmis au
+        // pilote ; non tapés non plus, la tâche continue.
+        let mg = |text: &str, id: u64| Transcript { malagasy: true, ..seg(text, id, false) };
+        assert_eq!(deliver(&mg("Eny.", 5), &ctx, &mut last), "");
+        assert_eq!(deliver(&mg("Tsia.", 6), &ctx, &mut last), "");
+        assert!(pilot.task_active());
+        assert_eq!(history.recent(10).unwrap().len(), 3, "phrases malgaches « non tapées »");
+        // « Ajanony » dit seul pendant la tâche, en dictée malgache comme en français : transmis
+        // au pilote (arrêt), pas tapé.
+        assert_eq!(deliver(&mg("Ajanony.", 4), &ctx, &mut last), "");
         wait(&|e| matches!(e, AppEvent::Pilot(PilotEvent::TaskEnded { .. })));
         assert!(!pilot.task_active());
-        assert_eq!(history.recent(10).unwrap().len(), 1, "le mot de contrôle n'est pas « non tapé »");
+        assert_eq!(history.recent(10).unwrap().len(), 3, "le mot de contrôle n'est pas « non tapé »");
+        // Accord vocal en attente : « Tsia. » dicté en malgache n'y répond pas (mot ordinaire,
+        // jamais un refus ; « Eny » non plus, et un oui sans la touche serait ignoré de toute
+        // façon) ; en français, « Non. » le refuse.
+        let d = crate::pilot::AccordDemande { categorie: "envoi".into(), question: "Envoyer ?".into(), resume: "envoi".into(), retenir: vec![], fichier: None, delai: Duration::from_secs(20) };
+        pilot.set_voix_possible(true);
+        let (_id, verdict) = pilot.accord(d);
+        let end = Instant::now() + Duration::from_secs(10);
+        while !pilot.accord_ouvert() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pilot.accord_ouvert());
+        std::thread::sleep(Duration::from_millis(50));
+        let apres = |t: Transcript| Transcript { speech_end_at: Instant::now() + Duration::from_secs(1), audio_ms: 100, ..t };
+        deliver(&apres(mg("Tsia.", 7)), &ctx, &mut last);
+        assert!(verdict.recv_timeout(Duration::from_millis(500)).is_err(), "« Tsia » malgache pris pour une réponse");
+        assert!(pilot.accord_ouvert());
+        assert_eq!(deliver(&apres(seg("Non.", 8, false)), &ctx, &mut last), "");
+        let v = verdict.recv_timeout(Duration::from_secs(10)).expect("verdict attendu");
+        // Motif « non » : le refus vient bien de la phrase, pas du délai de l'accord « muet ».
+        assert!(!v.accorde && v.motif == "non", "{v:?}");
         pilot.shutdown();
         assert!(!pilot.task_active());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Mode malgache (segments transcrits par le modèle malgache) : « Colle », « Efface », « Efface
+    /// tout », « Envoie » ; les mots malgaches et les anciennes commandes y sont du texte. Mêmes
+    /// règles (coupes forcées, cases du menu) ; le français ne change pas.
+    #[test]
+    fn mode_malgache_commandes_francaises() {
+        let mg = |text: &str, forced: bool| Transcript { malagasy: true, ..transcript(text, forced) };
+        let on = Arc::new(AtomicBool::new(true));
+        let pc = PasteCtx::new(&legacy(), on.clone());
+        assert_eq!(pc.command(&mg("Kaola.", false)), Some(Command::Paste));
+        for t in ["Apetaho.", "Alefa.", "Alpha.", "Sooa colle.", "Sooa valide.", "Kala."] {
+            assert_eq!(pc.command(&mg(t, false)), None, "{t:?}");
+        }
+        assert_eq!(pc.command(&mg("Aovoa.", false)), Some(Command::Enter));
+        assert_eq!(pc.command(&mg("Tena lava be ity fehezanteny ity", true)), None);
+        assert_eq!(pc.command(&mg("Kaola.", false)), None, "suite d'un segment coupé de force");
+        assert_eq!(pc.command(&mg("Kaola.", false)), Some(Command::Paste));
+        on.store(false, Ordering::Relaxed);
+        assert_eq!(pc.command(&mg("Kaola.", false)), None, "désactivée dans le menu");
+        let pc = PasteCtx::new(&CommandSettings::default(), Arc::new(AtomicBool::new(true)));
+        assert_eq!(pc.command(&transcript("Kaola.", false)), None);
+        assert_eq!(pc.command(&transcript("Apetaho.", false)), Some(Command::Paste));
+        let cc = CleanCtx::for_tests(&CommandSettings::default());
+        assert_eq!(cc.command(&mg("Efasa.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&mg("Efa stoa.", false)), Some(Command::CleanAll));
+        assert_eq!(cc.command(&mg("Fafao.", false)), None);
+        assert_eq!(cc.command(&mg("Fafao daholo.", false)), None);
+        assert_eq!(cc.command(&transcript("Fafao.", false)), Some(Command::Clean { words: 5 }));
+        assert_eq!(cc.command(&transcript("Efasa.", false)), None);
+        cc.all_enabled.store(false, Ordering::Relaxed);
+        assert_eq!(cc.command(&mg("Efa stoa.", false)), None, "désactivée dans le menu");
     }
 
     /// Commande seulement si prononcée seule : pas dans un segment coupé de force, ni juste après
@@ -3957,6 +6042,7 @@ mod tests {
                 relays: None,
                 remote_copy: Mutex::new(None),
                 clean: None,
+                correct: None,
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {
@@ -3976,6 +6062,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             let mut last = None;
             let sent = deliver(&tr("Apetaho.", 1), &ctx, &mut last);
@@ -4067,6 +6154,7 @@ mod tests {
                 relays: None,
                 remote_copy: Mutex::new(None),
                 clean: Some(Arc::new(CleanCtx::for_tests(&s))),
+                correct: None,
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {
@@ -4086,6 +6174,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             let mut last = None;
             let mut sent = Vec::new();
@@ -4133,15 +6222,15 @@ mod tests {
     fn sooaclean_tampon_apres_livraison() {
         let cc = CleanCtx::for_tests(&CommandSettings::default());
         let ctx = cc.context(5, 6);
-        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.after_delivery("Bonjour.", true, ctx, None, false);
         assert_eq!(cc.buffer().text_in(&ctx), Some("Bonjour."));
-        cc.after_delivery(" Encore.", false, ctx, None);
+        cc.after_delivery(" Encore.", false, ctx, None, false);
         assert_eq!(cc.buffer().text_in(&ctx), None, "phrase non tapée : position incertaine");
-        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.after_delivery("Bonjour.", true, ctx, None, false);
         cc.reset();
         assert_eq!(cc.buffer().text_in(&ctx), None);
         // Nouvelle mise en route de l'écoute : plus rien d'effaçable.
-        cc.after_delivery("Bonjour.", true, ctx, None);
+        cc.after_delivery("Bonjour.", true, ctx, None, false);
         cc.epoch.fetch_add(1, Ordering::Relaxed);
         assert_eq!(cc.buffer().text_in(&cc.context(5, 6)), None);
     }
@@ -4263,6 +6352,7 @@ mod tests {
                 relays: None,
                 remote_copy: Mutex::new(None),
                 clean: Some(Arc::new(CleanCtx::for_tests(&CommandSettings::default()))),
+                correct: None,
             };
             let now = Instant::now();
             let tr = |text: &str, id: u64| Transcript {
@@ -4282,6 +6372,7 @@ mod tests {
                 meeting: false,
                 pilot: false,
                 ptt: false,
+                malagasy: false,
             };
             // Livraison sur un autre thread pendant que celui-ci pompe les messages (le collage attend
             // que la zone de texte lise le presse-papiers).
@@ -4327,6 +6418,123 @@ mod tests {
                 notes_after.iter().any(|n| n.contains("rien à effacer")),
                 "bulle attendue quand il n'y a rien à effacer : {notes_after:?}"
             );
+        }
+    }
+
+    /// Frappe en direct dans une vraie zone de texte : mots tapés pendant la parole, fin corrigée,
+    /// commande jamais laissée, texte de l'utilisateur intact.
+    #[test]
+    #[ignore = "ouvre une zone de texte au premier plan (~3 s) et y tape"]
+    fn frappe_en_direct_reelle() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::w;
+        userinput::start();
+        let t0 = Instant::now();
+        while !userinput::active() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(userinput::active(), "crochets clavier/souris non posés");
+        // SAFETY : fenêtre créée et détruite par ce test, messages pompés sur ce thread.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST, w!("EDIT"), w!("Texte de l'utilisateur."),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE | WINDOW_STYLE(0x0004 /* ES_MULTILINE */),
+                0, 0, 700, 240, None, None, None, None,
+            )
+            .unwrap();
+            let ours = || foreground::foreground_window().map(|f| f.hwnd) == Some(hwnd.0 as isize);
+            let _ = SetForegroundWindow(hwnd);
+            if !ours() {
+                use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+                let _ = AttachThreadInput(GetCurrentThreadId(), fg_tid, true);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(GetCurrentThreadId(), fg_tid, false);
+            }
+            if !ours() {
+                let _ = DestroyWindow(hwnd);
+                panic!("Windows a refusé le premier plan à la fenêtre de test : rien n'est envoyé");
+            }
+            let pump = |d: Duration| {
+                let t = Instant::now();
+                let mut msg = MSG::default();
+                while t.elapsed() < d {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let len = "Texte de l'utilisateur.".encode_utf16().count();
+            let _ = SendMessageW(hwnd, 0x00B1 /* EM_SETSEL */, Some(WPARAM(len)), Some(LPARAM(len as isize)));
+            pump(Duration::from_millis(100));
+            let (tx, rx) = unbounded();
+            let ctx = OutputCtx {
+                pilot: None,
+                injection: InjectionSettings::default(),
+                history: None,
+                vocab: SharedVocab::default(),
+                log_text: false,
+                events: EventSink::detached(tx),
+                only_into: Some(hwnd.0 as isize),
+                paste: None,
+                relays: None,
+                remote_copy: Mutex::new(None),
+                clean: Some(Arc::new(CleanCtx::for_tests(&CommandSettings::default()))),
+                correct: None,
+            };
+            let mut last: Option<LastInjection> = None;
+            // Une phrase : textes provisoires, puis finale. Rend le champ avant et après la finale.
+            let mut dire = |phrase: u64, provisoires: &[&str], finale: &str| -> (String, String) {
+                let debut = Instant::now();
+                let sur_un_fil = |f: &mut (dyn FnMut() + Send)| std::thread::scope(|sc| {
+                    let h = sc.spawn(f);
+                    while !h.is_finished() {
+                        pump(Duration::from_millis(5));
+                    }
+                    h.join().unwrap();
+                });
+                let lire = || {
+                    pump(Duration::from_millis(60));
+                    let mut buf = vec![0u16; 4096];
+                    let n = SendMessageW(hwnd, WM_GETTEXT, Some(WPARAM(buf.len())), Some(LPARAM(buf.as_mut_ptr() as isize))).0;
+                    String::from_utf16_lossy(&buf[..n as usize])
+                };
+                for p in provisoires {
+                    sur_un_fil(&mut || taper_en_direct(&ctx, &mut last, phrase, Instant::now(), p, &|| true));
+                    pump(Duration::from_millis(30));
+                }
+                let avant = lire();
+                let now = Instant::now();
+                let t = Transcript {
+                    segment_id: u64::MAX / 2 + phrase,
+                    speech_start_at: debut,
+                    speech_end_at: now,
+                    detected_at: now,
+                    transcribed_at: now,
+                    pause_before_ms: 10_000,
+                    ..transcript(finale, false)
+                };
+                sur_un_fil(&mut || drop(deliver(&t, &ctx, &mut last)));
+                (avant, lire())
+            };
+            let a = dire(1, &["Je suis", "Je suis aller au marché", "Je suis allé au marché ce matin"], "Je suis allé au marché ce matin.");
+            let b = dire(2, &["Il y avait beaucoup de monde devant"], "Il y avait beaucoup de monde, devant l'étal.");
+            let c = dire(3, &["Fafao daholo tout de suite là"], "Fafao.");
+            let ok = ours();
+            let _ = DestroyWindow(hwnd);
+            eprintln!("{a:?}\n{b:?}\n{c:?}");
+            assert!(ok, "premier plan perdu pendant le test");
+            let user = "Texte de l'utilisateur.";
+            assert_eq!(a.0, format!("{user}Je suis allé au marché ce"));
+            assert_eq!(a.1, format!("{user}Je suis allé au marché ce matin."));
+            assert_eq!(b.0, format!("{} Il y avait beaucoup de monde", a.1));
+            assert_eq!(b.1, format!("{} Il y avait beaucoup de monde, devant l'étal.", a.1));
+            assert_eq!(c.0, format!("{} Fafao daholo tout de suite", b.1));
+            assert_eq!(c.1, format!("{} Il y avait", a.1), "commande retirée, puis 5 mots effacés");
+            assert!(rx.try_iter().all(|e| !matches!(e, AppEvent::Notify { .. })), "aucune bulle");
         }
     }
 }

@@ -8,6 +8,13 @@
 //! point ambre = tâche Freefall en cours, cadre ambre + point = confirmation demandée,
 //! point ardoise = modèle non prêt.
 //! Priorité : erreur > transcription > écoute > coupé (cf. `types::UiStatus`).
+//! Bouton flottant seulement : petit carré bleu (`accent_text` du thème clair) cerné de blanc dans
+//! le coin bas-droit quand le mode « correction auto » est allumé ; absent quand il est éteint (pas
+//! de contour vide : illisible à 48 px sur la tuile nuit). Le liseré blanc le détache de toutes les
+//! couleurs de tuile, et du bureau clair comme sombre. Un clic dans ce coin bascule le mode
+//! (`dans_coin_correction`).
+//! Bouton flottant seulement : point rouge cerné de blanc, coin haut-droit, pendant une réunion
+//! (sans lui, une réunion enregistrée ressemble à un micro coupé).
 
 use crate::types::{BackendState, ListenState, PilotPhase, UiStatus};
 use crate::ui::theme;
@@ -38,8 +45,38 @@ pub const COLOR_PILOT: Rgb = rgb(theme::SPEAKERS[1].0);
 pub const COLOR_PILOT_TRANSCRIBING: Rgb = rgb(theme::SPEAKERS[1].1);
 /// Point « tâche en cours » / « confirmation » du pilote : ambre.
 pub const COLOR_PILOT_TASK: Rgb = COLOR_CPU_RING;
+/// Point « réunion en cours » du bouton flottant : rouge plus vif que la tuile d'erreur.
+pub const COLOR_MEETING: Rgb = (0xD9, 0x2D, 0x20);
 /// Point « modèle non prêt » du pilote : ardoise claire.
 pub const COLOR_PILOT_NOT_READY: Rgb = (0xCB, 0xD5, 0xE1);
+/// Carré « correction auto » (bouton flottant) : bleu d'accent du thème clair, cerné de blanc.
+pub const COLOR_CORRECTION_AUTO: Rgb = rgb(theme::LIGHT.accent_text);
+
+/// Carré « correction auto », en fraction du côté du bouton : centre et demi-côté (côté = 25 %).
+const COIN_CX: f32 = 0.80;
+const COIN_CY: f32 = 0.77;
+const COIN_H: f32 = 0.125;
+/// Zone de clic du coin (fraction du côté) : un peu plus large que le carré, jusqu'au bord.
+const COIN_CLIC_X: f32 = 0.62;
+const COIN_CLIC_Y: f32 = 0.60;
+
+/// Vrai si le point (`x`, `y`, pixels du bouton depuis son coin haut-gauche) tombe dans le coin
+/// bas-droit du bouton de côté `size` : la zone du carré « correction auto ».
+pub fn dans_coin_correction(x: i32, y: i32, size: i32) -> bool {
+    if size <= 0 || x < 0 || y < 0 || x >= size || y >= size {
+        return false;
+    }
+    let s = size as f32;
+    (x as f32 + 0.5) / s >= COIN_CLIC_X && (y as f32 + 0.5) / s >= COIN_CLIC_Y
+}
+
+/// Le clic en (`x`, `y`) vise-t-il le carré « correction auto » ? Seulement s'il est dessiné
+/// (mode allumé, un clic l'éteint) : mode éteint, rien n'est dessiné dans le coin et tout le bouton
+/// bascule l'écoute (un clic pour couper le micro n'allume jamais un mode non demandé) ; l'allumage
+/// se fait par le menu.
+pub fn clic_sur_le_carre(x: i32, y: i32, size: i32, status: &UiStatus) -> bool {
+    status.correction_auto && dans_coin_correction(x, y, size)
+}
 
 /// Ce qui est réellement affiché, déduit de `UiStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,10 +179,11 @@ pub fn tray_rgba_sized(status: &UiStatus, size: u32) -> (Vec<u8>, u32, u32) {
     (out, size, size)
 }
 
-/// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic.
+/// BGRA prémultiplié size×size pour UpdateLayeredWindow ; `pressed` = retour visuel au clic,
+/// `meeting` = réunion en cours (point rouge, à la place du point éventuel du pilote).
 /// Tuile un peu en retrait, avec une ombre douce (le bouton flotte au-dessus des fenêtres).
-pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8> {
-    let px = render(status, size.max(1), Style::Float { pressed });
+pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool, meeting: bool) -> Vec<u8> {
+    let px = render(status, size.max(1), Style::Float { pressed, meeting });
     let mut out = Vec::with_capacity(px.len() * 4);
     for p in px {
         let a = p.a as u32;
@@ -158,18 +196,28 @@ pub fn float_bgra(status: &UiStatus, size: u32, pressed: bool) -> Vec<u8> {
 /// Icône d'application (exe / fenêtres) : tuile nuit et « s » du logo, sans barre ni cadre.
 pub fn app_rgba(size: u32) -> Vec<u8> {
     let status =
-        UiStatus { listen: ListenState::Off, backend: BackendState::Gpu { device_name: String::new() }, error: None, pilot: None };
+        UiStatus {
+        listen: ListenState::Off,
+        backend: BackendState::Gpu { device_name: String::new() },
+        error: None,
+        pilot: None,
+        correction_auto: false,
+        reunion: None,
+    };
     render(&status, size.max(1), Style::App)
         .into_iter()
         .flat_map(|p| [p.r, p.g, p.b, p.a])
         .collect()
 }
 
-/// Infobulle : « Sooavoice — écoute (GPU) », « Sooavoice — coupé (CPU de secours : …) »,
-/// « Sooavoice — pilote : tâche en cours (GPU) »… Tronquée à 120 caractères (limite Windows : 127).
+/// Infobulle : « Sooavoice — écoute (carte graphique) », « Sooavoice — coupé (processeur : …) »,
+/// « Sooavoice — réunion en cours (carte graphique) »… Tronquée à 120 caractères (limite Windows : 127).
 pub fn tooltip(status: &UiStatus) -> String {
     let pilot;
     let listen = match (status.pilot, status.listen) {
+        // La dictée est suspendue : ce qui compte est que le son est enregistré, ou ne l'est plus.
+        _ if status.reunion == Some(false) => "réunion en cours",
+        _ if status.reunion == Some(true) => "réunion en pause",
         (Some(p), ListenState::Transcribing) if p == PilotPhase::Ready => "pilote : transcription",
         (Some(p), _) => {
             pilot = format!("pilote : {}", p.label());
@@ -181,10 +229,10 @@ pub fn tooltip(status: &UiStatus) -> String {
     };
     let backend = match &status.backend {
         BackendState::Loading => "chargement du modèle".to_string(),
-        BackendState::Gpu { .. } => "GPU".to_string(),
-        BackendState::CpuFallback { reason } if reason.trim().is_empty() => "CPU de secours".to_string(),
-        BackendState::CpuFallback { reason } => format!("CPU de secours : {}", reason.trim()),
-        BackendState::Unavailable { reason } => format!("moteur indisponible : {}", reason.trim()),
+        BackendState::Gpu { .. } => "carte graphique".to_string(),
+        BackendState::CpuFallback { .. } => format!("processeur : {}", status.backend.motif()),
+        BackendState::Distant { nom } => format!("transcription par {nom}"),
+        BackendState::Unavailable { .. } => "transcription impossible".to_string(),
     };
     let s = match &status.error {
         Some(err) => format!("Sooavoice — erreur : {} ({listen}, {backend})", err.trim()),
@@ -367,7 +415,7 @@ fn darken(c: Rgb, k: f32) -> Rgb {
 enum Style {
     Tray,
     App,
-    Float { pressed: bool },
+    Float { pressed: bool, meeting: bool },
 }
 
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
@@ -376,13 +424,16 @@ const SHADOW: Rgb = (0x0a, 0x1b, 0x3d);
 fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
     let mut fill = base_fill(status);
     let float = matches!(style, Style::Float { .. });
-    if let Style::Float { pressed: true } = style {
+    if let Style::Float { pressed: true, .. } = style {
         fill = match fill {
             Fill::Solid(c) => Fill::Solid(darken(c, 0.8)),
             Fill::Vertical(a, b) => Fill::Vertical(darken(a, 0.8), darken(b, 0.8)),
         };
     }
-    let (dot, confirm_ring) = if style == Style::App { (None, false) } else { pilot_mark(status) };
+    let (mut dot, confirm_ring) = if style == Style::App { (None, false) } else { pilot_mark(status) };
+    if let Style::Float { meeting: true, .. } = style {
+        dot = Some(COLOR_MEETING);
+    }
     let ring = style != Style::App && (cpu_fallback(status) || confirm_ring);
     let slash = style != Style::App && visual(status) == Visual::Off;
     let s = size as f32;
@@ -438,15 +489,6 @@ fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
             }
             let glyph = move |x: f32, y: f32| in_glyph((x - gx0) / gw * S_W as f32, (y - gy0) / gh * S_H as f32);
             acc.over(WHITE, coverage(size, px, py, &glyph));
-            if let Some(dc) = dot {
-                // Point du pilote, coin haut-droit de la tuile, cerné de blanc (lisible sur le violet).
-                let (dx, dy) = (cx + tile * 0.58, cy - tile * 0.58);
-                let r = (tile * 0.36).max(2.2 / s);
-                let rim = (0.9 / s).max(0.035);
-                let disc = move |rr: f32| move |x: f32, y: f32| ((x - dx).powi(2) + (y - dy).powi(2)).sqrt() <= rr;
-                acc.over(WHITE, coverage(size, px, py, &disc(r + rim)));
-                acc.over(dc, coverage(size, px, py, &disc(r)));
-            }
             if slash {
                 // Barre blanche bordée de la couleur de la tuile, pour rester lisible sur le « s ».
                 let edge = move |x: f32, y: f32| sd_segment(x, y, ax, ay, bx, by, edge_r) <= 0.0;
@@ -454,6 +496,22 @@ fn render(status: &UiStatus, size: u32, style: Style) -> Vec<Px> {
                 let tile_in = move |x: f32, y: f32| sd_round_box(x, y, cx, cy, tile, radius(tile)) <= 0.0;
                 acc.over(base, coverage(size, px, py, &|x, y| edge(x, y) && tile_in(x, y)));
                 acc.over(WHITE, coverage(size, px, py, &|x, y| bar(x, y) && tile_in(x, y)));
+            }
+            if let Some(dc) = dot {
+                // Point du pilote ou de la réunion, coin haut-droit, cerné de blanc (lisible sur la tuile).
+                let (dx, dy) = (cx + tile * 0.58, cy - tile * 0.58);
+                let r = (tile * 0.36).max(2.2 / s);
+                let rim = (0.9 / s).max(0.035);
+                let disc = move |rr: f32| move |x: f32, y: f32| ((x - dx).powi(2) + (y - dy).powi(2)).sqrt() <= rr;
+                acc.over(WHITE, coverage(size, px, py, &disc(r + rim)));
+                acc.over(dc, coverage(size, px, py, &disc(r)));
+            }
+            if float && status.correction_auto {
+                // Carré « correction auto », coin bas-droit, cerné de blanc (au-dessus de la barre).
+                let rim = (1.0 / s).max(0.035);
+                let carre = move |h: f32| move |x: f32, y: f32| sd_round_box(x, y, COIN_CX, COIN_CY, h, h * 0.3) <= 0.0;
+                acc.over(WHITE, coverage(size, px, py, &carre(COIN_H + rim)));
+                acc.over(COLOR_CORRECTION_AUTO, coverage(size, px, py, &carre(COIN_H)));
             }
             out.push(Px {
                 r: acc.r.round().clamp(0.0, 255.0) as u8,
@@ -531,7 +589,7 @@ mod tests {
     use super::*;
 
     fn st(listen: ListenState, backend: BackendState, error: Option<&str>) -> UiStatus {
-        UiStatus { listen, backend, error: error.map(String::from), pilot: None }
+        UiStatus { listen, backend, error: error.map(String::from), pilot: None, correction_auto: false, reunion: None }
     }
     fn pilote(listen: ListenState, phase: PilotPhase) -> UiStatus {
         UiStatus { pilot: Some(phase), ..st(listen, gpu(), None) }
@@ -542,10 +600,10 @@ mod tests {
 
     #[test]
     fn tooltips() {
-        assert_eq!(tooltip(&st(ListenState::Listening, gpu(), None)), "Sooavoice — écoute (GPU)");
+        assert_eq!(tooltip(&st(ListenState::Listening, gpu(), None)), "Sooavoice — écoute (carte graphique)");
         assert_eq!(
             tooltip(&st(ListenState::Off, BackendState::CpuFallback { reason: "VRAM insuffisante".into() }, None)),
-            "Sooavoice — coupé (CPU de secours : VRAM insuffisante)"
+            "Sooavoice — coupé (processeur : la carte graphique n'a pas assez de mémoire libre)"
         );
         assert_eq!(
             tooltip(&st(ListenState::Transcribing, BackendState::Loading, None)),
@@ -553,20 +611,23 @@ mod tests {
         );
         assert_eq!(
             tooltip(&st(ListenState::Listening, gpu(), Some("micro débranché"))),
-            "Sooavoice — erreur : micro débranché (écoute, GPU)"
+            "Sooavoice — erreur : micro débranché (écoute, carte graphique)"
         );
-        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Ready)), "Sooavoice — pilote : prêt (GPU)");
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Ready)), "Sooavoice — pilote : prêt (carte graphique)");
         assert_eq!(
             tooltip(&pilote(ListenState::Transcribing, PilotPhase::Ready)),
-            "Sooavoice — pilote : transcription (GPU)"
+            "Sooavoice — pilote : transcription (carte graphique)"
         );
-        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Task)), "Sooavoice — pilote : tâche en cours (GPU)");
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::Task)), "Sooavoice — pilote : tâche en cours (carte graphique)");
         assert_eq!(
             tooltip(&pilote(ListenState::Listening, PilotPhase::Confirm)),
-            "Sooavoice — pilote : confirmation demandée, Eny / Tsia (GPU)"
+            "Sooavoice — pilote : confirmation demandée, Eny / Tsia (carte graphique)"
         );
-        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::NotReady)), "Sooavoice — pilote : modèle non prêt (GPU)");
-        let long = tooltip(&st(ListenState::Off, BackendState::CpuFallback { reason: "é".repeat(300) }, None));
+        assert_eq!(tooltip(&pilote(ListenState::Listening, PilotPhase::NotReady)), "Sooavoice — pilote : modèle non prêt (carte graphique)");
+        let reunion = |pause| tooltip(&UiStatus { reunion: Some(pause), ..st(ListenState::Off, gpu(), None) });
+        assert_eq!(reunion(false), "Sooavoice — réunion en cours (carte graphique)");
+        assert_eq!(reunion(true), "Sooavoice — réunion en pause (carte graphique)");
+        let long = tooltip(&st(ListenState::Off, gpu(), Some(&"é".repeat(300))));
         assert_eq!(long.chars().count(), 120);
         assert!(long.ends_with('…'));
     }
@@ -657,7 +718,7 @@ mod tests {
         let amber = (20..32).flat_map(|x| (0..12).map(move |y| (x, y))).filter(|&(x, y)| px(&buf, 32, x, y)[..3] == [COLOR_PILOT_TASK.0, COLOR_PILOT_TASK.1, COLOR_PILOT_TASK.2]).count();
         assert!(amber >= 10, "point ambre : {amber} px");
         // Le bouton flottant suit.
-        let f = float_bgra(&pilote(ListenState::Listening, PilotPhase::Ready), 48, false);
+        let f = float_bgra(&pilote(ListenState::Listening, PilotPhase::Ready), 48, false, false);
         let i = ((22 * 48 + 6) * 4) as usize;
         assert_eq!(&f[i..i + 4], &[COLOR_PILOT.2, COLOR_PILOT.1, COLOR_PILOT.0, 255]);
     }
@@ -665,7 +726,7 @@ mod tests {
     #[test]
     fn float_buffer_is_premultiplied() {
         let size = 48;
-        let buf = float_bgra(&st(ListenState::Transcribing, gpu(), None), size, false);
+        let buf = float_bgra(&st(ListenState::Transcribing, gpu(), None), size, false, false);
         assert_eq!(buf.len(), (size * size * 4) as usize);
         for p in buf.chunks_exact(4) {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3], "non prémultiplié : {p:?}");
@@ -675,8 +736,63 @@ mod tests {
         // Ombre : sous la tuile, semi-transparente.
         let j = ((45 * size + 24) * 4) as usize;
         assert!(buf[j + 3] > 0 && buf[j + 3] < 120, "ombre : {:?}", &buf[j..j + 4]);
-        let pressed = float_bgra(&st(ListenState::Transcribing, gpu(), None), size, true);
+        let pressed = float_bgra(&st(ListenState::Transcribing, gpu(), None), size, true, false);
         assert!(pressed[i + 2] < buf[i + 2] || pressed[i] < buf[i]);
+    }
+
+    /// Carré « correction auto » : seulement sur le bouton flottant et si le mode est allumé ;
+    /// zone de clic du coin bas-droit.
+    #[test]
+    fn carre_correction_auto() {
+        let size = 48u32;
+        let eteint = st(ListenState::Listening, gpu(), None);
+        let allume = UiStatus { correction_auto: true, ..eteint.clone() };
+        let (cx, cy) = ((COIN_CX * size as f32) as u32, (COIN_CY * size as f32) as u32);
+        let i = ((cy * size + cx) * 4) as usize;
+        let on = float_bgra(&allume, size, false, false);
+        let off = float_bgra(&eteint, size, false, false);
+        assert_eq!(&on[i..i + 4], &[COLOR_CORRECTION_AUTO.2, COLOR_CORRECTION_AUTO.1, COLOR_CORRECTION_AUTO.0, 255]);
+        assert_ne!(&off[i..i + 4], &on[i..i + 4]);
+        // Le reste de la tuile ne change pas ; l'icône de notification non plus.
+        let j = ((22 * size + 6) * 4) as usize;
+        assert_eq!(&on[j..j + 4], &off[j..j + 4]);
+        assert_eq!(tray_rgba_sized(&allume, 16), tray_rgba_sized(&eteint, 16));
+        // Zone de clic : le carré y est entier, le centre et les autres coins n'y sont pas.
+        let s = size as i32;
+        let (x0, y0) = (((COIN_CX - COIN_H) * s as f32) as i32, ((COIN_CY - COIN_H) * s as f32) as i32);
+        let (x1, y1) = (((COIN_CX + COIN_H) * s as f32) as i32, ((COIN_CY + COIN_H) * s as f32) as i32);
+        for (x, y) in [(x0 + 1, y0 + 1), (x1 - 1, y1 - 1), (cx as i32, cy as i32), (s - 1, s - 1)] {
+            assert!(dans_coin_correction(x, y, s), "({x}, {y})");
+        }
+        for (x, y) in [(s / 2, s / 2), (s - 2, 2), (2, s - 2), (2, 2), (s, s), (-1, 40)] {
+            assert!(!dans_coin_correction(x, y, s), "({x}, {y})");
+        }
+        assert!(!dans_coin_correction(0, 0, 0));
+        // Même proportion à 150 %.
+        assert!(dans_coin_correction(60, 58, 72) && !dans_coin_correction(40, 58, 72));
+    }
+
+    /// Point rouge de réunion : bouton flottant seulement, coin haut-droit, le reste ne change pas.
+    #[test]
+    fn point_rouge_de_reunion() {
+        let size = 48u32;
+        let coupe = st(ListenState::Off, gpu(), None);
+        let sans = float_bgra(&coupe, size, false, false);
+        let avec = float_bgra(&coupe, size, false, true);
+        let rouge = |b: &[u8]| b.chunks_exact(4).filter(|p| p[..3] == [COLOR_MEETING.2, COLOR_MEETING.1, COLOR_MEETING.0]).count();
+        assert_eq!(rouge(&sans), 0);
+        assert!(rouge(&avec) >= 60, "{} px", rouge(&avec));
+        for (i, (a, b)) in sans.chunks_exact(4).zip(avec.chunks_exact(4)).enumerate() {
+            let (x, y) = (i as u32 % size, i as u32 / size);
+            assert!(a == b || (x > size / 2 && y < size / 2), "({x}, {y}) a changé");
+        }
+        // La barre oblique passe dessous : le centre du point est rouge.
+        let c = |v: f32| (v * size as f32) as usize;
+        let i = (c(0.47 - 0.43 * 0.58) * size as usize + c(0.5 + 0.43 * 0.58)) * 4;
+        assert_eq!(avec[i..i + 3], [COLOR_MEETING.2, COLOR_MEETING.1, COLOR_MEETING.0]);
+        // Prioritaire sur le point ambre du pilote.
+        let tache = float_bgra(&pilote(ListenState::Listening, PilotPhase::Task), size, false, true);
+        assert!(rouge(&tache) >= 60);
     }
 
     /// Planche d'aperçu : chaque état aux tailles natives 16/20/24/32 puis agrandi (×6, ×4), sur
@@ -701,6 +817,17 @@ mod tests {
             pilote(ListenState::Listening, PilotPhase::Confirm),
             pilote(ListenState::Listening, PilotPhase::NotReady),
         ];
+        // Bouton flottant seulement : mêmes états, mode « correction auto » allumé.
+        let auto: Vec<UiStatus> = [
+            st(ListenState::Off, gpu(), None),
+            st(ListenState::Listening, gpu(), None),
+            st(ListenState::Transcribing, gpu(), None),
+            st(ListenState::Listening, gpu(), Some("micro")),
+            pilote(ListenState::Listening, PilotPhase::Task),
+        ]
+        .into_iter()
+        .map(|s| UiStatus { correction_auto: true, ..s })
+        .collect();
         struct Sheet {
             w: i32,
             h: i32,
@@ -766,15 +893,18 @@ mod tests {
         // Bouton flottant : 48 px (100 %) et 72 px (150 %), normal puis enfoncé, fond clair et sombre.
         let sizes = [48u32, 72];
         let col_w = 48 + 72 + 3 * 12;
-        let mut fl = Sheet::new(col_w * 2 * 2, (72 + 24) * states.len() as i32);
+        let mut flottants: Vec<(&UiStatus, bool)> = states.iter().chain(auto.iter()).map(|s| (s, false)).collect();
+        // Dernières lignes : réunion en cours, micro coupé, puis carte graphique absente.
+        flottants.extend([(&states[0], true), (&states[6], true)]);
+        let mut fl = Sheet::new(col_w * 2 * 2, (72 + 24) * flottants.len() as i32);
         fl.rect(0, 0, col_w * 2, fl.h, (0xf3, 0xf5, 0xf9));
-        fl.rect(col_w * 2, 0, col_w * 2, fl.h, (0x07, 0x12, 0x2b));
-        for (r, stt) in states.iter().enumerate() {
+        fl.rect(col_w * 2, 0, col_w * 2, fl.h, (0x12, 0x15, 0x1c));
+        for (r, (stt, reunion)) in flottants.iter().enumerate() {
             for panel in 0..2 {
                 for (pi, pressed) in [false, true].iter().enumerate() {
                     let mut x = panel * col_w * 2 + pi as i32 * col_w + 12;
                     for s in sizes {
-                        let buf = float_bgra(stt, s, *pressed);
+                        let buf = float_bgra(stt, s, *pressed, *reunion);
                         let y = r as i32 * (72 + 24) + 12 + (72 - s as i32) / 2;
                         fl.blit(x, y, s as i32, &buf, 1, true);
                         x += s as i32 + 12;

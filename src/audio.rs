@@ -12,6 +12,7 @@ use crate::types::{
     AppEvent, AudioEvent, AudioOrigin, CaptureSource, DeviceId, EventSink, InputDeviceInfo,
     SAMPLE_RATE, SpeechSegment, VadSettings,
 };
+use crate::apercu::Apercu;
 use crate::vad::{FRAME_SAMPLES, Segmenter, WhisperSileroVad};
 use anyhow::{Context, Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -256,11 +257,13 @@ pub struct AudioOptions {
     pub timeline_tap: Option<Sender<TapChunk>>,
     /// Emballage des événements (la réunion a les siens, distincts de ceux de la dictée).
     pub wrap: fn(AudioEvent) -> AppEvent,
+    /// Aperçu en direct de la phrase en cours (dictée seulement).
+    pub apercu: Option<Apercu>,
 }
 
 impl Default for AudioOptions {
     fn default() -> Self {
-        Self { origin: AudioOrigin::Microphone, meeting: false, timeline_tap: None, wrap: AppEvent::Audio }
+        Self { origin: AudioOrigin::Microphone, meeting: false, timeline_tap: None, wrap: AppEvent::Audio, apercu: None }
     }
 }
 
@@ -315,6 +318,7 @@ impl AudioHandle {
                     tap,
                     timeline_tap: opts.timeline_tap,
                     wrap: opts.wrap,
+                    apercu: opts.apercu,
                     origin: opts.origin,
                     meeting: opts.meeting,
                     out: VecDeque::new(),
@@ -423,6 +427,7 @@ struct Worker {
     tap: Option<Sender<Vec<f32>>>,
     timeline_tap: Option<Sender<TapChunk>>,
     wrap: fn(AudioEvent) -> AppEvent,
+    apercu: Option<Apercu>,
     origin: AudioOrigin,
     meeting: bool,
     /// Segments en attente de place dans la file du moteur (jamais d'envoi bloquant).
@@ -540,6 +545,7 @@ impl Worker {
                     self.emit(AudioEvent::Stopped);
                 }
                 self.segmenter.reset();
+                self.phrase_close();
                 self.out.clear();
                 crate::vad::discard_all_pending();
                 self.update_speaking();
@@ -553,9 +559,7 @@ impl Worker {
         if v.context_frames != self.vad.context_frames {
             match WhisperSileroVad::new(&self.vad_model, v.context_frames as usize) {
                 Ok(prob) => {
-                    if let Some(s) = self.segmenter.flush(Instant::now()) {
-                        self.out.push_back(s);
-                    }
+                    self.flush_segmenter();
                     self.segmenter = Segmenter::new(v.clone(), Box::new(prob), self.origin);
                     self.segmenter.set_meeting(self.meeting);
                     self.update_speaking();
@@ -633,7 +637,15 @@ impl Worker {
         }
     }
 
+    /// La phrase en cours est finie ou abandonnée : son aperçu s'interrompt.
+    fn phrase_close(&self) {
+        if let Some(a) = &self.apercu {
+            a.phrase_close();
+        }
+    }
+
     fn flush_segmenter(&mut self) {
+        self.phrase_close();
         if let Some(s) = self.segmenter.flush(Instant::now()) {
             self.out.push_back(s);
         }
@@ -653,8 +665,16 @@ impl Worker {
         if samples.is_empty() {
             return;
         }
+        let parlait = self.segmenter.in_speech();
         let (segs, err) = self.segmenter.push(&samples, now);
+        // Phrase rendue, ou trop courte et jetée (toux).
+        if !segs.is_empty() || (parlait && !self.segmenter.in_speech()) {
+            self.phrase_close();
+        }
         self.out.extend(segs);
+        if let (Some(a), Some(debut)) = (&self.apercu, self.segmenter.apercu_debut()) {
+            a.proposer(debut, now, || self.segmenter.apercu_samples());
+        }
         if let Some(e) = err {
             self.warning(&format!("Détection de voix en erreur (trame ignorée) : {e:#}"));
         }
@@ -1181,7 +1201,7 @@ mod tests {
             seg_tx,
             EventSink::detached(ev_tx),
             None,
-            AudioOptions { origin: AudioOrigin::Loopback, meeting: true, timeline_tap: Some(tt_tx), wrap: AppEvent::Audio },
+            AudioOptions { origin: AudioOrigin::Loopback, meeting: true, timeline_tap: Some(tt_tx), wrap: AppEvent::Audio, apercu: None },
         )
         .unwrap();
         h.start(CaptureSource::Loopback(None));

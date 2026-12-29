@@ -1,0 +1,392 @@
+# Phrases françaises ordinaires, inventées (aucune donnée personnelle, rien tiré des fichiers privés).
+# Test de propriété du vocabulaire (tests/propriete_vocabulaire.rs) : la passe sans modèle les rend
+# telles quelles et le gardien refuse tout candidat qui remplace ou recase un de leurs mots vers une
+# forme du vocabulaire de base (assets/vocabulaire-base.txt). Beaucoup sont voisines d'une entrée
+# (« mal caché » / malgache, « ma botte » / Mayotte, « son net » / Sonnet, « qui vit est » / Vitest,
+# « Claude a codé » / Claude Code, « Google arrive » / Google Drive, « passion web » / Passion Web).
+# Une phrase par ligne, sans hésitation ni mot répété (la passe les retirerait à bon droit), sauf
+# celles de la contre-relecture où le mot est un nom ou la répétition porte le sens (« un léger hum »,
+# « M. Bah », « La La Land », « la la la », « La zone Est est fermée ») : elles doivent rester. Les
+# paires de base (assets/remplacements-base.tsv) sont croisées aussi : « Claude code sans relâche »,
+# « Cette IA acte la décision », « soit voix soit texte ».
+Le défaut est mal caché.
+Le persil est mal haché.
+Le chien est mal lâché.
+Ce steak est mal mâché.
+J'ai perdu ma botte.
+J'ai nettoyé ma hotte.
+Chaque pont est contrôlé.
+Ce vieux pont est fermé.
+Le pont est fermé.
+Malgré son net recul, il reste en tête.
+Tout ce qui vit est mortel.
+Il a une vraie passion web.
+Il a une passion web.
+Claude a codé ça hier.
+Claude décode le message.
+Claude à côté de moi rigole.
+Google arrive en tête.
+Google dérive vers la publicité.
+Google émet un communiqué.
+Google met à jour Chrome.
+Hier, Claude a codé ça.
+Je suis en conférence jusqu'à midi.
+Il me l'a dit en confidence.
+Ce film me fascine.
+Sous forme de matrice.
+C'est devenu sa marotte.
+Je reviens vite.
+On va vite.
+Pas de signal ici.
+Je dois composer un message.
+Par doctrine, il refuse.
+Il boit un whisky pur malt.
+C'est un vrai sonnet.
+Le vent mistral souffle.
+Le magnum opus de sa vie.
+Son origine apache est connue.
+Je trouve que Claude code bien.
+La façade est fissurée.
+Ma tante habite à côté de la gare.
+Le facteur arrive vers dix heures.
+La barque dérive vers le large.
+Cette antenne émet un signal faible.
+Mon voisin décode les vieilles lettres de son grand-père.
+Il a codé toute la nuit.
+Elle a très mal dormi.
+Le dossier est mal rangé.
+Le tableau est mal accroché.
+Le gâteau est mal cuit.
+Le colis est mal emballé.
+Ce texte est mal traduit.
+Le travail est mal payé.
+Ma botte gauche est trouée.
+Ma hotte aspire mal.
+Ma montre retarde.
+Ma voiture est au garage.
+Ma sœur vit à Lyon.
+Ma mère cuisine très bien.
+Le net recul des ventes inquiète.
+Son net succès surprend tout le monde.
+Son nez coule depuis hier.
+Son navire est au port.
+Ce qui vit ici est rare.
+Celui qui vit seul est libre.
+Elle vit à la campagne depuis dix ans.
+Une passion pour la musique.
+Sa passion pour le vélo est connue.
+Une vraie passion pour le jardin.
+Le web a beaucoup changé.
+Il travaille dans le web depuis longtemps.
+Le pont levis est baissé.
+Le pont reste ouvert la nuit.
+Un pont relie les deux rives.
+Le soleil se couche tôt en hiver.
+Nous partons demain matin.
+Les enfants jouent dans la cour.
+Le train part à huit heures.
+Il pleut depuis ce matin.
+Je prends un café avec du lait.
+Elle lit un roman policier.
+Le chat dort sur le canapé.
+Mon frère répare son vélo.
+La réunion commence dans cinq minutes.
+Le directeur signe les contrats.
+Nous avons visité le musée.
+Ils habitent près de la mer.
+Le boulanger ouvre à six heures.
+J'ai oublié mes clés au bureau.
+Le jardin est plein de fleurs.
+La voiture rouge est garée devant la maison.
+Il faut arroser les plantes.
+Le médecin reçoit sur rendez-vous.
+Elle chante dans une chorale.
+Les oiseaux migrent vers le sud.
+Le marché a lieu le samedi.
+On mange des crêpes ce soir.
+Le professeur corrige les copies.
+La neige tombe sur les montagnes.
+Mon grand-père raconte des histoires.
+La bibliothèque ferme à dix-huit heures.
+Le magasin propose des soldes.
+Elle porte une robe bleue.
+Le vent souffle fort sur la côte.
+Il range ses livres sur l'étagère.
+Nous attendons le bus depuis longtemps.
+Le cuisinier prépare une soupe.
+Le bébé dort enfin.
+Les voisins font du bruit.
+La rivière déborde après l'orage.
+Le peintre achève son tableau.
+Il cherche un appartement en ville.
+La lune brille ce soir.
+Elle écrit une lettre à sa grand-mère.
+Les feuilles tombent en automne.
+On a fêté son anniversaire hier.
+Le musicien accorde sa guitare.
+La tempête a arraché des arbres.
+Il a acheté du pain frais.
+Le facteur a déposé un colis.
+La mairie organise une fête.
+Les élèves rangent leurs affaires.
+Le fermier rentre les vaches.
+La pharmacie est fermée le dimanche.
+Je range la vaisselle après le repas.
+La forêt est calme le matin.
+Le comptable vérifie les factures.
+Le jardinier taille la haie.
+La plage est déserte en hiver.
+Il a oublié son parapluie.
+Le chef cuisinier goûte la sauce.
+Les touristes visitent le château.
+Le menuisier fabrique une table.
+Cette rue est très animée.
+Le ciel se couvre vers midi.
+Elle apprend le piano depuis un an.
+Le garagiste change les pneus.
+La boulangerie sent bon le matin.
+On a planté des tomates.
+Le chien aboie après le facteur.
+La maîtresse lit une histoire aux enfants.
+Il fait très chaud cet été.
+Nous avons repeint la cuisine.
+La porte grince un peu.
+Le serveur apporte la carte.
+Elle collectionne les timbres.
+Le pêcheur répare ses filets.
+Le stade est plein ce soir.
+Il a couru un marathon.
+La fontaine coule sur la place.
+Le maçon monte un mur.
+Les cloches sonnent à midi.
+Le livre est posé sur la table.
+Elle range son bureau chaque vendredi.
+Le vin rouge accompagne le fromage.
+On a perdu le match de peu.
+Le randonneur suit le sentier.
+La lampe éclaire le salon.
+Le gardien ferme le parc à vingt heures.
+Le chat guette la souris.
+La couturière ajuste la robe.
+Le sculpteur taille la pierre.
+La classe part en voyage.
+Le vieux moulin tourne encore.
+Le pilote annonce un retard.
+Il a gagné le concours de dessin.
+La source coule toute l'année.
+Les abeilles butinent les fleurs.
+Le cheval galope dans le pré.
+La vitre est sale.
+Le paysan laboure son champ.
+La cloche annonce la messe.
+L'orage gronde au loin.
+Le marin hisse la voile.
+La sorcière vit dans la forêt.
+Le roi règne sur le pays.
+La poste est au coin de la rue.
+Le pianiste joue une valse.
+La cuisine sent le gâteau.
+Le facteur arrive en retard.
+Le peuple vote dimanche.
+Les fleurs fanent vite.
+Le directeur arrive en voiture.
+Mon cousin arrive de Paris.
+Le bus arrive à l'heure.
+La lettre arrive demain.
+Son navire arrive au port.
+Le printemps arrive enfin.
+Le bateau dérive lentement.
+Le ballon dérive vers les arbres.
+La radio émet en continu.
+Le phare émet une lumière blanche.
+Ce poste émet trop de bruit.
+Il décode les signaux du satellite.
+Le service décode les messages.
+Mon fils a codé un petit jeu.
+Elle a codé une page en une heure.
+Il a très bien codé.
+Le banc est à côté du portail.
+La salle est à côté de la cuisine.
+Pose le sac à côté de la porte.
+Un ami à côté de moi rit.
+La voiture à côté est rayée.
+Il est mal vu dans le quartier.
+Le message est mal passé.
+Le projet est mal parti.
+C'est mal fait.
+Le plat est mal salé.
+Le linge est mal séché.
+Le mur est mal peint.
+La chaise est mal placée.
+Le texte est mal écrit.
+La phrase est mal tournée.
+Ma clé est perdue.
+Ma tasse est vide.
+Ma botte est mouillée.
+Ma hotte fait du bruit.
+Ma batterie est à plat.
+Ma valise est prête.
+Ma maison est au bout de la rue.
+Il a un net avantage.
+Le recul de la mer est visible.
+Son net refus a surpris.
+Un net progrès a été fait.
+Il vit seul dans un grand appartement.
+Qui vit verra.
+Ce qui vit dans l'eau respire autrement.
+La passion du jeu le ruine.
+La passion de lire est rare.
+Une passion dévorante l'anime.
+Il parle de sa passion avec joie.
+Il tient un journal de bord.
+La conférence commence à neuf heures.
+La conférence de presse est annulée.
+Elle donne une conférence demain.
+Il garde une confidence.
+La matrice est carrée.
+Il a calculé la matrice inverse.
+La marotte de mon oncle est la pêche.
+Le signal est rouge.
+Le signal sonore retentit.
+Il faut composer le numéro.
+Elle aime composer des chansons.
+La doctrine du parti a changé.
+Le malt est torréfié.
+Le sonnet compte quatorze vers.
+Il récite un sonnet.
+L'opus est sorti l'an dernier.
+Le mistral souffle sur la Provence.
+La tribu apache vivait dans le désert.
+Il vient vite.
+Viens vite.
+Elle court vite.
+Le temps passe vite.
+La rumeur se répand vite.
+Il a une drôle de manie.
+Le pont est en pierre.
+Le pont suspendu est long.
+Le vieux pont tient bon.
+Un pont est en travaux.
+Mon pont est fini.
+Ce pont est neuf.
+Le gué est praticable.
+La digue est solide.
+Chaque maison est différente.
+Chaque enfant est unique.
+Chaque jour est une chance.
+Ce vieux mur est solide.
+Ce vieux livre est rare.
+La messe est dite.
+Le sort en est jeté.
+Les jeux sont faits.
+Le chat dort au soleil.
+Une hirondelle ne fait pas le printemps.
+Il n'y a pas de fumée sans feu.
+Les petits ruisseaux font les grandes rivières.
+Qui va à la chasse perd sa place.
+Il faut battre le fer quand il est chaud.
+Paris ne s'est pas fait en un jour.
+L'habit ne fait pas le moine.
+Mieux vaut tard que jamais.
+Le temps, c'est de l'argent.
+La nuit porte conseil.
+Rien ne sert de courir.
+Elle prend le train de nuit.
+Il ne mange jamais de viande.
+Nous ne sommes pas pressés.
+Tu ne viens pas ce soir.
+Personne ne répond au téléphone.
+Il n'a rien vu.
+Elle n'est plus là.
+On ne sait jamais.
+Je ne comprends pas la question.
+Le magasin ouvre à neuf heures.
+Il reste trois places.
+Nous sommes douze à table.
+La séance dure deux heures.
+Le loyer coûte cinq cents euros.
+Il pèse soixante kilos.
+La route fait dix kilomètres.
+Le film dure une heure et demie.
+Il est né en mille neuf cent quatre-vingt.
+Rendez-vous lundi à quatorze heures.
+Le stage commence le premier mars.
+On se voit jeudi prochain.
+Le colis arrive mardi.
+La fête a lieu samedi soir.
+La rentrée est en septembre.
+Elle part en vacances en août.
+Le marché de Noël ouvre en décembre.
+Je l'ai vu la semaine dernière.
+Il pleuvait hier soir.
+Nous partirons demain.
+Il faut finir avant midi.
+Le rendez-vous est à dix heures trente.
+Le train de sept heures est supprimé.
+Elle se lève à six heures.
+Le dîner est servi à vingt heures.
+Le chantier finit en juin.
+Le contrat prend fin en mai.
+Ils se sont mariés en avril.
+La récolte commence en octobre.
+Le froid arrive en novembre.
+Le jardin fleurit en mai.
+Elle et lui partent ensemble.
+Nous irons chez elle demain.
+Il pense à elle souvent.
+C'est pour lui que je viens.
+Elles arrivent ce soir.
+Avec elles, tout est simple.
+Lui seul connaît la réponse.
+Elle seule a compris.
+Sans lui, rien ne marche.
+Le chien de Paul aboie.
+Marie et Pierre se marient.
+Jacques travaille à Bordeaux.
+Sophie habite à Marseille.
+Le fils de Martin est médecin.
+Julie parle trois langues.
+Antoine joue au tennis.
+Louise prépare son examen.
+Thomas arrive ce soir.
+Camille arrive demain matin.
+Lucas décode les hiéroglyphes.
+Émile a codé ce programme.
+Claire arrive en avance.
+Claude arrive en retard.
+Claude parle avec son frère.
+Google publie ses résultats.
+Google achète une entreprise.
+Hier, Google a changé son logo.
+Il a cherché sur Google.
+Mon ami Claude est venu.
+Claude code sans relâche.
+Paul dessine et Claude code.
+Pendant que Claude code, je lis.
+Cette IA acte la décision.
+Chaque IA acte ses choix.
+Il choisit soit voix soit texte.
+Il faut soit voix soit image.
+Haïku et tanka sont des poèmes.
+Haïku, tanka, renga.
+Un léger hum se fait entendre.
+Il y a un petit hum dans le son.
+Chaque hum est audible.
+Trois hum ont suffi.
+Aucun hum ne gêne.
+Quelques hum ponctuent son discours.
+Elle fait un petit bah de surprise.
+Le mot hum est une onomatopée.
+Il a écrit hum dans la marge.
+Il a dit bah et il a souri.
+Il y a un hum dans l'enregistrement.
+J'ai vu M. Bah hier.
+Bah arrive demain.
+Hum est une onomatopée.
+J'ai vu La La Land hier soir.
+La La Land a gagné six Oscars.
+Le film La La Land est beau.
+Il chante la la la toute la journée.
+Il fredonne la la la.
+La zone Est est fermée.
+Pour elle elle a tout fait.

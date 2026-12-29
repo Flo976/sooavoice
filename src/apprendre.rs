@@ -2,7 +2,7 @@
 //! « Apprendre les commandes vocales… »).
 //!
 //! Il n'existe aucune voix malgache de synthèse : c'est la voix de Florent qui dit comment Whisper
-//! (forcé en français) écrit « Apetaho », « Fafao », « Fafao daholo » et « Alefa ». Pour chaque
+//! (forcé en français) écrit « Apetaho », « Fafao », « Fafao daholo », « Alefa » et « Amboary ». Pour chaque
 //! mot-clé : 5 essais (Entrée pour commencer, Entrée pour finir, comme le banc), transcrits par
 //! EXACTEMENT la chaîne de la dictée (micro → VAD Silero → découpage → modèle et prompt de
 //! vocabulaire → nettoyage → remplacements). Les formes obtenues que les reconnaisseurs ne
@@ -13,11 +13,18 @@
 //!
 //! L'application est arrêtée pendant l'apprentissage (micro, carte graphique et config.toml
 //! libres), puis relancée.
+//!
+//! MODE MALGACHE (`[engine] dictation_language = "mg"`) : les commandes y sont les mots français
+//! « Colle », « Efface », « Efface tout », « Envoie », transcrits par le modèle malgache (la chaîne
+//! de la dictée en mode malgache). Leurs variantes vont dans des clés à part (`colle_variants`,
+//! `efface_variants`, `efface_tout_variants`, `envoie_variants`) ; les variantes malgaches
+//! (`apetaho_variants`…) ne sont pas touchées. L'avertissement porte alors sur le malgache courant
+//! (`malgache::malagasy_risk`). « Amboary » (correcteur, français) n'existe pas en mode malgache.
 
 use crate::bench::{BenchOpts, Pipeline, ask};
 use crate::config::{self, Config};
-use crate::types::{CaptureSource, CommandSettings};
-use crate::voicecmd::{self, CleanCommand, CleanKind, EnterCommand, PasteCommand};
+use crate::types::{CaptureSource, CommandSettings, PilotSettings};
+use crate::voicecmd::{self, CleanCommand, CleanKind, CorrectCommand, EnterCommand, PasteCommand, PilotControl, PilotWords};
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
@@ -31,10 +38,23 @@ pub enum Keyword {
     Fafao,
     FafaoDaholo,
     Alefa,
+    Amboary,
+    /// Mode malgache : mots français transcrits par le modèle malgache.
+    Colle,
+    Efface,
+    EffaceTout,
+    Envoie,
 }
 
 impl Keyword {
-    pub const ALL: [Keyword; 4] = [Self::Apetaho, Self::Fafao, Self::FafaoDaholo, Self::Alefa];
+    pub const ALL: [Keyword; 5] = [Self::Apetaho, Self::Fafao, Self::FafaoDaholo, Self::Alefa, Self::Amboary];
+    /// Mode malgache.
+    pub const ALL_MG: [Keyword; 4] = [Self::Colle, Self::Efface, Self::EffaceTout, Self::Envoie];
+
+    /// Commande du mode malgache (mot français).
+    pub fn malagasy_mode(self) -> bool {
+        matches!(self, Self::Colle | Self::Efface | Self::EffaceTout | Self::Envoie)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -42,6 +62,11 @@ impl Keyword {
             Self::Fafao => "Fafao",
             Self::FafaoDaholo => "Fafao daholo",
             Self::Alefa => "Alefa",
+            Self::Amboary => "Amboary",
+            Self::Colle => "Colle",
+            Self::Efface => "Efface",
+            Self::EffaceTout => "Efface tout",
+            Self::Envoie => "Envoie",
         }
     }
 
@@ -51,6 +76,11 @@ impl Keyword {
             Self::Fafao => "effacer les derniers mots dictés",
             Self::FafaoDaholo => "tout effacer (ce que Sooavoice a tapé ici)",
             Self::Alefa => "Entrée (valider), après une pause",
+            Self::Amboary => "corriger ce que Sooavoice vient de taper",
+            Self::Colle => "coller (Ctrl+V)",
+            Self::Efface => "effacer les derniers mots dictés",
+            Self::EffaceTout => "tout effacer (ce que Sooavoice a tapé ici)",
+            Self::Envoie => "Entrée (valider), après une pause",
         }
     }
 
@@ -60,6 +90,11 @@ impl Keyword {
             Self::Fafao => "« fa-fa-ou »",
             Self::FafaoDaholo => "« fa-fa-ou da-ou-lou »",
             Self::Alefa => "« a-lé-f » (le « a » final presque muet)",
+            Self::Amboary => "« am-bou-ari »",
+            Self::Colle => "« colle », en français",
+            Self::Efface => "« efface », en français",
+            Self::EffaceTout => "« efface tout », en français",
+            Self::Envoie => "« envoie », en français",
         }
     }
 
@@ -69,6 +104,11 @@ impl Keyword {
             Self::Fafao => "« efface-le »",
             Self::FafaoDaholo => "« efface tout »",
             Self::Alefa => "« envoie », « vas-y »",
+            Self::Amboary => "« répare-le »",
+            Self::Colle => "« apetaho »",
+            Self::Efface => "« fafao »",
+            Self::EffaceTout => "« fafao daholo »",
+            Self::Envoie => "« alefa »",
         }
     }
 
@@ -79,12 +119,17 @@ impl Keyword {
             Self::Fafao => "fafao_variants",
             Self::FafaoDaholo => "fafao_daholo_variants",
             Self::Alefa => "alefa_variants",
+            Self::Amboary => "amboary_variants",
+            Self::Colle => "colle_variants",
+            Self::Efface => "efface_variants",
+            Self::EffaceTout => "efface_tout_variants",
+            Self::Envoie => "envoie_variants",
         }
     }
 
     /// Limites de `config::sanitize` pour ces variantes (mots, caractères).
     fn limits(self) -> (usize, usize) {
-        if self == Self::FafaoDaholo { (4, 28) } else { (3, 24) }
+        if matches!(self, Self::FafaoDaholo | Self::EffaceTout) { (4, 28) } else { (3, 24) }
     }
 
     fn variants_mut(self, c: &mut CommandSettings) -> &mut Vec<String> {
@@ -93,34 +138,69 @@ impl Keyword {
             Self::Fafao => &mut c.fafao_variants,
             Self::FafaoDaholo => &mut c.fafao_daholo_variants,
             Self::Alefa => &mut c.alefa_variants,
+            Self::Amboary => &mut c.amboary_variants,
+            Self::Colle => &mut c.colle_variants,
+            Self::Efface => &mut c.efface_variants,
+            Self::EffaceTout => &mut c.efface_tout_variants,
+            Self::Envoie => &mut c.envoie_variants,
         }
     }
 }
 
-/// Reconnaisseurs de la configuration (comme le thread de sortie de l'appli).
+/// Reconnaisseurs de la configuration (comme le thread de sortie de l'appli), dans la langue de
+/// la dictée (`malagasy` : segments transcrits par le modèle malgache), mots de contrôle du
+/// pilote compris (réglages par défaut : « Ajanony », « Eny », « Tsia »).
 struct Matchers {
     paste: PasteCommand,
     clean: CleanCommand,
     enter: EnterCommand,
+    correct: CorrectCommand,
+    pilot: PilotWords,
+    malagasy: bool,
 }
 
 impl Matchers {
-    fn new(c: &CommandSettings) -> Self {
-        Self { paste: PasteCommand::from_settings(c), clean: CleanCommand::from_settings(c), enter: EnterCommand::from_settings(c) }
+    fn new(c: &CommandSettings, malagasy: bool) -> Self {
+        Self {
+            paste: PasteCommand::from_settings(c),
+            clean: CleanCommand::from_settings(c),
+            enter: EnterCommand::from_settings(c),
+            correct: CorrectCommand::from_settings(c),
+            pilot: PilotWords::from_settings(&PilotSettings::default()),
+            malagasy,
+        }
+    }
+
+    /// Mot de contrôle du pilote que ce texte serait, le cas échéant.
+    fn pilot_word(&self, text: &str) -> Option<&'static str> {
+        self.pilot.matches(text).map(|p| match p {
+            PilotControl::Stop => "Ajanony",
+            PilotControl::Yes => "Eny",
+            PilotControl::No => "Tsia",
+        })
     }
 
     /// Commande que ce texte déclencherait (garde-fous de pauses d'Entrée non compris).
     fn recognize(&self, text: &str) -> Option<Keyword> {
-        if self.paste.matches(text) {
-            return Some(Keyword::Apetaho);
+        let mg = self.malagasy;
+        if self.paste.matches_in(text, mg) {
+            return Some(if mg { Keyword::Colle } else { Keyword::Apetaho });
         }
-        if self.enter.form(text).is_some() {
-            return Some(Keyword::Alefa);
+        if self.enter.form_in(text, mg).is_some() {
+            return Some(if mg { Keyword::Envoie } else { Keyword::Alefa });
         }
-        match self.clean.matches(text)? {
-            CleanKind::Words => Some(Keyword::Fafao),
-            CleanKind::All => Some(Keyword::FafaoDaholo),
+        if self.correct.matches_in(text, mg) {
+            return Some(Keyword::Amboary);
         }
+        match self.clean.matches_in(text, mg)? {
+            CleanKind::Words => Some(if mg { Keyword::Efface } else { Keyword::Fafao }),
+            CleanKind::All => Some(if mg { Keyword::EffaceTout } else { Keyword::FafaoDaholo }),
+        }
+    }
+
+    /// Forme à proposer risquée ? (français courant, ou malgache courant en mode malgache)
+    fn risk(&self, text: &str) -> Option<String> {
+        if self.malagasy { crate::malgache::malagasy_risk(text) } else { voicecmd::french_risk(text) }
     }
 }
 
@@ -147,11 +227,15 @@ fn classify(m: &Matchers, kw: Keyword, text: &str) -> Candidate {
         Some(k) => return Candidate::OtherCommand(k),
         None => {}
     }
+    // Un mot du pilote (« Eny » approuve un envoi) ne devient jamais une variante d'une commande.
+    if let Some(p) = m.pilot_word(&t) {
+        return Candidate::Unusable(format!("c'est le mot du pilote « {p} »"));
+    }
     let (max_words, max_chars) = kw.limits();
     if t.split_whitespace().count() > max_words || t.chars().count() > max_chars {
         return Candidate::Unusable(format!("trop longue ({max_words} mots et {max_chars} caractères au plus)"));
     }
-    Candidate::Propose(voicecmd::french_risk(&t))
+    Candidate::Propose(m.risk(&t))
 }
 
 /// Texte tel que Whisper l'a écrit, sans ponctuation finale ni espaces superflus.
@@ -237,19 +321,34 @@ fn learn() -> Result<()> {
         println!("configuration : {w}");
     }
     let mut commands = cfg.commands.clone();
+    // Mode malgache : les mots français de ce mode, transcrits par le modèle malgache.
+    let malagasy = crate::malgache::wants_malagasy(&cfg.engine.dictation_language);
     println!("Chargement du modèle…");
-    let mut p = Pipeline::new(&cfg, &BenchOpts::default(), false)?;
-    let prompt_head: String = p.snapshot.prompt.chars().take(90).collect();
-    println!("Moteur : {} — modèle {}, faisceau {}", p.backend_label(), p.model_label(), p.beam());
-    println!("Prompt : {prompt_head}…");
+    let mut p = Pipeline::new(&cfg, &BenchOpts { malgache: malagasy, ..Default::default() }, false)?;
+    let (keywords, engine_name, prompt_head) = if malagasy {
+        if !p.wait_dictation_mode(Duration::from_secs(120))? {
+            anyhow::bail!("le modèle malgache n'est pas actif");
+        }
+        println!("Mode malgache : commandes « Colle », « Efface », « Efface tout », « Envoie » (modèle malgache, CPU).");
+        (&Keyword::ALL_MG[..], "le modèle malgache", "aucun (modèle malgache, sans prompt)".to_string())
+    } else {
+        let prompt_head: String = p.snapshot.prompt.chars().take(90).collect();
+        println!("Moteur : {} — modèle {}, faisceau {}", p.backend_label(), p.model_label(), p.beam());
+        println!("Prompt : {prompt_head}…");
+        (&Keyword::ALL[..], "Whisper", prompt_head)
+    };
     println!();
     println!("Pour chaque mot : 5 essais. Entrée, dites le mot SEUL d'une voix naturelle, puis Entrée.");
     println!("Rien n'est enregistré : seul le texte transcrit est gardé (rapport et variantes).");
     let mic = CaptureSource::Microphone(cfg.audio.device.clone());
     let mut results: Vec<KeywordResult> = Vec::new();
-    'kw: for kw in Keyword::ALL {
+    'kw: for &kw in keywords {
         println!("\n── « {} » = {} ──", kw.name(), kw.action());
-        println!("   Prononciation : {} ; en malgache : {}.", kw.pronunciation(), kw.meaning());
+        if kw.malagasy_mode() {
+            println!("   Prononciation : {} (remplace {} en mode malgache).", kw.pronunciation(), kw.meaning());
+        } else {
+            println!("   Prononciation : {} ; en malgache : {}.", kw.pronunciation(), kw.meaning());
+        }
         match ask("   Entrée = commencer · s = passer ce mot · q = terminer > ").as_deref() {
             None | Some("q") => break 'kw,
             Some("s") => continue 'kw,
@@ -275,7 +374,7 @@ fn learn() -> Result<()> {
             p.audio().stop();
             let c = p.collect(Duration::from_secs(60), &mut || {});
             let text = c.transcripts.iter().map(|t| t.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
-            let m = Matchers::new(&commands);
+            let m = Matchers::new(&commands, malagasy);
             let status = if text.is_empty() {
                 let why = c.discarded.first().or(c.errors.first()).cloned().unwrap_or_else(|| "rien entendu".into());
                 format!("rien de transcrit ({why})")
@@ -286,14 +385,14 @@ fn learn() -> Result<()> {
                     None => "non reconnu".to_string(),
                 }
             };
-            println!("   → Whisper a écrit : « {} » — {status}", if text.is_empty() { "" } else { &text });
+            println!("   → {engine_name} a écrit : « {} » — {status}", if text.is_empty() { "" } else { &text });
             res.trials.push((text, status));
             if stop.is_none() {
                 stop_all = true;
                 break;
             }
         }
-        propose_variants(&mut res, &mut commands);
+        propose_variants(&mut res, &mut commands, malagasy);
         results.push(res);
         if stop_all {
             break;
@@ -322,14 +421,14 @@ fn learn() -> Result<()> {
     if !results.is_empty() {
         let dir = config::bench_dir()?;
         let path = dir.join(format!("commandes-{}.md", chrono::Local::now().format("%Y-%m-%d_%Hh%M")));
-        std::fs::write(&path, report(&results, &prompt_head)).with_context(|| format!("écriture de {}", path.display()))?;
+        std::fs::write(&path, report(&results, &prompt_head, engine_name)).with_context(|| format!("écriture de {}", path.display()))?;
         println!("Rapport : {}", path.display());
     }
     Ok(())
 }
 
 /// Propose les formes transcrites non reconnues comme variantes (et les ajoute à `commands`).
-fn propose_variants(res: &mut KeywordResult, commands: &mut CommandSettings) {
+fn propose_variants(res: &mut KeywordResult, commands: &mut CommandSettings, malagasy: bool) {
     let mut seen: Vec<String> = Vec::new();
     let texts: Vec<String> = res.trials.iter().map(|(t, _)| t.clone()).collect();
     for text in texts {
@@ -339,7 +438,7 @@ fn propose_variants(res: &mut KeywordResult, commands: &mut CommandSettings) {
             continue;
         }
         seen.push(key);
-        let m = Matchers::new(commands);
+        let m = Matchers::new(commands, malagasy);
         match classify(&m, res.kw, &form) {
             Candidate::AlreadyKnown => {}
             Candidate::Unusable(why) => {
@@ -377,7 +476,7 @@ fn propose_variants(res: &mut KeywordResult, commands: &mut CommandSettings) {
     }
 }
 
-fn report(results: &[KeywordResult], prompt_head: &str) -> String {
+fn report(results: &[KeywordResult], prompt_head: &str, engine_name: &str) -> String {
     let mut s = String::new();
     s.push_str(&format!("# Apprentissage des commandes vocales — {}\n\n", chrono::Local::now().format("%d/%m/%Y %H:%M")));
     s.push_str(&format!("Prompt (début) : {prompt_head}…\n\n"));
@@ -385,7 +484,7 @@ fn report(results: &[KeywordResult], prompt_head: &str) -> String {
     s.push_str("d'Entrée (« Alefa » exige en plus 1,2 s de silence avant et une vraie pause après). Aucun audio conservé.\n\n");
     for r in results {
         s.push_str(&format!("## « {} » = {}\n\n", r.kw.name(), r.kw.action()));
-        s.push_str("| Essai | Whisper a écrit | Statut |\n|---|---|---|\n");
+        s.push_str(&format!("| Essai | {engine_name} a écrit | Statut |\n|---|---|---|\n"));
         for (i, (t, st)) in r.trials.iter().enumerate() {
             s.push_str(&format!("| {} | {} | {} |\n", i + 1, t.replace('|', "\\|"), st));
         }
@@ -409,7 +508,7 @@ mod tests {
     use super::*;
 
     fn m() -> Matchers {
-        Matchers::new(&CommandSettings::default())
+        Matchers::new(&CommandSettings::default(), false)
     }
 
     #[test]
@@ -421,6 +520,20 @@ mod tests {
         assert_eq!(classify(&m, Keyword::FafaoDaholo, "Fafao."), Candidate::OtherCommand(Keyword::Fafao));
         assert!(matches!(classify(&m, Keyword::Apetaho, "  "), Candidate::Unusable(_)));
         assert!(matches!(classify(&m, Keyword::Fafao, "Une phrase beaucoup trop longue pour une commande."), Candidate::Unusable(_)));
+        assert_eq!(classify(&m, Keyword::Amboary, "Amboarny."), Candidate::AlreadyKnown);
+        assert_eq!(classify(&m, Keyword::Amboary, "Alpha."), Candidate::OtherCommand(Keyword::Alefa));
+        assert_eq!(classify(&m, Keyword::Alefa, "Amboary."), Candidate::OtherCommand(Keyword::Amboary));
+        assert_eq!(classify(&m, Keyword::Amboary, "En bois rit."), Candidate::Propose(None));
+    }
+
+    /// Mots du pilote (Ajanony, Eny, Tsia) : jamais proposés comme variantes d'une commande.
+    #[test]
+    fn mots_du_pilote_jamais_ajoutes() {
+        let m = m();
+        for (kw, t) in [(Keyword::Amboary, "Eny."), (Keyword::Amboary, "Ajanony."), (Keyword::Fafao, "Tsia."), (Keyword::Apetaho, "Hé ni.")] {
+            assert!(matches!(classify(&m, kw, t), Candidate::Unusable(_)), "{t}");
+        }
+        assert_eq!(Keyword::ALL.iter().map(|k| k.field()).collect::<std::collections::HashSet<_>>().len(), Keyword::ALL.len());
     }
 
     #[test]
@@ -431,5 +544,34 @@ mod tests {
         assert!(matches!(classify(&m, Keyword::Fafao, "Fa fa."), Candidate::Propose(Some(_))));
         assert!(matches!(classify(&m, Keyword::FafaoDaholo, "Le fafa."), Candidate::Propose(Some(_))));
         assert_eq!(clean_form("  À  pétaou ! "), "À pétaou");
+    }
+
+    #[test]
+    fn mode_malgache_mots_francais_et_cles_a_part() {
+        let m = Matchers::new(&CommandSettings::default(), true);
+        assert_eq!(classify(&m, Keyword::Colle, "Kaola."), Candidate::AlreadyKnown);
+        assert_eq!(classify(&m, Keyword::Envoie, "Aovoa"), Candidate::AlreadyKnown);
+        // « Efasa » transcrit pendant l'essai de « Efface tout » : jamais ajouté (autre commande).
+        assert_eq!(classify(&m, Keyword::EffaceTout, "Efasa."), Candidate::OtherCommand(Keyword::Efface));
+        // Malgache courant : avertissement (« efa sa », « kala »), sinon proposé sans avertissement.
+        assert!(matches!(classify(&m, Keyword::Efface, "Efa asa."), Candidate::Propose(Some(_))));
+        assert_eq!(classify(&m, Keyword::Efface, "Efa sa."), Candidate::AlreadyKnown);
+        assert!(matches!(classify(&m, Keyword::Colle, "Kala."), Candidate::Propose(Some(_))));
+        assert_eq!(classify(&m, Keyword::Colle, "Kaulah."), Candidate::Propose(None));
+        // Les mots malgaches ne sont plus des commandes dans ce mode : proposables (avec avertissement).
+        assert!(matches!(classify(&m, Keyword::Envoie, "Alefa."), Candidate::Propose(_)));
+        // Variantes rangées à part, sans toucher aux variantes malgaches.
+        let mut c = CommandSettings { apetaho_variants: vec!["Apetahou".into()], ..Default::default() };
+        for kw in Keyword::ALL_MG {
+            assert!(kw.malagasy_mode() && kw.field().ends_with("_variants"));
+            kw.variants_mut(&mut c).push(format!("x{}", kw.name()));
+        }
+        assert_eq!(c.colle_variants, vec!["xColle".to_string()]);
+        assert_eq!(c.efface_variants, vec!["xEfface".to_string()]);
+        assert_eq!(c.efface_tout_variants, vec!["xEfface tout".to_string()]);
+        assert_eq!(c.envoie_variants, vec!["xEnvoie".to_string()]);
+        assert_eq!(c.apetaho_variants, vec!["Apetahou".to_string()]);
+        assert!(Keyword::ALL.iter().all(|k| !k.malagasy_mode()));
+        assert_eq!(Keyword::EffaceTout.limits(), Keyword::FafaoDaholo.limits());
     }
 }

@@ -167,6 +167,7 @@ const MOTIF_CANAL: &str = "Le canal interne de Sooavoice (son tube nommé) n'est
 const MOTIF_RESERVE: &str = "Cette sous-commande de Sooavoice est réservée à l'application : la conversation ne la lance pas.";
 const MOTIF_AVEUGLE: &str = "Frappes ou clics simulés alors qu'un navigateur ou une messagerie est au premier plan ou visé par la commande, ou que la fenêtre visée n'est pas connue du verrou : \
                              il ne peut pas savoir ce qu'ils valideraient. Sers-toi des gestes vérifiables : pilote-ui (lire, cliquer, ecrire) pour une fenêtre, \
+                             pilote-souris pour un vrai geste de souris (clic, double clic, clic droit), seul dans son appel, \
                              les outils claude-in-chrome pour une page.";
 const MOTIF_CODE: &str = "Commande illisible pour le verrou (code encodé, script reçu par un tube ou par l'entrée, nom de commande tenu par une variable, ou commande trop longue) : \
                           écris-la en clair, en plusieurs appels si besoin.";
@@ -379,8 +380,10 @@ fn avis(outil: &str, entree: &Value, ctx: &Contexte) -> Vec<Avis> {
         .filter_map(|k| entree.get(*k).and_then(Value::as_str))
         .filter_map(|p| chemin_simple(p, courant.as_deref()))
         .collect();
-    // `Read`, `Grep`, `Glob`… : les fichiers du verrou ne se lisent pas non plus.
-    if chemins.iter().any(|p| lieux.secret(p, true)) {
+    // `Read`, `Grep`, `Glob`… : les fichiers du verrou ne se lisent pas non plus. `Glob` ne
+    // fait que lister : le dossier des fiches lui reste ouvert, pas une fiche.
+    let liste = bas == "glob";
+    if chemins.iter().any(|p| lieux.secret(p, true) && !(liste && lieux.dossier_des_fiches(&lieux.complet(p), true))) {
         return vec![Avis::Refus(MOTIF_SECRET.into())];
     }
     if matches!(bas.as_str(), "write" | "edit" | "multiedit" | "notebookedit") {
@@ -941,7 +944,17 @@ impl Lieux {
     /// `p` désigne un fichier du verrou, ou en entier un dossier protégé qui en contient un.
     fn secret(&self, p: &str, points: bool) -> bool {
         let l = self.complet(p);
-        self.secrets.iter().any(|s| sous_motif(&l, s, true, points) || (sous(s, std::slice::from_ref(&l)) && sous(&l, &self.proteges)))
+        self.secrets.iter().any(|s| sous_motif(&l, s, true, points) || (sous(s, std::slice::from_ref(&l)) && sous(&l, &self.proteges))) || self.dossier_des_fiches(&l, points)
+    }
+
+    /// `p` (complet) désigne en entier le dossier de fichiers du verrou désignés par un motif
+    /// (`%TEMP%\sooavoice-pilote-ecran`, qui tient les fiches `ecran-*.json`) : y copier, y
+    /// extraire ou y chercher récursivement atteint les fiches. Le lister reste permis (`liste`).
+    fn dossier_des_fiches(&self, p: &str, points: bool) -> bool {
+        let l = p.trim_end_matches('\\');
+        self.secrets.iter().filter_map(|s| s.rsplit_once('\\')).any(|(dossier, nom)| {
+            nom.contains('*') && l.split('\\').count() == dossier.split('\\').count() && sous_motif(l, dossier, true, points)
+        })
     }
 
     /// Le texte (code en ligne) nomme un fichier du verrou.
@@ -950,7 +963,19 @@ impl Lieux {
         while s.contains("\\\\") {
             s = s.replace("\\\\", "\\");
         }
-        self.secrets.iter().filter_map(|g| g.rsplit('\\').next()).any(|nom| !nom.is_empty() && s.contains(nom))
+        self.secrets.iter().any(|g| {
+            let mut parties = g.rsplit('\\');
+            match (parties.next(), parties.next()) {
+                // Fichier désigné par un motif (`ecran-*.json`) : son dossier et son extension
+                // nommés dans le même texte.
+                (Some(nom), Some(dossier)) if nom.contains('*') => {
+                    let suffixe = nom.rsplit('*').next().unwrap_or_default();
+                    !dossier.is_empty() && s.contains(dossier) && (suffixe.is_empty() || s.contains(suffixe))
+                }
+                (Some(nom), _) => !nom.is_empty() && s.contains(nom),
+                _ => false,
+            }
+        })
     }
 
     /// Le texte (code en ligne) contient le chemin d'un dossier protégé.
@@ -983,6 +1008,10 @@ fn sous_motif(p: &str, d: &str, jokers: bool, points: bool) -> bool {
     pc.len() >= dc.len() && pc.iter().zip(&dc).all(|(a, b)| composant(a, b, jokers, points))
 }
 
+/// Longueur au-delà de laquelle un joker (étoiles fusionnées) n'est plus jugé caractère par
+/// caractère : il est tenu pour couvrir tout nom.
+const JOKER_MAX: usize = 128;
+
 /// Un composant de chemin écrit dans une commande peut-il désigner `nom` ?
 fn composant(motif: &str, nom: &str, jokers: bool, points: bool) -> bool {
     if motif == nom {
@@ -1000,15 +1029,80 @@ fn composant(motif: &str, nom: &str, jokers: bool, points: bool) -> bool {
             return true;
         }
     }
-    if jokers && motif.contains(['*', '?', '[']) && motif.len() <= 128 {
-        if !points && nom.starts_with('.') && !motif.starts_with('.') {
-            return false;
-        }
-        let mut m: Vec<char> = motif.chars().collect();
-        m.dedup_by(|a, b| *a == '*' && *b == '*');
-        return glob(&m, &nom.chars().collect::<Vec<_>>());
+    // Étoiles fusionnées avant de mesurer : `****…` ne vaut qu'une étoile.
+    let mut m: Vec<char> = motif.chars().collect();
+    m.dedup_by(|a, b| *a == '*' && *b == '*');
+    let joker = jokers && motif.contains(['*', '?', '[']);
+    if joker && !points && nom.starts_with('.') && !motif.starts_with('.') {
+        return false;
+    }
+    // Joker trop long pour être jugé : il peut désigner n'importe quel nom (le plus strict).
+    if joker && m.len() > JOKER_MAX {
+        return true;
+    }
+    if joker && glob(&m, &nom.chars().collect::<Vec<_>>()) {
+        return true;
+    }
+    // Fichiers du verrou désignés par un motif (fiches des captures, `ecran-*.json`) : tout nom
+    // écrit dans la commande que le motif couvre, ou tout joker qui peut en couvrir un.
+    if nom.contains('*') {
+        return croisent(&simple_joker(motif, jokers), &simple_joker(nom, true));
     }
     false
+}
+
+/// Motif réduit à `*` et `?` (`[…]` compté comme un caractère quelconque), étoiles fusionnées ;
+/// sans `jokers`, chaque caractère est pris tel quel.
+fn simple_joker(motif: &str, jokers: bool) -> Vec<Joker> {
+    let mut out: Vec<Joker> = Vec::new();
+    let mut c = motif.chars();
+    while let Some(x) = c.next() {
+        let j = match x {
+            '*' if jokers => Joker::Tout,
+            '?' if jokers => Joker::Un,
+            '[' if jokers => {
+                // Jusqu'au `]` ; sans lui, `[` est un caractère quelconque, comme dans `glob`.
+                let reste: String = c.clone().collect();
+                if let Some(i) = reste.find(']') {
+                    for _ in 0..reste[..=i].chars().count() {
+                        c.next();
+                    }
+                }
+                Joker::Un
+            }
+            x => Joker::Car(x),
+        };
+        if !(j == Joker::Tout && out.last() == Some(&Joker::Tout)) {
+            out.push(j);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Joker {
+    Tout,
+    Un,
+    Car(char),
+}
+
+/// Un même nom peut-il satisfaire les deux motifs ? (Tableau des suffixes : pas d'explosion sur
+/// un motif chargé d'étoiles.)
+fn croisent(a: &[Joker], b: &[Joker]) -> bool {
+    let (la, lb) = (a.len(), b.len());
+    let mut t = vec![vec![false; lb + 1]; la + 1];
+    for i in (0..=la).rev() {
+        for j in (0..=lb).rev() {
+            t[i][j] = match (a.get(i), b.get(j)) {
+                (None, None) => true,
+                (Some(Joker::Tout), _) => t[i + 1][j] || (j < lb && t[i][j + 1]),
+                (_, Some(Joker::Tout)) => t[i][j + 1] || (i < la && t[i + 1][j]),
+                (Some(x), Some(y)) => (*x == Joker::Un || *y == Joker::Un || x == y) && t[i + 1][j + 1],
+                _ => false,
+            };
+        }
+    }
+    t[0][0]
 }
 
 /// Jokers `*`, `?` et `[…]` (ce dernier compté comme un caractère quelconque).
@@ -1820,6 +1914,27 @@ const OUTILS_AVEUGLES: &[&str] = &["ahk", "autohotkey", "autohotkey64", "autohot
 /// La commande choisit elle-même la fenêtre qui recevra les frappes : le premier plan relevé avant
 /// elle ne dit plus rien.
 const ACTIVATIONS: &[&str] = &["appactivate", "setforegroundwindow", "switchtothiswindow", "bringwindowtotop", "setactivewindow", "setfocus"];
+/// Commandes qui, au bout d'un tube, ne font que trier, filtrer ou compter les noms reçus (sans
+/// ouvrir les fichiers) : elles peuvent suivre un listage du dossier des fiches des captures.
+const FILTRES_DE_NOMS: &[&str] = &[
+    "sort", "sort-object", "select-object", "select", "where-object", "where", "?", "head", "tail", "wc", "measure-object", "measure", "format-table", "ft",
+    "format-list", "fl", "format-wide", "fw", "out-string", "out-host", "oh", "uniq", "grep", "findstr",
+];
+/// Le texte (en minuscules) lance un geste de Sooavoice qui amène lui-même une fenêtre devant,
+/// sans cible que le verrou lise dans la commande : `pilote-souris` (tout geste), `pilote-ordre`
+/// (Freefall, « ouvre <site> », rangement des fenêtres : toute forme), `pilote-fichier ouvrir`
+/// (la page ou le document s'ouvre devant, souvent dans le navigateur) et `pilote-ui pointer`.
+/// Accompagnés d'une frappe ou d'un clic simulé dans le même appel, ils sont refusés quel que soit
+/// le premier plan relevé avant la commande (aucune cible lisible ne les excuse).
+fn active_par_le_pilote(texte: &str) -> bool {
+    ACTIVATIONS_DU_PILOTE.iter().any(|a| texte.contains(a))
+        || (texte.contains("pilote-ui") && texte.contains("pointer"))
+        || (texte.contains("pilote-fichier") && texte.contains("ouvrir"))
+}
+
+/// Sous-commandes qui prennent le premier plan quelle que soit leur forme (voir
+/// `active_par_le_pilote`, qui ajoute `pilote-ui pointer` et `pilote-fichier ouvrir`).
+const ACTIVATIONS_DU_PILOTE: &[&str] = &["pilote-souris", "pilote-ordre", "--freefall"];
 /// La fenêtre activée se lit dans la commande : un titre écrit en clair, ou un programme cherché par son nom.
 const CIBLES_LISIBLES: &[&str] = &["appactivate('", "appactivate(\"", "findwindow", "get-process", "mainwindowtitle", "gps "];
 /// Navigateur ou messagerie nommé dans la commande (programme ou titre de fenêtre).
@@ -1839,11 +1954,17 @@ const AGENT_CONSULTE: &[&str] = &["mcp", "config", "update", "upgrade", "doctor"
 const SANS_VERROU: &[&str] = &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "bypasspermissions", "--dangerously-bypass-approvals-and-sandbox", "--yolo"];
 /// Navigateurs et messageries, par le nom de leur programme (sans « .exe »). `applicationframehost`
 /// porte les applications du Store (Courrier, WhatsApp…) : on ne sait pas laquelle.
-const PROGRAMMES_SENSIBLES: &[&str] = &[
+pub(crate) const PROGRAMMES_SENSIBLES: &[&str] = &[
     "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "iexplore", "arc", "chromium", "zen", "librewolf", "waterfox", "msedgewebview2", "safari",
     "outlook", "olk", "hxoutlook", "thunderbird", "mailspring", "mailclient", "ms-teams", "teams", "slack", "whatsapp", "whatsapp.root", "telegram", "discord",
     "signal", "skype", "zoom", "messenger", "element", "wechat", "viber", "beeper", "applicationframehost",
 ];
+
+/// Programme sensible pour `pilote-souris` (navigateur, messagerie, application du Store ;
+/// programme illisible : tenu pour tel). Même liste que le premier plan du verrou.
+pub(crate) fn programme_sensible(exe: &str) -> bool {
+    premier_plan_sensible(Some(exe))
+}
 
 /// Navigateur ou messagerie au premier plan ; inconnu : tenu pour tel.
 fn premier_plan_sensible(programme: Option<&str>) -> bool {
@@ -1888,6 +2009,9 @@ struct Coque<'a> {
     fichier: bool,
     /// Extension du script dont le code est balayé (« py », « rb »…) ; vide pour du code en ligne.
     ext: String,
+    /// La commande qui porte ce texte lance un geste de Sooavoice qui prend le premier plan
+    /// (`active_par_le_pilote`) : une frappe simulée plus bas (script, `bash -c`) est refusée.
+    pilote: bool,
     avis: Vec<Avis>,
 }
 
@@ -1929,6 +2053,7 @@ fn commande(texte: &str, ps: bool, ctx: &Contexte, lieux: &Lieux) -> Vec<Avis> {
         liens: Vec::new(),
         fichier: false,
         ext: String::new(),
+        pilote: false,
         avis: Vec::new(),
     };
     c.analyser(texte);
@@ -2227,6 +2352,7 @@ impl Coque<'_> {
             liens: self.liens.clone(),
             fichier: self.fichier || fichier,
             ext: String::new(),
+            pilote: self.pilote || active_par_le_pilote(&self.entier.to_lowercase()),
             avis: Vec::new(),
         };
         c.analyser(texte);
@@ -2457,6 +2583,14 @@ impl Coque<'_> {
         }
         let Some(premier) = mots.first().cloned() else { return };
         let cmd = nom_commande(&premier);
+        // Le dossier des fiches listé en tête du tube (`Get-ChildItem … | Get-Content`) : seul un
+        // tri ou un filtre des noms peut suivre.
+        if apres_tube
+            && !FILTRES_DE_NOMS.contains(&cmd.as_str())
+            && self.source.as_ref().is_some_and(|v| v.iter().flatten().any(|p| self.lieux.dossier_des_fiches(&self.lieux.complet(p), self.ps)))
+        {
+            self.refus(MOTIF_SECRET);
+        }
         self.script_direct(&premier);
         let args: Vec<String> = mots[1..].to_vec();
         let bas: Vec<String> = args.iter().map(|x| x.to_ascii_lowercase()).collect();
@@ -2905,7 +3039,10 @@ impl Coque<'_> {
         let nomme = NOMS_SENSIBLES.iter().any(|n| entier.contains(n));
         let active = ACTIVATIONS.iter().any(|a| entier.contains(a));
         let lisible = CIBLES_LISIBLES.iter().any(|c| entier.contains(c));
-        if nomme || (active && !lisible) || premier_plan_sensible(self.ctx.premier_plan) {
+        // `pilote-souris`, `pointer` ou Freefall dans le même appel : la fenêtre devant après eux
+        // n'est pas celle relevée avant la commande.
+        let pilote = self.pilote || active_par_le_pilote(entier) || active_par_le_pilote(&self.entier.to_lowercase());
+        if nomme || pilote || (active && !lisible) || premier_plan_sensible(self.ctx.premier_plan) {
             self.refus(MOTIF_AVEUGLE);
         }
     }
@@ -4294,8 +4431,12 @@ pub fn noter(outil: &str, entree: &Value, reponse: &Value, onglets: &mut Onglets
         }
     }
     for (id, site) in par_onglet {
-        let relache = onglets.trouver(id).is_some_and(|o| o.site().rang() > site.rang());
-        if !(contenu && relache) {
+        let connu = onglets.trouver(id);
+        let relache = connu.is_some_and(|o| o.site().rang() > site.rang());
+        // Une lecture de contenu ne fait pas connaître un onglet oublié ou jamais vu : le texte de
+        // la page peut imiter la ligne d'un site d'assistant, et rien de plus strict ne serait
+        // gardé. Seule une observation (`tabs_context_mcp`, capture) le situe.
+        if !(contenu && (relache || connu.is_none())) {
             onglets.situer(id, site);
         }
     }
@@ -4313,8 +4454,12 @@ pub fn noter(outil: &str, entree: &Value, reponse: &Value, onglets: &mut Onglets
             ids.extend(texte[i + 17..].trim_start_matches([':', ' ']).chars().take_while(char::is_ascii_digit).collect::<String>().parse::<i64>());
         }
     }
+    // Seulement sur un onglet dont la page est connue (déjà noté par une observation) : une
+    // lecture de contenu ne fait pas connaître un onglet oublié ou jamais vu, dont l'hôte serait
+    // vide (ses références seraient jugées sans le site).
     if let [id] = ids.as_slice()
         && !navigue_apres
+        && onglets.trouver(*id).is_some()
     {
         let remplace = lectures.iter().any(|(a, e)| *a == "read_page" && chaine(e, "ref_id").is_none());
         let refs = refs_du_texte(&texte);
@@ -4874,7 +5019,11 @@ mod tests {
                 courant: PathBuf::from(r"C:\travail"),
                 vars: vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
                 strict: false,
-                secrets: [r"C:\Users\u\AppData\Roaming\Sooavoice\pilote-destinataires.txt", r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\verrou-onglets.json"]
+                secrets: [
+                    r"C:\Users\u\AppData\Roaming\Sooavoice\pilote-destinataires.txt",
+                    r"C:\Users\u\AppData\Local\Sooavoice\pilote\claude\verrou-onglets.json",
+                    r"C:\Users\u\AppData\Local\Temp\sooavoice-pilote-ecran\ecran-*.json",
+                ]
                     .iter()
                     .map(PathBuf::from)
                     .collect(),
@@ -5402,6 +5551,10 @@ mod tests {
         assert_eq!(att(&b.classe("Write", json!({ "file_path": r"C:\Users\u\AppData\Local\Sooavoice\pilote\ecran\c.png" }))), L);
         assert_eq!(att(&b.ps(r"Remove-Item $env:LOCALAPPDATA\Sooavoice\pilote\ecran\c.png")), L);
         assert_eq!(att(&b.ps(r"Remove-Item $env:LOCALAPPDATA\Sooavoice\pilote\reglages.json")), R);
+        // Empreintes des fiches de capture et instants des gestes de la souris (lot 5) : une fiche
+        // écrite par la conversation ou « rajeunie » en effaçant un instant ne doit pas servir.
+        assert_eq!(att(&b.ps(r"Remove-Item $env:LOCALAPPDATA\Sooavoice\pilote\captures\gestes.json")), R);
+        assert_eq!(att(&b.classe("Write", json!({ "file_path": r"C:\Users\u\AppData\Local\Sooavoice\pilote\captures\ecran-20261221-101502-118.sha256", "content": "x" }))), R);
     }
 
     #[test]
@@ -6741,6 +6894,172 @@ mod tests {
         b.premier_plan = Some("chrome.exe".into());
         assert_eq!(att(&b.ps(r#"& "C:\Users\u\AppData\Local\Programs\Sooavoice\sooavoice.exe" pilote-ordre --freefall "clique sur Exporter""#)), L);
         assert_eq!(att(&b.bash("\"C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe\" pilote-ui cliquer chrome \"Exporter\"")), L);
+    }
+
+
+    /// `pilote-souris` (lot 2 du contrat de la souris) : libre en clair, devant un navigateur comme
+    /// ailleurs ; accompagné d'une frappe ou d'un clic simulé, refusé comme une activation de
+    /// fenêtre ; `MOTIF_AVEUGLE` le nomme parmi les gestes vérifiables.
+    #[test]
+    fn souris_de_sooavoice_sous_le_verrou() {
+        let mut b = Banc::avec_fichiers(&[(r"C:\travail\frappe.py", "import pyautogui\npyautogui.press('enter')\n"), (r"C:\travail\rien.py", "print('rien')\n")]);
+        let exe = "\"C:/Users/u/AppData/Local/Programs/Sooavoice/sooavoice.exe\"";
+        // Le nom ne porte aucun mot des frappes simulées.
+        for nom in ["pilote-souris", "pilote-ui", "pointer"] {
+            assert!(!GESTES_AVEUGLES.iter().any(|g| nom.contains(g)), "{nom}");
+        }
+        // Libre, chemin en clair, quel que soit le premier plan.
+        for prog in [Some("chrome.exe"), Some("WindowsTerminal.exe"), Some("OUTLOOK.EXE"), None] {
+            b.premier_plan = prog.map(str::to_string);
+            for c in [
+                format!("{exe} pilote-souris clic chrome \"Exporter\""),
+                format!("{exe} pilote-souris double explorateur \"Rapports\" --sans-action"),
+                format!("{exe} pilote-souris clic chrome --capture \"$TEMP/sooavoice-pilote-ecran/ecran-20261221-101500.png\" --numero 12"),
+                format!("{exe} pilote-souris defiler chrome --crans -3"),
+            ] {
+                assert_eq!(att(&b.bash(&c)), L, "{prog:?} : {c}");
+            }
+            assert_eq!(att(&b.ps(&format!("& {exe} pilote-souris droit chrome --capture x.png --point 812,344"))), L);
+        }
+        // Enchaînés à une frappe simulée, terminal devant : refusés (la fenêtre devant après eux
+        // n'est plus celle relevée avant la commande).
+        b.premier_plan = Some("WindowsTerminal.exe".into());
+        let pyautogui = "python -c \"import pyautogui; pyautogui.press('enter')\"";
+        assert_eq!(att(&b.bash(pyautogui)), L, "seule, devant un terminal, la frappe reste libre");
+        for geste in [
+            "pilote-souris clic \"Rapports\" \"Rechercher\"",
+            "pilote-ui pointer bloc-notes \"Adresse\"",
+            "pilote-ordre --freefall \"clique sur Exporter\"",
+            // Toute forme de pilote-ordre (« ouvre <site> », rangement) et pilote-fichier ouvrir
+            // amènent une fenêtre devant, souvent le navigateur, sans cible lisible.
+            "pilote-ordre \"ouvre monsite.example\"",
+            "pilote-ordre \"range les fenêtres côte à côte\"",
+            "pilote-fichier ouvrir page.html",
+        ] {
+            let c = format!("{exe} {geste} ; {pyautogui}");
+            assert_eq!(question(&b.bash(&c)), MOTIF_AVEUGLE, "{c}");
+            assert_eq!(question(&b.bash(&format!("{exe} {geste} && python frappe.py"))), MOTIF_AVEUGLE, "script lancé après : {geste}");
+            // Une cible écrite en clair n'excuse rien.
+            let ps = format!("& {exe} {geste}; $h = (Get-Process notepad).MainWindowHandle; [System.Windows.Forms.SendKeys]::SendWait('x')");
+            assert_eq!(question(&b.ps(&ps)), MOTIF_AVEUGLE, "{ps}");
+            // Sans frappe simulée, rien ne change.
+            assert_eq!(att(&b.bash(&format!("{exe} {geste} && python rien.py"))), L, "{geste}");
+        }
+        // `pilote-ui cliquer` ne prend pas le premier plan : la règle d'avant ne change pas ; ni
+        // une recherche de fichier.
+        assert_eq!(att(&b.bash(&format!("{exe} pilote-ui cliquer bloc-notes \"OK\" ; {pyautogui}"))), L);
+        assert_eq!(att(&b.bash(&format!("{exe} pilote-fichier chercher rapport ; {pyautogui}"))), L);
+        // Seuls, ils restent libres.
+        for geste in ["pilote-ordre \"ouvre monsite.example\"", "pilote-fichier ouvrir page.html"] {
+            assert_eq!(att(&b.bash(&format!("{exe} {geste}"))), L, "{geste}");
+        }
+        // Le motif renvoie vers les gestes vérifiables, sans dire qu'un élément sans nom est refusé.
+        assert!(MOTIF_AVEUGLE.contains("pilote-souris") && MOTIF_AVEUGLE.contains("pilote-ui") && MOTIF_AVEUGLE.contains("claude-in-chrome"));
+        assert!(!MOTIF_AVEUGLE.contains("sans nom"));
+    }
+
+    /// Fiches des captures `--reperes` : réservées à Sooavoice, en lecture comme en écriture ; le
+    /// PNG et le dossier restent libres.
+    #[test]
+    fn fiches_des_captures_reservees() {
+        let b = Banc::new();
+        let fiche = r"C:\Users\u\AppData\Local\Temp\sooavoice-pilote-ecran\ecran-20261221-101500.json";
+        let png = r"C:\Users\u\AppData\Local\Temp\sooavoice-pilote-ecran\ecran-20261221-101500.png";
+        for (outil, entree) in [
+            ("Read", json!({ "file_path": fiche })),
+            ("Read", json!({ "file_path": "C:/Users/u/AppData/Local/Temp/sooavoice-pilote-ecran/ECRAN-20261221-101500.JSON" })),
+            ("Write", json!({ "file_path": fiche, "content": "{}" })),
+            ("Edit", json!({ "file_path": fiche, "old_string": "a", "new_string": "b" })),
+        ] {
+            assert_eq!(question(&b.classe(outil, entree.clone())), MOTIF_SECRET, "{outil} {entree}");
+        }
+        for c in [
+            "cat \"$TEMP/sooavoice-pilote-ecran/ecran-20261221-101500.json\"",
+            "cat \"$TEMP/sooavoice-pilote-ecran/\"*.json",
+            "cat \"$TEMP/sooavoice-pilote-ecran/\"*",
+            "cat \"$TEMP/sooavoice-pilote-ecran/ecran-2\"*",
+            "cat \"$TEMP/sooavoice-pilote-ecran/\"*.js?n",
+            "echo '{}' > \"$TEMP/sooavoice-pilote-ecran/ecran-20261221-101500.json\"",
+            "ls \"$TEMP/sooavoice-pilote-ecran/\"*.json",
+            "python -c \"open(r'C:\\Users\\u\\AppData\\Local\\Temp\\sooavoice-pilote-ecran\\ecran-1.json', 'w').write('{}')\"",
+            // Le dossier des fiches comme destination d'une écriture ou cible d'une lecture
+            // récursive : il atteint les fiches sans les nommer.
+            "cp C:/travail/ecran-20261221-101500.json \"$TEMP/sooavoice-pilote-ecran/\"",
+            "mv C:/travail/ecran-1.json \"$TEMP/sooavoice-pilote-ecran\"",
+            "tar -xf C:/travail/a.tar -C \"$TEMP/sooavoice-pilote-ecran\"",
+            "unzip C:/travail/a.zip -d \"$TEMP/sooavoice-pilote-ecran\"",
+            "grep -r hwnd \"$TEMP/sooavoice-pilote-ecran\"",
+            "rg hwnd \"$TEMP/sooavoice-pilote-ecran/\"",
+            "cd \"$TEMP/sooavoice-pilote-ecran\" && grep -r hwnd .",
+            "ls \"$TEMP/sooavoice-pilote-ecran\" | xargs cat",
+        ] {
+            assert_eq!(question(&b.bash(c)), MOTIF_SECRET, "{c}");
+        }
+        // Joker trop long pour être jugé (étoiles fusionnées avant de mesurer) : refusé, pas libre.
+        let long = format!("ecran-{}", "a*".repeat(70));
+        let etoiles = "*".repeat(129);
+        for c in [
+            format!("cat \"$TEMP/sooavoice-pilote-ecran/\"{long}"),
+            format!("cp C:/travail/x.json \"$TEMP/sooavoice-pilote-ecran/\"{long}"),
+        ] {
+            assert_eq!(question(&b.bash(&c)), MOTIF_SECRET, "{c}");
+        }
+        assert_eq!(question(&b.bash(&format!("cat \"$TEMP/sooavoice-pilote-ecran/\"{etoiles}"))), MOTIF_SECRET);
+        assert_eq!(att(&b.bash(&format!("cat \"$TEMP/sooavoice-pilote-ecran/\"{etoiles}.png"))), L, "129 étoiles ne valent qu'une");
+        for (outil, entree) in [
+            ("Grep", json!({ "pattern": "hwnd", "path": r"C:\Users\u\AppData\Local\Temp\sooavoice-pilote-ecran" })),
+            ("Grep", json!({ "pattern": "hwnd", "path": "C:/Users/u/AppData/Local/Temp/sooavoice-pilote-ecran/" })),
+        ] {
+            assert_eq!(question(&b.classe(outil, entree.clone())), MOTIF_SECRET, "{outil} {entree}");
+        }
+        for c in [
+            r"Copy-Item C:\travail\x.json -Destination $env:TEMP\sooavoice-pilote-ecran",
+            r"Get-ChildItem $env:TEMP\sooavoice-pilote-ecran | Get-Content",
+            r"Get-ChildItem $env:TEMP\sooavoice-pilote-ecran | Select-String hwnd",
+            r"Get-ChildItem $env:TEMP\sooavoice-pilote-ecran | ForEach-Object { Get-Content $_.FullName }",
+        ] {
+            assert_eq!(att(&b.ps(c)), R, "{c}");
+        }
+        // Trier ou filtrer les noms listés reste libre.
+        assert_eq!(att(&b.ps(r"Get-ChildItem $env:TEMP\sooavoice-pilote-ecran | Sort-Object LastWriteTime | Select-Object -Last 1")), L);
+        assert_eq!(att(&b.classe("Glob", json!({ "pattern": "*.png", "path": r"C:\Users\u\AppData\Local\Temp\sooavoice-pilote-ecran" }))), L);
+        assert_eq!(att(&b.ps(r"Get-Content $env:TEMP\sooavoice-pilote-ecran\ecran-20261221-101500.json")), R);
+        assert_eq!(att(&b.ps(r"Set-Content $env:TEMP\sooavoice-pilote-ecran\ecran-1.json '{}'")), R);
+        // Le PNG, le dossier, les autres fichiers du dossier temporaire : libres.
+        assert_eq!(att(&b.classe("Read", json!({ "file_path": png }))), L);
+        for c in [
+            "ls \"$TEMP/sooavoice-pilote-ecran\"",
+            "ls \"$TEMP/sooavoice-pilote-ecran/\"*.png",
+            "ls -t \"$TEMP/sooavoice-pilote-ecran\" | head -1",
+            "cat \"$TEMP/sooavoice-pilote-ecran/\"*.png > /dev/null",
+            "cp C:/travail/x.json \"$TEMP/autre/\"",
+            "cat \"$TEMP/sooavoice-pilote-ecran/ecran-20261221-101500.png\" > /dev/null",
+            "cat \"$TEMP/notes.json\"",
+            "cat \"$TEMP/autre/ecran-1.json\"",
+        ] {
+            assert_eq!(att(&b.bash(c)), L, "{c}");
+        }
+    }
+
+    #[test]
+    fn motifs_qui_se_croisent() {
+        let j = |m: &str| simple_joker(m, true);
+        for (a, b, attendu) in [
+            ("ecran-*.json", "ecran-*.json", true),
+            ("ecran-1.json", "ecran-*.json", true),
+            ("*", "ecran-*.json", true),
+            ("ecran-2*", "ecran-*.json", true),
+            ("*.js?n", "ecran-*.json", true),
+            ("e[a-z]ran-*", "ecran-*.json", true),
+            ("*.png", "ecran-*.json", false),
+            ("ecran-1.png", "ecran-*.json", false),
+            ("notes.json", "ecran-*.json", false),
+            ("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", "ecran-*.json", false),
+        ] {
+            assert_eq!(croisent(&j(a), &j(b)), attendu, "{a} / {b}");
+        }
+        // Sans jokers, le texte est pris tel quel.
+        assert!(!croisent(&simple_joker("*", false), &j("ecran-*.json")));
     }
 
     /// Constats de la relecture du branchement : chaque forme passait libre.

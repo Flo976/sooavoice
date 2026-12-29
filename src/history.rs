@@ -12,8 +12,8 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Sous-dossier de `data_dir` contenant les fichiers du jour.
 pub const HISTORY_DIR_NAME: &str = "historique";
@@ -21,26 +21,38 @@ pub const HISTORY_DIR_NAME: &str = "historique";
 /// Send + Sync (verrou interne) : append depuis "sv-output", lecture depuis le thread principal.
 pub struct History {
     dir: PathBuf,
+    /// `[history] enabled` : éteint, plus rien n'est ajouté ; ce qui existe reste lisible et purgé.
+    actif: AtomicBool,
     retention_days: AtomicU32,
     /// Sérialise les écritures et lectures pour ne jamais lire une ligne à moitié écrite.
     lock: Mutex<()>,
+    /// Appelé après chaque ajout, sur le fil qui l'a fait.
+    apres_ajout: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl History {
     pub fn open(data_dir: &Path, retention_days: u32) -> Result<Self> {
         let dir = data_dir.join(HISTORY_DIR_NAME);
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
-        Ok(Self { dir, retention_days: AtomicU32::new(retention_days.max(1)), lock: Mutex::new(()) })
+        Ok(Self { dir, actif: AtomicBool::new(true), retention_days: AtomicU32::new(retention_days.max(1)), lock: Mutex::new(()), apres_ajout: OnceLock::new() })
+    }
+
+    /// `f` doit rendre la main tout de suite. Un seul abonné : l'App, pour tenir sa fenêtre à jour
+    /// quelle que soit l'origine de la phrase (ce PC, relais, commande, pilote).
+    pub fn prevenir(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.apres_ajout.set(Box::new(f));
+    }
+
+    pub fn set_actif(&self, on: bool) {
+        self.actif.store(on, Ordering::Relaxed);
     }
 
     /// Dossier des fichiers d'historique (pour « Ouvrir le dossier »).
-    #[allow(dead_code)] // API publique non utilisée par l'appli (tests, démo, usages futurs)
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// Change la durée de rétention (prise en compte à la prochaine purge).
-    #[allow(dead_code)] // API publique non utilisée par l'appli (tests, démo, usages futurs)
     pub fn set_retention_days(&self, days: u32) {
         self.retention_days.store(days.max(1), Ordering::Relaxed);
     }
@@ -49,12 +61,16 @@ impl History {
         self.retention_days.load(Ordering::Relaxed)
     }
 
-    /// Ajoute une ligne au fichier du jour (le jour de `entry.at`, heure locale).
+    /// Ajoute une ligne au fichier du jour (le jour de `entry.at`, heure locale), si l'historique
+    /// est actif.
     pub fn append(&self, entry: &HistoryEntry) -> Result<()> {
+        if !self.actif.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let mut line = serde_json::to_string(entry).context("sérialisation de l'entrée d'historique")?;
         line.push('\n');
         let path = self.file_for(entry.at.date_naive());
-        let _g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.lock.lock().unwrap_or_else(|p| p.into_inner());
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -62,6 +78,10 @@ impl History {
             .with_context(|| format!("ouverture de {}", path.display()))?;
         // Une seule écriture par ligne : pas d'entrelacement même si un autre processus écrivait.
         f.write_all(line.as_bytes()).with_context(|| format!("écriture dans {}", path.display()))?;
+        drop(g);
+        if let Some(f) = self.apres_ajout.get() {
+            f();
+        }
         Ok(())
     }
 
@@ -192,6 +212,27 @@ mod tests {
             backend: BackendKind::Gpu,
             dest: None,
         }
+    }
+
+    /// Éteint à chaud : plus rien n'est écrit, ce qui existe reste lisible.
+    #[test]
+    fn eteint_puis_rallume() {
+        let d = temp_dir("actif");
+        let h = History::open(&d, 30).unwrap();
+        h.append(&entry(2026, 11, 1, 9, "avant")).unwrap();
+        let n = std::sync::Arc::new(AtomicU32::new(0));
+        let n2 = n.clone();
+        h.prevenir(move || {
+            n2.fetch_add(1, Ordering::Relaxed);
+        });
+        h.set_actif(false);
+        h.append(&entry(2026, 11, 1, 10, "pendant")).unwrap();
+        assert_eq!(h.recent(10).unwrap().len(), 1);
+        h.set_actif(true);
+        h.append(&entry(2026, 11, 1, 11, "après")).unwrap();
+        assert_eq!(h.recent(10).unwrap()[0].text, "après");
+        assert_eq!(n.load(Ordering::Relaxed), 1, "prévenu des ajouts réels seulement");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

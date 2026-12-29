@@ -32,6 +32,7 @@ pub mod crypto;
 pub mod erase;
 pub mod msg;
 pub mod net;
+pub mod son;
 
 pub use code::{CodeError, Secret};
 pub use msg::{Outcome, PeerInfo, Reply, Request};
@@ -42,6 +43,8 @@ pub const KEY_RETURN: &str = "Return";
 
 /// Port TCP (et UDP pour la découverte) par défaut du relais.
 pub const DEFAULT_PORT: u16 = 47310;
+/// Port TCP de la dictée à distance (servie par Sooavoice lui-même, hors de la plage que WSL réserve).
+pub const PORT_DICTEE: u16 = 27330;
 /// Version du protocole (refus explicite si elle diffère).
 pub const PROTO_VERSION: u32 = 1;
 /// Longueur maximale d'une ligne reçue (octets) : au-delà, la connexion est fermée.

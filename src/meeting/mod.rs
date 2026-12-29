@@ -7,6 +7,7 @@ pub mod doc;
 pub mod eval;
 pub mod final_pass;
 pub mod live;
+pub mod mots;
 pub mod naming;
 pub mod output;
 pub mod recorder;

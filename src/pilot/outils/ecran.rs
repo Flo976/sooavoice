@@ -17,10 +17,14 @@ use super::{CODE_AMBIGU, CODE_ECHEC, CODE_FAIT, EcranArgs, tronque};
 
 /// Plus grand côté d'une capture (au-delà : réduite).
 pub const COTE_MAX: usize = 2560;
-/// Âge au-delà duquel une capture est supprimée.
-const AGE_MAX: Duration = Duration::from_secs(600);
+/// Âge au-delà duquel une capture (et sa fiche) est supprimée.
+pub const AGE_MAX: Duration = Duration::from_secs(600);
 /// Dossier des captures, sous %TEMP%.
-const DOSSIER: &str = "sooavoice-pilote-ecran";
+pub const DOSSIER: &str = "sooavoice-pilote-ecran";
+/// Fiches des captures `--reperes` (`ecran-<horodatage>.json`, à côté du PNG) : réservées à
+/// Sooavoice, le verrou les refuse à la conversation en lecture comme en écriture (le PNG et le
+/// dossier restent libres).
+pub const FICHES: &str = "ecran-*.json";
 
 // ------------------------------------------------------------------ état en texte
 
@@ -147,10 +151,47 @@ pub fn taille_reduite(largeur: usize, hauteur: usize, cote_max: usize) -> (usize
     (f(largeur), f(hauteur))
 }
 
+/// Taille après réduction à deux bornes (pure, testée), selon la règle du modèle qui lira l'image
+/// (documentation des images de l'API, « How Claude resizes and pads images », relue le
+/// 21/12/2026) : la plus grande taille aux mêmes proportions dont chaque côté, arrondi au multiple
+/// de 28 supérieur, ne dépasse pas `cote_max`, et dont le nombre de cases de 28×28 px
+/// (⌈l/28⌉×⌈h/28⌉) ne dépasse pas `cases_max`. Recherche par dichotomie sur le grand côté, l'autre
+/// arrondi au pair le plus proche, exactement comme l'implémentation de référence : une image ainsi
+/// réduite n'est plus réduite par le modèle, et les coordonnées qu'il lit sont celles de l'image.
+/// Une image qui tient déjà est inchangée.
+pub fn taille_reduite_deux_bornes(largeur: usize, hauteur: usize, cote_max: usize, cases_max: usize) -> (usize, usize) {
+    let tient = |w: usize, h: usize| w.div_ceil(28) * 28 <= cote_max && h.div_ceil(28) * 28 <= cote_max && w.div_ceil(28) * h.div_ceil(28) <= cases_max;
+    if largeur == 0 || hauteur == 0 || tient(largeur, hauteur) {
+        return (largeur, hauteur);
+    }
+    if hauteur > largeur {
+        let (h, w) = taille_reduite_deux_bornes(hauteur, largeur, cote_max, cases_max);
+        return (w, h);
+    }
+    let rapport = largeur as f64 / hauteur as f64;
+    let autre = |w: usize| ((w as f64 / rapport).round_ties_even() as usize).max(1);
+    let (mut bas, mut haut) = (1usize, largeur);
+    while bas + 1 < haut {
+        let milieu = (bas + haut) / 2;
+        if tient(milieu, autre(milieu)) {
+            bas = milieu;
+        } else {
+            haut = milieu;
+        }
+    }
+    (bas, autre(bas))
+}
+
 /// Image réduite pour que son plus grand côté ne dépasse pas `cote_max` (moyenne des pixels de
 /// chaque bloc) ; inchangée si elle est déjà assez petite.
 pub fn reduire(img: &Image, cote_max: usize) -> Image {
-    let (w, h) = taille_reduite(img.largeur, img.hauteur, cote_max);
+    reduire_a(img, taille_reduite(img.largeur, img.hauteur, cote_max))
+}
+
+/// Image ramenée à la taille `(w, h)` (au plus la sienne), moyenne des pixels de chaque bloc ;
+/// inchangée à la même taille.
+pub fn reduire_a(img: &Image, (w, h): (usize, usize)) -> Image {
+    let (w, h) = (w.clamp(1, img.largeur.max(1)), h.clamp(1, img.hauteur.max(1)));
     if (w, h) == (img.largeur, img.hauteur) || img.largeur == 0 || img.hauteur == 0 {
         return img.clone();
     }
@@ -237,13 +278,14 @@ pub fn encoder_png(img: &Image) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Supprime du dossier les captures (`ecran-*.png`) plus vieilles que `age_max`. Rend leur nombre.
+/// Supprime du dossier les captures (`ecran-*.png`), leurs fiches (`ecran-*.json`) et les empreintes
+/// des fiches (`ecran-*.sha256`) plus vieilles que `age_max`. Rend leur nombre.
 pub fn purger(dossier: &Path, age_max: Duration, maintenant: SystemTime) -> usize {
     let Ok(rd) = std::fs::read_dir(dossier) else { return 0 };
     let mut n = 0;
     for e in rd.flatten() {
         let nom = e.file_name().to_string_lossy().to_string();
-        if !nom.starts_with("ecran-") || !nom.ends_with(".png") {
+        if !nom.starts_with("ecran-") || ![".png", ".json", ".sha256"].iter().any(|x| nom.ends_with(x)) {
             continue;
         }
         let vieux = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| maintenant.duration_since(t).is_ok_and(|d| d > age_max));
@@ -417,6 +459,16 @@ pub fn ecrans() -> Vec<EcranInfo> {
     ordonner(win::ecrans())
 }
 
+/// Ce que l'écran affiche dans le rectangle `r` (coordonnées du bureau virtuel).
+pub fn capturer_zone(r: Rect) -> Result<Image, String> {
+    win::capturer_zone(r)
+}
+
+/// La fenêtre telle qu'elle se dessine (même recouverte), rectangle `rect` de GetWindowRect.
+pub fn capturer_fenetre(hwnd: isize, rect: Rect) -> Result<Image, String> {
+    win::capturer_fenetre(hwnd, rect)
+}
+
 /// Dossier des captures.
 pub fn dossier_captures() -> PathBuf {
     std::env::temp_dir().join(DOSSIER)
@@ -475,6 +527,11 @@ pub fn executer(a: &EcranArgs) -> i32 {
     let _dpi = arrange::win::DpiGuard::per_monitor();
     let dossier = dossier_captures();
     purger(&dossier, AGE_MAX, SystemTime::now());
+    if a.reperes {
+        if let Ok(d) = super::souris::capture::dossier_des_empreintes() {
+            purger(&d, AGE_MAX, SystemTime::now());
+        }
+    }
     let wins = arrange::win::list();
     let ecrans = ecrans();
     let verrouillee = !crate::win::foreground::input_desktop_is_default();
@@ -488,6 +545,9 @@ pub fn executer(a: &EcranArgs) -> i32 {
     if verrouillee {
         dire!("image : aucune (session verrouillée ou bureau sécurisé)");
         return CODE_ECHEC;
+    }
+    if a.reperes {
+        return super::reperes::executer(a.fenetre.as_deref().unwrap_or("active"), &wins, &ecrans, &dossier);
     }
     let c = match capturer(a, &wins, &ecrans) {
         Ok(c) => c,
@@ -583,6 +643,26 @@ mod tests {
         assert_eq!(taille_reduite(1920, 1080, 2560), (1920, 1080));
         assert_eq!(taille_reduite(7680, 2160, 2560), (2560, 720));
         assert_eq!(taille_reduite(3000, 1, 2560), (2560, 1));
+        // Deux bornes, exemples de la documentation des images de l'API : niveau standard (1 568 px,
+        // 1 568 cases) et haute résolution (2 576 px, 4 784 cases).
+        assert_eq!(taille_reduite_deux_bornes(1920, 1080, 1568, 1568), (1456, 819));
+        assert_eq!(taille_reduite_deux_bornes(1075, 1520, 1568, 1568), (924, 1307));
+        // La table de la documentation dit 1269×952 (demi arrondi vers le haut) ; la référence
+        // (arrondi au pair) rend 1270×952. Les deux tiennent dans les bornes : le modèle ne réduit
+        // plus l'image, c'est ce qui compte pour les coordonnées.
+        let (w, h) = taille_reduite_deux_bornes(2000, 1500, 1568, 1568);
+        assert!((1269..=1270).contains(&w) && h == 952 && w.div_ceil(28) * h.div_ceil(28) <= 1568, "{w}×{h}");
+        assert_eq!(taille_reduite_deux_bornes(3840, 2160, 1568, 1568), (1456, 819));
+        assert_eq!(taille_reduite_deux_bornes(3840, 2160, 2576, 4784), (2576, 1449));
+        assert_eq!(taille_reduite_deux_bornes(1920, 1080, 2576, 4784), (1920, 1080), "tient : inchangée");
+        assert_eq!(taille_reduite_deux_bornes(1000, 1000, 1568, 1568), (1000, 1000));
+        // 2560×1600 : côté sous 2 576 mais trop de cases (92×58) : réduite, et la réduite tient.
+        let (w, h) = taille_reduite_deux_bornes(2560, 1600, 2576, 4784);
+        assert!(w < 2560 && w.div_ceil(28) * h.div_ceil(28) <= 4784 && (w as f64 / h as f64 - 1.6).abs() < 0.01, "{w}×{h}");
+        // Une capture haute et étroite : bornée par le côté.
+        let (w, h) = taille_reduite_deux_bornes(400, 6000, 1568, 1568);
+        assert!(h.div_ceil(28) * 28 <= 1568 && w >= 1, "{w}×{h}");
+        assert_eq!(taille_reduite_deux_bornes(0, 10, 1568, 1568), (0, 10));
         // 4×2 → 2×1 : moyenne de chaque bloc de 2×2.
         let px = |r: u8, v: u8, b: u8| [r, v, b];
         let mut rvb = Vec::new();
@@ -685,12 +765,34 @@ mod tests {
         poser("ecran-recent.png", maintenant);
         poser("autre-ancien.png", vieux);
         poser("ecran-ancien.txt", vieux);
-        assert_eq!(purger(&dir, AGE_MAX, maintenant), 1);
+        // Fiches et empreintes des captures --reperes : supprimées au même âge.
+        poser("ecran-ancien.json", vieux);
+        poser("ecran-ancien.sha256", vieux);
+        poser("ecran-recent.json", maintenant);
+        assert_eq!(purger(&dir, AGE_MAX, maintenant), 3);
         let mut restants: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         restants.sort();
-        assert_eq!(restants, vec!["autre-ancien.png", "ecran-ancien.txt", "ecran-recent.png"]);
+        assert_eq!(restants, vec!["autre-ancien.png", "ecran-ancien.txt", "ecran-recent.json", "ecran-recent.png"]);
         assert_eq!(purger(&dir.join("absent"), AGE_MAX, maintenant), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reperes_dans_la_ligne_de_commande() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct C {
+            #[command(flatten)]
+            a: EcranArgs,
+        }
+        let lire = |l: &[&str]| C::try_parse_from(std::iter::once("x").chain(l.iter().copied())).map(|c| c.a);
+        let a = lire(&["--reperes", "--fenetre", "chrome"]).unwrap();
+        assert!(a.reperes && a.fenetre.as_deref() == Some("chrome"));
+        // Capture numérotée d'une fenêtre seulement (pas d'un écran ni du bureau), avec une image.
+        assert!(lire(&["--reperes"]).is_err());
+        assert!(lire(&["--reperes", "--ecran", "1"]).is_err());
+        assert!(lire(&["--reperes", "--fenetre", "chrome", "--sans-image"]).is_err());
+        assert!(!lire(&["--fenetre", "chrome"]).unwrap().reperes);
     }
 
     /// Capture réelle du bureau : lit l'écran de l'utilisateur. À lancer à la main.
