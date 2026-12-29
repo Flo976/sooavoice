@@ -188,6 +188,16 @@ function bandeau() {
 }
 const cause = () => (E.moteur.detail ? " Cause : " + E.moteur.detail + "." : "");
 
+// Réunion coupée par un plantage ou un arrêt du PC : son enregistrement attend.
+function interrompue() {
+  const r = E.interrompue;
+  if (!r) return null;
+  const occupe = E.reunion.etat !== "aucune" || E.moteur.etat === "panne" || E.moteur.etat === "demarrage";
+  return el("div", { class: "note w" },
+    el("div", { class: "l" }, el("b", {}, "Réunion interrompue"), (r.titre || "Réunion") + ", " + r.detail + ". L'enregistrement est gardé 7 jours."),
+    bouton("Supprimer", () => demander({ titre: "Supprimer l'enregistrement", texte: "Aucun compte rendu ne pourra plus être fait de cette réunion.", oui: "Supprimer", faire: () => agir("oublier_interrompue", r.id) }), "li"),
+    bouton("Faire le compte rendu", () => agir("reprendre_interrompue", r.id), "pr", { disabled: occupe }));
+}
 function boutonReunion(classe) {
   const r = E.reunion.etat;
   if (enReunion()) return bouton("Afficher la réunion", () => agir("afficher_reunion"), classe);
@@ -432,6 +442,7 @@ const PAGES = {
       el("header", { class: "hero" }, el("span", { class: "fl " + pastille, "aria-hidden": "true" }, logoS()),
         el("div", {}, el("h1", { tabindex: "-1" }, t), el("p", {}, p))),
       ...bandeau(),
+      interrompue(),
       el("div", { class: "modes", role: "radiogroup", "aria-label": "Que fait Sooavoice de votre voix ?" },
         modes.map(([v, l, d]) => el("label", {},
           el("input", { type: "radio", name: "mode", value: v, checked: E.mode === v, disabled: enReunion() || (v === "pilote" && !E.pilote.disponible), onchange: () => regler("mode", v) }),
@@ -486,6 +497,7 @@ const PAGES = {
     const n = L.voix ? L.voix.length : 0;
     return [
       entete("Réunions", "Les comptes rendus restent sur cet ordinateur.", boutonReunion("pr")),
+      !enRecherche && interrompue(),
       el("div", { class: "card", "data-nom": "Comptes rendus", "data-mots": "liste transcription dossier des réunions ouvrir lire" }, !enRecherche && listeReunions(),
         el("div", { class: "line" }, bouton("Ouvrir le dossier des réunions", ouvrir("dossier_reunions"), "li sm"))),
       titre("Réglages des réunions"),

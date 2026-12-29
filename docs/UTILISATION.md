@@ -1350,8 +1350,13 @@ non calculée). Changement incompatible = `schema_version` incrémenté ; ajout 
 **Audio** : les deux pistes sont écrites en temporaire dans
 `%LOCALAPPDATA%\Sooavoice\reunion-temp\` (passe finale, écoute des extraits), puis supprimées à la
 fin de « Mots à vérifier » (30 minutes au plus après la validation des noms), au démarrage d'une
-autre réunion, à la fermeture de l'appli, ou au démarrage suivant après un plantage.
-Quitter pendant une réunion ou avant le nommage demande confirmation (l'audio serait supprimé).
+autre réunion, ou à la fermeture de l'appli.
+
+**Réunion interrompue** (plantage, arrêt du PC, Sooavoice quitté pendant la réunion, compte rendu en
+échec) : l'enregistrement est gardé. Au démarrage suivant, une bulle et les pages Accueil et Réunions
+proposent **Faire le compte rendu** ou **Supprimer**. Un arrêt brutal perd au plus les 2 dernières
+secondes. Sans réponse, l'enregistrement est supprimé au bout de 7 jours ; moins de 5 secondes de son,
+rien n'est proposé.
 
 ### Réglages (`[meeting]` de `config.toml`)
 

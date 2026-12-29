@@ -132,7 +132,7 @@ input[type=search]::-webkit-search-cancel-button{display:none}
 .note.w{background:var(--warnbg)}.note.d{background:var(--danbg)}
 .note .l{flex:1;min-width:0;overflow-wrap:anywhere}
 .note b{display:block}.note.w b{color:var(--warn)}.note.d b{color:var(--dan)}
-.note .btn{background:var(--bg)}
+.note .btn:not(.pr){background:var(--bg)}
 .quick{display:flex;align-items:center;gap:12px;margin-top:10px;min-height:36px;color:var(--t2);font-size:13px}
 .quick .l{flex:1;min-width:0;overflow-wrap:anywhere}
 .cols{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:0 24px;align-items:start}

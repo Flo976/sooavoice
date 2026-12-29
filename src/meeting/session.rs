@@ -4,7 +4,7 @@
 
 use super::final_pass::{self, FinalInput, FinalOutput, PieceTranscriber, Progress};
 use super::live::{LiveLabel, LiveLabeler};
-use super::recorder::{Recorded, RecorderHandle, Track};
+use super::recorder::{self, Fiche, Recorded, RecorderHandle, Track};
 use super::voiceprint::Voiceprint;
 use crate::audio::{AudioHandle, AudioOptions};
 use crate::engine::{EngineJob, JobSender};
@@ -57,7 +57,10 @@ fn wrap_sys(e: AudioEvent) -> AppEvent {
 impl LiveSession {
     pub fn start(ctx: StartCtx, title: String) -> Result<Self> {
         let started = Instant::now();
-        let recorder = RecorderHandle::spawn(started).context("enregistrement temporaire")?;
+        let start_wall = chrono::Local::now();
+        let personnes = (ctx.settings.remote_speakers > 0).then_some(ctx.settings.remote_speakers as usize);
+        let fiche = Fiche { titre: title.clone(), debut: start_wall, personnes };
+        let recorder = RecorderHandle::spawn(started, &fiche).context("enregistrement temporaire")?;
         // Piste « les autres » : étiquetage en direct (empreinte + regroupement) avant le moteur.
         let (sys_tx, sys_rx) = bounded::<SpeechSegment>(16);
         let labels: Arc<Mutex<HashMap<u64, LiveLabel>>> = Arc::default();
@@ -113,7 +116,7 @@ impl LiveSession {
         tracing::info!("réunion démarrée (micro + son de l'ordinateur)");
         Ok(Self {
             title,
-            start_wall: chrono::Local::now(),
+            start_wall,
             paused: None,
             mic: Some(mic),
             sys: Some(sys),
@@ -122,6 +125,13 @@ impl LiveSession {
             labels,
             forwarder: Some(fwd),
         })
+    }
+
+    /// Titre ou nombre de personnes changé : la fiche suit, pour une reprise après un arrêt brutal.
+    pub fn noter(&self, personnes: Option<usize>) {
+        if let Some(r) = &self.recorder {
+            recorder::ecrire_fiche(r.dir(), &Fiche { titre: self.title.clone(), debut: self.start_wall, personnes });
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -180,6 +190,7 @@ impl LiveSession {
     }
 }
 
+/// Quittée sans être arrêtée (Sooavoice ou Windows se ferme) : le son est gardé, à reprendre.
 impl Drop for LiveSession {
     fn drop(&mut self) {
         for a in [self.mic.take(), self.sys.take()].into_iter().flatten() {
@@ -187,9 +198,7 @@ impl Drop for LiveSession {
             a.shutdown();
         }
         if let Some(r) = self.recorder.take() {
-            if let Ok(rec) = r.finish() {
-                super::recorder::delete_recording(&rec.dir);
-            }
+            let _ = r.finish();
         }
     }
 }
@@ -416,5 +425,69 @@ mod tests {
         assert!(s.attribution > 0.9, "attribution {:.1} %", s.attribution * 100.0);
         // La voix anglaise (Zira) tire le WER vers le haut ; borne large.
         assert!(s.wer < 0.25, "WER {:.1} %", s.wer * 100.0);
+    }
+
+    /// Réunion coupée par un arrêt brutal, puis reprise : l'enregistreur n'est jamais terminé, le
+    /// compte rendu est fait à partir de ce qui est sur le disque, avec le bon texte.
+    #[test]
+    #[ignore = "nécessite les modèles et testdata/reunion-out/2 (hors dépôt)"]
+    fn compte_rendu_d_une_reunion_interrompue() {
+        use crate::audio::TapChunk;
+        use std::time::Duration;
+        whisper_rs::install_logging_hooks();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join("reunion-out").join("2");
+        let cfg = crate::config::Config::default();
+        let models = crate::config::models_dir().unwrap();
+        let root = std::env::temp_dir().join(format!("sooavoice-reprise-complete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let t0 = Instant::now();
+        let fiche = Fiche { titre: "Essai".into(), debut: chrono::Local::now(), personnes: None };
+        let h = RecorderHandle::spawn_dans(&root, t0, &fiche).unwrap();
+        for (piste, f) in [(Track::Mic, "micro.wav"), (Track::Sys, "systeme.wav")] {
+            let son = crate::audio::load_wav_16k_mono(&source.join(f)).unwrap();
+            let tx = h.track_sender(piste);
+            for (i, c) in son.chunks(1600).enumerate() {
+                let fin = Duration::from_secs_f64((i * 1600 + c.len()) as f64 / SAMPLE_RATE as f64);
+                tx.send(TapChunk { end_at: t0 + fin, samples: c.to_vec() }).unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2500));
+        h.track_sender(Track::Mic).send(TapChunk { end_at: t0, samples: Vec::new() }).unwrap();
+        h.track_sender(Track::Mic).send(TapChunk { end_at: t0, samples: Vec::new() }).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::mem::forget(h);
+
+        let i = recorder::interrompues_dans(&root).pop().expect("réunion retrouvée");
+        assert!(i.recorded.seconds > 120.0, "{:.1} s", i.recorded.seconds);
+        let (tx, rx) = unbounded();
+        let sink = EventSink::detached(tx);
+        let (_seg_tx, seg_rx) = bounded::<SpeechSegment>(16);
+        let (tr_tx, _tr_rx) = unbounded::<Transcript>();
+        let engine = EngineHandle::spawn(cfg.engine.clone(), models.clone(), Arc::new(VocabSnapshot::default()), seg_rx, tr_tx, sink.clone()).unwrap();
+        let vad = if cfg.engine.vad_model.is_absolute() { cfg.engine.vad_model.clone() } else { models.join(&cfg.engine.vad_model) };
+        let settings = crate::meeting::final_settings(&cfg.meeting, &models, vad);
+        let reference: crate::meeting::eval::Reference = serde_json::from_str(&std::fs::read_to_string(source.join("reference.json")).unwrap()).unwrap();
+        let noter = |nom: &str, rec: Recorded| {
+            spawn_final_pass(rec, i.fiche.titre.clone(), i.fiche.debut, i.fin(), settings.clone(), Vec::new(), EngineAsr::new(engine.job_sender(), None), sink.clone());
+            let fin = loop {
+                match rx.recv_timeout(Duration::from_secs(120)).expect("passe finale trop longue") {
+                    AppEvent::MeetingFinal(Ok(o)) => break take_finished(&o).unwrap(),
+                    AppEvent::MeetingFinal(Err(e)) => panic!("passe finale : {e}"),
+                    _ => {}
+                }
+            };
+            let s = crate::meeting::eval::score(&fin.out.doc, &reference);
+            println!("{nom} : WER {:.2} % | bon intervenant {:.1} % | couverture {:.1} %", s.wer * 100.0, s.attribution * 100.0, s.coverage * 100.0);
+            s
+        };
+        let reprise = noter("reprise", i.recorded.clone());
+        // Témoin : les mêmes pistes, entières, sans arrêt brutal.
+        let temoin = noter("témoin", Recorded { mic: source.join("micro.wav"), sys: source.join("systeme.wav"), ..i.recorded.clone() });
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(reprise.wer < 0.25 && reprise.wer <= temoin.wer + 0.03, "texte moins bon qu'une réunion normale");
+        assert!(reprise.attribution >= temoin.attribution - 0.05, "voix moins bien attribuées qu'une réunion normale");
+        assert!(reprise.coverage >= temoin.coverage - 0.02, "du son manque");
     }
 }

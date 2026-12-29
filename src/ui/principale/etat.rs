@@ -35,6 +35,8 @@ pub struct Etat {
     pub terminaux: bool,
     pub suite_sans_majuscule: bool,
     pub reunion: Reunion,
+    /// Dernière réunion interrompue, à reprendre.
+    pub interrompue: Option<Interrompue>,
     pub reunions: ReglagesReunions,
     pub bouton_visible: bool,
     pub bouton_taille: u32,
@@ -88,6 +90,15 @@ pub struct Reunion {
     /// « aucune », « en_cours », « pause », « preparation » (compte rendu) ou « noms » (à valider).
     pub etat: &'static str,
     pub titre: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Interrompue {
+    /// Nom de son dossier d'enregistrement.
+    pub id: String,
+    pub titre: String,
+    /// Date, heure et durée enregistrée.
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]

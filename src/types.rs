@@ -795,6 +795,8 @@ pub enum AppEvent {
     MotsTrouves(Opaque),
     /// « Mots à vérifier » : bouton de la bulle.
     VoirMots,
+    /// Réunion interrompue : bouton de la bulle (nom de son dossier).
+    ReprendreReunion(String),
     /// Formulaires du mode réunion (nommage, titre, empreintes).
     Form(crate::ui::forms::FormResult),
     /// Relais vers une autre machine (appairage, changement d'adresse).

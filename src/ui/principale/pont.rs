@@ -115,6 +115,9 @@ pub enum Action {
     DemarrerReunion,
     /// Montre la réunion en cours, ou l'écran des noms s'il attend.
     AfficherReunion,
+    /// Réunion interrompue (nom de son dossier) : compte rendu, ou enregistrement supprimé.
+    ReprendreInterrompue(String),
+    OublierInterrompue(String),
     /// Un mot du vocabulaire, et le remplacement de sa forme mal écrite s'il est donné.
     AjouterMot { mot: String, regle: Option<Replacement> },
     RetirerMot(String),
@@ -404,6 +407,8 @@ fn action(nom: &str, arg: Value) -> Result<Action, String> {
         ("mot_ignorer", arg) => Action::Mots(ActionMots::Ignorer { id: objet(arg)? }),
         ("mot_ecouter", arg) => Action::Mots(ActionMots::Ecouter { id: objet(arg)? }),
         ("mots_ajouter", Value::String(n)) => Action::Mots(ActionMots::AjouterNom { nom: validate_word(&n)? }),
+        ("reprendre_interrompue", Value::String(d)) => Action::ReprendreInterrompue(court(&d, DOSSIER_MAX)?),
+        ("oublier_interrompue", Value::String(d)) => Action::OublierInterrompue(court(&d, DOSSIER_MAX)?),
         ("mots_reprendre", Value::String(d)) => Action::ReprendreMots(court(&d, DOSSIER_MAX)?),
         ("fin_terminer", Value::Null) => Action::Fin(ActionFin::Terminer),
         ("fin_lire", Value::Null) => Action::Fin(ActionFin::Lire),

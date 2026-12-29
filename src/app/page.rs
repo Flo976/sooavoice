@@ -576,6 +576,12 @@ impl App {
                 }
                 fait("")
             }
+            Action::ReprendreInterrompue(d) => match self.reprendre_interrompue(&d) {
+                Ok(()) => fait("Compte rendu en préparation"),
+                Err(e) => refus(e),
+            },
+            Action::OublierInterrompue(d) if self.oublier_interrompue(&d) => fait("Enregistrement supprimé"),
+            Action::OublierInterrompue(_) => refus("Cette réunion n'est plus disponible."),
             Action::AjouterMot { mot, regle: Some(r) } => return self.demander_remplacement(Some(id), Some(mot), r),
             Action::AjouterMot { mot, regle: None } => match self.ajouter_mot(&mot) {
                 Ok(AddOutcome::Added) => fait("Ajouté au vocabulaire"),
@@ -781,6 +787,11 @@ impl App {
                 etat: etat_reunion(m.live.is_some(), m.live.as_ref().is_some_and(|l| l.is_paused()), m.running_final, m.finished.is_some()),
                 titre: m.live.as_ref().map(|l| l.title.trim().to_string()).unwrap_or_default(),
             },
+            interrompue: m.interrompues.first().map(|i| etat::Interrompue {
+                id: i.id(),
+                titre: i.fiche.titre.trim().to_string(),
+                detail: format!("{}, {} enregistrées", i.fiche.debut.format("%d/%m/%Y à %H:%M"), crate::meeting::doc::format_duration(i.recorded.seconds)),
+            }),
             bouton_visible: c.ui.float_visible,
             bouton_taille: c.ui.float_size,
             demarrage: self.autostart,

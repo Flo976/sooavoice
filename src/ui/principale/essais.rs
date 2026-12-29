@@ -363,6 +363,17 @@ fn apercu_principale() {
                 ("demarrage", Etat { moteur: (&crate::types::BackendState::Loading).into(), ..e.clone() }),
                 ("panne", Etat { mode: "coupe", moteur: (&crate::types::BackendState::Unavailable { reason: "modèle introuvable".into() }).into(), ..e.clone() }),
                 ("secours", Etat { moteur: (&crate::types::BackendState::CpuFallback { reason: "GPU trop occupé (médiane 1800 ms sur 5 phrases)".into() }).into(), ..e.clone() }),
+                (
+                    "interrompue",
+                    Etat {
+                        interrompue: Some(super::etat::Interrompue {
+                            id: "20261229-162109".into(),
+                            titre: "Point hebdo produit".into(),
+                            detail: "29/12/2026 à 16:21, 42 min enregistrées".into(),
+                        }),
+                        ..e.clone()
+                    },
+                ),
                 ("reunion", Etat { mode: "coupe", reunion: Reunion { etat: "en_cours", titre: long.clone() }, ..e.clone() }),
                 (
                     "textes-longs",

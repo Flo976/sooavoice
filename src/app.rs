@@ -2401,10 +2401,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         Err(e) => warn!("purge de l'historique : {e:#}"),
     }
 
-    // Audio temporaire d'une réunion laissé par un plantage : supprimé.
+    // Audio temporaire laissé par un plantage : supprimé, sauf celui d'une réunion à reprendre.
     let purged = crate::meeting::recorder::purge_temp();
     if purged > 0 {
-        info!(dossiers = purged, "audio temporaire de réunion supprimé (arrêt précédent anormal)");
+        info!(dossiers = purged, "audio temporaire de réunion supprimé");
     }
     // Empreintes vocales : la lecture fusionne les doublons (même nom), une ligne de journal par
     // fusion. Fait en arrière-plan (DPAPI, quelques fichiers) pour ne pas retarder le démarrage.
@@ -2665,6 +2665,10 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
 
     // Démarrage avec Windows : la clé Run n'est réécrite que si l'exe qu'elle désigne a disparu
     // (déplacé, `cargo clean`) ; un autre exe lancé à la main (build de test) ne la détourne pas.
+    app.meeting.interrompues = meeting::recorder::interrompues();
+    if !app.meeting.interrompues.is_empty() {
+        info!(reunions = app.meeting.interrompues.len(), "réunion interrompue : enregistrement gardé, compte rendu proposé");
+    }
     if app.autostart {
         match autostart::refresh_if_missing() {
             Ok(Some(autostart::RunKeyCheck::OtherExisting(p))) => info!(
@@ -3215,6 +3219,11 @@ impl App {
             AppEvent::MeetingFinal(r) => self.on_meeting_final(r),
             AppEvent::MotsTrouves(o) => self.on_mots_trouves(&o),
             AppEvent::VoirMots => self.voir_les_mots(),
+            AppEvent::ReprendreReunion(id) => {
+                if let Err(e) = self.reprendre_interrompue(&id) {
+                    toast::show(e, ToastKind::Warning);
+                }
+            }
             AppEvent::HistoriqueAjout => self.relire_dictees(),
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
@@ -3928,6 +3937,7 @@ impl App {
                     }
                 }
                 self.backend = s;
+                self.annoncer_interrompue();
             }
             EngineEvent::Busy { .. } => self.busy = true,
             EngineEvent::Idle => self.busy = false,
@@ -4230,6 +4240,10 @@ struct MeetingState {
     live_names: std::collections::HashMap<usize, String>,
     /// Interlocuteurs distants annoncés pour la réunion en cours (None = automatique).
     remote: Option<usize>,
+    /// Réunions arrêtées net, à reprendre (la plus récente d'abord).
+    interrompues: Vec<meeting::recorder::Interrompue>,
+    /// La bulle qui les annonce a été montrée.
+    interrompues_dites: bool,
     /// « Mots à vérifier » de la dernière réunion. Hors de `finishing` : n'empêche jamais une
     /// nouvelle réunion.
     mots: fin::Parcours,
@@ -4441,6 +4455,58 @@ impl App {
         }
     }
 
+    /// Le moteur peut-il faire un compte rendu maintenant ?
+    fn moteur_pret(&self) -> bool {
+        !matches!(self.backend, BackendState::Loading | BackendState::Unavailable { .. })
+    }
+
+    /// Bulle « réunion interrompue », une fois par démarrage, quand le moteur est prêt.
+    fn annoncer_interrompue(&mut self) {
+        if self.meeting.interrompues_dites || !self.moteur_pret() {
+            return;
+        }
+        let Some(i) = self.meeting.interrompues.first() else { return };
+        self.meeting.interrompues_dites = true;
+        let (sink, id) = (self.sink.clone(), i.id());
+        let action = ToastAction { label: "Faire le compte rendu".into(), run: Arc::new(move || sink.send(AppEvent::ReprendreReunion(id.clone()))) };
+        toast::show_action(
+            &format!("La réunion « {} » s'est arrêtée avant la fin. Son enregistrement est gardé.", i.fiche.titre),
+            ToastKind::Warning,
+            action,
+        );
+    }
+
+    /// Compte rendu d'une réunion interrompue, à partir de son enregistrement.
+    fn reprendre_interrompue(&mut self, id: &str) -> Result<(), &'static str> {
+        if self.meeting.live.is_some() || self.meeting.finishing() {
+            return Err("Terminez d'abord la réunion en cours.");
+        }
+        if !self.moteur_pret() {
+            return Err("La transcription n'est pas prête. Réessayez dans un instant.");
+        }
+        let Some(n) = self.meeting.interrompues.iter().position(|i| i.id() == id) else {
+            return Err("Cette réunion n'est plus disponible.");
+        };
+        let i = self.meeting.interrompues.remove(n);
+        info!(audio_s = format!("{:.0}", i.recorded.seconds), "réunion interrompue : compte rendu demandé");
+        self.stop_sound();
+        self.meeting.mots.nouvelle_reunion();
+        self.meeting.window = None;
+        self.meeting.folder = None;
+        self.meeting.live_names.clear();
+        self.meeting.remote = i.fiche.personnes;
+        let fin = i.fin();
+        self.lancer_passe_finale(i.recorded, i.fiche.titre, i.fiche.debut, fin);
+        Ok(())
+    }
+
+    fn oublier_interrompue(&mut self, id: &str) -> bool {
+        let Some(n) = self.meeting.interrompues.iter().position(|i| i.id() == id) else { return false };
+        meeting::recorder::delete_recording(&self.meeting.interrompues.remove(n).recorded.dir);
+        info!("réunion interrompue : enregistrement supprimé");
+        true
+    }
+
     fn restore_dictation(&mut self) {
         if std::mem::take(&mut self.meeting.dictation_before) {
             self.set_mode(Mode::Dictee);
@@ -4467,9 +4533,20 @@ impl App {
                 if let Some(w) = &self.meeting.window {
                     w.set_phase(MeetingPhase::Failed(format!("{e:#}")));
                 }
+                self.meeting.interrompues = meeting::recorder::interrompues();
                 return;
             }
         };
+        self.lancer_passe_finale(rec, title, start, end);
+    }
+
+    fn lancer_passe_finale(
+        &mut self,
+        rec: meeting::recorder::Recorded,
+        title: String,
+        start: chrono::DateTime<chrono::Local>,
+        end: chrono::DateTime<chrono::Local>,
+    ) {
         let Some(engine) = self.engine.as_ref() else { return };
         let models_dir = config::models_dir().unwrap_or_default();
         let mut settings = meeting::final_settings(&self.cfg.meeting, &models_dir, self.vad_path.clone());
@@ -4566,6 +4643,9 @@ impl App {
                 if let Some(w) = &self.meeting.window {
                     w.set_remote(n);
                 }
+                if let Some(l) = &self.meeting.live {
+                    l.noter(n);
+                }
                 info!(interlocuteurs = n.map(|n| n as i64).unwrap_or(-1), "interlocuteurs distants annoncés");
             }
             MeetingUiAction::Placed(x, y, w, h) => {
@@ -4581,11 +4661,13 @@ impl App {
             Ok(Some(f)) => f,
             Ok(None) => return,
             Err(e) => {
-                toast::show(&format!("Transcription finale impossible : {e}"), ToastKind::Error);
+                // Le son reste : la réunion est proposée à nouveau.
+                self.meeting.interrompues = meeting::recorder::interrompues();
+                let suite = if self.meeting.interrompues.is_empty() { "" } else { " Le son est gardé : réessayez depuis la page Réunions." };
+                toast::show(&format!("Compte rendu impossible : {e}.{suite}"), ToastKind::Error);
                 if let Some(w) = &self.meeting.window {
                     w.set_phase(MeetingPhase::Failed(e.clone()));
                 }
-                crate::meeting::recorder::purge_temp();
                 return;
             }
         };
@@ -4597,7 +4679,10 @@ impl App {
         // Écriture immédiate (provisoire) : rien n'est perdu si l'appli s'arrête pendant le nommage.
         let root = crate::meeting::output::meetings_root(self.cfg.meeting.output_dir.as_deref());
         match crate::meeting::output::write(&fin.out.doc, &root, None) {
-            Ok(d) => self.meeting.folder = Some(d),
+            Ok(d) => {
+                self.meeting.folder = Some(d);
+                crate::meeting::recorder::compte_rendu_ecrit(&fin.recorded.dir);
+            }
             Err(e) => {
                 error!("écriture de la transcription : {e:#}");
                 toast::show(&format!("Transcription non enregistrée : {e:#}"), ToastKind::Error);
@@ -4680,6 +4765,7 @@ impl App {
                 let t = if t.trim().is_empty() { meeting::title::DEFAULT_TITLE.to_string() } else { t };
                 if let Some(l) = self.meeting.live.as_mut() {
                     l.title = t.clone();
+                    l.noter(self.meeting.remote);
                 }
                 if let Some(w) = &self.meeting.window {
                     w.set_title(&t);
@@ -4827,7 +4913,7 @@ impl App {
         forms::open_voiceprints(&rows, &dir.display().to_string(), self.sink.clone());
     }
 
-    /// Quitter pendant une réunion : confirmation (la transcription finale serait perdue).
+    /// Quitter pendant une réunion : confirmation (le compte rendu attendrait le prochain démarrage).
     fn confirm_quit_meeting(&self) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
         if self.meeting.live.is_none() && !self.meeting.finishing() {
@@ -4836,7 +4922,7 @@ impl App {
         let texte = if self.meeting.finished.is_some() && self.meeting.live.is_none() {
             "Les intervenants de la réunion ne sont pas encore nommés. Le compte rendu est déjà enregistré, mais sans leurs noms.\n\nQuitter quand même ?"
         } else {
-            "Une réunion est en cours, ou son compte rendu est en préparation. Si vous quittez maintenant, le son est effacé et aucun compte rendu n'est fait.\n\nQuitter quand même ?"
+            "Une réunion est en cours, ou son compte rendu est en préparation. Si vous quittez maintenant, la réunion s'arrête là. Son enregistrement est gardé : vous pourrez faire le compte rendu au prochain démarrage.\n\nQuitter quand même ?"
         };
         // SAFETY : chaînes valides pendant l'appel.
         let r = unsafe {
@@ -4850,12 +4936,13 @@ impl App {
         r == IDYES
     }
 
-    /// Arrêt de l'appli : réunion abandonnée, formulaires fermés, audio temporaire supprimé.
+    /// Arrêt de l'appli : formulaires fermés, audio temporaire supprimé, sauf celui d'une réunion sans
+    /// compte rendu (à reprendre au prochain démarrage).
     fn meeting_shutdown(&mut self) {
         self.stop_sound();
         forms::close_all();
         if let Some(live) = self.meeting.live.take() {
-            info!("arrêt de l'appli pendant une réunion : audio supprimé");
+            info!("arrêt de l'appli pendant une réunion : audio gardé");
             drop(live);
         }
         self.meeting.finished = None;

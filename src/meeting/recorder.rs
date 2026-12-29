@@ -1,7 +1,10 @@
 //! Enregistrement TEMPORAIRE des deux pistes de la réunion (pour la passe finale et l'écoute
 //! d'extraits), dans `%LOCALAPPDATA%\Sooavoice\reunion-temp\<horodatage>\` : `micro.wav` et
-//! `systeme.wav`, 16 kHz mono 16 bits. Supprimé après le nommage, à la fermeture de l'appli, ou
-//! au démarrage suivant après un plantage (`purge_temp`).
+//! `systeme.wav`, 16 kHz mono 16 bits. Supprimé après le nommage.
+//!
+//! Arrêt brutal : rien n'est perdu. Une fiche (`reunion.json` : titre, début, personnes ; `pauses.json`)
+//! accompagne le son, dont les fichiers sont remis en ordre toutes les 2 s. La fiche veut dire « compte
+//! rendu pas encore écrit » : au démarrage suivant, [`interrompues`] retrouve la réunion.
 //!
 //! Alignement : chaque bloc arrive avec l'instant de capture de son dernier échantillon ; il est
 //! placé à cette position sur l'horloge de la réunion (silence ajouté si la piste est en retard,
@@ -14,11 +17,19 @@ use crate::types::SAMPLE_RATE;
 use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const MIC_FILE: &str = "micro.wav";
 pub const SYS_FILE: &str = "systeme.wav";
 const TEMP_DIR: &str = "reunion-temp";
+const FICHE: &str = "reunion.json";
+const PAUSES: &str = "pauses.json";
+/// Au plus ce qui manque de son après un arrêt brutal.
+const REMISE_EN_ORDRE: Duration = Duration::from_secs(2);
+/// En dessous (secondes), une réunion interrompue ne vaut pas un compte rendu.
+const MIN_REPRISE_S: f64 = 5.0;
+/// Son d'une réunion interrompue jamais reprise.
+const GARDE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Retard toléré avant d'ajouter du silence pour réaligner une piste (60 ms).
 const REALIGN_SAMPLES: u64 = SAMPLE_RATE as u64 * 6 / 100;
 
@@ -35,7 +46,7 @@ enum Msg {
 }
 
 /// Résultat de l'enregistrement.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Recorded {
     pub dir: PathBuf,
     pub mic: PathBuf,
@@ -49,13 +60,97 @@ pub fn temp_root() -> Result<PathBuf> {
     Ok(crate::config::local_data_dir()?.join(TEMP_DIR))
 }
 
-/// Supprime tous les enregistrements temporaires (démarrage, fermeture). Renvoie le nombre de
-/// dossiers supprimés.
+/// Ce qu'il faut savoir d'une réunion pour en faire le compte rendu plus tard.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Fiche {
+    pub titre: String,
+    pub debut: chrono::DateTime<chrono::Local>,
+    /// Personnes à distance annoncées (None = automatique).
+    pub personnes: Option<usize>,
+}
+
+/// Écrit un fichier d'un coup : un arrêt brutal laisse l'ancien ou le nouveau, jamais un morceau.
+fn ecrire_json(path: &Path, v: &impl serde::Serialize) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec(v)?).with_context(|| format!("écriture de {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("écriture de {}", path.display()))
+}
+
+fn lire_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub fn ecrire_fiche(dir: &Path, f: &Fiche) {
+    if let Err(e) = ecrire_json(&dir.join(FICHE), f) {
+        tracing::warn!("fiche de la réunion : {e:#}");
+    }
+}
+
+/// Le compte rendu est écrit : cette réunion n'est plus à reprendre.
+pub fn compte_rendu_ecrit(dir: &Path) {
+    if let Err(e) = std::fs::remove_file(dir.join(FICHE)) {
+        tracing::warn!("fiche de la réunion : {e}");
+    }
+}
+
+/// Réunion dont le compte rendu n'a pas été fait (plantage, arrêt du PC, échec), son gardé.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Interrompue {
+    pub fiche: Fiche,
+    pub recorded: Recorded,
+}
+
+impl Interrompue {
+    fn lire(dir: &Path) -> Option<Self> {
+        let fiche: Fiche = lire_json(&dir.join(FICHE))?;
+        let (mic, sys) = (dir.join(MIC_FILE), dir.join(SYS_FILE));
+        let duree = |p: &Path| hound::WavReader::open(p).map(|r| r.duration() as f64 / SAMPLE_RATE as f64);
+        let seconds = duree(&mic).ok()?.max(duree(&sys).ok()?);
+        let pauses: Vec<(f64, f64)> = lire_json(&dir.join(PAUSES)).unwrap_or_default();
+        let timeline = Timeline { pauses: pauses.into_iter().map(|(at, duration)| TrackPause { at, duration }).collect() };
+        Some(Self { fiche, recorded: Recorded { dir: dir.to_path_buf(), mic, sys, timeline, seconds } })
+    }
+
+    /// Nom de son dossier.
+    pub fn id(&self) -> String {
+        self.recorded.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Heure du dernier son enregistré.
+    pub fn fin(&self) -> chrono::DateTime<chrono::Local> {
+        let s = self.recorded.timeline.to_wall(self.recorded.seconds, true);
+        self.fiche.debut + chrono::Duration::milliseconds((s * 1000.0) as i64)
+    }
+}
+
+/// Réunions à reprendre, la plus récente d'abord. À ne pas appeler pendant une réunion.
+pub fn interrompues() -> Vec<Interrompue> {
+    temp_root().map(|r| interrompues_dans(&r)).unwrap_or_default()
+}
+
+pub(super) fn interrompues_dans(root: &Path) -> Vec<Interrompue> {
+    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut l: Vec<Interrompue> = rd
+        .flatten()
+        .filter_map(|e| Interrompue::lire(&e.path()))
+        .filter(|i| i.recorded.seconds >= MIN_REPRISE_S)
+        .filter(|i| (chrono::Local::now() - i.fiche.debut).to_std().is_ok_and(|age| age < GARDE) || i.fiche.debut > chrono::Local::now())
+        .collect();
+    l.sort_by(|a, b| b.fiche.debut.cmp(&a.fiche.debut));
+    l
+}
+
+/// Supprime les enregistrements temporaires (démarrage, fermeture), sauf ceux des réunions à
+/// reprendre. Renvoie le nombre de dossiers supprimés.
 pub fn purge_temp() -> usize {
-    let Ok(root) = temp_root() else { return 0 };
-    let Ok(rd) = std::fs::read_dir(&root) else { return 0 };
+    temp_root().map(|r| purger(&r)).unwrap_or(0)
+}
+
+fn purger(root: &Path) -> usize {
+    let garder: Vec<PathBuf> = interrompues_dans(root).into_iter().map(|i| i.recorded.dir).collect();
+    let Ok(rd) = std::fs::read_dir(root) else { return 0 };
     let mut n = 0;
-    for e in rd.flatten() {
+    for e in rd.flatten().filter(|e| !garder.contains(&e.path())) {
         if std::fs::remove_dir_all(e.path()).is_ok() || std::fs::remove_file(e.path()).is_ok() {
             n += 1;
         }
@@ -138,6 +233,20 @@ impl State {
         w.samples(&c.samples)
     }
 
+    /// Fichiers lisibles tels quels, même si le programme s'arrête juste après.
+    fn remettre_en_ordre(&mut self) -> Result<()> {
+        self.mic.w.flush()?;
+        self.sys.w.flush()?;
+        Ok(())
+    }
+
+    fn noter_pauses(&self) {
+        let p: Vec<(f64, f64)> = self.timeline.pauses.iter().map(|p| (p.at, p.duration)).collect();
+        if let Err(e) = ecrire_json(&self.dir.join(PAUSES), &p) {
+            tracing::warn!("pauses de la réunion : {e:#}");
+        }
+    }
+
     /// Les deux pistes à la même longueur (pause, fin).
     fn even_up(&mut self) -> Result<u64> {
         let n = self.mic.written.max(self.sys.written);
@@ -150,6 +259,7 @@ impl State {
 
 /// Fil d'enregistrement (thread « sv-reunion-rec »).
 pub struct RecorderHandle {
+    dir: PathBuf,
     tx: Sender<Msg>,
     mic_tx: Sender<TapChunk>,
     sys_tx: Sender<TapChunk>,
@@ -158,21 +268,29 @@ pub struct RecorderHandle {
 
 impl RecorderHandle {
     /// Crée le dossier temporaire et lance l'écriture. `start` = instant de début de la réunion.
-    pub fn spawn(start: Instant) -> Result<Self> {
-        let root = temp_root()?;
+    pub fn spawn(start: Instant, fiche: &Fiche) -> Result<Self> {
+        Self::spawn_dans(&temp_root()?, start, fiche)
+    }
+
+    pub(super) fn spawn_dans(root: &Path, start: Instant, fiche: &Fiche) -> Result<Self> {
         let dir = root.join(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
         std::fs::create_dir_all(&dir).with_context(|| format!("création de {}", dir.display()))?;
         let mic = TrackWriter::create(&dir.join(MIC_FILE))?;
         let sys = TrackWriter::create(&dir.join(SYS_FILE))?;
+        ecrire_fiche(&dir, fiche);
         let (tx, rx) = unbounded::<Msg>();
         let (mic_tx, mic_rx) = unbounded::<TapChunk>();
         let (sys_tx, sys_rx) = unbounded::<TapChunk>();
-        let st = State { dir, mic, sys, base: start, offset: 0, paused_at: None, timeline: Timeline::default() };
+        let st = State { dir: dir.clone(), mic, sys, base: start, offset: 0, paused_at: None, timeline: Timeline::default() };
         let thread = std::thread::Builder::new()
             .name("sv-reunion-rec".into())
             .spawn(move || run(st, rx, mic_rx, sys_rx))
             .context("création du thread d'enregistrement")?;
-        Ok(Self { tx, mic_tx, sys_tx, thread: Some(thread) })
+        Ok(Self { dir, tx, mic_tx, sys_tx, thread: Some(thread) })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Émetteur à donner au thread audio d'une piste.
@@ -213,7 +331,13 @@ fn run(mut st: State, rx: Receiver<Msg>, mic_rx: Receiver<TapChunk>, sys_rx: Rec
             failed = Some(format!("{e:#}"));
         }
     };
+    let mut en_ordre = Instant::now();
     loop {
+        if en_ordre.elapsed() >= REMISE_EN_ORDRE {
+            // Un échec se verra à la prochaine écriture.
+            let _ = st.remettre_en_ordre();
+            en_ordre = Instant::now();
+        }
         let m = crossbeam_channel::select! {
             recv(mic_rx) -> c => { if let Ok(c) = c { write(&mut st, Track::Mic, c); } continue; }
             recv(sys_rx) -> c => { if let Ok(c) = c { write(&mut st, Track::Sys, c); } continue; }
@@ -223,6 +347,7 @@ fn run(mut st: State, rx: Receiver<Msg>, mic_rx: Receiver<TapChunk>, sys_rx: Rec
             Msg::Pause(at) => {
                 if st.paused_at.is_none() {
                     let _ = st.even_up();
+                    let _ = st.remettre_en_ordre();
                     st.paused_at = Some(at);
                 }
             }
@@ -232,6 +357,7 @@ fn run(mut st: State, rx: Receiver<Msg>, mic_rx: Receiver<TapChunk>, sys_rx: Rec
                     st.timeline.pauses.push(TrackPause { at: pos as f64 / SAMPLE_RATE as f64, duration: at.saturating_duration_since(p).as_secs_f64() });
                     st.base = at;
                     st.offset = pos;
+                    st.noter_pauses();
                 }
             }
             Msg::Finish(reply) => {
@@ -274,6 +400,89 @@ mod tests {
         assert_eq!(placement(b, 32_000, b + Duration::from_millis(500), 1600), Some(32_000 + 8_000 - 1_600));
         // bloc d'avant la reprise : ignoré
         assert_eq!(placement(b + Duration::from_secs(1), 0, b, 10), None);
+    }
+
+    fn essai(nom: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sooavoice-reprise-{nom}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn fiche(titre: &str) -> Fiche {
+        Fiche { titre: titre.into(), debut: chrono::Local::now(), personnes: Some(2) }
+    }
+
+    /// Arrêt brutal : l'enregistreur n'est jamais terminé. Tout le son arrivé plus de 2 s avant est
+    /// retrouvé, avec le titre et la pause ; la fermeture et le démarrage ne l'effacent pas.
+    #[test]
+    fn reunion_retrouvee_apres_un_arret_brutal() {
+        let root = essai("brutal");
+        let t0 = Instant::now();
+        let h = RecorderHandle::spawn_dans(&root, t0, &fiche("Point hebdo")).unwrap();
+        let dir = h.dir().to_path_buf();
+        let (mic, sys) = (h.track_sender(Track::Mic), h.track_sender(Track::Sys));
+        let ck = |end_s: u64, n: usize, v: f32| TapChunk { end_at: t0 + Duration::from_secs(end_s), samples: vec![v; n] };
+        mic.send(ck(10, 160_000, 0.5)).unwrap();
+        sys.send(ck(6, 96_000, 0.25)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        h.pause(t0 + Duration::from_secs(10));
+        h.resume(t0 + Duration::from_secs(70));
+        std::thread::sleep(Duration::from_millis(300));
+        mic.send(ck(75, 80_000, 0.5)).unwrap();
+        std::thread::sleep(REMISE_EN_ORDRE);
+        // Un bloc de plus : la boucle tourne et remet les fichiers en ordre.
+        mic.send(ck(76, 16_000, 0.5)).unwrap();
+        mic.send(ck(76, 0, 0.5)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        std::mem::forget(h);
+        ecrire_fiche(&dir, &Fiche { titre: "Titre corrigé".into(), ..fiche("") });
+
+        assert_eq!(purger(&root), 0, "le son d'une réunion à reprendre n'est jamais effacé");
+        let l = interrompues_dans(&root);
+        assert_eq!(l.len(), 1);
+        let i = &l[0];
+        assert_eq!((i.fiche.titre.as_str(), i.fiche.personnes), ("Titre corrigé", Some(2)));
+        assert_eq!(i.recorded.timeline.pauses, vec![TrackPause { at: 10.0, duration: 60.0 }]);
+        assert!(i.recorded.seconds >= 15.0, "{} s", i.recorded.seconds);
+        assert!((i.fin() - i.fiche.debut).num_seconds() >= 75, "la pause compte dans l'heure de fin");
+        let son = crate::audio::load_wav_16k_mono(&i.recorded.mic).unwrap();
+        assert!(son.len() >= 240_000 && (son[230_000] - 0.5).abs() < 1e-3);
+        assert_eq!(crate::audio::load_wav_16k_mono(&i.recorded.sys).unwrap()[100], 0.25f32.mul_add(32767.0, 0.0).trunc() / 32768.0);
+
+        compte_rendu_ecrit(&dir);
+        assert!(interrompues_dans(&root).is_empty(), "compte rendu écrit : plus rien à reprendre");
+    }
+
+    /// Trop court, trop vieux, sans fiche ou abîmé : effacé au démarrage, sans rien proposer.
+    #[test]
+    fn restes_sans_valeur_effaces() {
+        let root = essai("restes");
+        let poser = |nom: &str, secondes: usize, f: Option<Fiche>| {
+            let d = root.join(nom);
+            std::fs::create_dir_all(&d).unwrap();
+            for p in [MIC_FILE, SYS_FILE] {
+                let mut w = TrackWriter::create(&d.join(p)).unwrap();
+                w.zeros((secondes * SAMPLE_RATE as usize) as u64).unwrap();
+                w.w.finalize().unwrap();
+            }
+            if let Some(f) = f {
+                ecrire_fiche(&d, &f);
+            }
+            d
+        };
+        let il_y_a = |jours: i64| Fiche { debut: chrono::Local::now() - chrono::Duration::days(jours), ..fiche("x") };
+        poser("court", 2, Some(il_y_a(0)));
+        poser("vieux", 20, Some(il_y_a(8)));
+        poser("sans-fiche", 20, None);
+        let abime = poser("abime", 20, Some(il_y_a(0)));
+        std::fs::write(abime.join(MIC_FILE), b"RIFF").unwrap();
+        let a = poser("hier", 20, Some(il_y_a(1)));
+        let b = poser("maintenant", 20, Some(il_y_a(0)));
+        assert_eq!(interrompues_dans(&root).into_iter().map(|i| i.recorded.dir).collect::<Vec<_>>(), [b, a], "la plus récente d'abord");
+        assert_eq!(purger(&root), 4);
+        assert_eq!(interrompues_dans(&root).len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
