@@ -418,6 +418,71 @@ fn apercu_principale() {
     assert!(fautes.is_empty(), "débordements :\n{}", fautes.join("\n"));
 }
 
+/// « Signaler un problème » : ce que la page montre et demande, sur un rapport fait de secrets, et ses
+/// images (target\apercus\rapport-*.png).
+#[test]
+#[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+fn apercu_principale_rapport() {
+    if crate::win::in_service_session() {
+        return;
+    }
+    let _seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
+    let rapport = crate::rapport::tests::exemple();
+    let agir = Demande::Agir;
+    let mut fautes = Vec::new();
+    for sombre in [false, true] {
+        let e = Etat { sombre, ..exemple() };
+        for (l, h) in TAILLES {
+            let f = Essai::ouvrir("rapport", (l, h), &e);
+            let mut photo = |nom: &str| {
+                let nom = format!("rapport-{nom}-{l}x{h}-{}", if sombre { "sombre" } else { "clair" });
+                let d = f.debordements();
+                if d != serde_json::json!([]) {
+                    fautes.push(format!("{nom} : {d}"));
+                }
+                f.capturer(&apercu_dir().join(nom + ".png"));
+            };
+            f.js("aller('reglages', 'Signaler un problème')");
+            pump(120);
+            photo("reglages");
+            let preparer = agir(Action::PreparerRapport);
+            assert_eq!(f.agir("[...document.querySelectorAll('.btn')].find((b) => b.textContent === 'Signaler…').click()"), preparer);
+            assert_eq!(f.js("document.querySelector('.creer .btn').disabled"), true, "rien à créer avant d'avoir montré");
+            photo("preparation");
+            f.fenetre().donner(&donnees("rapport", &rapport));
+            pump(120);
+            assert_eq!(f.js("document.querySelector('pre.rapport').textContent"), serde_json::json!(rapport), "tout le rapport, tel quel");
+            crate::rapport::tests::sans_secret(f.js("document.body.innerText").as_str().unwrap(), "la page");
+            photo("pret");
+            // Le texte tapé survit à un nouveau dessin, et on peut y dicter.
+            f.js("document.getElementById('faisiez').focus(); document.getElementById('faisiez').value = 'Je réduisais la fenêtre.\\nPuis plus rien.'; signalerChamp()");
+            f.montrer(&e);
+            pump(200);
+            assert!(champ_de_page());
+            let creer = "document.querySelector('.creer .btn').click()";
+            // Double clic : une seule demande.
+            assert_eq!(f.agir(&format!("{creer}; {creer}")), agir(Action::CreerRapport("Je réduisais la fenêtre.\nPuis plus rien.".into())));
+            assert!(!f.recus.try_iter().any(|x| matches!(x, AppEvent::Principale(Evenement::Demande { .. }))));
+            f.fenetre().donner(&donnees("rapport_fichier", &"Sooavoice rapport 2026-12-29 18h30m12.zip"));
+            pump(120);
+            assert_eq!(f.js("document.getElementById('faisiez').value"), "Je réduisais la fenêtre.\nPuis plus rien.");
+            photo("cree");
+            assert_eq!(f.agir("document.querySelector('[role=status] .btn').click()"), agir(Action::Ouvrir(super::pont::Cible::DossierRapports)));
+            f.js("document.getElementById('page').scrollTop = 1e6");
+            photo("bas");
+            // Échec : la page le dit et propose de réessayer.
+            f.js("aller('rapport')");
+            let (id, quoi) = f.demande();
+            assert_eq!(quoi, preparer);
+            f.fenetre().repondre(id, false, "Le rapport n'a pas pu être préparé.");
+            pump(120);
+            photo("echec");
+            assert_eq!(f.agir("[...document.querySelectorAll('.btn')].find((b) => b.textContent === 'Réessayer').click()"), preparer);
+        }
+    }
+    assert!(fautes.is_empty(), "débordements :\n{}", fautes.join("\n"));
+}
+
 fn mots_douteux() -> Vec<crate::meeting::mots::Mot> {
     mots(false, 0)
         .lignes
@@ -918,6 +983,9 @@ fn toutes_les_commandes(f: &Essai) {
     for a in ["AjouterMot", "ChoisirDossierReunions", "Copier", "CopierHistorique", "DemarrerReunion", "LireReunion", "Ouvrir", "RaccourcisOrigine", "Remplacer", "RetirerMot", "RetirerRemplacement", "SaisirRaccourci", "SupprimerVoix"] {
         assert!(vues.contains(a), "{a} jamais demandé : {vues:?}");
     }
+    // « Signaler… » a changé de page et demandé le rapport.
+    pump(60);
+    let _ = f.recus.try_iter().count();
     assert_eq!(
         f.agir("aller('reunions'); const c = document.querySelector('[data-val]'); c.value = ' Odalie '; c.dispatchEvent(new Event('change'))"),
         Demande::Regler(Reglage::MonNom("Odalie".into()))

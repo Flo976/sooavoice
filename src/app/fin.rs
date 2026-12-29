@@ -302,6 +302,8 @@ pub(super) enum Destination {
     /// Compte rendu (nom de son dossier).
     Lire(String),
     Verifier,
+    /// « Signaler un problème ».
+    Rapport,
 }
 
 impl App {
@@ -566,6 +568,7 @@ impl App {
         let Some(f) = &self.fenetre else { return };
         match d {
             Destination::Verifier => f.donner(&aller("vocabulaire", "Mots à vérifier")),
+            Destination::Rapport => f.donner(&aller("rapport", "")),
             Destination::Lire(nom) => {
                 f.donner(&aller("reunions", ""));
                 // Numéro 0 : la page n'attend pas de réponse, elle affiche seulement un échec.

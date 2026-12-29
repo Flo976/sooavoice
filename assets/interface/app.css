@@ -193,6 +193,13 @@ table+.row{border-top:1px solid var(--line)}
 .lire .v1{color:var(--s1)}.lire .v2{color:var(--s2)}.lire .v3{color:var(--s3)}
 .lire .mono{color:var(--t3);margin-right:8px}
 
+/* signaler un problème */
+textarea.f{display:block;width:100%;height:auto;min-height:76px;padding:8px 12px;resize:vertical;font:inherit;color:inherit}
+textarea.f::placeholder{color:var(--t3);opacity:1}
+textarea.f+.sp{margin-top:6px}
+.creer{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0}
+.rapport{font-variant-ligatures:none;margin:0;max-height:420px;overflow:auto;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--surface);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;cursor:auto}
+
 /* mots à vérifier */
 .word{border:1px solid var(--line);border-radius:12px;background:var(--surface);margin-bottom:8px}
 .word .hd{width:100%;border:0;background:none;text-align:left;padding:10px 16px;display:flex;gap:4px 10px;align-items:center;flex-wrap:wrap;border-radius:12px;min-height:44px;overflow-wrap:anywhere}

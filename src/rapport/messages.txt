@@ -1,0 +1,384 @@
+# Messages du journal qui peuvent sortir dans un rapport de problème. Tout le reste est masqué.
+# Une ligne par message : « texte fixe | champs », dans l'ordre du code.
+#   #        un nombre
+#   *        la suite du message est masquée (elle peut citer un chemin, un nom, une adresse) ; *motif : la cause
+#            connue du passage au processeur
+#   -champ   toujours masqué ; les autres champs ne sortent que s'ils valent un nombre, oui ou non, ou un mot connu
+# Un nouveau message du journal ne sort pas tant qu'il n'est pas écrit ici.
+COM sur le fil principal : *
+ESSAI : arrêt brutal simulé pendant une inférence GPU
+VAD | parole
+WebView2 absent : grande fenêtre indisponible
+appairage : *
+application cible | segment -app
+apprentissage des commandes lancé
+arrêt de l'appli pendant une réunion : audio gardé
+arrêt de la réunion : *
+arrêt demandé
+arrêt propre | code
+arrêt terminé
+audio : *
+audio disponible (modèle VAD chargé)
+audio temporaire de réunion supprimé | dossiers
+base de connaissance : *
+base de connaissance indisponible : *
+bouton flottant : *
+canal : essai injecté dans le pilote | segment caracteres -touche attendre_s
+canal : essai servi | ms
+canal : essai terminé | segment motif ok duree_ms
+canal : requête servie | requete ms
+canal : réponse d'une autre conversation Claude ignorée
+canal du pilote : relais des réponses de Claude impossible : *
+canal du pilote indisponible : fil de veille impossible : *
+canal du pilote indisponible, nouveaux essais : *
+canal du pilote ouvert (tube nommé de l'utilisateur) | essais
+canal du pilote toujours indisponible après # essais : *
+chargement du modèle
+choix du processeur ou de la carte graphique | processeur
+clé du relais illisible (autre session Windows ?) : *
+commande Entrée ignorée (pause insuffisante) | segment motif
+commande vocale | actif commande
+commande vocale « Alefa » (Entrée) | segment -ecran detection latence_totale_ms resultat
+commande vocale « Apetaho » (coller) | segment -ecran detection latence_totale_ms resultat
+commande vocale « Fafao » (effacer) | segment commande -ecran latence_totale_ms resultat
+commande « Amboary » (corriger) | segment requete editions refusees non_jugees ms resultat auto
+commande « Amboary » : annulation | resultat
+commande « Amboary » : caractères composés, pas de correction | segment
+commande « Amboary » : champ de mot de passe, rien corrigé | segment
+commande « Amboary » : correcteur indisponible | segment
+commande « Amboary » : correction abandonnée (le texte a changé) | segment requete auto
+commande « Amboary » : correction demandée | segment segments chars
+commande « Amboary » : curseur sur un autre écran, rien corrigé | segment -ecran
+commande « Amboary » : nature du champ illisible (UI Automation), rien corrigé | segment
+commande « Amboary » : rien de nouveau à corriger dans ce champ | segment
+compte rendu : *
+compte rendu corrigé | passages
+configuration : *
+configuration : copie de sauvegarde *
+configuration : section [pilot] complétée | -cles
+configuration mise à jour (version #)
+configuration par défaut écrite dans *
+connaissance : *
+connaissance : PC.md non écrit : *
+connaissance : base *
+connaissance : base illisible : *
+connaissance : index rechargé | elements profils alias ms
+connaissance : menu Démarrer modifié
+connaissance : menu Démarrer relu (*
+connaissance : scan complet (*
+connaissance : surveillance impossible de *
+copie de sauvegarde de la configuration : *
+correcteur : carte introuvable dans llama-server --list-devices, choix de llama.cpp | -carte
+correcteur : carte trop occupée, modèle sur le processeur | libre_mio besoin_mio -modele
+correcteur : correction calculée | requete phrases acceptees refusees erreurs modifiee annulee moteur ms
+correcteur : dictionnaire fr-FR de Windows ouvert
+correcteur : dictionnaire fr-FR repris
+correcteur : dictionnaire fr-FR trop lent, mode coupé (sans dictionnaire) le temps de la pause | pause_s
+correcteur : installation incomplète, passe sans modèle seule | -exe exe_absent -modele modele_absent
+correcteur : job Windows impossible (*
+correcteur : job Windows impossible pour une sonde (*
+correcteur : llama-server hors du job Windows (*
+correcteur : llama-server s'est arrêté en cours de session | -pid
+correcteur : modèle abîmé, passe sans modèle seule | -modele motif
+correcteur : modèle du palier absent, l'autre modèle livré est pris | -attendu -pris
+correcteur : modèle vérifié | issue ms
+correcteur : mémo de vérification non écrit (*
+correcteur : palier choisi | palier -carte -modele delai_ms
+correcteur : pas de dictionnaire fr-FR (*
+correcteur : passe sans modèle seule (nouvel essai dans # min) | motif
+correcteur : préchauffage sans modèle | motif
+correcteur : serveur du modèle arrêté | -pid motif
+correcteur : serveur du modèle prêt | palier -pid -port chargement_ms chauffe_ms
+correcteur : sonde hors du job Windows (*
+correcteur indisponible : *
+correction auto : abandonnée | motif
+correction auto : caractères composés, pas de correction | segment
+correction auto : champ de mot de passe, rien corrigé | segment
+correction auto : correcteur indisponible | segment
+correction auto : correction demandée | segment segments chars
+correction auto : curseur sur un autre écran, rien corrigé | segment -ecran
+correction auto : nature du champ illisible (UI Automation), rien corrigé | segment
+correction auto : rien de nouveau à corriger dans ce champ | segment
+correction auto : silence réglé | secondes
+correction du compte rendu : *
+crochets clavier/souris indisponibles : espace de jonction sans détection de frappe
+diarisation impossible, un seul intervenant pour la piste système : *
+diarisation indisponible : *
+dictée en malgache impossible : *
+dictée à distance : *
+dictée à distance : appareil connecté | -adresse
+dictée à distance : clé illisible, refaire l'appairage (*
+dictée à distance : connexion *
+dictée à distance : phrase transcrite | audio_ms calcul_ms
+dictée à distance : port indisponible (*
+dictée à distance : refusé, *
+dictée à distance : service ouvert | -port
+dictée à distance : écoute arrêtée (*
+dossier des réunions changé
+démarrage avec Windows : exécutable inscrit introuvable, remplacé par celui-ci | -ancien
+démarrage avec Windows : la clé Run désigne un autre exécutable, laissée telle quelle | -inscrit
+démarrage avec Windows | actif
+démarrage de Sooavoice | version autostart
+démarrage de la réunion : *
+déplacement de l'historique vers %LOCALAPPDATA% : *
+empreinte en double non supprimée : *
+empreinte illisible ignorée : *
+empreinte vocale supprimée
+empreintes non calculées : *
+empreintes vocales en double fusionnées (même nom) | fusionnees reunions
+empreintes vocales vérifiées | empreintes illisibles
+enregistrement de la réunion : *
+fenêtre de session : *
+fenêtre réunion : *
+fermeture de la session Windows : arrêt rapide
+fiche de la réunion : *
+fin de réunion : *
+flux audio fermé
+flux audio ouvert | -micro
+frappe en direct | actif
+fusion d'empreintes en double impossible : *
+grande fenêtre : *
+grande fenêtre : envoi à la page : *
+grande fenêtre : navigation refusée
+grande fenêtre : page prête
+grande fenêtre : processus du navigateur arrêté | genre
+grande fenêtre fermée
+grande fenêtre ouverte | -webview2
+historique : # fichier(s) de plus de # jours supprimé(s)
+historique : # fichier(s) déplacé(s) de %APPDATA% vers %LOCALAPPDATA%
+historique : # fichier(s) purgé(s)
+historique : *
+historique illisible : *
+historique | actif
+icône de notification : *
+icône de notification créée
+interlocuteurs distants annoncés | interlocuteurs
+intervenants de même nom fusionnés | fusionnes
+intervenants en direct indisponibles : *
+langue de la dictée demandée | malagasy
+langue de la dictée | malagasy
+lecture pour la grande fenêtre : *
+liste des micros : *
+menu de l'icône non reconstruit : *
+message d'une recherche d'appairage périmée
+micro perdu : *
+mode CPU de secours : *motif
+mode correction auto | actif
+mode malgache : *
+mode pilote indisponible : *
+modèle chargé sur GPU | -gpu
+modèle malgache chargé | fils chargement_ms
+mot ajouté au vocabulaire | caracteres
+mot de contrôle transmis au pilote (tâche en cours) | segment
+mot retiré du vocabulaire
+moteur : *
+mots à vérifier : *
+mots à vérifier : liste terminée
+mots à vérifier cherchés | mots ms
+mots à vérifier non enregistrés : *
+mots à vérifier remis à plus tard | restants
+nom non retenu : *
+notifications de verrouillage indisponibles : l'écoute ne sera pas coupée à Win+L
+ordre du pilote ignoré (pilote indisponible) | segment
+passe finale de la réunion : *
+passe finale de la réunion terminée | audio_s vad_ms diarisation_ms transcription_ms empreintes_ms total_ms morceaux groupes_diarisation intervenants
+pauses de la réunion : *
+phrase annulée (session verrouillée) | segment
+phrase livrée | segment chars audio_ms inference_ms transcription_ms latence_totale_ms backend resultat en_direct
+phrase non tapée : tâche du pilote en cours | segment
+phrase pour une autre machine | segment -ecran detection chars latence_totale_ms resultat
+phrases transcrites par un autre PC | -serveur
+pilote : ordre ignoré (mode pilote quitté) | segment
+pilote : ordre ignoré (phrase coupée) | segment coupe
+pilote : ordre ignoré (trop court) | segment
+pilote : ordre simple exécuté | segment -ordre resolution execution_ms fenetre_ms verifie
+pilote : ordre simple refusé | segment -ordre resolution motif_caracteres
+pilote : DPI par écran indisponible : rectangles faux sur un écran mis à l'échelle
+pilote : Freefall hors du job Windows (*
+pilote : Freefall lancé sans lecture possible de sa sortie, fin forcée
+pilote : accord demandé | categorie -resume resume_mots question_caracteres
+pilote : accord | categorie accorde motif question_dite redites attente_ms
+pilote : alias appris | nature
+pilote : alias oublié
+pilote : apprentissage refusé (cible introuvable)
+pilote : apprentissage refusé (site de la liste noire)
+pilote : arrêt de la tâche | motif
+pilote : attente de la réponse de ChatGPT abandonnée | attente_ms
+pilote : bureau verrouillé, pas d'Échap Échap ; fin forcée au délai de grâce
+pilote : confirmation accordée d'office | tache -geste motif -pourquoi transmis
+pilote : confirmation demandée à la voix | tache -geste motif -pourquoi
+pilote : contrôle de la nouvelle conversation de ChatGPT | lisible vide prouve
+pilote : conversation Claude, depuis la fin de la parole | segment origine etape depuis_fin_parole_ms
+pilote : conversation de ChatGPT illisible avant l'envoi | champ_ms attente_ms
+pilote : conversation sans verrou écartée | fermee
+pilote : demande envoyée à ChatGPT | champ_ms attente_ms ecriture_ms envoi_ms total_ms preuve caracteres
+pilote : demande écrite à Claude | ecriture_ms lancement
+pilote : destinataires confirmés non enregistrés : *
+pilote : délégation abandonnée (mode pilote quitté) | -agent
+pilote : délégation différée traitée | -agent ok vers_claude lecture
+pilote : délégation refusée : *
+pilote : délégation refusée | -agent -action motif_caracteres
+pilote : délégation | -agent suite dossier_nomme caracteres
+pilote : délégation, tâche Freefall arrêtée d'abord | segment -agent
+pilote : envoi à ChatGPT sans preuve | champ_ms attente_ms ecriture_ms envoi_ms total_ms
+pilote : envoi à ChatGPT sans seconde preuve | champ_ms attente_ms ecriture_ms envoi_ms total_ms
+pilote : fausse question de confirmation ignorée | tache -ligne
+pilote : fenêtre de ChatGPT déjà ouverte, activée | devant
+pilote : fenêtre de la conversation Claude | -console_lue critere_sur marquees
+pilote : fenêtre non déplacée | -programme
+pilote : fil sv-claude impossible : *
+pilote : job Windows impossible (*
+pilote : la tâche ne s'est pas arrêtée après Échap Échap, fin forcée du processus
+pilote : le fil n'est pas « per-monitor DPI aware » ; réglé le temps du rangement
+pilote : lecture de la réponse de ChatGPT abandonnée | duree_ms
+pilote : mode pilote | actif premier_segment
+pilote : modificateurs et boutons de la souris relâchés après la fin forcée de Freefall
+pilote : modèle pas prêt : *
+pilote : modèle préchauffé | ms
+pilote : numéro de Freefall non écrit dans le témoin (*
+pilote : ordre en échec transmis à Claude
+pilote : ordre simple refusé : *
+pilote : oui ignoré pour l'accord en attente | segment origine
+pilote : ouvert avant la demande à Claude | -ordre execution_ms fenetre_ms verifie connexion
+pilote : ouvert avant la tâche Freefall | -ordre fenetre verifie connexion
+pilote : ouverture avant la demande à Claude en échec, Claude prévenu | -ordre motif_caracteres
+pilote : ouverture avant la tâche refusée, Freefall ouvrira | -ordre motif_caracteres
+pilote : panique pendant le rangement (rattrapée)
+pilote : phrase traitée | segment decision origine ptt audio_ms inference_ms detection_ms transcription_ms attente_ms action_ms total_ms depuis_fin_parole_ms vers_claude lecture
+pilote : plan appliqué | prevues placees a_reduire reduites refusees echecs approchees remontees
+pilote : premier outil de Claude | depuis_demande_ms outil
+pilote : préchauffage du modèle échoué : *
+pilote : préchauffage impossible, modèle inconnu (ni réglage, ni Freefall, ni modele.txt)
+pilote : question de l'accord coupée ou abandonnée avant sa fin, redite | categorie redites
+pilote : question de l'accord dite en entier | categorie redites depuis_demande_ms
+pilote : rangement fait | segment -ordre verifie
+pilote : rangement refusé : *
+pilote : rangement refusé | segment -ordre motif_caracteres
+pilote : rangement | -ordre cibles essai ms liste_ms onglets_ms application_ms verification_ms ok verifie
+pilote : relance de la tâche planifiée du modèle demandée | tache
+pilote : relance de la tâche planifiée impossible : *
+pilote : réponse de ChatGPT attendue
+pilote : réponse de ChatGPT gardée jusqu'à la fin de l'accord
+pilote : réponse de ChatGPT ignorée (attente abandonnée)
+pilote : réponse de ChatGPT lue | duree_ms caracteres strategie arret_vu
+pilote : réponse de ChatGPT non attendue | motif
+pilote : réponse de ChatGPT non lue | duree_ms motif coupe arret_vu attente_ms
+pilote : réponse de ChatGPT sans rien à dire | caracteres attente_ms
+pilote : réponse de ChatGPT à lire | caracteres lus attente_ms
+pilote : réponse de Claude | caracteres depuis_demande_ms voie
+pilote : réponse à la confirmation (*
+pilote : session Claude : *
+pilote : session Claude | -action
+pilote : sortie fermée mais processus vivant, fin forcée
+pilote : thread de préchauffage impossible : *
+pilote : touches ou boutons tenus relâchés | touches envoyees
+pilote : trace de Freefall non supprimée (*
+pilote : traces de Freefall de plus de # jours supprimées | traces
+pilote : traces de Freefall purgées | traces
+pilote : tâche Freefall lancée | tache -pid caracteres
+pilote : tâche Freefall transmise à Claude | -statut etapes
+pilote : tâche terminée | code -statut tours duree_ms
+pilote : témoin de Freefall non posé (*
+pilote : « Eny » d'un essai ignoré (confirmation réservée à la voix) | segment
+pilote : « Eny » ignoré (dit avant la question en attente) | segment
+pilote-essai local : début | -pid faux sans_action -touche caracteres
+pilote-essai local : erreur : *
+pilote-essai local : fin | -pid code duree_ms
+pilote-ordre : début | -pid freefall sans_action lire caracteres
+pilote-ordre : erreur : *
+pilote-ordre : fin | -pid decision code duree_ms
+polices de la charte non chargées : repli Segoe UI / Consolas
+priorité à la qualité | actif
+processus en session 0 (lancé depuis WSL ou un service) : ni raccourcis, ni frappe, ni icône
+prêt (écoute coupée)
+purge de l'historique : *
+raccourci du mode pilote enregistré | -pilote
+raccourci refusé : *
+raccourcis : *
+raccourcis changés | nombre
+raccourcis de réunion enregistrés | -reunion -pause
+raccourcis enregistrés | -bascule -ajout
+raccourcis globaux indisponibles : *
+recherche d'un relais à appairer | -adresse -ecran
+regroupement des intervenants distants | groupes_diarisation intervenants impose -durees_s
+relais : *
+relais appairé | -ecran -adresse -port
+relais appairés | -relais
+relais retrouvé à une nouvelle adresse | -ecran -ancienne -nouvelle
+relancé par le surveillant après un arrêt brutal | code
+remplacement ajouté | regles
+renommage du dossier de réunion : *
+rapport de problème : *
+rapport de problème créé
+réglages de saisie | terminaux casse
+réponse transmise au pilote (accord en attente) | segment
+réponses à voix haute | actif
+réunion : capture ouverte | piste -peripherique
+réunion arrêtée | secondes
+réunion démarrée (micro + son de l'ordinateur)
+réunion démarrée | titre_caracteres
+réunion en pause
+réunion interrompue : compte rendu demandé | audio_s
+réunion interrompue : enregistrement gardé, compte rendu proposé | reunions
+réunion interrompue : enregistrement supprimé
+réunion reprise
+sauvegarde de la configuration : *
+segment annulé (session verrouillée) | segment
+segment jeté : *
+segment jeté | segment audio_ms motif
+segments jetés depuis le lancement | -motifs
+session rouverte : écoute toujours coupée
+session verrouillée : écoute coupée, phrases en cours jetées
+suppression de l'audio temporaire : *
+sv-canal : *
+sv-canal : canal du pilote arrêté (essais et accords indisponibles tant qu'il n'est pas rouvert)
+sv-canal : connexion inerte fermée | ecriture
+sv-canal : fil de connexion impossible : *
+sv-canal : garde des connexions impossible : *
+sv-canal : panique rattrapée (*
+sv-canal : panique rattrapée dans une connexion (*
+sv-canal : trop de connexions ouvertes, connexion refusée
+sv-connaissance : panique rattrapée (*
+sv-connaissance : trop de paniques, fil arrêté (l'index en mémoire reste utilisable)
+sv-connaissance terminé
+sv-correct terminé
+sv-output terminé
+sv-pilote : panique rattrapée (*
+sv-pilote : trop de paniques, thread arrêté
+sv-pilote terminé
+thread d'appairage : *
+thread de capture : *
+thread de passe finale : *
+thread des mots à vérifier : *
+thread sv-annuler : *
+thread sv-input : *
+thread sv-screen : *
+touche du pilote : *
+touche du pilote surveillée | -touche
+transcription de la réunion enregistrée | empreintes
+transcription finale de la réunion prête | secondes audio_s
+transcription indisponible : *motif
+verrou : décision | outil categorie verdict regle classement_ms accord_ms
+vitesse de la voix du pilote | vitesse
+vocabulaire chargé | mots remplacements prompt_caracteres
+voix : *
+voix : Supertonic chargé en # ms
+voix : Supertonic indisponible, voix de Windows à la place : *
+voix : erreur de la sortie audio : *
+voix : première phrase confiée à la sortie | texte file_ms depuis_demande_ms premier_son_prevu_ms
+voix : première phrase prête en # ms | texte
+voix : texte abandonné, l'utilisateur parlait encore # s après la demande | texte lecture caracteres
+voix : texte du pilote à dire | texte lecture caracteres
+voix du pilote indisponible : *
+voix du pilote | -voix
+voix mémorisées : *
+vérification du démarrage avec Windows : *
+« Fafao » : nombre de mots | mots
+« Soit valide » accepté pour « Sooa valide » | actif
+écoute activée
+écoute coupée
+écoute du pilote | ecoute
+écriture de la configuration : *
+écriture de la configuration mise à jour : *
+écriture de la transcription : *
+état d'écoute | etat

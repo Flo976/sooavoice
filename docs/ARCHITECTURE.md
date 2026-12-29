@@ -756,6 +756,8 @@ src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), emp
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
 src/app/page.rs            grande fenêtre — demandes de la page appliquées par App, état affiché
 src/app/fin.rs             fin de réunion : mots à vérifier, dernière étape, listes en attente
+src/app/rapport.rs         « Signaler un problème » : demandes de la page et bouton de la bulle
+src/rapport/               rapport de problème — listes blanches (journal, réglages), minidumps lus par morceaux, zip
 src/app/reglages.rs        réglages appliqués à chaud (menu et grande fenêtre), raccourcis, remplacements risqués
 src/ui/principale/         grande fenêtre — fenêtre Win32, navigateur WebView2, pont validé, état envoyé
 assets/interface/          grande fenêtre — page servie depuis la mémoire (HTML, CSS, JavaScript)
