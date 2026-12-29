@@ -23,6 +23,8 @@ pub(super) struct Suivi {
     /// La liste des réunions est relue quand la réunion change d'état.
     reunion: &'static str,
     saisie: Option<SaisieRaccourci>,
+    /// Recherche dans les réunions : son fil et son index, le temps de la fenêtre.
+    pub(super) recherche: Option<meeting::recherche::Fil>,
     /// Remplacement risqué déjà signalé : la même demande, refaite, est acceptée.
     a_confirmer: Option<(Option<String>, Replacement)>,
 }
@@ -336,7 +338,8 @@ impl App {
     // ------------------------------------------------------------------ réunions
 
     /// Relit la liste des réunions (autre fil : le dossier peut être grand ou lent).
-    fn donner_reunions(&self) {
+    fn donner_reunions(&mut self) {
+        self.preparer_recherche();
         let racine = self.dossier_reunions();
         self.lire_a_part(move || {
             let l = donnees::reunions(&racine, chrono::Local::now().date_naive());
@@ -673,6 +676,7 @@ impl App {
             Action::ReprendreMots(nom) => self.reprendre_la_reunion(&nom),
             // Boutons de l'autre fenêtre.
             Action::Fin(_) => refus("Demande refusée."),
+            Action::ChercherReunions(r) => if self.chercher_reunions(r) { fait("") } else { refus("Recherche impossible.") },
             Action::LireReunion(nom) => {
                 self.lire_reunion(id, nom);
                 return None;

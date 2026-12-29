@@ -82,9 +82,11 @@ function recevoir(m) {
     if (m.nom === "compte_rendu") {
       if (page !== "reunions") return;
       lecture = m.valeur;
+    } else if (m.nom === "recherche_reunions") {
+      if (!recevoirTrouve(m.valeur)) return;
     } else L[m.nom] = m.valeur;
     dessiner();
-    if (m.nom === "compte_rendu") document.querySelector("#page h1").focus({ preventScroll: true });
+    if (m.nom === "compte_rendu" && !montrerVise()) document.querySelector("#page h1").focus({ preventScroll: true });
   } else if (m.type === "reponse") {
     const cle = attente.get(m.id) || "";
     attente.delete(m.id);
@@ -377,6 +379,139 @@ function verifierReunion(dossier, id) {
   aller("vocabulaire", "Mots à vérifier");
 }
 
+/* Recherche dans les réunions */
+let rq = ""; // mots ou question
+let rn = 0; // numéro de la dernière demande
+let rsans = []; // filtres compris dans la question, et retirés
+let trouve = null; // dernière réponse
+let cible = null; // passage cliqué : { dossier, tour, debut, morceaux, texte, cle }
+let rattente; // demande sur le point de partir
+const deplies = new Set(); // réunions dont tous les passages sont montrés
+const PREMIERS = 3;
+function chercherReunions(texte, sans) {
+  clearTimeout(rattente);
+  rn += 1;
+  rq = texte;
+  cible = null;
+  deplies.clear();
+  rsans = rq.trim() ? sans : [];
+  if (!rq.trim()) trouve = null;
+  else rattente = setTimeout(() => agir("chercher_reunions", { n: rn, question: rq, sans: rsans }), 60);
+}
+// Question continuée ou raccourcie : les filtres retirés le restent. Une autre question repart de zéro.
+const memeQuestion = (t) => t.startsWith(rq) || rq.startsWith(t);
+// Faux : réponse à une question déjà remplacée.
+function recevoirTrouve(r) {
+  if (r.n !== rn || !rq.trim()) return false;
+  trouve = r;
+  if (page === "reunions" && !lecture && !r.a_lire) document.getElementById("annonce").textContent = bilanTrouve(r);
+  return true;
+}
+const champReunions = () =>
+  el("div", { class: "tools", "data-nom": "Chercher dans vos réunions", "data-mots": "recherche question passage comptes rendus qui a dit", hidden: !rq && !!L.reunions && !L.reunions.length },
+    el("input", { class: "f", type: "search", id: "rq", maxlength: "200", autocomplete: "off", spellcheck: "false", placeholder: "Chercher dans vos réunions : des mots ou une question", "aria-label": "Chercher dans vos réunions", value: rq,
+      oninput: (e) => { chercherReunions(e.target.value, memeQuestion(e.target.value) ? rsans : []); dessiner(); } }));
+const entre = (mots) => mots.map((m) => "« " + m + " »").join(", ");
+function bilanTrouve(r) {
+  if (r.vague) return "Ajoutez un mot plus précis, comme « devis » ou un nom.";
+  if (r.dossier_absent) return "Le dossier des réunions est introuvable.";
+  if (r.trouvees) return r.passages ? pluriel(r.passages, "passage", "passages") + " dans " + pluriel(r.trouvees, "réunion", "réunions") + "." : pluriel(r.trouvees, "réunion trouvée", "réunions trouvées") + ".";
+  if (r.a_lire) return "Recherche en cours…";
+  if (r.absents.length) return "Aucune réunion ne contient " + entre(r.absents) + ".";
+  return r.filtres.length ? "Aucun passage avec ce filtre. Retirez-le pour chercher dans toutes les réunions." : "Aucun passage trouvé. Essayez un autre mot.";
+}
+const surligner = (morceaux) => morceaux.map(([t, on]) => (on ? el("mark", {}, t) : t));
+const extrait = (e) => [e.coupe[0] && "… ", surligner(e.morceaux), e.coupe[1] && " …"];
+const voisine = (v) => v && el("span", { class: "sp bloc" }, v.qui && v.qui + " : ", extrait(v.texte));
+const clePassage = (g, p) => g.dossier + "/" + (p ? p.tour + "/" + p.debut : "");
+function lirePassage(g, p) {
+  cible = { dossier: g.dossier, cle: clePassage(g, p), ...(p && { tour: p.tour, debut: p.debut, morceaux: p.texte.morceaux, texte: p.texte.morceaux.map(([t]) => t).join("") }) };
+  agir("lire_reunion", g.dossier);
+}
+function groupe(g) {
+  const reste = deplies.has(g.dossier) ? 0 : g.passages.length - PREMIERS;
+  return el("section", { class: "card trouve", "data-cle": g.dossier },
+    el("button", { type: "button", class: "res tete", "data-cle": clePassage(g), onclick: () => lirePassage(g) }, el("b", {}, surligner(g.titre)), el("small", {}, g.quand)),
+    (reste > 0 ? g.passages.slice(0, PREMIERS) : g.passages).map((p) =>
+      el("button", { type: "button", class: "res", "data-cle": clePassage(g, p), onclick: () => lirePassage(g, p) },
+        voisine(p.avant),
+        el("span", { class: "bloc" }, el("span", { class: "mono" }, p.heure), p.qui && el("b", {}, p.qui + " : "), extrait(p.texte)),
+        voisine(p.apres))),
+    reste > 0 && el("div", { class: "line" }, bouton("Voir " + pluriel(reste, "autre passage", "autres passages"), () => { deplies.add(g.dossier); dessiner(); }, "li sm")),
+    reste <= 0 && g.autres > 0 && el("p", { class: "sp fin" }, "Et " + pluriel(g.autres, "autre passage", "autres passages") + " dans cette réunion."));
+}
+function resultatsReunions() {
+  const r = trouve;
+  if (!r) return el("div", { "data-cle": "cherche" }, el("p", { class: "sp" }, "Recherche en cours…"));
+  // Pendant la frappe, les résultats d'avant restent jusqu'aux nouveaux.
+  const retirer = (f) => { chercherReunions(rq, [...rsans, f]); dessiner(); document.getElementById("rq").focus(); };
+  return el("div", { "data-cle": "trouve" },
+    r.filtres.length > 0 && el("div", { class: "filtres" }, el("span", { class: "sp" }, "Seulement :"),
+      el("ul", { class: "chips" }, r.filtres.map((f) => el("li", {}, el("span", {}, f),
+        el("button", { type: "button", "aria-label": "Retirer le filtre " + f, title: "Retirer", onclick: () => retirer(f) }, icone("croix", true)))))),
+    el("p", { class: "sp bilan" }, bilanTrouve(r),
+      r.trouvees > 0 && r.absents.length > 0 && " Jamais dit : " + entre(r.absents) + ".",
+      r.trouvees > 0 && r.a_lire > 0 && " Encore " + pluriel(r.a_lire, "réunion", "réunions") + " à lire…",
+      !r.a_lire && r.ignorees > 0 && " " + pluriel(r.ignorees, "compte rendu n'a pas pu être lu", "comptes rendus n'ont pas pu être lus") + "."),
+    r.reunions.map(groupe),
+    r.trouvees > r.reunions.length && el("p", { class: "sp" }, "Seules les " + r.reunions.length + " réunions les plus proches sont montrées. Précisez votre question pour voir les autres."));
+}
+// Tour de parole du compte rendu : le passage cliqué est entouré, ses mots surlignés. Corrigé depuis la
+// recherche, il est montré sans surlignage. `rendre` dessine un morceau.
+function tourVise(t, rendre) {
+  const entier = t.morceaux.map(([x]) => x).join("");
+  const debut = entier.startsWith(cible.texte, cible.debut) ? cible.debut : entier.indexOf(cible.texte);
+  if (debut < 0) return el("span", { class: "ici", tabindex: "-1" }, t.morceaux.map(rendre));
+  const fin = debut + cible.texte.length;
+  const marques = [];
+  let i = debut;
+  for (const [x, on] of cible.morceaux) {
+    if (on) marques.push([i, i + x.length]);
+    i += x.length;
+  }
+  const zones = [[], [], []]; // avant, dedans, après
+  i = 0;
+  for (const [x, mot] of t.morceaux) {
+    const bouts = [i, ...[debut, fin, ...marques.flat()].filter((b) => b > i && b < i + x.length), i + x.length].sort((a, b) => a - b);
+    for (let k = 1; k < bouts.length; k += 1) {
+      const [a, b] = [bouts[k - 1], bouts[k]];
+      if (a === b) continue;
+      const n = rendre([entier.slice(a, b), mot]);
+      zones[a < debut ? 0 : a < fin ? 1 : 2].push(marques.some(([c, d]) => a >= c && b <= d) ? el("mark", {}, n) : n);
+    }
+    i += x.length;
+  }
+  return [zones[0], el("span", { class: "ici", tabindex: "-1" }, zones[1]), zones[2]];
+}
+const estVise = (c, t) => !!cible && cible.dossier === c.dossier && cible.tour != null && t === c.tours[cible.tour];
+// Vrai si le compte rendu vient de s'ouvrir sur le passage cliqué.
+function montrerVise() {
+  const e = document.querySelector(".lire .ici");
+  if (!e) return false;
+  e.scrollIntoView({ block: "center" });
+  e.focus({ preventScroll: true });
+  return true;
+}
+// Du compte rendu aux résultats, là où l'on en était.
+function revenirAuxResultats() {
+  const cle = cible && cible.cle;
+  lecture = null;
+  cible = null;
+  dessiner();
+  const b = [...document.querySelectorAll("#page .res[data-cle]")].find((x) => x.dataset.cle === cle) || document.getElementById("rq");
+  b.scrollIntoView({ block: "center" });
+  b.focus({ preventScroll: true });
+}
+// Depuis la recherche générale.
+function versReunions(q) {
+  aller("reunions");
+  chercherReunions(q, []);
+  dessiner();
+  const c = document.getElementById("rq");
+  c.value = q;
+  c.focus();
+}
+
 /* Réunions */
 function listeReunions() {
   if (!L.reunions) return vide("Chargement…");
@@ -389,10 +524,11 @@ function listeReunions() {
 function compteRendu(c) {
   const n = resteDe(c.dossier);
   const fini = (id) => E.mots && E.mots.dossier === c.dossier && !aVerifier().some((l) => l.id === id);
-  const texte = (t) => t.morceaux.map(([x, id]) => id && n && !fini(id) ? el("button", { type: "button", class: "dw", title: "À vérifier", onclick: () => verifierReunion(c.dossier, id) }, x) : x);
+  const morceau = ([x, id]) => (id && n && !fini(id) ? el("button", { type: "button", class: "dw", title: "À vérifier", onclick: () => verifierReunion(c.dossier, id) }, x) : x);
+  const texte = (t) => (estVise(c, t) ? tourVise(t, morceau) : t.morceaux.map(morceau));
   const souligne = c.tours.some((t) => t.morceaux.some(([, id]) => id && n && !fini(id)));
   return [
-    el("div", { class: "retour" }, el("button", { type: "button", class: "btn li sm", onclick: () => aller("reunions") }, icone("retour", true), "Réunions")),
+    el("div", { class: "retour" }, el("button", { type: "button", class: "btn li sm", onclick: () => (rq.trim() ? revenirAuxResultats() : aller("reunions")) }, icone("retour", true), rq.trim() ? "Résultats" : "Réunions")),
     entete(c.titre, c.detail),
     el("div", { class: "tools" }, n > 0 && bouton("Vérifier " + pluriel(n, "mot", "mots"), () => verifierReunion(c.dossier), "pr"), bouton("Copier le texte", () => agir("copier_reunion", c.dossier)), bouton("Ouvrir le dossier", () => agir("ouvrir_reunion", c.dossier))),
     souligne && el("p", { class: "sp" }, "Les mots soulignés en pointillés sont à vérifier. Cliquez dessus pour les corriger."),
@@ -495,8 +631,10 @@ const PAGES = {
     if (lecture && !enRecherche) return compteRendu(lecture);
     const r = E.reunions;
     const n = L.voix ? L.voix.length : 0;
+    const tete = [entete("Réunions", "Les comptes rendus restent sur cet ordinateur.", boutonReunion("pr")), champReunions()];
+    if (rq.trim() && !enRecherche) return [...tete, resultatsReunions()];
     return [
-      entete("Réunions", "Les comptes rendus restent sur cet ordinateur.", boutonReunion("pr")),
+      ...tete,
       !enRecherche && interrompue(),
       el("div", { class: "card", "data-nom": "Comptes rendus", "data-mots": "liste transcription dossier des réunions ouvrir lire" }, !enRecherche && listeReunions(),
         el("div", { class: "line" }, bouton("Ouvrir le dossier des réunions", ouvrir("dossier_reunions"), "li sm"))),
@@ -655,6 +793,8 @@ function resultats(q) {
     el("header", { class: "ph" }, el("div", {}, el("h1", {}, "Recherche"),
       el("p", {}, n ? pluriel(n, "résultat", "résultats") + " pour « " + q + " »" : "Aucun réglage pour « " + q + " ». Essayez un mot plus simple, comme « micro » ou « voix »."))),
     n > 0 && carte(trouves.map(([cle, nom, l]) => el("button", { type: "button", class: "res", onclick: () => aller(cle, l) }, l, el("small", {}, nom)))),
+    titre("Dans ce qui a été dit"),
+    carte(el("button", { type: "button", class: "res", onclick: () => versReunions(q) }, "Chercher « " + q + " » dans vos réunions", el("small", {}, "Tous les comptes rendus"))),
   ].filter(Boolean);
 }
 
@@ -841,6 +981,7 @@ function aller(cle, nom) {
   const c = document.querySelector("#page input[type=search]");
   if (c) c.value = "";
   avis = "";
+  chercherReunions("", []);
   champQ.value = "";
   const o = cle === "vocabulaire" && ONGLETS.find(([, n]) => n === nom);
   if (o) onglet = o[0];
@@ -886,9 +1027,10 @@ champQ.addEventListener("input", () => {
   document.getElementById("annonce").textContent = p ? p.textContent : "";
 });
 // Résultat voisin : du champ au premier, puis de l'un à l'autre.
+const champDe = () => (page === "reunions" && !champQ.value.trim() ? document.getElementById("rq") : champQ);
 function autreResultat(depuis, bas) {
   const r = [...document.querySelectorAll("#page .res")];
-  return depuis === champQ ? bas && r[0] : r[r.indexOf(depuis) + (bas ? 1 : -1)] || (bas ? null : champQ);
+  return depuis === champDe() ? bas && r[0] : r[r.indexOf(depuis) + (bas ? 1 : -1)] || (bas ? null : champDe());
 }
 document.addEventListener("keydown", (e) => {
   if (FIN || dialogue.open) return;
@@ -906,10 +1048,14 @@ document.addEventListener("keydown", (e) => {
   } else if (e.key === "Escape" && champQ.value) {
     champQ.value = "";
     dessiner();
+  } else if (e.key === "Escape" && e.target.id === "rq") {
+    e.target.value = "";
+    chercherReunions("", []);
+    dessiner();
   } else if (e.key === "Enter" && e.target === champQ) {
     const r = autreResultat(champQ, true);
     if (r) r.click();
-  } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && (e.target === champQ || e.target.closest(".res"))) {
+  } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && (e.target === champDe() || e.target.closest(".res"))) {
     e.preventDefault();
     const r = autreResultat(e.target, e.key === "ArrowDown");
     if (r) r.focus();

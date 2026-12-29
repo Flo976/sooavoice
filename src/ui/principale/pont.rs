@@ -140,12 +140,24 @@ pub enum Action {
     LireReunion(String),
     CopierReunion(String),
     OuvrirReunion(String),
+    ChercherReunions(Recherche),
     Ouvrir(Cible),
     /// Dans la liste de mots ouverte.
     Mots(ActionMots),
     /// Rouvre la liste de mots d'une réunion (nom de son dossier).
     ReprendreMots(String),
     Fin(ActionFin),
+}
+
+/// Question posée dans toutes les réunions.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Recherche {
+    /// Numéro rendu avec la réponse : la page ignore les réponses dépassées.
+    pub n: u32,
+    pub question: String,
+    /// Filtres compris dans la question et retirés par l'utilisateur.
+    pub sans: Vec<String>,
 }
 
 /// Boutons de la fenêtre de fin de réunion.
@@ -443,6 +455,14 @@ fn action(nom: &str, arg: Value) -> Result<Action, String> {
         ("lire_reunion", Value::String(d)) => Action::LireReunion(court(&d, DOSSIER_MAX)?),
         ("copier_reunion", Value::String(d)) => Action::CopierReunion(court(&d, DOSSIER_MAX)?),
         ("ouvrir_reunion", Value::String(d)) => Action::OuvrirReunion(court(&d, DOSSIER_MAX)?),
+        ("chercher_reunions", arg) => {
+            let r: Recherche = objet(arg)?;
+            let long = |t: &String| t.chars().count() > crate::meeting::recherche::QUESTION_MAX;
+            if long(&r.question) || r.sans.len() > 8 || r.sans.iter().any(long) {
+                return Err(REFUSE.into());
+            }
+            Action::ChercherReunions(r)
+        }
         ("ouvrir", Value::String(c)) => Action::Ouvrir(match c.as_str() {
             "linux" => Cible::Linux,
             "commandes" => Cible::Commandes,
@@ -594,6 +614,19 @@ mod tests {
         assert_eq!(agir("mots_ajouter", json!("Odalie")), ok(ActionMots::AjouterNom { nom: "Odalie".into() }));
         assert!(refuse(agir("mot_corriger", json!({ "id": 2, "bon": "a" }))) && refuse(agir("mot_ignorer", json!(-1))) && refuse(agir("mot_ecouter", json!("1"))));
         assert!(refuse(agir("mots_reprendre", json!(""))) && refuse(agir("fin_lire", json!("ailleurs"))));
+    }
+
+    #[test]
+    fn recherche_validee() {
+        let q = |question: &str, sans: Vec<&str>| json!({ "n": 3, "question": question, "sans": sans });
+        assert_eq!(
+            agir("chercher_reunions", q("le devis ?", vec!["Hier"])),
+            Ok(Recu::Demande { id: 1, quoi: Demande::Agir(Action::ChercherReunions(Recherche { n: 3, question: "le devis ?".into(), sans: vec!["Hier".into()] })) })
+        );
+        assert!(agir("chercher_reunions", q(&"é".repeat(200), vec![])).is_ok());
+        assert!(refuse(agir("chercher_reunions", q(&"é".repeat(201), vec![]))));
+        assert!(refuse(agir("chercher_reunions", q("a", vec!["b"; 9]))));
+        assert!(refuse(agir("chercher_reunions", json!("devis"))) && refuse(agir("chercher_reunions", json!({ "n": -1, "question": "a", "sans": [] }))));
     }
 
     #[test]

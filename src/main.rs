@@ -268,6 +268,15 @@ enum Cmd {
         #[arg(long)]
         balayage_sortie: Option<PathBuf>,
     },
+    /// Cherche des mots ou une question dans tous les comptes rendus de réunion (sans modèle, lecture seule)
+    ReunionsChercher {
+        /// Ex. « qu'est-ce qu'on a dit sur le devis ? »
+        #[arg(required = true)]
+        question: Vec<String>,
+        /// Dossier des réunions (défaut : celui des réglages)
+        #[arg(long)]
+        dossier: Option<PathBuf>,
+    },
     /// Assemble une réunion synthétique : plan.json → micro.wav, systeme.wav, reference.json
     #[command(hide = true)]
     ReunionMontage { plan: PathBuf, dossier: PathBuf },
@@ -654,6 +663,7 @@ fn real_main() -> Result<i32> {
                 sweep_out: balayage_sortie,
             });
         }
+        Some(Cmd::ReunionsChercher { question, dossier }) => return meeting::recherche::commande(&question.join(" "), dossier),
         Some(Cmd::ReunionMontage { plan, dossier }) => {
             let r = meeting::eval::montage(&plan, &dossier)?;
             println!("{} tours, {:.1} s → {}", r.turns.len(), r.duration, dossier.display());
