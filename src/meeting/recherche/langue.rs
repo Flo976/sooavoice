@@ -54,9 +54,7 @@ fn plier(c: char, sortie: &mut String) {
     if c.is_ascii() {
         sortie.push(c.to_ascii_lowercase());
     } else {
-        for m in c.to_lowercase().filter(|m| m.is_alphanumeric()) {
-            sortie.push_str(&crate::voicecmd::fold_accent(m));
-        }
+        sortie.push_str(&crate::voicecmd::normalize(c.encode_utf8(&mut [0; 4])));
     }
 }
 
