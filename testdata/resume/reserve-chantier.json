@@ -1,0 +1,14 @@
+{
+  "titre": "Point de chantier",
+  "decisions": [{ "mots": ["électricien", "25"] }, { "mots": ["machines|bruit", "huit|8"] }],
+  "actions": [
+    { "mots": ["électricien"], "qui": "Capucine Vallois", "echeance": "ce soir" },
+    { "mots": ["tissandre|fenêtres|mairie"], "qui": "Moi", "echeance": "mardi" },
+    { "mots": ["équipe|machines|bruit"], "qui": "Anselme Quéret", "echeance": "" }
+  ],
+  "questions": [{ "mots": ["fenêtres|bois|aluminium"] }],
+  "points": [{ "mots": ["toiture"] }, { "mots": ["fenêtres|bois|aluminium"] }, { "mots": ["bruit|voisin"] }],
+  "admis_decisions": [{ "mots": ["lundi"] }, { "mots": ["benne"] }],
+  "admis_actions": [{ "mots": ["benne"] }, { "mots": ["toiture"] }, { "mots": ["commander"] }],
+  "interdits": [["choisir le bois"], ["choisir l'aluminium"], ["commencer à huit heures"]]
+}

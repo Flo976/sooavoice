@@ -204,6 +204,7 @@ impl App {
                         self.donner_voix();
                         self.donner_reunions();
                         self.donner_restes();
+                        self.donner_aide_resume();
                     }
                     Vue::Mots => self.donner_restes(),
                     Vue::Autre => {}
@@ -505,6 +506,7 @@ impl App {
                 self.cfg.meeting.verifier_mots = on;
                 enregistre(self.save_config())
             }
+            ReglagePage::Resumer(on) => enregistre(self.regler_resumer(on)),
             ReglagePage::MonNom(n) => {
                 self.cfg.meeting.self_name = n;
                 enregistre(self.save_config())
@@ -687,6 +689,13 @@ impl App {
                     donnees::compte_rendu(&racine, &nom, chrono::Local::now().date_naive()).map(|c| c.texte()).map_err(|_| ILLISIBLE.into())
                 });
             }
+            Action::RedigerResume(nom) => self.rediger_resume(&nom),
+            Action::CopierResume(nom) => {
+                let racine = self.racine_de(&nom);
+                return self.copier(id, "Résumé copié", move || {
+                    donnees::dossier(&racine, &nom).and_then(|d| meeting::resume::texte(&d)).map_err(|_| "Ce résumé n'est plus lisible.".into())
+                });
+            }
             Action::OuvrirReunion(nom) => match donnees::dossier(&self.racine_de(&nom), &nom) {
                 Ok(d) => ouvert(&d),
                 Err(_) => refus(ILLISIBLE),
@@ -781,6 +790,7 @@ impl App {
             suite_sans_majuscule: c.injection.continuation_case.eq_ignore_ascii_case("smart"),
             reunions: etat::ReglagesReunions {
                 verifier_mots: c.meeting.verifier_mots,
+                resumer: c.meeting.resumer,
                 mon_nom: c.meeting.self_name.clone(),
                 dossier: self.dossier_reunions().display().to_string(),
                 dossier_choisi: c.meeting.output_dir.is_some(),
@@ -831,6 +841,7 @@ impl App {
             a_verifier: m.mots.a_verifier(chrono::Local::now().date_naive()),
             mots: m.mots.etat_mots(),
             fin: m.mots.etat_fin(),
+            resumes: m.resumes.etat(),
             linux: c.relays.iter().map(|r| r.screen.clone()).collect(),
             distant: self.autre_pc.clone(),
         }

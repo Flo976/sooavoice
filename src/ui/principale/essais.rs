@@ -155,6 +155,36 @@ fn compte_rendu(texte: &str) -> super::donnees::CompteRendu {
     c
 }
 
+/// Résumé fictif d'une réunion de cinq paragraphes (voir [`compte_rendu`]).
+fn resume_fictif() -> super::resume::VueResume {
+    use super::resume::{Passage, VueLigne, VueResume, VueRubrique};
+    let l = |qui: &str, texte: &str, quand: &str, tours: &[usize]| VueLigne {
+        qui: qui.into(),
+        quand: quand.into(),
+        texte: texte.into(),
+        passages: tours.iter().map(|t| Passage { heure: format!("14:0{}", t + 3), tour: *t }).collect(),
+    };
+    let r = |cle, titre, vide, lignes| VueRubrique { cle, titre, vide, lignes };
+    VueResume {
+        dossier: String::new(),
+        existe: true,
+        mention: crate::meeting::resume::MENTION,
+        rubriques: vec![
+            r("resume", "En bref", "", vec![l("", "Le bouton de contact remonte en haut de la page d'accueil.", "", &[0, 1]), l("", "Le repas du séminaire reste à choisir.", "", &[4])]),
+            r("points", "Points abordés", "", vec![l("", "Place du bouton de contact sur la page d'accueil", "", &[0]), l("", "Salle et repas du séminaire", "", &[2])]),
+            r("decisions", "Décisions", "Aucune décision relevée.", vec![l("", "Remonter le bouton de contact en haut de la page", "", &[0, 1])]),
+            r(
+                "actions",
+                "Qui fait quoi",
+                "Aucune tâche relevée.",
+                vec![l("Tsiory", "Modifier la page d'accueil", "vendredi", &[2]), l("Intervenant 2", "Relancer la salle pour le devis", "demain matin", &[1]), l("", "Envoyer le programme à tout le monde", "", &[4])],
+            ),
+            r("questions", "Questions ouvertes", "", vec![l("", "Traiteur ou restaurant pour le repas ?", "", &[4])]),
+        ],
+        ..Default::default()
+    }
+}
+
 struct Essai {
     fenetre: Option<Fenetre>,
     recus: Receiver<AppEvent>,
@@ -332,6 +362,26 @@ fn apercu_principale() {
             f.fenetre().donner(&donnees("compte_rendu", &compte_rendu("Bonjour à tous. On fait le point sur la page d'accueil et sur le séminaire.")));
             pump(120);
             photo("compte-rendu");
+            let mut r = compte_rendu("Bonjour à tous. On fait le point sur la page d'accueil et sur le séminaire.");
+            r.resume = super::resume::VueResume { dossier: r.dossier.clone(), ..resume_fictif() };
+            f.fenetre().donner(&donnees("compte_rendu", &r));
+            pump(120);
+            photo("resume");
+            f.js("document.getElementById('page').scrollTop = 1e6");
+            pump(120);
+            photo("resume-bas");
+            f.js("document.getElementById('page').scrollTop = 0");
+            let resume = |etape, part, texte: &str| Etat { resumes: vec![super::etat::Resume { dossier: r.dossier.clone(), etape, part, texte: texte.into() }], ..e.clone() };
+            r.resume.perime = true;
+            f.fenetre().donner(&donnees("resume", &r.resume));
+            pump(120);
+            photo("resume-a-refaire");
+            f.fenetre().donner(&donnees("resume", &super::resume::VueResume { dossier: r.dossier.clone(), ..Default::default() }));
+            f.montrer(&resume("redaction", 40, ""));
+            photo("resume-redaction");
+            f.montrer(&resume("modele", 0, "Pour le télécharger (2,7 Go) : menu Démarrer « Sooavoice - télécharger le correcteur »."));
+            photo("resume-sans-modele");
+            f.montrer(&e);
             let mut c = compte_rendu("On voit ça avec Kervadeck pour le devis de la salle. Demandez à madame Rose de relire la page.");
             c.dossier = "a".into();
             for t in &mut c.tours {
@@ -795,6 +845,43 @@ fn page_aller_retour() {
     f.montrer(&e);
     assert_eq!(f.js("dialogue.open"), false);
 
+    // Résumé : demandé, suivi, affiché ; l'heure mène au passage.
+    f.js("aller('reunions')");
+    let mut c = compte_rendu("Bonjour.");
+    f.fenetre().donner(&donnees("compte_rendu", &c));
+    pump(120);
+    let _ = f.recus.try_iter().count();
+    f.js("[...document.querySelectorAll('.resume button')].find((b) => b.textContent === 'Rédiger le résumé').click()");
+    let (id, quoi) = f.demande();
+    assert_eq!(quoi, Demande::Agir(Action::RedigerResume(c.dossier.clone())));
+    f.fenetre().repondre(id, true, "");
+    let avec = |etape| Etat { resumes: vec![super::etat::Resume { dossier: c.dossier.clone(), etape, part: 40, texte: "Pas assez de mémoire".into() }], ..e.clone() };
+    f.montrer(&avec("redaction"));
+    assert_eq!(f.js("[document.querySelector('.resume').textContent.includes('40 %'), document.querySelectorAll('.resume button').length]"), serde_json::json!([true, 0]));
+    f.montrer(&avec("echec"));
+    assert_eq!(f.js("[document.querySelector('.resume .err').textContent, document.querySelectorAll('.resume button').length]"), serde_json::json!(["Pas assez de mémoire", 1]));
+    f.montrer(&e);
+    c.resume = super::resume::VueResume { dossier: c.dossier.clone(), ..resume_fictif() };
+    c.resume.rubriques[0].lignes[0].texte = "<b>gras</b>".into();
+    f.js("document.querySelector('.tools button').focus()");
+    f.fenetre().donner(&donnees("resume", &super::resume::VueResume { dossier: "autre".into(), ..resume_fictif() }));
+    pump(100);
+    assert_eq!(f.js("document.querySelectorAll('.resume li').length"), 0, "résumé d'une autre réunion");
+    f.fenetre().donner(&donnees("resume", &c.resume));
+    pump(100);
+    assert_eq!(
+        f.js("[document.querySelectorAll('.resume li').length, document.querySelector('.resume > p').firstChild.data, document.activeElement.textContent]"),
+        serde_json::json!([7, "<b>gras</b>", "Copier le texte"]),
+        "le résumé qui arrive ne prend pas le clavier"
+    );
+    f.js("document.querySelector('.resume li .pas').click()");
+    assert_eq!(f.js("[document.activeElement.dataset.tour, document.activeElement.classList.contains('vu')]"), serde_json::json!(["0", true]));
+    let _ = f.recus.try_iter().count();
+    f.js("[...document.querySelectorAll('.resume button')].find((b) => b.textContent === 'Copier le résumé').click()");
+    let (id, quoi) = f.demande();
+    assert_eq!(quoi, Demande::Agir(Action::CopierResume(c.dossier.clone())));
+    f.fenetre().repondre(id, true, "");
+
     // Compte rendu : du texte, jamais du HTML.
     let html = "<img src=x onerror=alert(1)><b>gras</b>";
     f.js("aller('reunions')");
@@ -909,7 +996,7 @@ fn toutes_les_commandes(f: &Essai) {
     let genre = |t: String| t.split(['(', ' ', '{']).next().unwrap_or_default().to_string();
     let vus: std::collections::BTreeSet<String> = reglages.iter().map(|r| genre(format!("{r:?}"))).collect();
     // `MonNom` part d'un champ de texte, essayé à part.
-    assert_eq!(vus.len(), 29 - 1, "réglages jamais envoyés ? {vus:?}");
+    assert_eq!(vus.len(), 30 - 1, "réglages jamais envoyés ? {vus:?}");
     for c in [Commande::Colle, Commande::Efface, Commande::EffaceTout, Commande::Entree, Commande::Corrige] {
         assert!(reglages.iter().any(|r| matches!(r, Reglage::Commande(x, _) if *x == c)), "{c:?}");
     }

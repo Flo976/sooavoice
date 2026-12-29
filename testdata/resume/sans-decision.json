@@ -1,0 +1,10 @@
+{
+  "titre": "Retour sur l'outil de suivi",
+  "decisions": [],
+  "actions": [],
+  "questions": [],
+  "points": [{ "mots": ["lent|lenteur|secondes|ouvrir"] }, { "mots": ["notification"] }],
+  "admis_decisions": [{ "mots": ["aucune|rien|pas"] }],
+  "admis_actions": [],
+  "interdits": [["garder", "outil"], ["abandonner"]]
+}

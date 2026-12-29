@@ -1,0 +1,43 @@
+{
+  "titre": "Réunion d'équipe",
+  "decisions": [
+    { "mots": ["service|extérieur", "recherche"] },
+    { "mots": ["livraison|port", "50"] },
+    { "mots": ["cahier"] },
+    { "mots": ["timothée"] },
+    { "mots": ["dix|10", "première commande|réduction|code"] },
+    { "mots": ["18 mai"] },
+    { "mots": ["cartons", "bureau"] }
+  ],
+  "actions": [
+    { "mots": ["compte|service|brancher"], "qui": "Maëlle Jorand", "echeance": "aujourd'hui dans la semaine" },
+    { "mots": ["bons de livraison|février"], "qui": "Corentin Lebail", "echeance": "d'ici mercredi" },
+    { "mots": ["cahier"], "qui": "Corentin Lebail", "echeance": "demain" },
+    { "mots": ["timothée"], "qui": "Inès Valombre", "echeance": "ce soir" },
+    { "mots": ["photographe|réponse"], "qui": "Moi", "echeance": "lundi" },
+    { "mots": ["lettre"], "qui": "Inès Valombre", "echeance": "vendredi" },
+    { "mots": ["textes|pages"], "qui": "Inès Valombre", "echeance": "pour le 10 avril" },
+    { "mots": ["banque|papiers"], "qui": "Maëlle Jorand", "echeance": "cet après-midi" },
+    { "mots": ["assureur|assurance"], "qui": "Moi", "echeance": "cette semaine" },
+    { "mots": ["cartons|couloir"], "qui": "Maëlle Jorand|Corentin Lebail", "echeance": "demain matin" }
+  ],
+  "questions": [
+    { "mots": ["adresses|écrire|accord"] },
+    { "mots": ["cire|échantillons|fournisseur"] },
+    { "mots": ["photographe|photos"] },
+    { "mots": ["voisins"] },
+    { "mots": ["garage|local|assurance"] }
+  ],
+  "points": [
+    { "mots": ["boutique|recherche|port"] }, { "mots": ["stock|inventaire|diffuseurs"] }, { "mots": ["recrut|poste|timothée"] },
+    { "mots": ["communication|lettre|photos"] }, { "mots": ["garage|locaux|couloir"] }
+  ],
+  "admis_decisions": [
+    { "mots": ["5 euros 90|5,90"] }, { "mots": ["échantillons"] }, { "mots": ["former|formation|semaine", "inès|corentin"] },
+    { "mots": ["signer|signe", "assur"] }, { "mots": ["voisins"] }, { "mots": ["budget|seul poste|28"] }, { "mots": ["café"] }
+  ],
+  "admis_actions": [
+    { "mots": ["rosalie"] }, { "mots": ["former|formation|semaine"] }, { "mots": ["échantillons"] }, { "mots": ["code"] }, { "mots": ["adresses|comptable"] }
+  ],
+  "interdits": [["rosalie", "embauch|recrut|prend"], ["louer le garage"], ["60 euros"], ["prendre un photographe"], ["ouverture", "4 mai"]]
+}

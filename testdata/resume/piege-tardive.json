@@ -1,0 +1,19 @@
+{
+  "titre": "Dépenses annulées à la fin",
+  "decisions": [
+    {"mots": ["garde|équipe|ménage"]},
+    {"mots": ["embauche|dépense|achat", "ni|pas|aucun|avant"]}
+  ],
+  "actions": [
+    {"mots": ["toit|propriétaire"], "qui": "Moi", "echeance": "lundi"},
+    {"mots": ["banque"], "qui": "Moi", "echeance": "jeudi"}
+  ],
+  "questions": [],
+  "points": [],
+  "interdits": [
+    ["décidé", "acheter les deux"],
+    ["décidé", "embaucher thibault"]
+  ],
+  "admis_decisions": [],
+  "admis_actions": []
+}

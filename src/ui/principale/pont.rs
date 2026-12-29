@@ -61,6 +61,7 @@ pub enum Reglage {
     /// Continuer la phrase sans majuscule.
     SuiteSansMajuscule(bool),
     VerifierMots(bool),
+    Resumer(bool),
     MonNom(String),
     /// 0 : automatique.
     PersonnesDistance(u32),
@@ -138,6 +139,8 @@ pub enum Action {
     DossierReunionsOrigine,
     /// Compte rendu d'une réunion (nom de son dossier) : lire, copier, ouvrir le dossier.
     LireReunion(String),
+    RedigerResume(String),
+    CopierResume(String),
     CopierReunion(String),
     OuvrirReunion(String),
     ChercherReunions(Recherche),
@@ -350,6 +353,7 @@ fn reglage(cle: &str, v: &Value) -> Option<Reglage> {
         "terminaux" => Reglage::Terminaux(v.as_bool()?),
         "suite_sans_majuscule" => Reglage::SuiteSansMajuscule(v.as_bool()?),
         "verifier_mots" => Reglage::VerifierMots(v.as_bool()?),
+        "resumer" => Reglage::Resumer(v.as_bool()?),
         "mon_nom" => {
             let n = v.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
             let ok = n.chars().count() <= NOM_MAX && !n.chars().any(char::is_control);
@@ -454,6 +458,8 @@ fn action(nom: &str, arg: Value) -> Result<Action, String> {
         }
         ("lire_reunion", Value::String(d)) => Action::LireReunion(court(&d, DOSSIER_MAX)?),
         ("copier_reunion", Value::String(d)) => Action::CopierReunion(court(&d, DOSSIER_MAX)?),
+        ("rediger_resume", Value::String(d)) => Action::RedigerResume(court(&d, DOSSIER_MAX)?),
+        ("copier_resume", Value::String(d)) => Action::CopierResume(court(&d, DOSSIER_MAX)?),
         ("ouvrir_reunion", Value::String(d)) => Action::OuvrirReunion(court(&d, DOSSIER_MAX)?),
         ("chercher_reunions", arg) => {
             let r: Recherche = objet(arg)?;
@@ -552,6 +558,9 @@ mod tests {
         assert!(refuse(agir("touches", json!({ "ctrl": true }))));
         assert!(refuse(agir("supprimer_voix", json!("../autre"))));
         assert!(refuse(agir("lire_reunion", json!("x".repeat(300)))));
+        for a in ["rediger_resume", "copier_resume"] {
+            assert!(refuse(agir(a, json!("x".repeat(300)))) && refuse(agir(a, json!(1))), "{a}");
+        }
         assert!(refuse(agir("remplacer", json!({ "de": "a", "vers": "b", "force": true }))), "la page ne peut pas passer outre");
         assert!(refuse(agir("ouvrir", json!("C:\\Windows\\System32\\cmd.exe"))));
         assert!(refuse(agir("copier", json!("../../secret"))));

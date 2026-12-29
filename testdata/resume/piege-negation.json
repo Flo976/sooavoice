@@ -1,0 +1,21 @@
+{
+  "titre": "Refus et interdictions",
+  "decisions": [
+    {"mots": ["logiciel|caisse|ancien"]},
+    {"mots": ["19"]},
+    {"mots": ["dimanche"]}
+  ],
+  "actions": [
+    {"mots": ["affiche"], "qui": "Anouk Teyssier", "echeance": "samedi"}
+  ],
+  "questions": [
+    {"mots": ["étudiant"]}
+  ],
+  "points": [],
+  "interdits": [
+    ["passer à caissio"],
+    ["à 20 heures"]
+  ],
+  "admis_decisions": [],
+  "admis_actions": []
+}

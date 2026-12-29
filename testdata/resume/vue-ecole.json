@@ -1,0 +1,22 @@
+{
+  "titre": "Kermesse et cantine",
+  "decisions": [
+    {"mots": ["kermesse|21"]},
+    {"mots": ["maire|lettre|écri|pétition|signe"]}
+  ],
+  "actions": [
+    {"mots": ["pêche"], "qui": "Domitille Ferrand", "echeance": ""},
+    {"mots": ["sono|frère"], "qui": "Armand Tissot", "echeance": "ce week-end"},
+    {"mots": ["lettre|maire"], "qui": "Moi", "echeance": "dimanche"}
+  ],
+  "questions": [
+    {"mots": ["viande|menus"]}
+  ],
+  "points": [],
+  "admis_decisions": [],
+  "admis_actions": [],
+  "interdits": [
+    ["faire une pétition"],
+    ["14"]
+  ]
+}

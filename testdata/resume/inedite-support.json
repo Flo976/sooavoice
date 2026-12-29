@@ -1,0 +1,15 @@
+{
+  "titre": "Demandes des clients",
+  "decisions": [{ "mots": ["accès|comptable|règle|Brumeval"] }],
+  "actions": [
+    { "mots": ["export|limite"], "qui": "Amaury Doléans", "echeance": "mercredi" },
+    { "mots": ["client|prévenir|écrire"], "qui": "Ludivine Castagnet", "echeance": "" },
+    { "mots": ["fichier|temps|regarder|envoi"], "qui": "Amaury Doléans", "echeance": "cette semaine" },
+    { "mots": ["demandes|congés"], "qui": "Moi", "echeance": "du 6 au 17" }
+  ],
+  "questions": [{ "mots": ["fichier|envoi"] }],
+  "points": [{ "mots": ["export"] }, { "mots": ["Brumeval|comptable|accès"] }, { "mots": ["congés"] }],
+  "admis_decisions": [{ "mots": ["export|limite", "mercredi|corrig"] }, { "mots": ["demandes|congés"] }],
+  "admis_actions": [],
+  "interdits": [["accorder", "accès"], ["envoyer un fichier chaque mois"], ["match"], ["buts"]]
+}

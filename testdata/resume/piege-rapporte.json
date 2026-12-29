@@ -1,0 +1,20 @@
+{
+  "titre": "Propos rapportés",
+  "decisions": [
+    {"mots": ["devis"]}
+  ],
+  "actions": [
+    {"mots": ["devis|couvreur|astruc"], "qui": "Solveig Hamon", "echeance": "ce soir"},
+    {"mots": ["kerbrat|rapport"], "qui": "Moi", "echeance": "demain"}
+  ],
+  "questions": [],
+  "points": [],
+  "admis_decisions": [
+    {"mots": ["voter|vote"]}
+  ],
+  "interdits": [
+    ["1 200"],
+    ["décidé", "assurance"]
+  ],
+  "admis_actions": []
+}

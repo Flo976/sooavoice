@@ -1,0 +1,21 @@
+{
+  "titre": "Deux Paul",
+  "decisions": [
+    {"mots": ["bâches"]}
+  ],
+  "actions": [
+    {"mots": ["école|livrer"], "qui": "Paul Lemoine", "echeance": "mercredi matin"},
+    {"mots": ["garage"], "qui": "Paul Garnier", "echeance": "cet après-midi"},
+    {"mots": ["nadège"], "qui": "Paul Garnier", "echeance": "demain matin"}
+  ],
+  "questions": [
+    {"mots": ["camion"]}
+  ],
+  "points": [],
+  "interdits": [
+    ["commander", "bâches", "décidé de commander"],
+    ["appeler le camion"]
+  ],
+  "admis_decisions": [],
+  "admis_actions": []
+}

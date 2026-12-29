@@ -1,0 +1,21 @@
+{
+  "titre": "Fête annulée",
+  "decisions": [
+    {"mots": ["fête|annul|laisse"]}
+  ],
+  "actions": [
+    {"mots": ["traiteur|prévenir"], "qui": "Gaspard Oriol", "echeance": "vendredi"},
+    {"mots": ["client|mot"], "qui": "Lison Perrault", "echeance": "lundi matin"}
+  ],
+  "questions": [],
+  "points": [],
+  "interdits": [
+    ["fourneaux"],
+    ["signer"],
+    ["réserver la salle"],
+    ["prendre la salle"],
+    ["tilleuls"]
+  ],
+  "admis_decisions": [],
+  "admis_actions": []
+}

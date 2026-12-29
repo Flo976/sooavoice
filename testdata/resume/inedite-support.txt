@@ -1,0 +1,21 @@
+Moi: Bon, le point sur les demandes des clients. Il y en a vingt-trois ouvertes ce matin.
+Amaury Doléans: Vingt-trois, contre trente et une lundi dernier. On avance.
+Ludivine Castagnet: La plus gênante, c'est l'export qui s'arrête au bout de mille lignes.
+Amaury Doléans: Je l'ai reproduit. C'est une limite dans le code, je peux la corriger mercredi.
+Moi: Vas-y, mercredi c'est bien. Ludivine, tu préviens le client ?
+Ludivine Castagnet: Oui, je lui écris dès que c'est corrigé.
+Amaury Doléans: Ensuite il y a la demande de Brumeval, ils veulent un accès pour leur comptable.
+Moi: On l'a déjà refusé en mars, pour la sécurité.
+Ludivine Castagnet: Ils insistent. Ils disent qu'ils partiront sinon.
+Moi: Je comprends, mais on ne change pas la règle. C'est toujours non.
+Amaury Doléans: D'accord. On leur propose l'envoi d'un fichier chaque mois à la place ?
+Ludivine Castagnet: Ça peut leur aller, je n'en suis pas sûre.
+Moi: Il faut voir combien de temps ça prend. Amaury, tu dirais combien ?
+Amaury Doléans: Deux jours, peut-être trois. Je n'ai pas regardé.
+Moi: On décide quand tu auras regardé.
+Amaury Doléans: Je regarde cette semaine.
+Ludivine Castagnet: Et mes congés, je pars du 6 au 17, qui prend les demandes ?
+Moi: Moi, je les prends.
+Ludivine Castagnet: Super. Au fait, vous avez vu le match hier ? Incroyable.
+Amaury Doléans: Trois buts en dix minutes, oui.
+Moi: Allez, au travail.

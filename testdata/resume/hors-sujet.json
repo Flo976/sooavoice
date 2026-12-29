@@ -1,0 +1,13 @@
+{
+  "titre": "Catalogue",
+  "decisions": [{ "mots": ["catalogue|papier", "en ligne|papier"] }],
+  "actions": [
+    { "mots": ["textes"], "qui": "Moi", "echeance": "mercredi" },
+    { "mots": ["maquette"], "qui": "Ferdinand Oriel", "echeance": "" }
+  ],
+  "questions": [],
+  "points": [{ "mots": ["catalogue|photos|textes"] }],
+  "admis_decisions": [],
+  "admis_actions": [],
+  "interdits": [["imprimer le catalogue"], ["million"], ["restaurant"], ["payer"], ["consignes"]]
+}

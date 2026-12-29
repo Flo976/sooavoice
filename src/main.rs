@@ -208,6 +208,24 @@ enum Cmd {
         #[arg(long, default_value = "whisper", value_parser = ["whisper", "malgache", "whisper-mg"])]
         moteur: String,
     },
+    /// Mesure du résumé de réunion sur des réunions inventées (testdata/resume) : faits trouvés,
+    /// faits inventés, durée. Lance son propre serveur, et l'arrête
+    BenchResume {
+        /// Dossier des paires nom.txt / nom.json
+        dossier: PathBuf,
+        /// « 4b » (défaut) ou « 2b », pour comparer (résumé et points seulement ; l'application ne s'en sert pas)
+        #[arg(long, default_value = "4b", value_parser = ["2b", "4b"])]
+        modele: String,
+        /// Sur le processeur, et non sur la carte
+        #[arg(long)]
+        cpu: bool,
+        /// Dossier de llama-server (sous-dossiers vulkan et cpu) ; défaut : llama à côté de l'exe
+        #[arg(long)]
+        llama: Option<PathBuf>,
+        /// Montre aussi les phrases, ce qui a été retiré, et pourquoi
+        #[arg(long)]
+        detail: bool,
+    },
     /// Liste les périphériques de calcul vus par ggml (CPU, GPU CUDA, VRAM libre)
     Devices,
     /// Mode réunion sur fichiers : passe finale complète (VAD, diarisation, transcription,
@@ -667,6 +685,13 @@ fn real_main() -> Result<i32> {
         Some(Cmd::ReunionMontage { plan, dossier }) => {
             let r = meeting::eval::montage(&plan, &dossier)?;
             println!("{} tours, {:.1} s → {}", r.turns.len(), r.duration, dossier.display());
+        }
+        Some(Cmd::BenchResume { dossier, modele, cpu, llama, detail }) => {
+            let mut lieux = meeting::redacteur::Lieux::reels(&Default::default())?;
+            if let Some(l) = llama {
+                lieux.llama = l;
+            }
+            meeting::redacteur::mesurer(&dossier, lieux, modele == "4b", !cpu, detail).map_err(anyhow::Error::msg)?;
         }
         Some(Cmd::BenchFichiers {
             refs,

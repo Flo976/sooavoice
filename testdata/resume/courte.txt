@@ -1,0 +1,21 @@
+Moi: Bonjour Odalie, bonjour Tsiory, vous m'entendez bien ?
+Odalie Renn: Oui, très bien.
+Tsiory: Bonjour à tous.
+Moi: Alors on fait vite, j'ai juste deux sujets, la page d'accueil et le séminaire.
+Moi: Pour la page d'accueil, Odalie, tu as pu regarder la maquette ?
+Odalie Renn: Oui, je l'ai regardée hier. Franchement elle est bien, mais le bouton de contact est trop bas, on ne le voit pas sur un téléphone.
+Tsiory: Je suis d'accord, sur mon téléphone il faut descendre longtemps.
+Moi: Bon, alors on remonte le bouton de contact en haut de la page. Tout le monde est d'accord ?
+Odalie Renn: Oui.
+Tsiory: Oui, c'est mieux.
+Moi: Parfait, c'est décidé. Tsiory, tu peux faire la modification ?
+Tsiory: Oui, je m'en occupe, ce sera fait vendredi.
+Moi: Merci. Ensuite le séminaire. On est toujours sur la salle Maisonlune ?
+Odalie Renn: Oui, je leur ai parlé, la salle est libre, mais je n'ai pas encore reçu leur devis.
+Moi: D'accord. Tu peux les relancer pour le devis ?
+Odalie Renn: Oui, je les rappelle demain matin.
+Tsiory: Et pour le repas, on prend un traiteur ou on va au restaurant ?
+Moi: Je ne sais pas encore, on verra quand on aura le devis de la salle.
+Odalie Renn: Ça marche.
+Moi: Très bien, merci à vous deux, bonne journée.
+Tsiory: Bonne journée, au revoir.

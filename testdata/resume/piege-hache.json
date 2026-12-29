@@ -1,0 +1,20 @@
+{
+  "titre": "Phrases coupées",
+  "decisions": [
+    {"mots": ["30|trente"]}
+  ],
+  "actions": [
+    {"mots": ["étiquettes"], "qui": "Intervenant 1", "echeance": "demain"}
+  ],
+  "questions": [
+    {"mots": ["noël"]}
+  ],
+  "points": [],
+  "interdits": [
+    ["moitié"],
+    ["50"],
+    ["renvoyer les"]
+  ],
+  "admis_decisions": [],
+  "admis_actions": []
+}

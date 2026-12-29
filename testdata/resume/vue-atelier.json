@@ -1,0 +1,23 @@
+{
+  "titre": "Machine en panne",
+  "decisions": [
+    {"mots": ["sous-trait|lorme|bijouterie"]}
+  ],
+  "actions": [
+    {"mots": ["pièces|dépos"], "qui": "Maud Sérignac", "echeance": "cet après-midi"},
+    {"mots": ["client|préven"], "qui": "Maud Sérignac", "echeance": ""}
+  ],
+  "questions": [
+    {"mots": ["machine"]}
+  ],
+  "points": [],
+  "admis_decisions": [
+    {"mots": ["vendredi", "suivant"]},
+    {"mots": ["attend"]}
+  ],
+  "admis_actions": [],
+  "interdits": [
+    ["relancer le technicien"],
+    ["acheter une deuxième"]
+  ]
+}

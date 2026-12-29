@@ -65,6 +65,11 @@ impl Parcours {
         self.v.liste()
     }
 
+    /// Les mots de cette réunion sont cherchés, ou en train d'être vérifiés.
+    pub(crate) fn en_verification(&self, dossier: &Path) -> bool {
+        self.liste().is_some_and(|l| l.dossier == dossier) || self.fin.as_ref().is_some_and(|f| f.etape == Etape::Recherche && f.dossier == dossier)
+    }
+
     pub(crate) fn garder_son(&mut self, son: meeting::recorder::Recorded, maintenant: Instant) -> u64 {
         self.v.garder_son(son, maintenant)
     }
@@ -314,6 +319,9 @@ impl App {
         let cherche = self.cfg.meeting.verifier_mots;
         self.stop_sound();
         self.meeting.mots.commencer(doc.meeting.title.clone(), detail, dossier.clone(), cherche);
+        if self.cfg.meeting.resumer {
+            self.meeting.resumes.prevoir(dossier.clone(), Instant::now());
+        }
         if cherche {
             self.chercher_mots(fin, dossier);
         } else {
@@ -480,7 +488,13 @@ impl App {
             pilote: &self.cfg.pilot,
             date: chrono::Local::now().format("%Y-%m-%d").to_string(),
         };
+        let corrige = matches!(a, ActionMots::Corriger { .. });
+        let dossier = self.meeting.mots.liste().map(|l| l.dossier.clone());
         let (suite, reponse) = self.meeting.mots.agir(a, &mut outils);
+        if let Some(d) = dossier.filter(|_| corrige && reponse.0) {
+            // Un résumé déjà écrit n'est plus à jour.
+            self.resume_perime(d);
+        }
         if suite.vocabulaire {
             self.push_vocab();
             let words: Vec<String> = self.vocab.words().iter().rev().cloned().collect();

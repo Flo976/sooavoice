@@ -1,0 +1,14 @@
+{
+  "titre": "Rentrée de la bibliothèque",
+  "decisions": [{ "mots": ["dix-huit|18", "ferme|mercredi|horaire"] }],
+  "actions": [
+    { "mots": ["affiche"], "qui": "Noémie Farge", "echeance": "avant vendredi" },
+    { "mots": ["mairie|subvention"], "qui": "Moi", "echeance": "demain" },
+    { "mots": ["réparateur|photocopieuse"], "qui": "Noémie Farge", "echeance": "cet après-midi" }
+  ],
+  "questions": [{ "mots": ["animation|conteur|reliure|octobre"] }],
+  "points": [{ "mots": ["horaire|mercredi|fermeture"] }, { "mots": ["animation|conteur|reliure"] }, { "mots": ["photocopieuse"] }],
+  "admis_decisions": [{ "mots": ["animation|octobre", "subvention"] }],
+  "admis_actions": [{ "mots": ["programme"] }],
+  "interdits": [["garder", "dix-neuf"], ["choisir le conteur"], ["organiser un atelier"], ["acheter une photocopieuse"], ["acheter une neuve"]]
+}

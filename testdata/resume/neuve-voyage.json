@@ -1,0 +1,13 @@
+{
+  "titre": "Voyage de l'équipe",
+  "decisions": [{ "mots": ["gîte|seize|16"] }, { "mots": ["voiture"] }],
+  "actions": [
+    { "mots": ["sondage"], "qui": "Bertille Quenouille", "echeance": "lundi" },
+    { "mots": ["réserver|réserve|gîte"], "qui": "Eudes Marquisat", "echeance": "après le sondage" }
+  ],
+  "questions": [{ "mots": ["date|12|juin"] }],
+  "points": [{ "mots": ["gîte|mer|lieu|montagne|refuge"] }, { "mots": ["voiture|car|transport"] }, { "mots": ["date|sondage"] }],
+  "admis_decisions": [{ "mots": ["sondage"] }],
+  "admis_actions": [{ "mots": ["voiture|conduire"] }],
+  "interdits": [["douze places", "réserver"], ["ce soir"], ["partir le 12"], ["louer un car"], ["1 850"]]
+}

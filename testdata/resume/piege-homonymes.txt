@@ -1,0 +1,14 @@
+Moi: Bonjour. On regarde le planning des livraisons avec Paul Garnier et Paul Lemoine.
+Paul Garnier: Bonjour. De mon côté le camion est en panne depuis hier.
+Paul Lemoine: Moi j'ai le deuxième camion, il roule bien.
+Moi: Qui peut livrer l'école de Vernay mercredi ? Il y a 40 tables.
+Paul Lemoine: Je peux le faire, je livre l'école mercredi matin.
+Moi: Merci Paul. Et le garage pour le camion en panne ?
+Paul Garnier: J'appelle le garage cet après-midi.
+Moi: Il faut aussi prévenir Nadège que les 25 chaises ne partent pas avant le 9 octobre.
+Paul Lemoine: Je ne peux pas, je suis sur la route toute la journée.
+Paul Garnier: Je l'appelle, moi, demain matin.
+Moi: Parfait. Et pour la commande de bâches, on ne commande pas tant que le prix n'a pas baissé.
+Paul Lemoine: D'accord, on ne commande pas de bâches pour le moment.
+Paul Garnier: Et si le camion n'est pas réparé la semaine prochaine ?
+Moi: Bonne question, je n'ai pas la réponse.
