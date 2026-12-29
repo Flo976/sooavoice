@@ -102,6 +102,7 @@ pub struct Extrait {
     pub coupe: (bool, bool),
 }
 
+#[cfg(test)]
 impl Extrait {
     pub fn texte(&self) -> String {
         self.morceaux.iter().map(|(m, _)| m.as_str()).collect()
