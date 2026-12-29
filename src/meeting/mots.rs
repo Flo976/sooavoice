@@ -9,15 +9,27 @@
 //!
 //! Le journal ne contient que des nombres, jamais un mot.
 
-use super::doc::MeetingDoc;
-use super::output::Place;
-use crate::types::{CommandSettings, PilotSettings};
-use crate::vocab::{Appris, Decision, is_word_char, key};
+use super::doc::{MeetingDoc, SELF_ID, Timeline};
+use super::output::{self, Place, Portee};
+use super::recorder::{self, Recorded};
+use crate::types::{CommandSettings, PilotSettings, Replacement, SAMPLE_RATE, ToastKind};
+use crate::vocab::{Appris, Decision, VocabStore, is_word_char, key, sanitize_word};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sooavoice_correcteur::Dictionnaire;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Liste en attente, dans le dossier de la réunion ; supprimée une fois la liste traitée.
+pub const FICHIER: &str = "mots-a-verifier.json";
+/// Le son est gardé au plus ce temps après la validation des noms.
+pub const GARDE_SON: Duration = Duration::from_secs(30 * 60);
+/// Période de [`Verification::tic`] : le son est effacé au dernier tic AVANT la limite.
+const TIC: Duration = Duration::from_secs(60);
+/// Extrait écouté : ce nombre de secondes de chaque côté du mot.
+const EXTRAIT_S: f64 = 4.0;
 
 /// Lignes au plus : au-delà, plus personne ne vérifie.
 const MAX_LIGNES: usize = 12;
@@ -301,7 +313,7 @@ impl<'a> Lexique<'a> {
 
     /// « Toujours remplacer » est-il sans danger pour la dictée ? Les règles passent avant la
     /// reconnaissance des commandes, et s'appliquent à toutes les phrases dictées.
-    pub fn regle_permise(&self, entendu: &str) -> Result<(), Refus> {
+    pub fn regle_permise(&self, entendu: &str) -> std::result::Result<(), Refus> {
         if crate::voicecmd::gene_une_commande(entendu, self.commandes, self.pilote) {
             return Err(Refus::Commande);
         }
@@ -319,7 +331,7 @@ impl<'a> Lexique<'a> {
 
     /// Le nom peut-il entrer de lui-même au vocabulaire ? « Rose » y pousserait Whisper à l'écrire
     /// ainsi en dictée ; un mot de commande y serait recopié sur un simple bruit.
-    pub fn retenable(&self, nom: &str) -> Result<(), Refus> {
+    pub fn retenable(&self, nom: &str) -> std::result::Result<(), Refus> {
         if crate::voicecmd::est_une_commande(nom, self.commandes, self.pilote) {
             Err(Refus::Commande)
         } else if self.courant(nom) {
@@ -472,6 +484,14 @@ impl Groupe {
     }
 }
 
+/// Tout ce que le vocabulaire écrit bien, du plus personnel au plus général : mots, liste livrée,
+/// bonnes formes des remplacements.
+pub fn noms_du_vocabulaire(v: &VocabStore) -> Vec<String> {
+    let mut noms = v.snapshot(false, 0, false).words.clone();
+    noms.extend(v.replacements().iter().map(|r| r.to.clone()));
+    noms
+}
+
 /// Noms que Sooavoice connaît pendant cette réunion : vocabulaire, intervenants, titre.
 pub fn noms_connus<'a>(doc: &'a MeetingDoc, vocabulaire: &'a [String]) -> impl Iterator<Item = &'a str> {
     vocabulaire.iter().map(String::as_str).chain(doc.speakers.iter().map(|s| s.name.as_str())).chain([doc.meeting.title.as_str()])
@@ -619,6 +639,462 @@ pub fn trouver(doc: &MeetingDoc, vocabulaire: &[String], appris: &[Appris], lexi
             (mot, Place { segment: vu.segment, rang })
         })
         .collect()
+}
+
+// ======================================================================= étape
+
+/// Contenu de [`FICHIER`].
+#[derive(Serialize, Deserialize)]
+struct Attente {
+    version: u32,
+    retenir: bool,
+    liste: ListeMots,
+    places: BTreeMap<u32, Place>,
+}
+
+const VERSION_ATTENTE: u32 = 1;
+
+/// Une réunion où il reste des mots à vérifier.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Reste {
+    pub titre: String,
+    pub dossier: PathBuf,
+    pub mots: usize,
+}
+
+/// Résultat de la recherche, faite hors du fil principal.
+pub struct Trouves {
+    pub titre: String,
+    pub dossier: PathBuf,
+    pub mots: Vec<(Mot, Place)>,
+    /// Numéro rendu par [`Verification::garder_son`].
+    pub tour: u64,
+}
+
+/// Le son d'une réunion, gardé le temps de la vérification.
+struct Son {
+    enregistrement: Recorded,
+    jusqua: Instant,
+    tour: u64,
+}
+
+struct Etape {
+    liste: ListeMots,
+    places: BTreeMap<u32, Place>,
+    retenir: bool,
+    /// Le son de cette réunion est celui de ce tour (0 : liste reprise plus tard, sans son).
+    tour: u64,
+    /// Règle qui en remplacerait une autre : déjà signalée, une seconde validation l'accepte.
+    a_confirmer: Option<(u32, String)>,
+}
+
+/// Ce que l'App doit faire après une action.
+#[derive(Debug, Default, PartialEq)]
+pub struct Suite {
+    pub message: Option<(String, ToastKind)>,
+    /// Vocabulaire ou remplacements modifiés : à transmettre au moteur.
+    pub vocabulaire: bool,
+    /// Extrait à jouer : fichier, début et fin en secondes.
+    pub ecouter: Option<(PathBuf, f64, f64)>,
+    /// La liste est terminée ou remise à plus tard.
+    pub fini: bool,
+}
+
+impl Suite {
+    fn dire(texte: impl Into<String>, genre: ToastKind) -> Self {
+        Self { message: Some((texte.into(), genre)), ..Self::default() }
+    }
+}
+
+/// Ce dont une action a besoin.
+pub struct Outils<'a> {
+    pub vocab: &'a mut VocabStore,
+    pub dico: &'a dyn Dictionnaire,
+    pub commandes: &'a CommandSettings,
+    pub pilote: &'a PilotSettings,
+    pub date: String,
+}
+
+/// L'étape « Mots à vérifier » : au plus une liste ouverte et un son gardé. Elle ne bloque rien :
+/// une nouvelle réunion peut commencer à tout moment (le son gardé est alors effacé).
+#[derive(Default)]
+pub struct Verification {
+    etape: Option<Etape>,
+    son: Option<Son>,
+    tour: u64,
+    /// Son que Windows a refusé d'effacer : nouvel essai à chaque tic.
+    a_effacer: Vec<PathBuf>,
+}
+
+impl Verification {
+    pub fn liste(&self) -> Option<&ListeMots> {
+        self.etape.as_ref().map(|e| &e.liste)
+    }
+
+    /// Case « Retenir ces noms » de la liste ouverte.
+    pub fn retenir(&self) -> bool {
+        self.etape.as_ref().is_none_or(|e| e.retenir)
+    }
+
+    /// Garde le son d'une réunion qui vient d'être nommée, le temps de la vérification. Le numéro
+    /// rendu relie ce son à la liste que la recherche donnera.
+    pub fn garder_son(&mut self, enregistrement: Recorded, maintenant: Instant) -> u64 {
+        self.effacer_son();
+        self.tour += 1;
+        self.son = Some(Son { enregistrement, jusqua: maintenant + GARDE_SON, tour: self.tour });
+        self.tour
+    }
+
+    pub fn effacer_son(&mut self) {
+        if let Some(e) = &mut self.etape {
+            e.liste.ecoute = false;
+        }
+        if let Some(s) = self.son.take() {
+            self.a_effacer.push(s.enregistrement.dir);
+        }
+        self.a_effacer.retain(|d| {
+            recorder::delete_recording(d);
+            d.exists()
+        });
+    }
+
+    /// Ouvre la liste trouvée. Faux s'il n'y a rien à vérifier : l'étape est sautée. La liste est
+    /// écrite tout de suite : un arrêt brutal ne la perd pas.
+    pub fn ouvrir(&mut self, t: Trouves) -> bool {
+        let son_present = self.son.as_ref().is_some_and(|s| s.tour == t.tour);
+        if t.mots.is_empty() {
+            if son_present {
+                self.effacer_son();
+            }
+            return false;
+        }
+        let places = t.mots.iter().map(|(m, p)| (m.id, *p)).collect();
+        let mots = t.mots.into_iter().map(|(m, _)| m).collect();
+        let liste = ListeMots { titre: t.titre, dossier: t.dossier, mots, ecoute: son_present };
+        let etape = Etape { liste, places, retenir: true, tour: t.tour, a_confirmer: None };
+        if let Err(e) = etape.enregistrer() {
+            tracing::warn!("mots à vérifier non enregistrés : {}", e.root_cause());
+        }
+        self.etape = Some(etape);
+        true
+    }
+
+    /// Rouvre une liste remise à plus tard, sans écoute. Celle qui était ouverte est remise à plus tard.
+    pub fn reprendre(&mut self, dossier: &Path) -> Result<()> {
+        let a = lire_attente(dossier)?;
+        self.fermer();
+        self.etape = Some(Etape { liste: a.liste, places: a.places, retenir: a.retenir, tour: 0, a_confirmer: None });
+        Ok(())
+    }
+
+    /// Une réunion commence : le son de la précédente est effacé, sa liste reste.
+    pub fn nouvelle_reunion(&mut self) {
+        self.effacer_son();
+    }
+
+    /// Arrêt de l'application : le reste attend dans le dossier de la réunion.
+    pub fn quitter(&mut self) {
+        self.etape = None;
+        self.effacer_son();
+    }
+
+    /// À appeler toutes les minutes : efface le son avant qu'il ait 30 minutes. La liste reste.
+    pub fn tic(&mut self, maintenant: Instant) {
+        if !self.a_effacer.is_empty() || self.son.as_ref().is_some_and(|s| maintenant + TIC >= s.jusqua) {
+            self.effacer_son();
+        }
+    }
+
+    /// Ferme la liste (déjà enregistrée) et efface son son ; pas celui d'une réunion plus récente.
+    fn fermer(&mut self) {
+        if let Some(e) = self.etape.take()
+            && self.son.as_ref().is_some_and(|s| s.tour == e.tour)
+        {
+            self.effacer_son();
+        }
+    }
+
+    pub fn agir(&mut self, a: ActionMots, o: &mut Outils<'_>) -> Suite {
+        if let ActionMots::AjouterNom { nom } = &a {
+            return ajouter_nom(nom, o);
+        }
+        let Some(etape) = &mut self.etape else { return Suite::default() };
+        let (id, mut suite) = match a {
+            ActionMots::Corriger { id, bon, toujours } => {
+                let (traite, suite) = etape.corriger(id, &bon, toujours, o);
+                if !traite {
+                    return suite;
+                }
+                (id, suite)
+            }
+            ActionMots::Juste { id } => (id, etape.juste(id, o)),
+            ActionMots::Ignorer { id } => (id, Suite::default()),
+            ActionMots::Ecouter { id } => return self.ecouter(id),
+            ActionMots::Retenir(oui) => {
+                etape.retenir = oui;
+                return etape.enregistrer_ou_dire(Suite::default());
+            }
+            ActionMots::ToutIgnorer => {
+                etape.liste.mots.clear();
+                (0, Suite::default())
+            }
+            ActionMots::PlusTard => {
+                tracing::info!(restants = etape.liste.mots.len(), "mots à vérifier remis à plus tard");
+                self.fermer();
+                return Suite { fini: true, ..Suite::default() };
+            }
+            ActionMots::AjouterNom { .. } => return Suite::default(),
+        };
+        etape.liste.mots.retain(|m| m.id != id);
+        etape.places.remove(&id);
+        suite = etape.enregistrer_ou_dire(suite);
+        if etape.liste.mots.is_empty() {
+            tracing::info!("mots à vérifier : liste terminée");
+            self.fermer();
+            suite.fini = true;
+        }
+        suite
+    }
+
+    fn ecouter(&self, id: u32) -> Suite {
+        let (Some(e), Some(son)) = (&self.etape, &self.son) else {
+            return Suite::dire("Le son de la réunion est effacé.", ToastKind::Info);
+        };
+        let Some(mot) = e.liste.mots.iter().find(|m| m.id == id) else { return Suite::default() };
+        if son.tour != e.tour {
+            return Suite::dire("Le son de la réunion est effacé.", ToastKind::Info);
+        }
+        let passage = output::lire(&e.liste.dossier).ok().zip(e.places.get(&id)).and_then(|(doc, p)| extrait(&doc, *p, &mot.entendu, &son.enregistrement));
+        match passage {
+            Some(p) => Suite { ecouter: Some(p), ..Suite::default() },
+            None => Suite::dire("Ce passage n'est plus dans le compte rendu.", ToastKind::Warning),
+        }
+    }
+}
+
+impl Etape {
+    /// Écrit ce qui reste à vérifier, ou retire le fichier s'il ne reste rien.
+    fn enregistrer(&self) -> Result<()> {
+        let chemin = self.liste.dossier.join(FICHIER);
+        if self.liste.mots.is_empty() {
+            return match std::fs::remove_file(&chemin) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("suppression de la liste"),
+                _ => Ok(()),
+            };
+        }
+        let a = Attente {
+            version: VERSION_ATTENTE,
+            retenir: self.retenir,
+            liste: ListeMots { ecoute: false, ..self.liste.clone() },
+            places: self.places.clone(),
+        };
+        output::atomic_write(&chemin, serde_json::to_string_pretty(&a)?.as_bytes())
+    }
+
+    fn enregistrer_ou_dire(&self, mut suite: Suite) -> Suite {
+        if let Err(e) = self.enregistrer() {
+            tracing::warn!("mots à vérifier non enregistrés : {}", e.root_cause());
+            suite.message.get_or_insert(("La liste des mots à vérifier n'a pas pu être enregistrée.".into(), ToastKind::Warning));
+        }
+        suite
+    }
+
+    /// Corrige le compte rendu, puis retient ce qui peut l'être. Faux : rien n'est fait, le mot
+    /// reste dans la liste.
+    fn corriger(&mut self, id: u32, bon: &str, toujours: bool, o: &mut Outils<'_>) -> (bool, Suite) {
+        let Some(mot) = self.liste.mots.iter().find(|m| m.id == id).cloned() else { return (false, Suite::default()) };
+        let bon = match sanitize_word(bon) {
+            Ok(b) => b,
+            Err(_) => return (false, Suite::dire("Écrivez le bon nom, en quelques mots.", ToastKind::Warning)),
+        };
+        if bon == mot.entendu {
+            return (true, self.juste(id, o));
+        }
+        let entendu = mot.entendu.as_str();
+        let doc = match output::lire(&self.liste.dossier) {
+            Ok(d) => d,
+            Err(e) => return (false, echec(&e)),
+        };
+        // Permissions lues avant d'apprendre quoi que ce soit : `bon` va devenir un nom connu.
+        let (regle, retenable) = {
+            let vocabulaire = noms_du_vocabulaire(o.vocab);
+            let lexique = Lexique::new(o.dico, noms_connus(&doc, &vocabulaire), o.commandes, o.pilote);
+            let regle = toujours.then(|| lexique.regle_permise(entendu).and_then(|()| match lexique.retenable(&bon) {
+                Err(Refus::Commande) => Err(Refus::Commande),
+                _ => Ok(()),
+            }));
+            let retenable = if mot.courant { Err(Refus::MotsCourants) } else { lexique.retenable(&bon) };
+            (regle, retenable)
+        };
+        let pose_regle = matches!(regle, Some(Ok(())));
+        if pose_regle
+            && let Some(r) = o.vocab.replacements().iter().find(|r| key(&r.from) == key(entendu) && r.to != bon)
+            && self.a_confirmer != Some((id, bon.clone()))
+        {
+            let texte = format!("« {entendu} » est déjà remplacé par « {} ». Validez encore pour changer.", r.to);
+            self.a_confirmer = Some((id, bon));
+            return (false, Suite::dire(texte, ToastKind::Warning));
+        }
+        let portee = match (mot.courant, self.places.get(&id)) {
+            (true, Some(p)) => Portee::Passage(*p),
+            (true, None) => return (false, Suite::dire("Ce passage n'est plus dans le compte rendu.", ToastKind::Warning)),
+            (false, _) => Portee::Partout,
+        };
+        let c = match output::corriger(&self.liste.dossier, entendu, &bon, portee) {
+            Ok(c) => c,
+            Err(e) => return (false, echec(&e)),
+        };
+        tracing::info!(passages = c.fois, "compte rendu corrigé");
+        if c.fois == 0 {
+            return (true, Suite::dire("Ce mot n'est plus dans le compte rendu.", ToastKind::Info));
+        }
+        self.places.remove(&id);
+        self.relire_phrases(&c.doc);
+
+        let mut suite = Suite::default();
+        if c.md_inchange {
+            suite = Suite::dire("Compte rendu retouché à la main : le passage n'y a pas été retrouvé, corrigez-le vous-même.", ToastKind::Warning);
+        }
+        let retenu = self.retenir && retenable.is_ok();
+        let appris = (|| -> Result<()> {
+            if retenu {
+                o.vocab.retenir_nom(&bon)?;
+                suite.vocabulaire = true;
+            }
+            if pose_regle {
+                o.vocab.add_replacement(Replacement { from: entendu.to_string(), to: bon.clone() })?;
+                suite.vocabulaire = true;
+            }
+            if retenu || pose_regle {
+                o.vocab.noter_decision(entendu, &bon, Decision::Corrige, &o.date)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = appris {
+            tracing::warn!("nom non retenu : {}", e.root_cause());
+            suite.message.get_or_insert(("Compte rendu corrigé, mais le nom n'a pas pu être retenu.".into(), ToastKind::Warning));
+        } else if let Some(Err(r)) = regle {
+            suite.message.get_or_insert((format!("Compte rendu corrigé. « {entendu} » ne sera pas toujours remplacé : {}.", r.texte()), ToastKind::Info));
+        } else if let (true, false, Err(r)) = (self.retenir, mot.courant, retenable) {
+            suite.message.get_or_insert((format!("Compte rendu corrigé. « {bon} » n'est pas retenu : {}.", r.texte()), ToastKind::Info));
+        }
+        (true, suite)
+    }
+
+    /// « C'est juste » : plus demandé, et retenu si la case est cochée (jamais un mot courant).
+    fn juste(&mut self, id: u32, o: &mut Outils<'_>) -> Suite {
+        let Some(mot) = self.liste.mots.iter().find(|m| m.id == id) else { return Suite::default() };
+        let retenable = !mot.courant && Lexique::new(o.dico, [""; 0], o.commandes, o.pilote).retenable(&mot.entendu).is_ok();
+        let mut suite = Suite::default();
+        let r = (|| -> Result<()> {
+            if self.retenir && retenable {
+                o.vocab.retenir_nom(&mot.entendu)?;
+                suite.vocabulaire = true;
+            }
+            o.vocab.noter_decision(&mot.entendu, &mot.entendu, Decision::Juste, &o.date)
+        })();
+        if let Err(e) = r {
+            tracing::warn!("nom non retenu : {}", e.root_cause());
+            suite.message = Some(("Le nom n'a pas pu être retenu.".into(), ToastKind::Warning));
+        }
+        suite
+    }
+
+    /// Après une correction, les phrases montrées pour les autres mots suivent le compte rendu.
+    fn relire_phrases(&mut self, doc: &MeetingDoc) {
+        for m in &mut self.liste.mots {
+            let Some((s, p)) = self.places.get(&m.id).and_then(|p| Some((doc.segments.get(p.segment)?, p))) else { continue };
+            if let Some(place) = occurrences(&s.text, &m.entendu, true).get(p.rang) {
+                (m.avant, m.apres) = phrase_autour(&s.text, place);
+            }
+        }
+    }
+}
+
+fn echec(e: &anyhow::Error) -> Suite {
+    tracing::warn!("correction du compte rendu : {}", e.root_cause());
+    Suite::dire("Compte rendu non corrigé : le fichier est introuvable, illisible ou ouvert dans un autre programme.", ToastKind::Error)
+}
+
+/// « Un autre nom à retenir ». Un mot courant est refusé ici ; il reste possible dans Vocabulaire.
+fn ajouter_nom(nom: &str, o: &mut Outils<'_>) -> Suite {
+    let Ok(nom) = sanitize_word(nom) else {
+        return Suite::dire("Écrivez un nom, en quelques mots.", ToastKind::Warning);
+    };
+    if let Err(r) = Lexique::new(o.dico, [""; 0], o.commandes, o.pilote).retenable(&nom) {
+        let texte = format!("« {nom} » n'est pas retenu : {}. Vous pouvez l'ajouter vous-même dans Vocabulaire.", r.texte());
+        return Suite::dire(texte, ToastKind::Warning);
+    }
+    match o.vocab.retenir_nom(&nom) {
+        Ok(_) => Suite { vocabulaire: true, ..Suite::default() },
+        Err(e) => {
+            tracing::warn!("nom non retenu : {}", e.root_cause());
+            Suite::dire("Le nom n'a pas pu être retenu.", ToastKind::Error)
+        }
+    }
+}
+
+/// Relit une liste remise à plus tard. Le dossier est celui où elle est : il a pu être déplacé.
+fn lire_attente(dossier: &Path) -> Result<Attente> {
+    let json = std::fs::read(dossier.join(FICHIER)).context("lecture de la liste")?;
+    let Ok(mut a) = serde_json::from_slice::<Attente>(&json) else { bail!("liste illisible") };
+    if a.version != VERSION_ATTENTE {
+        bail!("liste d'une autre version de Sooavoice");
+    }
+    a.liste.dossier = dossier.to_path_buf();
+    a.liste.ecoute = false;
+    Ok(a)
+}
+
+/// Réunions où il reste des mots à vérifier, la plus récente d'abord.
+pub fn restes(racine: &Path) -> Vec<Reste> {
+    let Ok(rd) = std::fs::read_dir(racine) else { return Vec::new() };
+    let mut out: Vec<Reste> = rd
+        .flatten()
+        .filter(|e| e.path().join(FICHIER).is_file())
+        .filter_map(|e| lire_attente(&e.path()).ok())
+        .map(|a| Reste { titre: a.liste.titre, dossier: a.liste.dossier, mots: a.liste.mots.len() })
+        .collect();
+    // Les noms de dossier commencent par la date.
+    out.sort_by(|a, b| b.dossier.cmp(&a.dossier));
+    out
+}
+
+/// Instant de la piste audio (sans les pauses) d'un instant de la réunion.
+fn vers_piste(t: f64, pauses: &Timeline) -> f64 {
+    let mut decalage = 0.0;
+    for p in &pauses.pauses {
+        let debut = p.at + decalage;
+        if t < debut {
+            break;
+        }
+        if t < debut + p.duration {
+            return p.at;
+        }
+        decalage += p.duration;
+    }
+    t - decalage
+}
+
+/// Passage à écouter pour un mot : piste, début et fin (secondes de piste). La place du mot dans le
+/// segment est estimée d'après le texte : Whisper ne donne pas l'heure de chaque mot.
+fn extrait(doc: &MeetingDoc, place: Place, entendu: &str, son: &Recorded) -> Option<(PathBuf, f64, f64)> {
+    let s = doc.segments.get(place.segment)?;
+    let mot = occurrences(&s.text, entendu, true).into_iter().nth(place.rang)?;
+    let part = (mot.start + mot.end) as f64 / 2.0 / s.text.len().max(1) as f64;
+    let (debut, fin) = (vers_piste(s.start, &son.timeline), vers_piste(s.end, &son.timeline));
+    let milieu = debut + part * (fin - debut);
+    let piste = if s.speaker_id == SELF_ID { &son.mic } else { &son.sys };
+    Some((piste.clone(), (milieu - EXTRAIT_S).max(debut), (milieu + EXTRAIT_S).min(fin)))
+}
+
+/// Lit un court passage d'une piste (16 kHz mono 16 bits, voir `recorder`), sans charger le reste.
+pub fn lire_extrait(piste: &Path, debut: f64, fin: f64) -> Result<Vec<f32>> {
+    let mut r = hound::WavReader::open(piste).context("ouverture du son")?;
+    let index = |t: f64| ((t.max(0.0) * SAMPLE_RATE as f64) as u32).min(r.duration());
+    let (a, b) = (index(debut), index(fin));
+    r.seek(a)?;
+    r.samples::<i16>().take(b.saturating_sub(a) as usize).map(|s| Ok(s? as f32 / 32768.0)).collect()
 }
 
 #[cfg(test)]
@@ -796,5 +1272,376 @@ mod tests {
         assert_eq!(l.retenable("Roze"), Ok(()));
         assert_eq!(l.retenable("Rose"), Err(Refus::MotsCourants));
         assert_eq!(l.retenable("Eny"), Err(Refus::Commande));
+    }
+
+    // ------------------------------------------------------------------ étape
+
+    struct Banc {
+        racine: PathBuf,
+        dossier: PathBuf,
+        v: Verification,
+        vocab: VocabStore,
+        c: CommandSettings,
+        p: PilotSettings,
+        d: DictionnaireListe,
+        t0: Instant,
+    }
+
+    impl Banc {
+        /// Une réunion nommée, son gardé, liste ouverte.
+        fn new(nom: &str, textes: &[&str], vocab: &[&str]) -> Self {
+            let racine = std::env::temp_dir().join(format!("sooavoice-mots-{nom}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&racine);
+            let mut store = VocabStore::load(&racine.join("donnees")).unwrap();
+            for m in vocab {
+                store.add_word(m).unwrap();
+            }
+            let dossier = output::write(&doc(textes), &racine.join("reunions"), None).unwrap();
+            let mut b = Self {
+                dossier,
+                v: Verification::default(),
+                vocab: store,
+                c: CommandSettings::default(),
+                p: PilotSettings::default(),
+                d: dico(),
+                t0: Instant::now(),
+                racine,
+            };
+            let tour = b.v.garder_son(b.enregistrement("1"), b.t0);
+            assert!(b.ouvrir(tour));
+            b
+        }
+
+        /// Deux pistes d'une minute : silence, sauf une marque de 1 s à 12 s (système) et à 32 s (micro).
+        fn enregistrement(&self, nom: &str) -> Recorded {
+            let dir = self.racine.join("son").join(nom);
+            std::fs::create_dir_all(&dir).unwrap();
+            let r = Recorded { mic: dir.join(recorder::MIC_FILE), sys: dir.join(recorder::SYS_FILE), dir, timeline: Timeline::default(), seconds: 60.0 };
+            for (piste, marque) in [(&r.sys, 12), (&r.mic, 32)] {
+                let spec = hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+                let mut w = hound::WavWriter::create(piste, spec).unwrap();
+                for i in 0..60 * SAMPLE_RATE {
+                    w.write_sample(if i / SAMPLE_RATE == marque { 16_384i16 } else { 0 }).unwrap();
+                }
+                w.finalize().unwrap();
+            }
+            r
+        }
+
+        fn ouvrir(&mut self, tour: u64) -> bool {
+            let d = output::lire(&self.dossier).unwrap();
+            let vocab = noms_du_vocabulaire(&self.vocab);
+            let mots = {
+                let l = Lexique::new(&self.d, noms_connus(&d, &vocab), &self.c, &self.p);
+                trouver(&d, &vocab, &self.vocab.appris(), &l)
+            };
+            self.v.ouvrir(Trouves { titre: d.meeting.title, dossier: self.dossier.clone(), mots, tour })
+        }
+
+        fn agir(&mut self, a: ActionMots) -> Suite {
+            let mut o = Outils { vocab: &mut self.vocab, dico: &self.d, commandes: &self.c, pilote: &self.p, date: "2026-12-29".into() };
+            self.v.agir(a, &mut o)
+        }
+
+        fn id(&self, entendu: &str) -> u32 {
+            self.v.liste().unwrap().mots.iter().find(|m| m.entendu == entendu).unwrap_or_else(|| panic!("{entendu} absent")).id
+        }
+
+        fn corriger(&mut self, entendu: &str, bon: &str, toujours: bool) -> Suite {
+            self.agir(ActionMots::Corriger { id: self.id(entendu), bon: bon.into(), toujours })
+        }
+
+        fn sons(&self) -> usize {
+            std::fs::read_dir(self.racine.join("son")).unwrap().count()
+        }
+
+        fn md(&self) -> String {
+            std::fs::read_to_string(self.dossier.join(output::MD_FILE)).unwrap()
+        }
+
+        fn attente(&self) -> bool {
+            self.dossier.join(FICHIER).exists()
+        }
+    }
+
+    impl Drop for Banc {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.racine);
+        }
+    }
+
+    #[test]
+    fn corriger_puis_retenir() {
+        let mut b = Banc::new("corriger", REUNION, VOCAB);
+        assert_eq!(b.v.liste().unwrap().mots.len(), 5);
+        assert!(b.v.liste().unwrap().ecoute && b.attente());
+        // Nom : partout, vocabulaire et décision ; aucune règle si la case n'est pas cochée.
+        let regles = b.vocab.replacements().len();
+        let s = b.corriger("Kervadeck", "Kervadec", false);
+        assert_eq!(s, Suite { vocabulaire: true, ..Suite::default() });
+        assert!(!b.md().contains("Kervadeck") && b.md().contains("Merci Kervadec."));
+        assert_eq!(b.vocab.prompt_words()[0], "Kervadec", "nom revu : en tête");
+        assert_eq!(b.vocab.replacements().len(), regles);
+        // La phrase montrée pour « Solenne Brian » n'a pas bougé ; la règle demandée est posée.
+        let s = b.corriger("Solenne Brian", "Solenn Briand", true);
+        assert_eq!(s.message, None);
+        assert_eq!(b.vocab.replacements().last().unwrap(), &Replacement { from: "Solenne Brian".into(), to: "Solenn Briand".into() });
+        // Mot courant : ce passage seul, rien d'appris, même si l'on demande une règle.
+        let (mots, regles, appris) = (b.vocab.words().to_vec(), b.vocab.replacements().len(), b.vocab.appris());
+        let s = b.corriger("Rose", "Rosalba", true);
+        assert!(s.message.is_some() && !s.vocabulaire);
+        assert!(b.md().contains("madame Rosalba de relire la page. Une rose suffit."), "{}", b.md());
+        assert_eq!((b.vocab.words(), b.vocab.replacements().len(), b.vocab.appris()), (&mots[..], regles, appris));
+        // Dernier mot : l'étape est finie, tout est rangé.
+        b.agir(ActionMots::Juste { id: b.id("Tikéo") });
+        assert!(b.vocab.words().contains(&"Tikéo".to_string()));
+        let s = b.agir(ActionMots::Ignorer { id: b.id("Ambohimangue") });
+        assert!(s.fini && b.v.liste().is_none() && !b.attente());
+        assert_eq!(b.sons(), 0);
+        // Réunion suivante : ni « Tikéo » (juste), ni les noms corrigés ; « Ambohimangue », ignoré, revient.
+        std::fs::write(b.dossier.join(output::JSON_FILE), doc(REUNION).to_json()).unwrap();
+        assert!(b.ouvrir(0));
+        let m = &b.v.liste().unwrap().mots;
+        assert!(m.iter().all(|m| m.entendu != "Tikéo"));
+        assert!(m.iter().any(|m| m.entendu == "Ambohimangue" && !m.deja_corrige));
+        assert!(m.iter().any(|m| m.entendu == "Kervadeck" && m.deja_corrige));
+        // Retirer le nom annule la décision : il est de nouveau demandé.
+        b.vocab.remove_word("Tikéo").unwrap();
+        b.ouvrir(0);
+        assert!(b.v.liste().unwrap().mots.iter().any(|m| m.entendu == "Tikéo"));
+    }
+
+    #[test]
+    fn case_retenir_decochee_et_bonne_forme_courante() {
+        let mut b = Banc::new("decochee", REUNION, VOCAB);
+        b.agir(ActionMots::Retenir(false));
+        let avant = b.vocab.prompt_words().to_vec();
+        assert_eq!(b.corriger("Kervadeck", "Kervadek", false), Suite::default());
+        assert!(b.vocab.prompt_words() == avant && b.vocab.appris().is_empty());
+        b.agir(ActionMots::Juste { id: b.id("Tikéo") });
+        assert_eq!(b.vocab.prompt_words(), avant);
+        b.agir(ActionMots::Retenir(true));
+        // « Tikéo » ne peut pas devenir le mot courant « rose » dans le vocabulaire.
+        let s = b.corriger("Ambohimangue", "Rose", false);
+        assert!(s.message.unwrap().0.contains("n'est pas retenu") && !s.vocabulaire);
+        assert_eq!(b.vocab.prompt_words(), avant);
+        assert!(b.corriger("Solenne Brian", " « » ", false).message.is_some());
+        assert_eq!(b.v.liste().unwrap().mots.len(), 2, "saisie vide : le mot reste");
+    }
+
+    #[test]
+    fn regle_existante_demandee_deux_fois() {
+        let mut b = Banc::new("existante", REUNION, VOCAB);
+        b.vocab.add_replacement(Replacement { from: "kervadeck".into(), to: "Kervadoc".into() }).unwrap();
+        let avant = b.md();
+        let s = b.corriger("Kervadeck", "Kervadec", true);
+        assert!(s.message.unwrap().0.contains("déjà remplacé par « Kervadoc »"));
+        assert_eq!(b.md(), avant, "rien avant la seconde validation");
+        assert!(b.corriger("Kervadeck", "Kervadec", true).message.is_none());
+        assert_eq!(b.vocab.replacements().last().unwrap().to, "Kervadec");
+    }
+
+    #[test]
+    fn un_mot_du_vocabulaire_garde_sa_casse() {
+        let mut b = Banc::new("casse", &["On voit Solenne Brian et Kervadeck."], &["KERVADEC", "Solenn Briand"]);
+        b.corriger("Kervadeck", "Kervadec", false);
+        assert_eq!(b.vocab.prompt_words(), ["KERVADEC", "Solenn Briand"]);
+        assert!(b.md().contains("et Kervadec."));
+    }
+
+    #[test]
+    fn autre_nom_a_retenir() {
+        let mut b = Banc::new("autre", REUNION, VOCAB);
+        assert!(b.agir(ActionMots::AjouterNom { nom: " Odalie Renn ".into() }).vocabulaire);
+        assert_eq!(b.vocab.prompt_words()[0], "Odalie Renn");
+        for n in ["rose", "Eny", "Fafao", ""] {
+            let s = b.agir(ActionMots::AjouterNom { nom: n.into() });
+            assert!(!s.vocabulaire && s.message.is_some(), "{n}");
+        }
+    }
+
+    /// Fin de la liste, « Finir plus tard » (et fermeture de la page), nouvelle réunion, arrêt de
+    /// l'application, délai : le son est effacé à chaque fois. Rien à vérifier l'efface aussi.
+    #[test]
+    fn son_efface_dans_les_cinq_sorties() {
+        let mut b = Banc::new("son1", REUNION, VOCAB);
+        assert_eq!(b.sons(), 1);
+        assert!(b.agir(ActionMots::ToutIgnorer).fini);
+        assert!(b.sons() == 0 && !b.attente() && b.vocab.appris().is_empty());
+
+        let mut b = Banc::new("son2", REUNION, VOCAB);
+        assert!(b.agir(ActionMots::PlusTard).fini);
+        assert!(b.sons() == 0 && b.attente() && b.v.liste().is_none());
+
+        let mut b = Banc::new("son3", REUNION, VOCAB);
+        b.v.nouvelle_reunion();
+        assert_eq!(b.sons(), 0);
+        assert!(!b.v.liste().unwrap().ecoute, "la liste reste, sans écoute");
+        assert!(b.agir(ActionMots::Ecouter { id: 1 }).ecouter.is_none());
+
+        let mut b = Banc::new("son4", REUNION, VOCAB);
+        b.v.quitter();
+        assert!(b.sons() == 0 && b.attente());
+
+        let mut b = Banc::new("son5", REUNION, VOCAB);
+        b.v.tic(b.t0 + Duration::from_secs(28 * 60));
+        assert_eq!(b.sons(), 1);
+        // Un tic par minute : effacé au dernier avant 30 minutes, jamais après.
+        b.v.tic(b.t0 + Duration::from_secs(29 * 60));
+        assert_eq!(b.sons(), 0);
+        assert!(!b.v.liste().unwrap().ecoute);
+        b.corriger("Kervadeck", "Kervadec", false);
+        assert!(b.md().contains("Merci Kervadec."), "la liste sert encore");
+
+        let mut b = Banc::new("son6", REUNION, VOCAB);
+        let tour = b.v.garder_son(b.enregistrement("2"), b.t0);
+        assert_eq!(b.sons(), 1, "un seul son gardé à la fois");
+        assert!(!b.v.ouvrir(Trouves { titre: String::new(), dossier: b.dossier.clone(), mots: vec![], tour }));
+        assert_eq!(b.sons(), 0);
+    }
+
+    #[test]
+    fn le_son_d_une_autre_reunion_n_est_pas_touche() {
+        let mut b = Banc::new("autre-son", REUNION, VOCAB);
+        // Réunion suivante nommée pendant que la première liste est ouverte.
+        b.v.garder_son(b.enregistrement("2"), b.t0);
+        assert!(!b.v.liste().unwrap().ecoute);
+        assert!(b.agir(ActionMots::Ecouter { id: 1 }).ecouter.is_none(), "ce n'est pas le son de cette liste");
+        b.agir(ActionMots::PlusTard);
+        assert_eq!(b.sons(), 1);
+    }
+
+    #[test]
+    fn finir_plus_tard_puis_reprendre() {
+        let mut b = Banc::new("reprise", REUNION, VOCAB);
+        b.agir(ActionMots::Retenir(false));
+        b.corriger("Kervadeck", "Kervadec", false);
+        b.agir(ActionMots::PlusTard);
+        let racine = b.racine.join("reunions");
+        let r = restes(&racine);
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].titre.as_str(), r[0].mots), ("Point avec Novalys", 4));
+        // Dossier renommé entre-temps : la liste suit.
+        let ailleurs = racine.join("2026-11-02 Renommé");
+        std::fs::rename(&b.dossier, &ailleurs).unwrap();
+        b.dossier = ailleurs.clone();
+        b.v.reprendre(&ailleurs).unwrap();
+        let l = b.v.liste().unwrap();
+        assert!(l.dossier == ailleurs && !l.ecoute && l.mots.len() == 4 && !b.v.retenir());
+        b.corriger("Rose", "Roze", false);
+        assert!(b.md().contains("madame Roze") && b.md().contains("Une rose suffit"));
+        assert!(b.agir(ActionMots::ToutIgnorer).fini);
+        assert!(restes(&racine).is_empty() && !b.attente());
+        assert!(b.v.reprendre(&ailleurs).is_err());
+        // Liste abîmée : ignorée.
+        std::fs::write(ailleurs.join(FICHIER), "{").unwrap();
+        assert!(restes(&racine).is_empty());
+    }
+
+    #[test]
+    fn phrases_montrees_suivent_les_corrections() {
+        let mut b = Banc::new("phrases", &["On voit Kervadeck avec madame Rose et Rose."], &["Kervadec", "Roze"]);
+        b.corriger("Kervadeck", "Yann Kervadec", false);
+        let m = &b.v.liste().unwrap().mots[0];
+        assert_eq!((m.avant.as_str(), m.entendu.as_str(), m.apres.as_str()), ("On voit Yann Kervadec avec madame ", "Rose", " et Rose."));
+        b.corriger("Rose", "Roze", false);
+        assert!(b.md().contains("On voit Yann Kervadec avec madame Roze et Rose."), "{}", b.md());
+    }
+
+    #[test]
+    fn compte_rendu_disparu_le_mot_reste() {
+        let mut b = Banc::new("disparu", REUNION, VOCAB);
+        std::fs::remove_file(b.dossier.join(output::JSON_FILE)).unwrap();
+        let avant = b.vocab.prompt_words().to_vec();
+        assert_eq!(b.corriger("Kervadeck", "Kervadec", true).message.unwrap().1, ToastKind::Error);
+        assert_eq!(b.v.liste().unwrap().mots.len(), 5);
+        assert_eq!(b.vocab.prompt_words(), avant, "rien d'appris sans correction");
+    }
+
+    #[test]
+    fn extrait_du_bon_passage() {
+        // Le segment 1 dure de 10 à 18 s : le mot est au quart, vers 12 s.
+        let mut b = Banc::new("extrait", &["Oui.", "Et Kervadeck, bonjour, merci pour le dossier."], &["Kervadec"]);
+        let (piste, debut, fin) = b.agir(ActionMots::Ecouter { id: 1 }).ecouter.unwrap();
+        assert!(piste.ends_with(recorder::SYS_FILE));
+        assert!(debut >= 10.0 && fin <= 18.0 && fin - debut <= 2.0 * EXTRAIT_S, "{debut} {fin}");
+        let son = lire_extrait(&piste, debut, fin).unwrap();
+        assert_eq!(son.len(), ((fin * 16_000.0) as usize) - ((debut * 16_000.0) as usize));
+        assert!(son.iter().any(|x| *x > 0.4), "la marque à 12 s est dans l'extrait");
+        assert!(lire_extrait(&piste, 59.0, 80.0).unwrap().len() == 16_000);
+        // Sa propre voix : piste micro. Les pauses ne sont pas dans les pistes.
+        let mut d = doc(&["Oui.", "Kervadeck."]);
+        d.segments[1] = Segment { start: 132.0, end: 133.0, speaker_id: SELF_ID.into(), text: "Kervadeck.".into() };
+        let mut r = b.enregistrement("2");
+        r.timeline.pauses.push(TrackPause { at: 20.0, duration: 100.0 });
+        let (piste, debut, fin) = extrait(&d, Place { segment: 1, rang: 0 }, "Kervadeck", &r).unwrap();
+        assert!(piste.ends_with(recorder::MIC_FILE));
+        assert_eq!((debut, fin), (32.0, 33.0));
+        assert_eq!(vers_piste(50.0, &r.timeline), 20.0, "pendant la pause");
+    }
+
+    /// Ce qui est appris après une réunion ne change aucune dictée courante, ni les commandes.
+    #[test]
+    fn dictees_courantes_identiques_avant_et_apres() {
+        const CORPUS: &str = include_str!("../../crates/sooavoice-correcteur/testdata/phrases-ordinaires.txt");
+        let phrases: Vec<&str> = CORPUS.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).collect();
+        assert!(phrases.len() > 300);
+        let mut b = Banc::new("corpus", REUNION, VOCAB);
+        // Le corpus est du français : le dictionnaire le connaît.
+        b.d = DictionnaireListe::new(FRANCAIS.split_whitespace().map(str::to_lowercase).chain(phrases.iter().flat_map(|p| jetons(p)).map(|j| j.texte.to_lowercase())));
+        let passer = |b: &Banc| -> Vec<Option<String>> {
+            let snap = b.vocab.snapshot(true, 900, true);
+            let corr = crate::correct::vocab_depuis(&snap).avec_dictionnaire(std::sync::Arc::new(b.d.clone()));
+            let commandes = ["Fafao.", "Fafao daholo.", "Apetaho.", "Alefa.", "Amboary.", "Eny.", "Tsia.", "Ajanony."];
+            phrases
+                .iter()
+                .chain(&commandes)
+                .flat_map(|p| {
+                    let dicte = crate::engine::postprocess(p, 0.0, &snap.prompt, &snap, false, false).0;
+                    let corrige = dicte.as_deref().map(|t| sooavoice_correcteur::passe(t, &corr));
+                    [dicte, corrige]
+                })
+                .collect()
+        };
+        let avant = passer(&b);
+        // Tout demander, règle comprise, avec aussi des formes dangereuses.
+        for (entendu, bon) in [("Kervadeck", "Kervadec"), ("Solenne Brian", "Solenn Briand"), ("Rose", "Roze"), ("Ambohimangue", "Ambohimanga")] {
+            b.corriger(entendu, bon, true);
+        }
+        b.agir(ActionMots::Juste { id: b.id("Tikéo") });
+        for n in ["Maison", "Pont", "Eny", "Chien", "Odalie Renn"] {
+            b.agir(ActionMots::AjouterNom { nom: n.into() });
+        }
+        assert_eq!(b.vocab.replacements().len(), crate::vocab::base_replacements().len() + 3, "trois règles, jamais « Rose »");
+        assert_eq!(passer(&b), avant);
+        let snap = b.vocab.snapshot(true, 900, true);
+        assert_eq!(crate::vocab::apply_replacements("Voyez avec Kervadeck.", &snap.replacements), "Voyez avec Kervadec.");
+        // Témoin : sans garde-fou, le corpus verrait la différence.
+        b.vocab.add_replacement(Replacement { from: "pont".into(), to: "Ponte".into() }).unwrap();
+        assert_ne!(passer(&b), avant);
+    }
+
+    /// Même liste et même corpus contre le dictionnaire de Windows, et durée de la recherche sur
+    /// une longue réunion. Ignoré par défaut : dépend des langues installées.
+    #[test]
+    #[ignore = "dépend du dictionnaire fr-FR du poste"]
+    fn dictionnaire_du_poste() {
+        let d = crate::win::orthographe::Patient::new(crate::win::orthographe::francais().expect("fr-FR"));
+        let v = chercher(REUNION, VOCAB, &[], &d);
+        println!("{:?}", resume(&v));
+        assert_eq!(resume(&v).iter().map(|l| l.0).collect::<Vec<_>>(), ["Kervadeck", "Solenne Brian", "Rose", "Ambohimangue", "Tikéo"]);
+        assert!(v[2].0.courant && !v[2].0.remplacable && v[0].0.remplacable);
+        const CORPUS: &str = include_str!("../../crates/sooavoice-correcteur/testdata/phrases-ordinaires.txt");
+        let phrases: Vec<&str> = CORPUS.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).collect();
+        let vocab: Vec<String> = {
+            let dir = std::env::temp_dir().join(format!("sooavoice-mots-poste-{}", std::process::id()));
+            let s = VocabStore::load(&dir).unwrap().snapshot(true, 900, true);
+            let _ = std::fs::remove_dir_all(&dir);
+            s.words.clone()
+        };
+        let vocab: Vec<&str> = vocab.iter().map(String::as_str).collect();
+        let t = Instant::now();
+        let v = chercher(&phrases, &vocab, &[], &d);
+        println!("{} phrases en {:?} : {:?}", phrases.len(), t.elapsed(), resume(&v));
     }
 }

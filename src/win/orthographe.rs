@@ -51,6 +51,20 @@ struct Borne {
 }
 
 impl Orthographe {
+    /// Pose la question au vérificateur et garde la réponse. `None` : pas de réponse à temps.
+    fn demander(&self, mot: &str, delai: Duration) -> Option<Option<bool>> {
+        let (rtx, rrx) = bounded(1);
+        self.tx.lock().ok()?.send((mot.to_string(), rtx)).ok()?;
+        let reponse = rrx.recv_timeout(delai).ok()?;
+        if let (Some(r), Ok(mut c)) = (reponse, self.cache.lock()) {
+            if c.len() >= CACHE_MAX {
+                c.clear();
+            }
+            c.insert(mot.to_string(), r);
+        }
+        Some(reponse)
+    }
+
     fn en_pause(&self) -> bool {
         let Ok(mut b) = self.borne.lock() else { return true };
         match b.pause_jusqua {
@@ -91,27 +105,56 @@ impl sooavoice_correcteur::Dictionnaire for Orthographe {
         if self.en_pause() {
             return None;
         }
-        let (rtx, rrx) = bounded(1);
         let t0 = Instant::now();
-        if self.tx.lock().ok()?.send((mot.to_string(), rtx)).is_err() {
-            // Le fil du vérificateur est mort : mode coupé.
-            self.compter(DELAI_MOT, false);
-            return None;
-        }
-        let reponse = rrx.recv_timeout(DELAI_MOT);
-        self.compter(t0.elapsed(), reponse.is_ok());
-        let r = reponse.ok().flatten()?;
-        if let Ok(mut c) = self.cache.lock() {
-            if c.len() >= CACHE_MAX {
-                c.clear();
-            }
-            c.insert(mot.to_string(), r);
-        }
-        Some(r)
+        let reponse = self.demander(mot, DELAI_MOT);
+        // Fil du vérificateur mort : compté comme un délai dépassé (mode coupé).
+        self.compter(t0.elapsed(), reponse.is_some());
+        reponse.flatten()
     }
 
     fn disponible(&self) -> bool {
         !self.en_pause()
+    }
+}
+
+/// Le même dictionnaire, pour un long texte lu en arrière-plan (« Mots à vérifier » après une
+/// réunion) : il attend plus longtemps, et ses attentes ne comptent pas dans la borne de la dictée,
+/// qu'une suite de milliers de mots mettrait en pause. Un seul mot sans réponse : il n'insiste pas.
+pub struct Patient {
+    dictionnaire: Arc<Orthographe>,
+    muet: std::sync::atomic::AtomicBool,
+}
+
+/// Délai d'un mot pour [`Patient`].
+const DELAI_PATIENT: Duration = Duration::from_secs(2);
+
+impl Patient {
+    pub fn new(dictionnaire: Arc<Orthographe>) -> Self {
+        Self { dictionnaire, muet: Default::default() }
+    }
+}
+
+impl sooavoice_correcteur::Dictionnaire for Patient {
+    fn est_francais(&self, mot: &str) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(&connu) = self.dictionnaire.cache.lock().ok()?.get(mot) {
+            return Some(connu);
+        }
+        if self.muet.load(Relaxed) {
+            return None;
+        }
+        let r = self.dictionnaire.demander(mot, DELAI_PATIENT);
+        self.muet.store(r.is_none(), Relaxed);
+        r.flatten()
+    }
+}
+
+/// Pas de dictionnaire fr-FR sur ce poste : ne sait rien, donc rien n'est appris.
+pub struct Absent;
+
+impl sooavoice_correcteur::Dictionnaire for Absent {
+    fn est_francais(&self, _: &str) -> Option<bool> {
+        None
     }
 }
 
@@ -234,6 +277,22 @@ mod tests {
         assert!(v.a_un_dictionnaire());
         // Mode coupé : plusieurs mots ne vont jamais vers une forme, même de l'utilisateur.
         assert_eq!(sooavoice_correcteur::passe("Malgré son net recul.", &v), "Malgré son net recul.");
+    }
+
+    /// Vérificateur bloqué : le dictionnaire patient n'attend qu'une fois, et ne met pas en pause
+    /// celui de la dictée.
+    #[test]
+    fn patient_n_insiste_pas_et_ne_coupe_pas_la_dictee() {
+        let (tx, _muet) = unbounded::<Requete>();
+        let borne = Borne { debut_fenetre: Instant::now(), lent: Duration::ZERO, pause_jusqua: None };
+        let d = Arc::new(Orthographe { tx: Mutex::new(tx), cache: Mutex::default(), borne: Mutex::new(borne) });
+        let p = Patient::new(d.clone());
+        let t0 = Instant::now();
+        for m in ["botte", "recul", "son", "net"] {
+            assert_eq!(p.est_francais(m), None);
+        }
+        assert!(t0.elapsed() < DELAI_PATIENT + Duration::from_millis(500), "{:?}", t0.elapsed());
+        assert!(d.disponible());
     }
 
     /// Troisième relecture (d) : le test de propriété aux noms, contre le vrai dictionnaire du poste
