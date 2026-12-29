@@ -1,4 +1,5 @@
-﻿Sooavoice est distribué avec les composants tiers suivants.
+﻿Sooavoice est sous licence PolyForm Noncommercial 1.0.0 (voir LICENSE.md). Les composants tiers
+suivants, distribués avec lui, gardent chacun leur propre licence.
 
 Bibliothèques livrées à côté de sooavoice.exe
 - cublas64_13.dll, cublasLt64_13.dll : NVIDIA cuBLAS (CUDA Toolkit 13.1). Fichiers redistribuables

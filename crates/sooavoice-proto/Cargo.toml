@@ -3,7 +3,7 @@ name = "sooavoice-proto"
 version = "0.1.0"
 edition = "2021"
 description = "Protocole du relais Sooavoice (PC fixe Windows -> machine Linux) : messages, appairage, HMAC, chiffrement"
-license = "UNLICENSED"
+license = "PolyForm-Noncommercial-1.0.0"
 publish = false
 
 [dependencies]

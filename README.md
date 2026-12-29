@@ -17,6 +17,7 @@ réunions transcrites avec les voix séparées, et un mode pilote qui commande l
 ![Rust](https://img.shields.io/badge/Rust-2024-0a1b3d?style=for-the-badge&logo=rust&logoColor=white)
 ![GPU](https://img.shields.io/badge/GPU-NVIDIA%20%C2%B7%20Radeon%20%C2%B7%20Arc-14774f?style=for-the-badge&logo=nvidia&logoColor=white)
 ![Local](https://img.shields.io/badge/dict%C3%A9e-100%25%20locale-13316e?style=for-the-badge&logo=shield&logoColor=white)
+[![Licence](https://img.shields.io/badge/licence-PolyForm%20Noncommercial-0a1b3d?style=for-the-badge)](LICENSE.md)
 
 [**L'interface**](#-linterface) · [**Installer**](#-installation) · [**Pour Claude**](#-pour-claude-et-les-autres-agents) · [**Guide d'utilisation**](docs/UTILISATION.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**Mesures**](docs/MESURES.md)
 
@@ -110,8 +111,8 @@ Dites à Claude Code :
 
 | Votre carte graphique | Installateur | Taille |
 |:--|:--|--:|
-| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-1.1.0.exe` | ~580 Mo |
-| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-1.1.0-vulkan.exe` | ~40 Mo |
+| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-1.1.1.exe` | ~580 Mo |
+| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-1.1.1-vulkan.exe` | ~40 Mo |
 
 La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque. Les deux installateurs contiennent aussi le **correcteur** (« Amboary », correction auto ; ~25 Mo de llama.cpp) ; son modèle n'est téléchargé que si vous cochez **Correcteur automatique** : **2,7 Go** avec une carte NVIDIA, **1,3 Go** sinon (4,5 à 6 Go de disque au total).
 
@@ -545,9 +546,23 @@ sooavoice/
 
 ---
 
+## 📄 Licence
+
+Le code est public sous licence [PolyForm Noncommercial 1.0.0](LICENSE.md). En résumé (seul le texte de la licence fait foi) :
+
+| Vous êtes | Ce que vous pouvez faire |
+|:--|:--|
+| Un particulier, pour un usage sans but commercial | utiliser, modifier et partager Sooavoice gratuitement |
+| Une association caritative, une école, un organisme public | la même chose |
+| Une entreprise, ou un indépendant dans son activité | demander d'abord une licence commerciale à [Sooatek](https://sooatek.com) |
+
+Les composants tiers et les modèles gardent leur propre licence : [`installer/LICENCES-TIERS.txt`](installer/LICENCES-TIERS.txt).
+
+---
+
 <div align="center">
 
-**Sooavoice** est un outil de **Sooatek**. Composants tiers et leurs licences : [`installer/LICENCES-TIERS.txt`](installer/LICENCES-TIERS.txt).
+**Sooavoice** est un outil de [**Sooatek**](https://sooatek.com).
 
 <sub>Fait avec 🦀 Rust, ☕ et beaucoup de « Fafao ».</sub>
 

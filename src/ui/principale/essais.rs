@@ -644,6 +644,7 @@ fn page_aller_retour() {
     let _seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
     let mut e = exemple();
     let f = Essai::ouvrir("retour", TAILLES[0], &e);
+    assert_eq!(f.js("document.getElementById('version').textContent"), concat!("Version ", env!("CARGO_PKG_VERSION")));
     // Valeur voulue, une seule fois malgré le double clic.
     f.js("{ const b = document.querySelector('.quick .sw'); b.click(); b.click(); }");
     let (id, quoi) = f.demande();

@@ -746,6 +746,7 @@ impl App {
         // Lue dans les réglages : la touche est suspendue pendant la saisie d'un raccourci.
         let touche = if self.pilot.is_some() { crate::win::ptt::parse_key(&c.pilot.touche).map(|k| k.0) } else { None }.unwrap_or_default();
         etat::Etat {
+            version: etat::VERSION,
             mode: etat::mode(self.mode),
             sombre: crate::ui::theme::sombre(),
             apparence: etat::apparence(c.ui.apparence),

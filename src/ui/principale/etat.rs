@@ -4,6 +4,8 @@
 use crate::types::{Apparence, BackendState, DeviceId, EngineSettings, HistoryEntry, InputDeviceInfo, Mode};
 use serde::Serialize;
 
+/// Version de l'application, celle de Cargo.toml.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Dictées montrées sur l'Accueil.
 pub const DERNIERES: usize = 4;
 /// Au-delà, le texte d'une dictée est coupé à l'écran (la copie prend le texte entier).
@@ -11,6 +13,8 @@ const TEXTE_MAX: usize = 240;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Etat {
+    /// Version de Sooavoice (`VERSION`).
+    pub version: &'static str,
     /// « coupe », « dictee » ou « pilote ».
     pub mode: &'static str,
     pub sombre: bool,
@@ -347,6 +351,7 @@ pub(crate) mod tests {
     pub(crate) fn exemple() -> Etat {
         let d = |cle: &str, h: &str, t: &str, a: &str| Dictee { cle: cle.into(), heure: h.into(), texte: t.into(), application: a.into() };
         Etat {
+            version: VERSION,
             mode: "dictee",
             apparence: "clair",
             moteur: Moteur { etat: "gpu", detail: "Carte d'exemple".into() },

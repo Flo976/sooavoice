@@ -40,6 +40,7 @@ Compression=lzma2/max
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
 CloseApplications=no
+LicenseFile=..\LICENSE.md
 InfoBeforeFile=avant.txt
 
 [Languages]

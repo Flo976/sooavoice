@@ -57,7 +57,8 @@ $files = @(
     (Join-Path $crt.FullName 'msvcp140.dll'),
     (Join-Path $crt.FullName 'vcruntime140.dll'),
     (Join-Path $crt.FullName 'vcruntime140_1.dll'),
-    (Join-Path $repo 'installer\LICENCES-TIERS.txt')
+    (Join-Path $repo 'installer\LICENCES-TIERS.txt'),
+    (Join-Path $repo 'LICENSE.md')
 )
 if (-not $Vulkan) {
     $files += @((Join-Path $cudaPath 'bin\x64\cublas64_13.dll'), (Join-Path $cudaPath 'bin\x64\cublasLt64_13.dll'))

@@ -44,6 +44,7 @@ b,h1,h2{font-weight:600}
 .it:last-of-type{margin-top:auto}
 .it .n{margin-left:auto;font-size:12px;line-height:18px;min-width:20px;text-align:center;border-radius:9px;background:var(--warnbg);color:var(--warn);font-weight:600;padding:0 6px}
 .foot{flex:none;margin-top:8px;border-top:1px solid var(--line);padding:10px 12px 0;font-size:12px;line-height:18px;min-height:29px;color:var(--t2);display:flex;gap:8px}
+.ver{flex:none;padding:2px 12px 0 28px;font-size:12px;line-height:18px;color:var(--t2)}
 .dot{width:8px;height:8px;border-radius:50%;flex:none;margin-top:5px;background:var(--line2)}
 .dot.ok{background:#1f9d6b}.dot.p{background:#7c3aed}.dot.w{background:var(--warn)}.dot.d{background:var(--dan)}
 

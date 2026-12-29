@@ -605,6 +605,10 @@ const PAGES = {
           ligne("Écrire sur un ordinateur Linux", contenu(bouton(E.linux.length ? "Associer un autre…" : "Associer…", ouvrir("linux"))), { aide: "Sur le même réseau." + (E.linux.length ? " Associé : " + E.linux.join(", ") + "." : ""), mots: "relais appairer machine" }),
           ligne("Transcription par un autre ordinateur", tag("", E.distant || "Non utilisée"), { aide: "Se règle à l'installation, pas ici.", mots: "distant serveur" }),
           ligne("Dossier des données", contenu(bouton("Ouvrir", ouvrir("dossier_donnees"))), { aide: "Fermez Sooavoice avant de modifier un fichier de ce dossier.", mots: "config toml journal" }))),
+      titre("À propos"),
+      carte(
+        ligne("Version", tag("", E.version), { mots: "numéro à propos" }),
+        ligne("Licence", tag("", "Usage non commercial"), { aide: "Gratuit pour un usage personnel, associatif, scolaire ou public. Pour une entreprise : sooatek.com.", mots: "polyform droits entreprise à propos" })),
     ];
   },
 };
@@ -704,6 +708,7 @@ function dessinerPage() {
 
   const [point, texte] = situation();
   document.getElementById("pied").replaceChildren(el("i", { class: "dot " + point }), el("span", {}, texte));
+  document.getElementById("version").textContent = "Version " + E.version;
   dessinerDialogue();
 }
 
