@@ -18,9 +18,59 @@ réunions transcrites avec les voix séparées, et un mode pilote qui commande l
 ![GPU](https://img.shields.io/badge/GPU-NVIDIA%20%C2%B7%20Radeon%20%C2%B7%20Arc-14774f?style=for-the-badge&logo=nvidia&logoColor=white)
 ![Local](https://img.shields.io/badge/dict%C3%A9e-100%25%20locale-13316e?style=for-the-badge&logo=shield&logoColor=white)
 
-[**Installer**](#-installation) · [**Pour Claude**](#-pour-claude-et-les-autres-agents) · [**Guide d'utilisation**](docs/UTILISATION.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**Mesures**](docs/MESURES.md)
+[**L'interface**](#-linterface) · [**Installer**](#-installation) · [**Pour Claude**](#-pour-claude-et-les-autres-agents) · [**Guide d'utilisation**](docs/UTILISATION.md) · [**Architecture**](docs/ARCHITECTURE.md) · [**Mesures**](docs/MESURES.md)
+
+<br>
+
+<img src="assets/readme/accueil.png" alt="Accueil de Sooavoice : micro coupé, dictée ou mode pilote, dernières dictées, réunion et ajout d'un mot" width="92%">
 
 </div>
+
+---
+
+## 🪟 L'interface
+
+Une grande fenêtre où chaque réglage a une seule place, avec une recherche (<kbd>Ctrl</kbd> + <kbd>F</kbd>). Le clic droit sur l'icône ne garde que l'essentiel : ouvrir Sooavoice, couper le micro, dicter, piloter, démarrer une réunion, ajouter un mot, quitter. Thème clair, sombre, ou comme Windows.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/readme/dictee.png" alt="Page Dictée : micro, langue, écriture pendant la parole, correction automatique, commandes vocales">
+<br><b>Dictée.</b> Le micro, la langue (français ou malgache), les mots qui s'écrivent pendant que vous parlez, la correction automatique et les commandes vocales.
+</td>
+<td width="50%" valign="top">
+<img src="assets/readme/compte-rendu.png" alt="Compte rendu d'une réunion, les mots douteux soulignés en pointillés">
+<br><b>Réunions.</b> Les comptes rendus se lisent dans la fenêtre. Les noms douteux sont soulignés : un clic pour les corriger.
+</td>
+</tr>
+<tr>
+<td valign="top">
+<img src="assets/readme/vocabulaire.png" alt="Page Vocabulaire : noms ajoutés, remplacements, mots à vérifier">
+<br><b>Vocabulaire.</b> Les noms propres que Sooavoice doit bien écrire, les remplacements, et les mots à vérifier.
+</td>
+<td valign="top">
+<img src="assets/readme/reglages.png" alt="Page Réglages : thème, bouton flottant, démarrage, vitesse de transcription">
+<br><b>Réglages.</b> L'apparence, le démarrage, les raccourcis clavier. Ce qui sert rarement est replié.
+</td>
+</tr>
+</table>
+
+### Pendant et après une réunion
+
+<table>
+<tr>
+<td width="42%" valign="top">
+<img src="assets/readme/reunion.png" alt="Fenêtre de réunion : la transcription en direct, avec le nom de chaque intervenant">
+<br><b>En direct.</b> Qui parle, à quelle heure, et ce qui se dit. La fenêtre ne prend jamais le clavier.
+</td>
+<td width="58%" valign="top">
+<img src="assets/readme/mots-a-verifier.png" alt="Fin de réunion : liste facultative de cinq mots à vérifier, avec écoute du passage">
+<br><b>Après, si vous voulez.</b> Sooavoice liste les noms dont il n'est pas sûr. Écoutez le passage, corrigez : le compte rendu est mis à jour et le nom est retenu pour les prochaines fois.
+</td>
+</tr>
+</table>
+
+<sub>Captures de la version 1.1, avec des noms et des textes inventés.</sub>
 
 ---
 
@@ -60,8 +110,8 @@ Dites à Claude Code :
 
 | Votre carte graphique | Installateur | Taille |
 |:--|:--|--:|
-| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-0.1.3.exe` | ~555 Mo |
-| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-0.1.3-vulkan.exe` | ~40 Mo |
+| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-1.1.0.exe` | ~580 Mo |
+| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-1.1.0-vulkan.exe` | ~40 Mo |
 
 La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque. Les deux installateurs contiennent aussi le **correcteur** (« Amboary », correction auto ; ~25 Mo de llama.cpp) ; son modèle n'est téléchargé que si vous cochez **Correcteur automatique** : **2,7 Go** avec une carte NVIDIA, **1,3 Go** sinon (4,5 à 6 Go de disque au total).
 
@@ -73,8 +123,9 @@ La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les
 | 🪟 **Windows 10 ou 11**, 64 bits | processeur avec AVX2 (tous depuis 2014 environ) |
 | 🎙️ **Un microphone** | celui du casque ou de la webcam convient |
 | ⚡ **Une carte graphique** *(conseillée)* | NVIDIA RTX 20 à 50, AMD Radeon ou Intel Arc, pilote récent. Sans elle : processeur, plus lent |
+| 🪟 **Microsoft Edge WebView2** | pour la grande fenêtre ; livré avec Windows 11. Sans lui, les réglages courants restent dans le menu de l'icône |
 
-**Ensuite :** l'icône **« s »** apparaît près de l'horloge. Appuyez sur <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Espace</kbd>, parlez, et la phrase s'écrit là où se trouve votre curseur.
+**Ensuite :** l'icône **« s »** apparaît près de l'horloge. Appuyez sur <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>Espace</kbd>, parlez, et la phrase s'écrit là où se trouve votre curseur. Pour les réglages : clic droit sur l'icône, **Ouvrir Sooavoice**.
 
 <details>
 <summary><b>Mettre à jour, désinstaller</b></summary>
@@ -95,7 +146,7 @@ La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les
 <td width="50%" valign="top">
 
 ### 🎙️ Dictée au curseur
-Activez l'écoute avec **Ctrl+Alt+Espace** et parlez. À chaque pause, la phrase est tapée **dans la fenêtre active** : Word, Gmail, Teams, VS Code…
+Activez l'écoute avec **Ctrl+Alt+Espace** et parlez. À chaque pause, la phrase est tapée **dans la fenêtre active** : Word, Gmail, Teams, VS Code… Au choix, les mots s'écrivent **pendant que vous parlez** ([détails](docs/UTILISATION.md)).
 
 </td>
 <td width="50%" valign="top">
@@ -115,7 +166,7 @@ Maintenez **Ctrl droit** et demandez : « ouvre Gmail », « mets Chrome et le t
 <td valign="top">
 
 ### 👥 Mode réunion
-Enregistre deux pistes (micro + son du PC), transcrit en direct, puis sépare les voix et nomme les intervenants. Le compte rendu est écrit en **Markdown + JSON**.
+Enregistre deux pistes (micro + son du PC), transcrit en direct, puis sépare les voix et nomme les intervenants. Le compte rendu est écrit en **Markdown + JSON**. Une liste **facultative** des noms douteux permet de les corriger, et Sooavoice les retient.
 
 </td>
 </tr>
@@ -127,6 +178,20 @@ Enregistre deux pistes (micro + son du PC), transcrit en direct, puis sépare le
 
 </td>
 <td valign="top">
+
+### 🇲🇬 En malgache aussi
+Un modèle local transcrit le malgache. Le changement de langue se fait dans la page **Dictée**, sans relancer.
+
+</td>
+<td valign="top">
+
+### 🖥️ Sur un PC modeste
+Un PC puissant peut transcrire pour un autre, de machine à machine : voir [Dictée à distance](docs/UTILISATION.md#dictée-à-distance-un-pc-puissant-transcrit-pour-un-autre).
+
+</td>
+</tr>
+<tr>
+<td colspan="2" valign="top">
 
 ### 🛡️ Garde-fous
 Les terminaux sont protégés par défaut. Rien n'est tapé pendant qu'un menu est ouvert. Win+L coupe l'écoute et jette ce qui était en cours. Un surveillant relance l'appli si elle plante.
@@ -205,7 +270,7 @@ Le journal doit contenir `prêt (écoute coupée)` puis `modèle chargé sur GPU
 | Cadre ambre sur un circuit intégré Radeon ou Intel avec une version 0.1.1 | la 0.1.1 refusait les circuits sans mémoire dédiée | installer la 0.1.2 ou plus récente |
 | L'installateur vulkan dit « Vulkan est absent de ce PC » | pilote graphique sans Vulkan | mettre à jour le pilote, ou prendre l'installateur standard |
 | Journal : `modèle introuvable` | modèles absents | `scripts\fetch-models.ps1` |
-| Rien n'est tapé dans un terminal | protection par défaut | `allow_terminals` dans `config.toml`, voir le guide |
+| Rien n'est tapé dans un terminal | protection par défaut | page **Dictée**, réglages rares, **Dicter aussi dans les fenêtres de commande** ; voir le guide |
 | Aucune icône près de l'horloge | elle est dans la zone masquée | flèche `^` de la barre des tâches |
 
 ---
@@ -269,7 +334,7 @@ Dites le mot **seul, entre deux pauses**. Dans une phrase, il est tapé normalem
 > [!TIP]
 > Comme Whisper est forcé en français, il écrit ces mots de façons variables. Sooavoice accepte des dizaines de variantes (« Apetao », « Aleph », « Fafaux »…). Le prompt les fait reconnaître **46 fois sur 48**. Si Whisper les écrit encore autrement avec votre voix, l'apprentissage intégré les ajoute.
 
-**Correction auto** : sans rien dire, Sooavoice corrige ce qu'il a tapé après 2 s de silence (réglable de 1 à 10 s). Elle s'allume et s'éteint d'un clic sur le petit carré du coin du bouton flottant, ou par le menu. Le correcteur reprend l'orthographe, les accords, la ponctuation, les « euh » et les noms de votre vocabulaire. Il ne change jamais le sens et n'ajoute jamais de point final ; « Annuler » rend le texte d'origine. Tout se fait sur ce PC : le texte n'est envoyé nulle part. Détails : [`docs/UTILISATION.md`](docs/UTILISATION.md#commande-vocale--amboary--corriger).
+**Correction auto** : sans rien dire, Sooavoice corrige ce qu'il a tapé après 2 s de silence (réglable de 1 à 10 s). Elle s'allume et s'éteint d'un clic sur le petit carré du coin du bouton flottant, ou dans la grande fenêtre, page **Dictée**. Le correcteur reprend l'orthographe, les accords, la ponctuation, les « euh » et les noms de votre vocabulaire. Il ne change jamais le sens et n'ajoute jamais de point final ; « Annuler » rend le texte d'origine. Tout se fait sur ce PC : le texte n'est envoyé nulle part. Détails : [`docs/UTILISATION.md`](docs/UTILISATION.md#commande-vocale--amboary--corriger).
 
 ---
 
@@ -283,6 +348,7 @@ Dites le mot **seul, entre deux pauses**. Dans une phrase, il est tapé normalem
 | 🟣 violet | **mode pilote** : la phrase est un ordre |
 | 🔴 rouge | erreur : l'infobulle dit pourquoi |
 | ⚪ ardoise barrée | chargement du modèle |
+| 🔴 point rouge dans le coin | **réunion** en cours d'enregistrement (bouton flottant) |
 | 🟧 cadre ambre | **processeur de secours** : plus lent, un peu moins précis |
 
 | Raccourci | Action |
@@ -344,7 +410,7 @@ Chargement du modèle : 0,95 s (turbo f16, GPU), 0,14 s (small-q5_1, CPU).
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Sooavoice\scripts\comparer.ps1"
 ```
 
-Le script affiche le temps par phrase et le taux d'erreurs des deux. Pour rester sur le processeur : menu de l'icône > **Utiliser le processeur (sans carte graphique)**. Pour garder la carte même lente, parce que la justesse compte plus que le délai : **Priorité à la qualité** (ou `gpu_slow_ms = 0` dans `[engine]` de `config.toml`). Avec plusieurs cartes, `$env:SOOAVOICE_CARTE = 'bout du nom'` choisit celle à utiliser.
+Le script affiche le temps par phrase et le taux d'erreurs des deux. Pour rester sur le processeur : page **Réglages**, réglages rares, **Transcrire avec** : le processeur. Pour garder la carte même lente, parce que la justesse compte plus que le délai : **la carte graphique, même lente** (ou `gpu_slow_ms = 0` dans `[engine]` de `config.toml`). Avec plusieurs cartes, `$env:SOOAVOICE_CARTE = 'bout du nom'` choisit celle à utiliser.
 
 > [!NOTE]
 > Ces chiffres viennent de voix de synthèse Windows. L'objectif (< 5 % de WER) reste à vérifier sur une vraie voix avec le banc intégré : `sooavoice bench`.
@@ -417,8 +483,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1 -Vulkan
 
 ---
 
----
-
 ## 🧰 En ligne de commande
 
 Sans argument, `sooavoice.exe` lance l'application. Les sous-commandes servent aux essais et aux mesures :
@@ -439,7 +503,7 @@ Options communes : `--model <fichier>`, `--threads N`, `--flash-attn on|off`, `-
 
 ## 🖧 Relais Linux (Synergy)
 
-Le dépôt est un workspace Cargo. Il contient l'appli Windows et deux crates sans whisper ni CUDA :
+Le dépôt est un workspace Cargo. Il contient l'appli Windows et des crates sans whisper ni CUDA, dont les deux du relais :
 
 | Crate | Rôle |
 |:--|:--|
@@ -467,9 +531,12 @@ sooavoice/
 │   ├── meeting/                   mode réunion : enregistrement, diarisation, empreintes, sorties
 │   ├── pilot/ · voix.rs           mode pilote : ordres, Claude, Freefall, réponses à voix haute
 │   ├── ui/                        icône, bouton flottant, bulles, dialogues (Win32 natif)
+│   ├── ui/principale/             grande fenêtre (WebView2, page locale, aucune connexion)
 │   └── supervisor.rs              surveillant qui relance l'appli après un crash
+├── assets/interface/              page de la grande fenêtre (HTML, CSS, JavaScript simples)
 ├── crates/
 │   ├── sooavoice-proto/           protocole chiffré partagé
+│   ├── sooavoice-correcteur/      correcteur local (« Amboary »)
 │   └── sooavoice-relais/          relais Linux (X11, Wayland/GNOME)
 ├── installer/ · install.ps1       installateur Windows (Inno Setup) et installation en une ligne
 ├── scripts/                       build, package, modèles, bancs de test
