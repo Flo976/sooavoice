@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, PostMessageW, WM_APP};
 use windows::core::PCWSTR;
 
 pub const MUTEX_NAME: &str = r"Local\Sooavoice.Instance";
@@ -34,12 +34,13 @@ impl Drop for SingleInstance {
     }
 }
 
-/// Some = on est la première instance. None = une autre tourne déjà (on lui a signalé notre lancement).
-pub fn acquire() -> Result<Option<SingleInstance>> {
-    acquire_named(MUTEX_NAME, MSG_WINDOW_CLASS)
+/// Some = on est la première instance. None = une autre tourne déjà ; elle est prévenue et ouvre sa
+/// grande fenêtre, sauf si ce lancement vient de Windows (`prevenir` faux).
+pub fn acquire(prevenir: bool) -> Result<Option<SingleInstance>> {
+    acquire_named(MUTEX_NAME, prevenir.then_some(MSG_WINDOW_CLASS))
 }
 
-fn acquire_named(mutex: &str, class: &str) -> Result<Option<SingleInstance>> {
+fn acquire_named(mutex: &str, class: Option<&str>) -> Result<Option<SingleInstance>> {
     let name = super::wide(mutex);
     // SAFETY : nom terminé par zéro ; handle fermé au Drop ou ci-dessous.
     unsafe {
@@ -47,7 +48,9 @@ fn acquire_named(mutex: &str, class: &str) -> Result<Option<SingleInstance>> {
         // Lu immédiatement : CreateMutexW réussit aussi quand le mutex existe déjà.
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
-            notify_first(class);
+            if let Some(c) = class {
+                notify_first(c, ESSAIS);
+            }
             return Ok(None);
         }
         Ok(Some(SingleInstance { handle }))
@@ -78,7 +81,13 @@ pub fn is_running() -> bool {
 
 /// Prévient l'instance en cours de ce lancement.
 pub fn prevenir_la_premiere() -> bool {
-    notify_first(MSG_WINDOW_CLASS)
+    notify_first(MSG_WINDOW_CLASS, ESSAIS)
+}
+
+/// Le même, pour une instance qu'on vient de lancer (tâche administrateur) : elle met quelques
+/// secondes à créer sa fenêtre de messages.
+pub fn prevenir_la_suivante() -> bool {
+    notify_first(MSG_WINDOW_CLASS, 10 * ESSAIS)
 }
 
 /// Sooavoice en administrateur : laisse un lancement normal le prévenir ou lui demander de quitter
@@ -91,14 +100,22 @@ pub fn accepter_les_lancements_normaux(hwnd: windows::Win32::Foundation::HWND) {
     }
 }
 
-/// Prévient la 1re instance ; elle peut être en train de démarrer : jusqu'à 2 s d'essais.
+/// Essais (un tous les 100 ms) pour prévenir une instance déjà lancée.
+const ESSAIS: u32 = 20;
+
+/// Prévient la 1re instance ; elle peut être en train de démarrer : `essais` toutes les 100 ms.
 /// Renvoie vrai si le message a été posté.
-fn notify_first(class: &str) -> bool {
+fn notify_first(class: &str, essais: u32) -> bool {
     let class = super::wide(class);
-    for _ in 0..20 {
+    for _ in 0..essais {
         // SAFETY : classe terminée par zéro ; on ne fait que poster un message.
         unsafe {
             if let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, PCWSTR(class.as_ptr()), PCWSTR::null()) {
+                // Lancé par l'utilisateur, ce processus peut passer devant : il cède ce droit à la
+                // 1re instance, qui ouvre sa fenêtre.
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
                 if !hwnd.is_invalid()
                     && PostMessageW(Some(hwnd), WM_APP_SECOND_INSTANCE, WPARAM(0), LPARAM(0)).is_ok()
                 {
@@ -120,13 +137,17 @@ mod tests {
         let name = format!(r"Local\Sooavoice.Test.{}", std::process::id());
         // Classe inexistante : la notification échoue sans bloquer plus de 2 s.
         let class = "SooavoiceTestNoWindow";
-        let first = acquire_named(&name, class).unwrap();
+        let first = acquire_named(&name, Some(class)).unwrap();
         assert!(first.is_some());
         let t = std::time::Instant::now();
-        assert!(acquire_named(&name, class).unwrap().is_none());
+        assert!(acquire_named(&name, Some(class)).unwrap().is_none());
         assert!(t.elapsed() < Duration::from_secs(4));
+        // Lancement par Windows : refusé aussi, sans prévenir (donc sans attendre).
+        let t = std::time::Instant::now();
+        assert!(acquire_named(&name, None).unwrap().is_none());
+        assert!(t.elapsed() < Duration::from_millis(500));
         drop(first);
         // Mutex libéré : on redevient la première instance.
-        assert!(acquire_named(&name, class).unwrap().is_some());
+        assert!(acquire_named(&name, None).unwrap().is_some());
     }
 }

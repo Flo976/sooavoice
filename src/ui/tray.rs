@@ -14,6 +14,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 
 // Identifiants fixes des entrées (MenuId = chaîne).
 pub const ID_INFO: &str = "info";
+pub const ID_OUVRIR: &str = "ouvrir";
 /// Trois choix exclusifs : micro coupé, dictée (`toggle`, identifiant historique), mode pilote.
 pub const ID_MODE_OFF: &str = "mode_off";
 pub const ID_TOGGLE: &str = "toggle";
@@ -65,6 +66,7 @@ pub const ID_DEVICE_PREFIX: &str = "device:";
 /// Traduit un identifiant d'entrée de menu en action. `None` pour les entrées sans action.
 pub fn parse_menu_id(id: &str) -> Option<MenuAction> {
     Some(match id {
+        ID_OUVRIR => MenuAction::OuvrirFenetre,
         ID_MODE_OFF => MenuAction::SetMode(Mode::Coupe),
         ID_TOGGLE => MenuAction::SetMode(Mode::Dictee),
         ID_PILOT => MenuAction::SetMode(Mode::Pilote),
@@ -470,6 +472,7 @@ fn update_in_place(b: &Built, menu: &MenuState) {
 
 fn build_menu(menu: &MenuState) -> Result<Built> {
     let m = Menu::new();
+    let ouvrir = MenuItem::with_id(ID_OUVRIR, "Ouvrir Sooavoice", true, None);
     let info = MenuItem::with_id(ID_INFO, info_text(menu), false, None);
     let mode_off = CheckMenuItem::with_id(ID_MODE_OFF, "Micro coupé", true, menu.mode == Mode::Coupe, None);
     let toggle = CheckMenuItem::with_id(ID_TOGGLE, toggle_text(menu), true, menu.mode == Mode::Dictee, None);
@@ -572,6 +575,7 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
     let open_data = MenuItem::with_id(ID_OPEN_DATA, "Ouvrir le dossier des données", true, None);
     let quit = MenuItem::with_id(ID_QUIT, "Quitter", true, None);
 
+    m.append(&ouvrir)?;
     m.append(&info)?;
     m.append_items(&[&mode_off, &toggle, &pilot, &hands_free, &voix, &voix_sub, &pilot_words])?;
     m.append(&PredefinedMenuItem::separator())?;
@@ -672,6 +676,7 @@ mod tests {
     #[test]
     fn menu_ids_round_trip() {
         let all = [
+            (ID_OUVRIR, MenuAction::OuvrirFenetre),
             (ID_MODE_OFF, MenuAction::SetMode(Mode::Coupe)),
             (ID_TOGGLE, MenuAction::SetMode(Mode::Dictee)),
             (ID_PILOT, MenuAction::SetMode(Mode::Pilote)),

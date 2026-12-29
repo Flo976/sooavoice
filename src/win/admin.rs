@@ -22,19 +22,36 @@ pub fn relayer(args: &[String]) -> bool {
     if !a_relayer(args, &exe, &installe, super::foreground::current_process_elevated()) {
         return false;
     }
+    // Au démarrage de Windows, rien ne s'ouvre à l'écran.
+    let ouvrir = demande_la_fenetre(args);
     if super::instance::is_running() {
         // Le mutex d'un processus élevé nous est refusé : la 1re instance est prévenue directement.
-        super::instance::prevenir_la_premiere();
+        if ouvrir {
+            super::instance::prevenir_la_premiere();
+        }
         return true;
     }
-    Command::new("schtasks.exe")
+    let lancee = Command::new("schtasks.exe")
         .args(["/Run", "/TN", TACHE])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success());
+    // La tâche lance toujours `sooavoice.exe run`, qui n'ouvre rien : c'est nous qui savons que
+    // l'utilisateur a cliqué sur l'icône.
+    if lancee && ouvrir {
+        super::instance::prevenir_la_suivante();
+    }
+    lancee
+}
+
+/// Ce lancement vient-il de l'utilisateur (menu Démarrer, bureau) ? Il ouvre alors la grande
+/// fenêtre. Pas le démarrage de Windows (`--autostart`), ni la tâche administrateur (`run`), ni la
+/// relance après un plantage.
+pub fn demande_la_fenetre(args: &[String]) -> bool {
+    args.is_empty()
 }
 
 #[cfg(test)]
@@ -52,5 +69,14 @@ mod tests {
         assert!(!a_relayer(&a(&["quitter"]), i, i, false));
         assert!(!a_relayer(&a(&[]), i, i, true), "déjà administrateur");
         assert!(!a_relayer(&a(&[]), autre, i, false), "version de développement");
+    }
+
+    #[test]
+    fn seul_un_lancement_par_l_utilisateur_ouvre_la_fenetre() {
+        let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(demande_la_fenetre(&a(&[])));
+        assert!(!demande_la_fenetre(&a(&["--autostart"])));
+        assert!(!demande_la_fenetre(&a(&["run"])), "lancé par la tâche, peut-être au démarrage de Windows");
+        assert!(!demande_la_fenetre(&a(&["--apres-plantage=3221226505"])));
     }
 }

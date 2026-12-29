@@ -633,6 +633,8 @@ pub enum HotkeyAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MenuAction {
+    /// Ouvre la grande fenêtre, ou l'amène devant.
+    OuvrirFenetre,
     /// Un des trois choix exclusifs : micro coupé, dictée, mode pilote.
     SetMode(Mode),
     /// Pilote : touche maintenue ↔ mains libres.
@@ -763,6 +765,8 @@ pub enum AppEvent {
     Pilot(PilotEvent),
     /// Touche du pilote enfoncée (vrai) ou relâchée (faux, un peu après, voir `win::ptt`).
     PilotKey(bool),
+    /// Grande fenêtre : demande de la page, fermeture, panne.
+    Principale(crate::ui::principale::Evenement),
 }
 
 /// Bouton d'une bulle : libellé et action. L'action est appelée sur le thread principal, au plus
@@ -921,6 +925,8 @@ pub struct UiSettings {
     pub float_size: u32,                  // 48 (px à 100 %)
     /// Phrase en cours tapée au curseur pendant qu'elle est dite.
     pub apercu_direct: bool,              // false
+    /// Dernière place de la grande fenêtre (x, y, largeur, hauteur en pixels écran) ; None = centrée.
+    pub fenetre: Option<(i32, i32, i32, i32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1557,7 +1563,7 @@ impl Default for InjectionSettings {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { apparence: Apparence::Clair, float_visible: true, float_pos: None, float_size: 48, apercu_direct: false }
+        Self { apparence: Apparence::Clair, float_visible: true, float_pos: None, float_size: 48, apercu_direct: false, fenetre: None }
     }
 }
 

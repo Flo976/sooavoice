@@ -19,7 +19,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+    CallNextHookEx, DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
     LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL,
@@ -189,9 +189,16 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 fn own_window_at(pt: POINT) -> bool {
+    // SAFETY : lecture sans effet de bord.
+    a_nous(unsafe { WindowFromPoint(pt) })
+}
+
+/// Fenêtre de Sooavoice ? On remonte à la fenêtre racine : la page de la grande fenêtre appartient
+/// au processus de WebView2 (`msedgewebview2.exe`).
+fn a_nous(h: HWND) -> bool {
     // SAFETY : lectures sans effet de bord.
     unsafe {
-        let h = WindowFromPoint(pt);
+        let h = GetAncestor(h, GA_ROOT);
         if h.is_invalid() {
             return false;
         }
@@ -202,7 +209,12 @@ fn own_window_at(pt: POINT) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    /// Pour l'essai de la grande fenêtre (fenêtre enfant d'un autre processus).
+    pub(crate) fn a_nous(h: windows::Win32::Foundation::HWND) -> bool {
+        super::a_nous(h)
+    }
+
     #[test]
     fn modificateurs() {
         for vk in [0x10, 0x11, 0x12, 0x5B, 0xA0, 0xA5] {
