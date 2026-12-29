@@ -90,6 +90,11 @@ impl Resumes {
         }
     }
 
+    /// Un résumé est en cours, ou va partir.
+    pub(super) fn occupes(&self) -> bool {
+        self.en_cours.is_some() || !self.file.is_empty() || self.a_venir.is_some()
+    }
+
     pub(super) fn etat(&self) -> Vec<etat::Resume> {
         let nom = |d: &Path| d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut v = Vec::new();

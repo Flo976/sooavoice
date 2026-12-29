@@ -31,13 +31,15 @@ fn installable(exe: &std::path::Path, inscrit: Option<&std::path::Path>, habitue
     inscrit.is_some_and(meme) || habituel.is_some_and(meme)
 }
 
-/// Pourquoi la mise à jour doit attendre : une réunion, son compte rendu, ses noms, sa fenêtre de fin.
-fn empechement(en_cours: bool, compte_rendu: bool, noms: bool, fenetre_de_fin: bool) -> &'static str {
-    match (en_cours, compte_rendu, noms, fenetre_de_fin) {
+/// Pourquoi la mise à jour doit attendre : une réunion, son compte rendu, ses noms, sa fenêtre de fin,
+/// son résumé (l'installation l'abandonnerait).
+fn empechement(en_cours: bool, compte_rendu: bool, noms: bool, fenetre_de_fin: bool, resume: bool) -> &'static str {
+    match (en_cours, compte_rendu, noms, fenetre_de_fin, resume) {
         (true, ..) => "Une réunion est en cours. Vous pourrez mettre à jour après.",
         (_, true, ..) => "Un compte rendu est en préparation. Vous pourrez mettre à jour après.",
-        (_, _, true, _) => "Validez d'abord les noms de la réunion.",
-        (.., true) => "Fermez d'abord la fenêtre de fin de réunion.",
+        (_, _, true, ..) => "Validez d'abord les noms de la réunion.",
+        (.., true, _) => "Fermez d'abord la fenêtre de fin de réunion.",
+        (.., true) => "Un résumé de réunion est en préparation. Vous pourrez mettre à jour après.",
         _ => "",
     }
 }
@@ -72,7 +74,7 @@ impl App {
 
     pub(super) fn maj_empechee(&self) -> &'static str {
         let m = &self.meeting;
-        empechement(m.live.is_some(), m.running_final, m.finished.is_some(), self.fin.is_some())
+        empechement(m.live.is_some(), m.running_final, m.finished.is_some(), self.fin.is_some(), m.resumes.occupes())
     }
 
     pub(super) fn tic_maj(&mut self) {
@@ -231,9 +233,9 @@ mod tests {
 
     #[test]
     fn jamais_pendant_ni_juste_apres_une_reunion() {
-        assert_eq!(empechement(false, false, false, false), "");
-        for (i, mot) in ["en cours", "préparation", "noms", "fenêtre"].iter().enumerate() {
-            assert!(empechement(i == 0, i == 1, i == 2, i == 3).contains(mot));
+        assert_eq!(empechement(false, false, false, false, false), "");
+        for (i, mot) in ["en cours", "préparation", "noms", "fenêtre", "résumé"].iter().enumerate() {
+            assert!(empechement(i == 0, i == 1, i == 2, i == 3, i == 4).contains(mot));
         }
     }
 }

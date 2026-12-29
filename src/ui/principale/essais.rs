@@ -1129,7 +1129,7 @@ fn toutes_les_commandes(f: &Essai) {
     let genre = |t: String| t.split(['(', ' ', '{']).next().unwrap_or_default().to_string();
     let vus: std::collections::BTreeSet<String> = reglages.iter().map(|r| genre(format!("{r:?}"))).collect();
     // `MonNom` part d'un champ de texte, essayé à part.
-    assert_eq!(vus.len(), 30 - 1, "réglages jamais envoyés ? {vus:?}");
+    assert_eq!(vus.len(), 31 - 1, "réglages jamais envoyés ? {vus:?}");
     for c in [Commande::Colle, Commande::Efface, Commande::EffaceTout, Commande::Entree, Commande::Corrige] {
         assert!(reglages.iter().any(|r| matches!(r, Reglage::Commande(x, _) if *x == c)), "{c:?}");
     }

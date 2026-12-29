@@ -22,9 +22,10 @@ const DETAIL: &str = "(détail masqué)";
 const FILS: &[&str] = &[
     "main", "sv-annuler", "sv-appairage", "sv-audio", "sv-canal", "sv-canal-claude", "sv-canal-client", "sv-canal-garde",
     "sv-canal-lecture", "sv-canal-veille", "sv-claude", "sv-connaissance", "sv-connaissance-lecture", "sv-controle",
-    "sv-copie", "sv-correct", "sv-distant", "sv-dossier", "sv-empreintes", "sv-engine", "sv-input", "sv-lecture",
+    "sv-copie", "sv-correct", "sv-distant", "sv-dossier", "sv-empreintes", "sv-engine", "sv-input", "sv-lecture", "sv-maj", "sv-maj-relais", "sv-maj-restes",
     "sv-mots", "sv-orthographe", "sv-output", "sv-pilote", "sv-pilote-erreurs", "sv-pilote-prechauffage",
-    "sv-pilote-sortie", "sv-preavis-ordre", "sv-rapport", "sv-reunion-etiq", "sv-reunion-fin", "sv-reunion-rec",
+    "sv-pilote-sortie", "sv-preavis-ordre", "sv-rapport", "sv-reunion-etiq", "sv-reunion-fin", "sv-reunion-rec", "sv-recherche", "sv-resume",
+    "sv-resume-perime",
     "sv-screen", "sv-selection", "sv-touche", "sv-verrou-garde", "sv-voix",
 ];
 

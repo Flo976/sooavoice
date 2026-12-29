@@ -50,10 +50,11 @@ struct Cli {
     #[arg(long)]
     autostart: bool,
     /// Relancé par le surveillant après un arrêt brutal (code de sortie du processus précédent)
-    #[arg(long, hide = true)]
+    // « global » : la tâche administrateur lance « run », et le surveillant ajoute l'option après.
+    #[arg(long, hide = true, global = true)]
     apres_plantage: Option<u32>,
     /// Relancé après une mise à jour (code de l'installateur)
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, global = true)]
     apres_maj: Option<u32>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -818,4 +819,22 @@ fn bench_files(refs: &PathBuf, args: &EngineArgs, repeat: usize, quiet: bool, la
     );
     println!("Chargement du modèle : {:.2} s", eng.load_time.as_secs_f64());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests_relance {
+    use super::*;
+
+    /// Relances du surveillant et du relais, pour chaque façon de lancer l'application.
+    #[test]
+    fn options_de_relance_acceptees() {
+        for debut in [&[][..], &["run"], &["--autostart"], &["--autostart", "run"]] {
+            for (option, plantage, maj) in [("--apres-plantage=3221226505", Some(3221226505), None), ("--apres-maj=0", None, Some(0))] {
+                let args = ["sooavoice"].iter().chain(debut).chain([&option]);
+                let c = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{debut:?} {option} : {e}"));
+                assert!(matches!(c.cmd, None | Some(Cmd::Run)));
+                assert_eq!((c.apres_plantage, c.apres_maj.map(|n| n as u32)), (plantage, maj));
+            }
+        }
+    }
 }

@@ -382,3 +382,27 @@ vérification du démarrage avec Windows : *
 écriture de la configuration mise à jour : *
 écriture de la transcription : *
 état d'écoute | etat
+mise à jour installée
+mise à jour : l'installateur a échoué | code
+mise à jour demandée | -version
+l'installateur a fini sans arrêter Sooavoice | code
+nouvelle version disponible | -version
+mise à jour : installation lancée
+recherche des mises à jour | actif
+recherche de mise à jour : *
+installateur téléchargé et vérifié | -version octets
+fichiers d'une mise à jour précédente supprimés
+fichiers d'une mise à jour précédente : *
+redirection refusée | -hote
+résumé de réunion rédigé
+résumé à refaire non signalé dans son fichier : *
+résumé : modèle abîmé | -modele -motif
+résumé : serveur du modèle prêt | sur_carte grand contexte pid
+résumé : serveur du modèle arrêté
+résumé : serveur non lancé, nouvel essai | -motif
+résumé : serveur muet, relancé | -motif
+résumé : rédaction terminée | retires secondes
+résumé : la transcription a changé pendant la rédaction, nouvel essai
+résumé : non rédigé | -motif
+recherche : un compte rendu illisible est ignoré
+recherche dans les réunions : *

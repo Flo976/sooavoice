@@ -62,6 +62,7 @@ const CLES: &[(&str, &[(&str, Forme)])] = &[
         ],
     ),
     ("log", &[("level", Choix(&["error", "warn", "info", "debug", "trace"])), ("log_text", Simple)]),
+    ("maj", &[("chercher", Simple)]),
     (
         "meeting",
         &[
@@ -69,6 +70,7 @@ const CLES: &[(&str, &[(&str, Forme)])] = &[
             ("segmentation_model", Modele), ("embedding_model", Modele), ("cluster_threshold", Simple), ("merge_similarity", Simple),
             ("min_group_seconds", Simple), ("remote_speakers", Simple), ("segmentation_step", Simple), ("voiceprint_threshold", Simple),
             ("live_threshold", Simple), ("diarization_threads", Simple), ("final_beam_size", Simple), ("verifier_mots", Simple),
+            ("resumer", Simple),
         ],
     ),
     (
