@@ -350,7 +350,7 @@ pub fn open_naming(d: &NamingData, sink: EventSink) {
     }
     // pied
     l.y += space::S2;
-    l.items.push(Item::Text { r: RECT { left: pad, top: l.y, right: pad + inner - 140, bottom: l.y + 36 }, s: "L'audio de la réunion est supprimé dès la validation.".into(), kind: FontKind::Text, size: size::SMALL, color: Color::Text3, wrap: true, right: false });
+    l.items.push(Item::Text { r: RECT { left: pad, top: l.y, right: pad + inner - 140, bottom: l.y + 36 }, s: "Le son de la réunion est effacé à la fin, 30 minutes au plus tard.".into(), kind: FontKind::Text, size: size::SMALL, color: Color::Text3, wrap: true, right: false });
     l.button(RECT { left: pad + inner - 120, top: l.y, right: pad + inner, bottom: l.y + 36 }, "Valider", ButtonStyle::Primary, BtnAction::Submit, None, Some(ID_OK));
     l.y += 36 + space::S5;
     create_form(Kind::Naming, "Nommez les intervenants", &format!("FIN DE LA RÉUNION · {}", d.summary), l, consents, prev, sink);

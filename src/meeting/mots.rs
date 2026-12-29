@@ -1643,5 +1643,10 @@ mod tests {
         let t = Instant::now();
         let v = chercher(&phrases, &vocab, &[], &d);
         println!("{} phrases en {:?} : {:?}", phrases.len(), t.elapsed(), resume(&v));
+        for dialogue in [include_str!("../../testdata/reunion/dialogue-1.txt"), include_str!("../../testdata/reunion/dialogue-2.txt")] {
+            let t: Vec<&str> = dialogue.lines().filter_map(|l| l.split_once('|')).map(|(_, t)| t).collect();
+            let v = chercher(&t, &vocab, &[], &d);
+            println!("dialogue de {} tours : {:?}", t.len(), resume(&v));
+        }
     }
 }

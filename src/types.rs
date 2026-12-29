@@ -755,6 +755,10 @@ pub enum AppEvent {
     MeetingProgress(String),
     /// Mode réunion : passe finale terminée (résultat opaque pour les modules d'interface).
     MeetingFinal(Result<Opaque, String>),
+    /// « Mots à vérifier » : action de l'utilisateur dans la liste.
+    Mots(crate::meeting::mots::ActionMots),
+    /// « Mots à vérifier » : recherche terminée (`meeting::mots::Trouves`, opaque).
+    MotsTrouves(Opaque),
     /// Formulaires du mode réunion (nommage, titre, empreintes).
     Form(crate::ui::forms::FormResult),
     /// Relais vers une autre machine (appairage, changement d'adresse).
