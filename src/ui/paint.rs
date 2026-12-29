@@ -92,7 +92,7 @@ fn couper_lignes(t: &[u16], tient: impl Fn(&[u16]) -> usize) -> Vec<Range<usize>
                 }
                 None => {
                     let mut n = n.max(1);
-                    if (0xDC00..0xE000).contains(&t[i + n]) {
+                    if t.get(i + n).is_some_and(|c| (0xDC00..0xE000).contains(c)) {
                         // Jamais au milieu d'un caractère codé sur deux unités.
                         n = if n > 1 { n - 1 } else { n + 1 };
                     }
@@ -841,6 +841,16 @@ mod tests {
     }
 
     /// Pastilles et coins : bord lissé (des gris), symétrique, rien hors du rectangle.
+    /// Fenêtre réduite : largeur nulle, rien ne tient. Chaque caractère passe seul, sans lire après la
+    /// fin du texte (Sooavoice s'arrêtait net, réunion comprise).
+    #[test]
+    fn lignes_sans_aucune_place() {
+        assert_eq!(coupe("a", 0), ["a"]);
+        assert_eq!(coupe("ab c.", 0), ["a", "b", "c", "."]);
+        assert_eq!(coupe("a\nb", 0), ["a", "b"]);
+        assert_eq!(coupe("a😀", 0), ["a", "😀"]);
+    }
+
     #[test]
     fn formes_lissees() {
         let noir = Rgb(0, 0, 0);

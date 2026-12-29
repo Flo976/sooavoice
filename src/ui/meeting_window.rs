@@ -327,10 +327,11 @@ impl MeetingWindow {
         (r.left, r.top, r.right - r.left, r.bottom - r.top)
     }
 
-    /// Ramène la fenêtre (réduite) sans l'activer.
+    /// Ramène la fenêtre (réduite, ou cachée derrière une autre) sans l'activer.
     pub fn show(&self) {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 }
@@ -796,6 +797,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
+            // Réduite : largeur nulle, rien à dessiner ni à mesurer (Windows valide la zone).
+            WM_PAINT if IsIconic(hwnd).as_bool() => DefWindowProcW(hwnd, msg, wp, lp),
             WM_PAINT => {
                 let Ok(mut s) = cell.try_borrow_mut() else {
                     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1202,6 +1205,58 @@ pub(crate) mod tests {
         assert!(state.borrow().drag.is_none() && button().is_some());
         drop(w);
         theme::force_dark(None);
+        paint::OFFSCREEN.with(|o| o.set(false));
+    }
+
+    /// Fenêtre réduite pendant la réunion, à toutes les étapes : rien ne s'arrête, le texte continue
+    /// d'arriver, et elle revient à sa place (barre des tâches, ou « Afficher » dans Sooavoice).
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn reduire_puis_retrouver() {
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let reduite = |w: &MeetingWindow| unsafe { IsIconic(w.hwnd).as_bool() };
+        let commande = |w: &MeetingWindow, c: u32| unsafe {
+            SendMessageW(w.hwnd, WM_SYSCOMMAND, Some(WPARAM(c as usize)), Some(LPARAM(0)));
+        };
+        // Vide, comme au tout début d'une réunion.
+        let w = window("Point hebdo", 420, 500);
+        pump(100);
+        let place = w.placement();
+        commande(&w, SC_MINIMIZE);
+        assert!(reduite(&w));
+        // Plus d'une seconde : le chronomètre demande un dessin.
+        pump(1300);
+        exchange(&w);
+        for p in [Phase::Paused, Phase::Recording, Phase::Finalizing("transcription 12/38…".into()), Phase::Naming, Phase::Failed("essai".into()), Phase::Recording] {
+            w.set_phase(p);
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::UpdateWindow(w.hwnd);
+            }
+            pump(100);
+        }
+        assert!(reduite(&w), "le texte qui arrive ne la rouvre pas");
+        // Barre des tâches.
+        commande(&w, SC_RESTORE);
+        pump(100);
+        assert!(!reduite(&w));
+        assert_eq!(w.placement(), place);
+        // Croix pendant la réunion, puis « Afficher ».
+        unsafe { SendMessageW(w.hwnd, WM_CLOSE, None, None) };
+        pump(1300);
+        assert!(reduite(&w));
+        w.show();
+        pump(100);
+        assert!(!reduite(&w));
+        assert_eq!(w.placement(), place);
+        // Hors écran, Windows ne dessine que pour une capture.
+        paint::capture_png(w.hwnd, &apercu_dir().join("reunion-retrouvee.png")).unwrap();
+        let s = state_of(w.hwnd).unwrap().borrow();
+        assert!(!s.lines.is_empty() && s.buttons.iter().any(|(b, _)| *b == Btn::Stop), "transcription et boutons de retour");
+        drop(s);
+        drop(w);
         paint::OFFSCREEN.with(|o| o.set(false));
     }
 
