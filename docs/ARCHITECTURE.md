@@ -753,6 +753,9 @@ scripts/mesure-souris.ps1  mode pilote — médiane et 95e centile des durées d
 src/pilot/magnitude.rs     mode pilote — modèle prêt ? (HTTP minimal), relance du superviseur
 src/malgache.rs            mode malgache — modèle w2v-bert (sherpa-onnx), empreintes, rejet du bruit, commandes françaises, case du menu
 testdata/faux-freefall.ps1 mode pilote — faux Freefall des tests et de `pilote-essai --faux`
+src/app/page.rs            grande fenêtre — demandes de la page appliquées par App, état affiché
+src/ui/principale/         grande fenêtre — fenêtre Win32, navigateur WebView2, pont validé, état envoyé
+assets/interface/          grande fenêtre — page servie depuis la mémoire (HTML, CSS, JavaScript)
 src/ui/mod.rs              agent 4
 src/ui/msgloop.rs          agent 4
 src/ui/icons.rs            agent 4
@@ -1723,6 +1726,15 @@ a été suivie ; ce qui a été réellement fait :
   par personne, appariement cosinus un-pour-un avec seuil.
 - **Interface** : `ui/meeting_window.rs` (aucun contrôle enfant, `WS_EX_NOACTIVATE`),
   `ui/forms.rs` (EDIT natifs + boutons `BS_OWNERDRAW`), `ui/paint.rs` et `ui/theme.rs` (charte).
+- **Grande fenêtre** (`ui/principale/`, `app/page.rs`) : une fenêtre Win32 et un contrôle WebView2,
+  créés à l'ouverture et détruits à la fermeture. Le fil principal est en COM STA pour lui ; ses
+  rappels n'empruntent jamais `App`, ils envoient `AppEvent::Principale`. La page est servie depuis
+  la mémoire (`WebResourceRequested`, origine `.invalid`, CSP sans réseau) ; toute autre navigation
+  est refusée. `pont.rs` valide chaque message (longueur, type, valeur, numéro croissant) ; la page
+  envoie une valeur voulue, `App` répond par l'état réel puis le résultat. La fenêtre n'est pas
+  inscrite aux dialogues (`IsDialogMessage` prendrait Tab et Échap à la page). La page appartient au
+  processus msedgewebview2.exe : `userinput` reconnaît ses clics par la fenêtre racine, et
+  `foreground::CHAMP_DE_PAGE` permet d'y dicter quand un champ de texte a le curseur.
 
 ### 6.1 Diarisation réelle (2 novembre 2026, après la première vraie réunion)
 

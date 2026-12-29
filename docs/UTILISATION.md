@@ -82,7 +82,13 @@ Double-cliquez sur `%LOCALAPPDATA%\Programs\Sooavoice\sooavoice.exe` (ou créez-
 - L'écoute est **coupée** au démarrage. Le modèle se charge en 1 à 2 s.
 - Au premier lancement, `%APPDATA%\Sooavoice\config.toml` est créé avec les réglages par défaut.
 
-L'appli ne s'ouvre qu'une fois : la relancer affiche « Sooavoice tourne déjà ».
+La **grande fenêtre** s'ouvre quand vous lancez Sooavoice depuis le menu Démarrer, par
+**Ouvrir Sooavoice** en tête du menu de l'icône, ou en relançant l'appli (elle ne tourne qu'une
+fois). Elle ne s'ouvre pas au démarrage de Windows. La fermer n'arrête pas Sooavoice : l'icône et le
+bouton flottant restent. Ses pages : Accueil, Dictée, Réunions, Vocabulaire, Historique, Mode pilote,
+Réglages ; **Ctrl+F** cherche un réglage. Ce qui n'y est pas encore reste dans le menu de l'icône.
+Elle a besoin de Microsoft Edge WebView2 (livré avec Windows 11) ; sans lui, une bulle le dit et tout
+passe par le menu.
 
 Le Gestionnaire des tâches montre **deux** processus `sooavoice.exe` : un petit surveillant
 (quelques Mo) et l'appli elle-même. Si l'appli s'arrête brutalement (erreur du pilote NVIDIA,
@@ -795,6 +801,7 @@ Ce qui n'est pas corrigé, ou seulement en partie (relecture du 21/12/2026) :
 
 ### Le menu (clic droit sur l'icône ou sur le bouton)
 
+- **Ouvrir Sooavoice** : la grande fenêtre (§ 2).
 - **Micro coupé** / **Dictée** / **Mode pilote (ordres vocaux)** : trois choix exclusifs (le
   raccourci actif est affiché à droite). La ligne grisée « Pilote : Ajanony = arrêter, Eny = oui,
   Tsia = non » rappelle les mots de contrôle du pilote.
@@ -2354,6 +2361,7 @@ depuis Excel est restauré sans le « mode copie » d'Excel (cadre clignotant).
 | Modèles | `%LOCALAPPDATA%\Sooavoice\models\` |
 | Modèle du correcteur et sa vérification (`Qwen3.5-…gguf`, `….gguf.verifie`) | `%LOCALAPPDATA%\Sooavoice\models\` |
 | Serveur du correcteur (`llama-server`, livré) | `llama\vulkan\` et `llama\cpu\` à côté de `sooavoice.exe` |
+| Fichiers de travail de la grande fenêtre (WebView2) | `%LOCALAPPDATA%\Sooavoice\interface\` |
 | Journaux (7 jours) | `%LOCALAPPDATA%\Sooavoice\logs\` |
 | Enregistrements du banc | `%LOCALAPPDATA%\Sooavoice\banc\` |
 | Exécutable installé | `%LOCALAPPDATA%\Programs\Sooavoice\` |
