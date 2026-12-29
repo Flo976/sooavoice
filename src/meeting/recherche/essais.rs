@@ -507,3 +507,42 @@ fn mesure_500_reunions() {
     eprintln!("recherche, message compris : médiane {:.1} ms, la plus lente {:.1} ms ({}, {} passages, {} Ko envoyés)", temps[temps.len() / 2].0, max.0, max.1, max.3, max.2 / 1024);
     assert!(max.0 < 100.0, "{} ms", max.0);
 }
+
+/// Une date ou un nom de la question n'est pas toujours un filtre.
+#[test]
+fn date_et_nom_qui_ne_filtrent_pas() {
+    let (d, _) = corpus("faux-filtres");
+    ecrire(&d.0, "Livraison Boréale", "2026-12-10T10:00", &[
+        "Odalie: Le séminaire du 12 mars approche, il faut confirmer la salle.",
+        "Moi: Rien.",
+        "Moi: Paul a envoyé le contrat signé hier soir.",
+        "Moi: Rien.",
+        "Odalie: La livraison du 15 janvier est repoussée au 20 janvier.",
+        "Moi: Rien.",
+        "Moi: Le bon de commande est à signer avant le 31 décembre.",
+        "Moi: Rien.",
+        "Moi: Le client change de devise.",
+    ]);
+    let i = lire_tout(&d.0);
+    for (q, attendu) in [
+        ("c'est quoi le séminaire du 12 mars ?", "12 mars"),
+        ("la livraison du 15 janvier", "15 janvier"),
+        ("qu'est-ce qui est repoussé au 20 janvier ?", "20 janvier"),
+        ("que doit-on signer avant le 31 décembre ?", "31 décembre"),
+        ("est-ce que Paul a envoyé le contrat ?", "Paul a envoyé le contrat"),
+    ] {
+        let r = chercher(&i, q);
+        assert!(r.filtres.is_empty() && passages(&r).iter().take(3).any(|p| p.contains(attendu)), "{q} : {:?} {:?}", r.filtres, passages(&r));
+    }
+    // Une réunion ce jour-là : c'est bien elle.
+    let r = chercher(&i, "le devis au point du 22 décembre");
+    assert_eq!((r.filtres, r.trouvees), (vec!["Le 22 décembre 2026".to_string()], 1));
+    // Personne ne dit « Odalie » : ses réunions, plutôt que « aucune réunion ».
+    for q in ["Odalie", "les réunions avec Odalie"] {
+        let r = chercher(&i, q);
+        assert_eq!((r.filtres, r.trouvees, r.absents.len()), (vec!["Odalie".to_string()], 5, 0), "{q}");
+    }
+    let r = i.chercher(1, "Odalie", &["Odalie".into()], aujourdhui());
+    assert_eq!((r.trouvees, r.absents), (0, vec!["odalie".to_string()]));
+    assert!(passages(&chercher(&i, "devis")).iter().all(|p| !p.contains("devise")));
+}

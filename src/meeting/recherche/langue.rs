@@ -173,7 +173,13 @@ pub fn son(m: &str) -> String {
         s = s.replace(a, b);
     }
     let mut s = sans_doubles(&s);
-    while s.len() > 4 && s.ends_with(['e', 's', 't', 'd', 'x', 'p']) {
+    // Un « e » final fait entendre la consonne d'avant : « devise » n'est pas « devis ».
+    let muet = ["e", "es"].iter().find(|f| s.len() >= 4 + f.len() && s.ends_with(*f)).map(|f| f.len());
+    if let Some(n) = muet {
+        s.truncate(s.len() - n);
+        return s;
+    }
+    while s.len() > 4 && s.ends_with(['s', 't', 'd', 'x', 'p']) {
         s.pop();
     }
     s
@@ -267,6 +273,8 @@ mod tests {
         assert_eq!(son("tsiory"), son("tsiori"));
         assert_eq!(son("acompte"), son("acconte"));
         assert_ne!(son("facture"), son("facteur"));
+        assert_ne!(son("devis"), son("devise"));
+        assert_eq!(son("cessions"), son("session"));
         assert_eq!(son("prix"), "");
         assert_eq!(ecart("hebergement", "ebergement", 2), Some(1));
         assert_eq!(ecart("budget", "budjet", 1), Some(1));

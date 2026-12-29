@@ -1053,6 +1053,17 @@ fn recherche_dans_les_reunions() {
             let (id, r) = recherche();
             assert_eq!(r.sans, ["Paul Ferrand"]);
             repondre(id, &r);
+            // La même question continuée garde le filtre retiré ; une autre question repart de zéro.
+            let question = r.question;
+            for (t, sans) in [(format!("{question} "), 1), ("ce que Paul a dit sur le logo en décembre".into(), 0), (question, 0)] {
+                f.js(&format!("{{ const c = document.getElementById('rq'); c.value = {}; c.dispatchEvent(new Event('input')); }}", serde_json::json!(t)));
+                let (id, r) = recherche();
+                assert_eq!(r.sans.len(), sans, "{t}");
+                repondre(id, &r);
+            }
+            f.js("document.querySelector('.filtres button').click()");
+            let (id, r) = recherche();
+            repondre(id, &r);
             assert_eq!(f.js("[...document.querySelectorAll('.filtres li')].map((x) => x.textContent)"), serde_json::json!(["Décembre 2026"]));
 
             // Réponse dépassée : ignorée. Titre et phrase hostiles : du texte.

@@ -1371,8 +1371,11 @@ parle, l'heure, la phrase, et celles d'avant et d'après. Un clic ouvre le compt
   faute dans un mot long. Les synonymes ne le sont pas : « tarif » ne trouve pas « prix ».
 - **Une personne** : « ce que Paul a dit sur le logo », « ce que j'ai dit du budget ». Il faut que la
   personne ait un nom dans les comptes rendus. « Sur Paul » ou « le devis de Paul » cherchent le mot « Paul ».
+  « Est-ce que Paul a envoyé le contrat ? » aussi : quelqu'un d'autre a pu le dire. « Les réunions avec Paul »
+  montre celles où il parle.
 - **Une période** : hier, la semaine dernière, en novembre, le 12 novembre, il y a deux semaines, depuis
-  lundi, en 2025…
+  lundi, en 2025… Une échéance (« pour le 15 janvier », « avant le 31 décembre ») ou une date à venir est
+  cherchée dans les phrases.
 - Le filtre compris est affiché sous le champ ; sa croix le retire.
 - Les comptes rendus illisibles, de plus de 30 Mo, ou restés en ligne (OneDrive) sont ignorés, et leur
   nombre est affiché. Seuls les 5 000 plus récents sont lus.

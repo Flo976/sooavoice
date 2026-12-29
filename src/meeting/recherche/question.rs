@@ -43,6 +43,8 @@ pub struct FiltrePeriode {
     pub texte: String,
     pub du: NaiveDate,
     pub au: NaiveDate,
+    /// « Le séminaire du 12 mars » : la date peut être celle d'autre chose que la réunion.
+    pub incertaine: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +77,33 @@ const PAROLES: &[&str] = &[
 /// « Ce que j'ai dit », « je disais ».
 const JE_AI: &[&str] = &["dit", "parle", "promis", "propose", "demande", "evoque", "explique", "annonce", "repondu", "mentionne", "raconte"];
 const JE: &[&str] = &["dis", "disais", "parle", "parlais", "propose", "proposais", "demande", "demandais"];
+
+/// « Paul a promis », « Paul a-t-il insisté » : il parle, comme après `JE_AI`.
+const DIT_AUSSI: &[&str] = &["pense", "voulu", "insiste", "conseille", "confirme", "signale", "precise", "rappele", "accepte", "refuse", "prevenu", "repondu", "decide"];
+
+/// « Est-ce que Paul a envoyé le contrat ? », « quand Paul est-il absent ? » : on cherche ce qu'il fait,
+/// que n'importe qui a pu dire ; ce n'est pas « ce que Paul a envoyé ». `avant` finit avant le nom, `apres`
+/// commence après.
+fn il_agit(avant: &[&str], apres: &[&str]) -> bool {
+    let contenu = match avant {
+        [.., x, "est", "ce", "que" | "qu"] => *x == "qu",
+        ["est", "ce", "que" | "qu"] => false,
+        [.., "ce", "que" | "qu"] | ["que" | "qu"] => true,
+        _ => false,
+    };
+    let ["a" | "avait" | "est" | "etait" | "va" | "sera", suite @ ..] = apres else { return false };
+    let verbe = suite.iter().find(|m| !["t", "il", "elle", "deja", "bien", "pas", "aussi"].contains(m));
+    !contenu && verbe.is_some_and(|v| !JE_AI.contains(v) && !DIT_AUSSI.contains(v))
+}
+
+/// Nom affiché d'un filtre : celui du seul intervenant qui convient, ou les mots de la question.
+pub fn nommer(cles: Vec<String>, connus: &[Personne]) -> FiltrePersonne {
+    let filtre = FiltrePersonne { texte: String::new(), cles };
+    let mut noms: Vec<&str> = connus.iter().filter(|p| filtre.accepte(p)).map(|p| p.nom.as_str()).collect();
+    noms.dedup();
+    let texte = if let [seul] = noms[..] { seul.to_string() } else { capitales(&filtre.cles.iter().map(String::as_str).collect::<Vec<_>>()) };
+    FiltrePersonne { texte, ..filtre }
+}
 
 /// Lit `texte`. `sans` : filtres retirés par l'utilisateur (leur texte affiché).
 pub fn lire(texte: &str, connus: &[Personne], aujourdhui: NaiveDate, sans: &[String]) -> Question {
@@ -122,10 +151,12 @@ pub fn lire(texte: &str, connus: &[Personne], aujourdhui: NaiveDate, sans: &[Str
         let apres = f.get(place.end).copied();
         let suite = avant == Some("et") && q.personnes.last().is_some();
         let montre = avant.is_some_and(|m| AVANT_NOM.contains(&m)) || apres.is_some_and(|m| PAROLES.contains(&m));
-        let sujet = avant.is_some_and(|m| AU_SUJET.contains(&m)) && !suite;
+        // « Les réunions avec Paul » : celles où il parle, même si personne ne dit son nom.
+        let presence = a >= 2 && ["avec", "de", "d"].contains(&f[a - 1]) && ["reunion", "reunions"].contains(&f[a - 2]);
+        let sujet = avant.is_some_and(|m| AU_SUJET.contains(&m)) && !suite && !presence || il_agit(&f[..a], &f[place.end..]);
         let majuscule = texte[mots[place.start].0.clone()].starts_with(char::is_uppercase) && place.start > 0;
         let sur = n > 1 || !AMBIGUS.contains(&f[place.start]) || majuscule;
-        if sujet || !(montre || suite || (sur && reste(&pris, &place)) || (sur && q.periode.is_some())) {
+        if sujet || !(montre || suite || presence || (sur && reste(&pris, &place)) || (sur && q.periode.is_some())) {
             continue;
         }
         pris[a..place.end].fill(true);
@@ -137,12 +168,9 @@ pub fn lire(texte: &str, connus: &[Personne], aujourdhui: NaiveDate, sans: &[Str
             pris[place.end] = true;
         }
         let cles: Vec<String> = f[place.clone()].iter().map(|m| m.to_string()).collect();
-        let filtre = FiltrePersonne { texte: String::new(), cles };
-        let mut noms: Vec<&str> = connus.iter().filter(|p| filtre.accepte(p)).map(|p| p.nom.as_str()).collect();
-        noms.dedup();
-        let texte = if let [seul] = noms[..] { seul.to_string() } else { capitales(&f[place]) };
-        if !retire(&texte) && !q.personnes.iter().any(|p| p.texte == texte) {
-            q.personnes.push(FiltrePersonne { texte, ..filtre });
+        let filtre = nommer(cles, connus);
+        if !retire(&filtre.texte) && !q.personnes.iter().any(|p| p.texte == filtre.texte) {
+            q.personnes.push(filtre);
         }
     }
 
@@ -335,9 +363,16 @@ fn ici(f: &[&str], avant: Option<&str>, barre: bool, j: NaiveDate) -> Option<Lue
     None
 }
 
+/// « Pour le 15 janvier », « repoussé au 20 », « du 1er au 15 » : une échéance, pas le jour de la réunion.
+const ECHEANCE: [&str; 14] = ["pour", "avant", "apres", "au", "jusqu", "entre", "et", "ici", "des", "prevu", "prevue", "prevus", "prevues", "vers"];
+
 /// Première période de la question, et les mots qui la disent.
 fn periode(texte: &str, mots: &[(Range<usize>, String)], f: &[&str], j: NaiveDate) -> Option<(Range<usize>, FiltrePeriode)> {
+    let mut apres = 0;
     for i in 0..f.len() {
+        if i < apres {
+            continue;
+        }
         // Mot d'avant, en passant « la réunion DE lundi », « au mois D'août ».
         let mut a = i;
         while a > 0 && ["de", "d", "du", "le", "la", "l"].contains(&f[a - 1]) {
@@ -346,6 +381,14 @@ fn periode(texte: &str, mots: &[(Range<usize>, String)], f: &[&str], j: NaiveDat
         let avant = a.checked_sub(1).map(|k| f[k]);
         let barre = mots.get(i + 1).is_some_and(|m| &texte[mots[i].0.end..m.0.start] == "/");
         let Some((n, du, mut au, mut t)) = ici(&f[i..], avant, barre, j) else { continue };
+        // Aucune réunion n'a encore eu lieu à une date à venir : c'est un mot à chercher.
+        let date = MOIS.contains(&f[i]) || JOURS.contains(&f[i]) || f[i].starts_with(|c: char| c.is_ascii_digit());
+        if du > j || date && avant.is_some_and(|m| ECHEANCE.contains(&m)) {
+            apres = i + n;
+            continue;
+        }
+        let de = i.checked_sub(1).is_some_and(|k| ["de", "du", "d"].contains(&f[k]));
+        let incertaine = date && de && !avant.is_some_and(|m| ["reunion", "reunions", "mois", "depuis"].contains(&m));
         let mut debut = i;
         if f[i].starts_with("dernier") && avant.and_then(nombre).is_some() || avant.is_some_and(|m| ["mois", "depuis"].contains(&m)) {
             debut = a - 1;
@@ -356,7 +399,7 @@ fn periode(texte: &str, mots: &[(Range<usize>, String)], f: &[&str], j: NaiveDat
             let (tete, reste) = t.split_at(t.chars().next().map_or(0, char::len_utf8));
             t = format!("Depuis {}{reste}", tete.to_lowercase());
         }
-        return Some((debut..i + n, FiltrePeriode { texte: t, du, au }));
+        return Some((debut..i + n, FiltrePeriode { texte: t, du, au, incertaine }));
     }
     None
 }
@@ -409,6 +452,16 @@ mod tests {
             assert!(q(t).personnes.is_empty() && termes(&q(t)).contains(&"paul"), "{t}");
         }
         // Prénom qui est aussi un mot.
+        // On demande ce qu'il a fait : une autre personne a pu le dire.
+        for t in ["Est-ce que Paul a envoyé le contrat ?", "quand Paul est-il en congé", "Paul a-t-il signé le contrat ?"] {
+            assert!(q(t).personnes.is_empty() && termes(&q(t)).contains(&"paul"), "{t}");
+        }
+        for t in ["Paul a-t-il parlé du devis ?", "est-ce que Paul a dit quelque chose du devis", "qu'est-ce que Paul a envoyé comme devis", "ce que Paul a décidé pour le devis"] {
+            assert_eq!(qui(&q(t)), ["Paul Ferrand"], "{t}");
+        }
+        for t in ["les réunions avec Paul", "la réunion de Paul"] {
+            assert_eq!((qui(&q(t)), q(t).termes), (vec!["Paul Ferrand"], vec![]), "{t}");
+        }
         assert!(q("le logo rose").personnes.is_empty());
         assert_eq!(qui(&q("ce que Rose a dit du logo")), ["Rose"]);
         // Deux personnes du même prénom : les deux.
@@ -462,7 +515,7 @@ mod tests {
         assert_eq!(lu("en novembre").unwrap().2, "Novembre 2026");
         assert_eq!(lu("depuis la semaine dernière").unwrap().2, "Depuis la semaine dernière");
         // Pas une période : des mots à chercher.
-        for t in ["le salon de novembre", "on livre lundi", "avant novembre", "31/02", "le 31 février", "99 novembres", "il y a un problème"] {
+        for t in ["le salon de novembre", "on livre lundi", "avant novembre", "31/02", "le 31 février", "99 novembres", "il y a un problème", "à signer avant le 31 décembre 2025", "pour le 12 mars", "repoussé au 20 janvier", "du 1er au 20 novembre", "en janvier 2027", "le 15/01/2027"] {
             assert_eq!(lu(t), None, "{t}");
         }
         // Janvier : les bords de l'année.

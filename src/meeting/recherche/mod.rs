@@ -129,12 +129,29 @@ impl Index {
     pub fn chercher(&self, n: u32, texte: &str, sans: &[String], aujourdhui: NaiveDate) -> Reponse {
         // L'espace de la fin compte : le dernier mot est entier.
         let texte: String = texte.trim_start().chars().take(QUESTION_MAX).collect();
-        let q = question::lire(&texte, &self.personnes(), aujourdhui, sans);
+        let connus = self.personnes();
+        let mut q = question::lire(&texte, &connus, aujourdhui, sans);
+        // « Le séminaire du 12 mars » : aucune réunion ce jour-là, la date est donc à chercher dans les phrases.
+        if let Some(p) = q.periode.as_ref().filter(|p| p.incertaine && !self.reunions().any(|m| (p.du..=p.au).contains(&m.debut.date_naive()))) {
+            q = question::lire(&texte, &connus, aujourdhui, &[sans, &[p.texte.clone()]].concat());
+        }
+        let r = self.trouver(n, &texte, &q, aujourdhui);
+        // Un nom seul, que personne ne prononce : les réunions où cette personne parle.
+        if r.trouvees == 0 && q.personnes.is_empty() && !q.termes.is_empty() {
+            let p = question::nommer(q.termes.iter().map(|t| t.mot.clone()).collect(), &connus);
+            if !sans.contains(&p.texte) && connus.iter().any(|c| p.accepte(c)) {
+                return self.trouver(n, &texte, &Question { personnes: vec![p], periode: q.periode, ..Default::default() }, aujourdhui);
+            }
+        }
+        r
+    }
+
+    fn trouver(&self, n: u32, texte: &str, q: &Question, aujourdhui: NaiveDate) -> Reponse {
         let mut r = Reponse {
             n,
             vague: q.termes.is_empty() && q.personnes.is_empty() && q.periode.is_none(),
             filtres: q.personnes.iter().map(|p| p.texte.clone()).chain(q.periode.iter().map(|p| p.texte.clone())).collect(),
-            question: texte,
+            question: texte.to_string(),
             a_lire: self.a_lire(),
             ignorees: self.ignorees(),
             dossier_absent: self.dossier_absent(),
@@ -143,7 +160,7 @@ impl Index {
         if r.vague {
             return r;
         }
-        let cherches = self.mots_cherches(&q, &mut r.absents);
+        let cherches = self.mots_cherches(q, &mut r.absents);
         let mut trouvees: Vec<(f32, &Reunion, Vec<(f32, u32)>)> = Vec::new();
         for m in self.reunions() {
             if q.periode.as_ref().is_some_and(|p| !(p.du..=p.au).contains(&m.debut.date_naive())) {

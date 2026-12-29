@@ -398,6 +398,8 @@ function chercherReunions(texte, sans) {
   if (!rq.trim()) trouve = null;
   else rattente = setTimeout(() => agir("chercher_reunions", { n: rn, question: rq, sans: rsans }), 60);
 }
+// Question continuée ou raccourcie : les filtres retirés le restent. Une autre question repart de zéro.
+const memeQuestion = (t) => t.startsWith(rq) || rq.startsWith(t);
 // Faux : réponse à une question déjà remplacée.
 function recevoirTrouve(r) {
   if (r.n !== rn || !rq.trim()) return false;
@@ -408,7 +410,7 @@ function recevoirTrouve(r) {
 const champReunions = () =>
   el("div", { class: "tools", "data-nom": "Chercher dans vos réunions", "data-mots": "recherche question passage comptes rendus qui a dit", hidden: !rq && !!L.reunions && !L.reunions.length },
     el("input", { class: "f", type: "search", id: "rq", maxlength: "200", autocomplete: "off", spellcheck: "false", placeholder: "Chercher dans vos réunions : des mots ou une question", "aria-label": "Chercher dans vos réunions", value: rq,
-      oninput: (e) => { chercherReunions(e.target.value, rsans); dessiner(); } }));
+      oninput: (e) => { chercherReunions(e.target.value, memeQuestion(e.target.value) ? rsans : []); dessiner(); } }));
 const entre = (mots) => mots.map((m) => "« " + m + " »").join(", ");
 function bilanTrouve(r) {
   if (r.vague) return "Ajoutez un mot plus précis, comme « devis » ou un nom.";
