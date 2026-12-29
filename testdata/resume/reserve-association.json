@@ -1,0 +1,13 @@
+{
+  "titre": "Bureau de l'association",
+  "decisions": [{ "mots": ["fête", "20"] }, { "mots": ["cotisation"] }],
+  "actions": [
+    { "mots": ["mairie|formulaire|demande"], "qui": "Moi", "echeance": "semaine prochaine" },
+    { "mots": ["sœur|local|paroisse"], "qui": "Théodule Kern", "echeance": "dimanche" }
+  ],
+  "questions": [{ "mots": ["local"] }],
+  "points": [{ "mots": ["fête"] }, { "mots": ["cotisation"] }, { "mots": ["local"] }],
+  "admis_decisions": [{ "mots": ["cotisation|question", "assemblée"] }],
+  "admis_actions": [{ "mots": ["assemblée"] }],
+  "interdits": [["en mai"], ["13 juin"], ["passer", "20 euros"], ["augmenter"]]
+}

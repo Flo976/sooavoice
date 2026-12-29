@@ -248,3 +248,21 @@ dialog .bt{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
 .capt{border:1px solid var(--focus);background:var(--soft);border-radius:8px;height:64px;display:grid;place-items:center;font-weight:600}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation-duration:.01s!important}}
 @media (forced-colors:active){.sw[aria-checked=true]{background:Highlight}.it[aria-current]{outline:1px solid}}
+
+/* résumé d'une réunion */
+.resume{margin:16px 0 22px;user-select:text}
+.resume .tete{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.resume .tete h2{font-size:16px;line-height:22px}
+.resume .tete .r{margin-left:auto;display:flex}
+.resume .btn{margin-top:0}
+.resume>.btn{margin-top:12px}
+.resume h3{font-size:13px;line-height:19px;margin:14px 0 4px;color:var(--t2)}
+.resume>p{margin-top:6px;overflow-wrap:anywhere}
+.resume ul{list-style:disc;padding-left:18px}
+.resume li{margin-top:4px;overflow-wrap:anywhere}
+.resume li::marker{color:var(--t3)}
+.resume .note{margin:10px 0 0}
+.resume .err{color:var(--warn)}
+.quand{display:inline-block;margin-left:6px;padding:0 7px;border-radius:4px;background:var(--soft);color:var(--acc);font-size:12px;line-height:20px}
+.pas{margin-left:6px;padding:0 5px;border:0;border-radius:4px;background:none;color:var(--acc);user-select:none}
+.pas:hover{background:var(--soft);text-decoration:underline}

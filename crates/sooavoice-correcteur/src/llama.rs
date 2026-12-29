@@ -26,6 +26,8 @@ use crate::{passe, phrases};
 pub const DELAI_PHRASE: Duration = Duration::from_secs(4);
 /// Contexte du serveur lancé.
 pub const CONTEXTE: u32 = 4096;
+/// Entre deux regards sur la demande d'arrêt d'une requête arrêtable.
+const PAS_ARRET: Duration = Duration::from_millis(50);
 /// Au-delà de ce nombre d'expressions, seules les plus proches de la phrase sont listées.
 const VOCAB_MAX_PROMPT: usize = 40;
 
@@ -41,6 +43,8 @@ pub enum Erreur {
     Reponse(String),
     /// Le modèle a raisonné malgré la consigne (balise `<think>` dans la sortie).
     Raisonnement,
+    /// Demande abandonnée par l'appelant (résumé de réunion : la dictée passe devant).
+    Interrompue,
 }
 
 impl fmt::Display for Erreur {
@@ -51,6 +55,7 @@ impl fmt::Display for Erreur {
             Erreur::Delai => write!(f, "délai dépassé"),
             Erreur::Reponse(m) => write!(f, "réponse : {m}"),
             Erreur::Raisonnement => write!(f, "raisonnement dans la sortie"),
+            Erreur::Interrompue => write!(f, "demande interrompue"),
         }
     }
 }
@@ -73,6 +78,10 @@ pub struct ConfigServeur {
     pub attente_chargement: Duration,
     /// Journal du serveur (sortie et erreurs) ; `None` = jeté.
     pub journal: Option<PathBuf>,
+    /// Priorité sous la normale : le serveur ne prend que le processeur laissé libre.
+    pub discret: bool,
+    /// Pas de copie des anciennes requêtes en mémoire vive (jusqu'à 8 Go sinon).
+    pub sans_cache: bool,
 }
 
 impl ConfigServeur {
@@ -85,6 +94,8 @@ impl ConfigServeur {
             contexte: CONTEXTE,
             attente_chargement: Duration::from_secs(180),
             journal: None,
+            discret: false,
+            sans_cache: false,
         }
     }
 }
@@ -142,6 +153,9 @@ impl Client {
             .args(["-np", "1", "--cache-prompt", "--no-webui"])
             .args(["--reasoning", "off", "--reasoning-budget", "0"])
             .args(["--chat-template-kwargs", r#"{"enable_thinking":false}"#]);
+        if cfg.sans_cache {
+            cmd.args(["--cache-ram", "0", "--ctx-checkpoints", "2"]);
+        }
         if let Some(d) = &cfg.device {
             cmd.args(["--device", d]);
         }
@@ -160,7 +174,8 @@ impl Client {
         {
             use std::os::windows::process::CommandExt;
             // CREATE_NO_WINDOW : aucune console ne s'ouvre ni ne prend le premier plan.
-            cmd.creation_flags(0x0800_0000);
+            // BELOW_NORMAL_PRIORITY_CLASS : serveur discret.
+            cmd.creation_flags(0x0800_0000 | if cfg.discret { 0x4000 } else { 0 });
         }
         let debut = Instant::now();
         let enfant = cmd
@@ -305,8 +320,44 @@ impl Client {
         self.corriger_phrase_brut(phrase, vocab).map(|b| b.texte)
     }
 
+    /// Une question au modèle, réponse contrainte par un schéma JSON (texte du schéma : l'ordre des
+    /// champs y compte). `arret` est relu en permanence : vrai, la connexion est coupée et le
+    /// serveur abandonne le calcul.
+    pub fn demander(&self, systeme: &str, message: &str, schema: &str, max_jetons: u32, delai: Duration, arret: &dyn Fn() -> bool) -> Result<String> {
+        let base = json!({
+            "model": self.modele,
+            "messages": [{"role": "system", "content": systeme}, {"role": "user", "content": message}],
+            "temperature": 0.0,
+            "seed": 0,
+            "max_tokens": max_jetons,
+            "stream": false,
+            "cache_prompt": true,
+            "chat_template_kwargs": {"enable_thinking": false},
+        })
+        .to_string();
+        let corps = format!(
+            "{},\"response_format\":{{\"type\":\"json_schema\",\"json_schema\":{{\"name\":\"reponse\",\"strict\":true,\"schema\":{schema}}}}}}}",
+            &base[..base.len() - 1]
+        );
+        let (code, texte) = self.requete_arretable("POST", "/chat/completions", Some(&corps), delai, Some(arret))?;
+        if code != 200 {
+            return Err(Erreur::Reponse(format!("HTTP {code} : {}", tronquer(&texte, 200))));
+        }
+        let v: Value = serde_json::from_str(&texte).map_err(|e| Erreur::Reponse(format!("JSON : {e}")))?;
+        let choix = &v["choices"][0];
+        if choix["finish_reason"].as_str() == Some("length") {
+            return Err(Erreur::Reponse("réponse trop longue".into()));
+        }
+        let contenu = choix["message"]["content"].as_str().ok_or_else(|| Erreur::Reponse("pas de choices[0].message.content".into()))?;
+        Ok(sans_pensee_vide(contenu).trim().to_string())
+    }
+
     /// Une requête HTTP/1.1 ; renvoie le code et le corps. Le délai couvre tout l'échange.
     fn requete(&self, methode: &str, chemin: &str, corps: Option<&str>, delai: Duration) -> Result<(u16, String)> {
+        self.requete_arretable(methode, chemin, corps, delai, None)
+    }
+
+    fn requete_arretable(&self, methode: &str, chemin: &str, corps: Option<&str>, delai: Duration, arret: Option<&dyn Fn() -> bool>) -> Result<(u16, String)> {
         let fin = Instant::now() + delai;
         let adresse = (self.hote.as_str(), self.port)
             .to_socket_addrs()
@@ -334,7 +385,12 @@ impl Client {
             if reste.is_zero() {
                 return Err(Erreur::Delai);
             }
-            flux.set_read_timeout(Some(reste)).map_err(|e| Erreur::Reseau(e.to_string()))?;
+            if arret.is_some_and(|a| a()) {
+                return Err(Erreur::Interrompue);
+            }
+            // Arrêtable : lecture par petites attentes.
+            let attente = if arret.is_some() { reste.min(PAS_ARRET) } else { reste };
+            flux.set_read_timeout(Some(attente)).map_err(|e| Erreur::Reseau(e.to_string()))?;
             match flux.read(&mut tampon) {
                 Ok(0) => break,
                 Ok(n) => {
@@ -343,6 +399,7 @@ impl Client {
                         break;
                     }
                 }
+                Err(e) if arret.is_some() && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
                 Err(e) => return Err(reseau(e, fin)),
             }
         }

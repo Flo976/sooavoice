@@ -2331,6 +2331,7 @@ struct App {
 
 pub(crate) mod fin;
 mod page;
+mod resume;
 mod reglages;
 
 use reglages::{Commande, ouvrir_dossier};
@@ -2752,12 +2753,14 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         while let Ok(ev) = rx.try_recv() {
             a.handle(ev);
             a.maj_voix_possible();
+            a.suivre_resumes();
         }
         a.refresh_ui();
     };
     let mut on_tick = move || {
         let mut a = a2.borrow_mut();
         a.housekeeping();
+        a.suivre_resumes();
         a.refresh_ui();
     };
     info!("prêt (écoute coupée)");
@@ -3219,6 +3222,8 @@ impl App {
             AppEvent::MeetingFinal(r) => self.on_meeting_final(r),
             AppEvent::MotsTrouves(o) => self.on_mots_trouves(&o),
             AppEvent::VoirMots => self.voir_les_mots(),
+            AppEvent::Resume { dossier, quoi } => self.on_resume(dossier, quoi),
+            AppEvent::LireReunion(nom) => self.aller_a(fin::Destination::Lire(nom)),
             AppEvent::ReprendreReunion(id) => {
                 if let Err(e) = self.reprendre_interrompue(&id) {
                     toast::show(e, ToastKind::Warning);
@@ -4247,6 +4252,7 @@ struct MeetingState {
     /// « Mots à vérifier » de la dernière réunion. Hors de `finishing` : n'empêche jamais une
     /// nouvelle réunion.
     mots: fin::Parcours,
+    resumes: resume::Resumes,
 }
 
 impl MeetingState {
@@ -4949,6 +4955,7 @@ impl App {
         self.meeting.window = None;
         self.fin = None;
         self.meeting.mots.quitter();
+        self.meeting.resumes.quitter();
         crate::meeting::recorder::purge_temp();
     }
 }

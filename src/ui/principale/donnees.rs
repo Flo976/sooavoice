@@ -180,6 +180,7 @@ pub struct CompteRendu {
     pub titre: String,
     pub detail: String,
     pub tours: Vec<Tour>,
+    pub resume: super::resume::VueResume,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -221,6 +222,7 @@ pub fn compte_rendu(racine: &Path, nom: &str, aujourdhui: NaiveDate) -> Result<C
         titre: titre(&doc.meeting.title),
         detail: detail(doc.meeting.start, doc.meeting.duration, doc.active_speakers().len(), aujourdhui),
         tours,
+        resume: super::resume::vue(&d, &doc),
     })
 }
 

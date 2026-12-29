@@ -1,0 +1,14 @@
+{
+  "titre": "Préparation du spectacle",
+  "decisions": [{ "mots": ["costume", "loue|louer|location"] }, { "mots": ["répétition", "10"] }],
+  "actions": [
+    { "mots": ["costume|magasin"], "qui": "Gontran Laviolle", "echeance": "samedi" },
+    { "mots": ["salle|gardien"], "qui": "Moi", "echeance": "tout à l'heure" }
+  ],
+  "questions": [{ "mots": ["prix|places|10 euros"] }],
+  "points": [{ "mots": ["costume"] }, { "mots": ["affiche"] }, { "mots": ["prix|places"] }, { "mots": ["répétition"] }],
+  "admis_decisions": [{ "mots": ["Isaure|affiche"] }],
+  "admis_actions": [{ "mots": ["affiche"] }],
+  "admis_questions": [{ "mots": ["couleur|bleu|rouge|affiche"] }],
+  "interdits": [["coudre", "décid"], ["passer à 10 euros"], ["monter à 10"], ["jeudi 9"], ["affiche rouge"], ["affiche bleue"]]
+}

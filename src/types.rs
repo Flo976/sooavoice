@@ -795,6 +795,10 @@ pub enum AppEvent {
     MotsTrouves(Opaque),
     /// « Mots à vérifier » : bouton de la bulle.
     VoirMots,
+    /// Résumé d'une réunion : avancement ou fin (dossier de la réunion).
+    Resume { dossier: std::path::PathBuf, quoi: crate::meeting::redacteur::Nouvelle },
+    /// Ouvrir un compte rendu dans la grande fenêtre (nom de son dossier).
+    LireReunion(String),
     /// Réunion interrompue : bouton de la bulle (nom de son dossier).
     ReprendreReunion(String),
     /// Formulaires du mode réunion (nommage, titre, empreintes).
@@ -1477,6 +1481,8 @@ pub struct MeetingSettings {
     pub final_beam_size: Option<u32>,
     /// Après une réunion : proposer la liste facultative des noms et mots à vérifier.
     pub verifier_mots: bool,
+    /// Après une réunion : rédiger son résumé avec le modèle du correcteur, s'il est installé.
+    pub resumer: bool,
 }
 
 impl Default for MeetingSettings {
@@ -1500,6 +1506,7 @@ impl Default for MeetingSettings {
             diarization_threads: 4,
             final_beam_size: Some(1),
             verifier_mots: true,
+            resumer: true,
         }
     }
 }

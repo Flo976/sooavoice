@@ -1,0 +1,18 @@
+Moi: Salut Bastien, merci d'avoir pris un moment. Je voulais juste avoir ton avis sur l'outil de suivi qu'on essaie depuis la rentrée.
+Bastien Corvel: Salut. Oui, avec plaisir. Écoute, moi je le trouve plutôt agréable, l'affichage est clair.
+Moi: D'accord. Et les autres dans ton équipe, ils en disent quoi ?
+Bastien Corvel: C'est partagé. Lénaïg l'aime bien, elle dit que ça lui évite de chercher dans ses courriels. Par contre Gaspard trouve que c'est lent quand il est en déplacement.
+Moi: Lent comment ?
+Bastien Corvel: Il parle de plusieurs secondes pour ouvrir une fiche. Mais bon, il est souvent en train, alors je ne sais pas si c'est l'outil ou le réseau.
+Moi: Oui, c'est difficile à dire. Chez nous au bureau on n'a pas ce problème.
+Bastien Corvel: Voilà. Après il y a la question des notifications. Certains en reçoivent beaucoup trop.
+Moi: Ah oui, on me l'a dit aussi. Il paraît qu'on peut les régler par projet, mais je n'ai pas essayé.
+Bastien Corvel: Moi non plus.
+Moi: Et si on devait choisir aujourd'hui, tu le garderais ?
+Bastien Corvel: Honnêtement je ne sais pas. Peut-être. Je préfère voir encore un peu avant de me prononcer.
+Moi: Je comprends, moi c'est pareil, je n'ai pas d'avis arrêté. On ne décide rien aujourd'hui de toute façon, c'était juste pour prendre la température.
+Bastien Corvel: Oui, il n'y a pas d'urgence.
+Moi: Et sinon, les vacances, ça s'est bien passé ?
+Bastien Corvel: Très bien, on est allés marcher dans les Vosges, il a plu un jour sur deux mais c'était beau.
+Moi: Ah, ça fait envie. Bon, je te laisse, merci pour ces retours.
+Bastien Corvel: Merci à toi, à bientôt.

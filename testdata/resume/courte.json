@@ -1,0 +1,13 @@
+{
+  "titre": "Point page d'accueil et séminaire",
+  "decisions": [{ "mots": ["bouton", "contact"] }],
+  "actions": [
+    { "mots": ["bouton|modification"], "qui": "Tsiory", "echeance": "vendredi" },
+    { "mots": ["devis|relancer|rappeler"], "qui": "Odalie Renn", "echeance": "demain matin" }
+  ],
+  "questions": [{ "mots": ["traiteur|restaurant|repas"] }],
+  "points": [{ "mots": ["accueil|bouton|maquette"] }, { "mots": ["séminaire|salle"] }],
+  "admis_decisions": [{ "mots": ["salle", "maisonlune"] }],
+  "admis_actions": [],
+  "interdits": []
+}

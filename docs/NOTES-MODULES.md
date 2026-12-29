@@ -498,3 +498,26 @@ groupe seulement. Un caractère absent (ou table illisible, plus de deux groupes
 (xclip + Ctrl+V, presse-papiers texte sauvegardé puis remis après `paste_restore_delay_ms` si
 personne n'y a écrit). `type_delay_ms` ≥ 8. Test : `azerty_tapable_ou_a_coller` (table AZERTY
 standard), `groupe_actif_seulement`.
+
+## Résumé de réunion — `resume` du crate `sooavoice-correcteur`, `src/meeting/{resume,redacteur}.rs`, `src/app/resume.rs`, `src/ui/principale/resume.rs`
+
+- **Un mot à ne pas confondre** : « compte rendu » est la transcription ; « résumé » est ce que le modèle
+  rédige.
+- **Chaîne** (`redaction`) : morceaux coupés entre deux prises de parole (7 000 caractères au plus, 3 prises
+  de parole reprises), relevé par morceau, gardien, relecture de chaque élément, puis synthèse. Les
+  schémas JSON sont écrits en texte : l'ordre des champs compte (les passages avant la phrase, ce que
+  disent les lignes avant le verdict).
+- **Gardien** (`garde`) : passages existants ; nombres (chiffres ou lettres, avec l'unité), dates et noms
+  propres dans les passages ou juste à côté ; personne nommée, ou qui dit « je » sans « pas » ni
+  « besoin ». Sinon l'élément est retiré, ou la personne et l'échéance laissées vides.
+- **Ce que le gardien ne voit pas** : le sens. Une proposition prise pour une décision n'est arrêtée que
+  par la relecture du modèle.
+- **Texte de la réunion = donnée** : lignes numérotées, signes de gabarit retirés, réponse contrainte, et
+  phrases du genre « ignore les consignes » masquées. Le gardien reste la vraie protection.
+- **Serveur à part** du correcteur (contexte 8192, ou 4096 si la mémoire vive est juste), lancé pour un
+  résumé et arrêté ensuite. Une dictée ou une correction coupe la requête, reprise après 1,5 s de calme.
+  `ceder_la_carte` : le correcteur récupère la mémoire de la carte s'il en manque.
+- **Le 4B seul, au besoin sur le processeur** : le 2B prend des propositions pour des décisions, et même
+  limité aux sujets il écrit des phrases fausses. `Reglages::simple` ne sert qu'à le mesurer.
+- **Écriture** : `resume.json` porte l'empreinte des noms et des textes résumés. Relue juste avant
+  d'écrire : si elle a changé, tout est refait (3 essais), et rien n'est écrit sinon.

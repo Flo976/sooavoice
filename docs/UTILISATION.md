@@ -1319,6 +1319,28 @@ Si vous l'avez fermé par sa croix ou Échap, une bulle la propose (**Vérifier*
   dessous, « Intervenant N » ; le score est toujours affiché). Chaque empreinte n'est attribuée
   qu'à un seul intervenant par réunion.
 
+### Résumé
+
+Une fois les noms validés, et les mots à vérifier finis ou remis à plus tard, Sooavoice rédige un résumé
+en arrière-plan, sur cet ordinateur. Il est en tête du compte rendu, page **Réunions** : l'essentiel en
+quelques phrases, les points abordés, les décisions, qui fait quoi (et pour quand, si c'est dit), les
+questions ouvertes.
+
+- **Rédigé automatiquement, à relire.** Il peut oublier une décision ou une tâche, et se tromper.
+  Chaque phrase porte l'heure de son passage : un clic y mène.
+- Ce qui n'est pas dit dans les passages cités (nombre, date, nom, personne) est retiré. Un nom ou une
+  échéance douteux restent vides.
+- **Rédiger le résumé** : pour une réunion ancienne. **Refaire** : pour recommencer. Si un mot ou un nom
+  change dans le compte rendu, le résumé est marqué **À refaire**.
+- **Copier le résumé** copie le texte. Il est aussi dans le dossier de la réunion.
+- La dictée et la correction passent devant : le résumé attend. Pendant une réunion, il s'arrête et
+  reprend après. Quitter Sooavoice l'abandonne ; le bouton **Rédiger le résumé** reste.
+- Il faut le grand modèle du correcteur (Qwen3.5 4B, 2,7 Go). S'il manque, rien ne se passe, et la page
+  dit comment l'obtenir. Le petit (2B) ne suffit pas : il écrit des phrases fausses. Sans carte NVIDIA,
+  ou si elle est occupée, le résumé se fait sur le processeur, plus lentement (6 Go de mémoire libre).
+- Une réunion de moins de 40 mots n'a pas de résumé.
+- Durées et erreurs mesurées : `docs/MESURES.md`.
+
 ### Ce qui est écrit
 
 `Documents\Sooavoice\Réunions\AAAA-MM-JJ HHhMM - <titre>\` (**Ouvrir le dossier des
@@ -1327,6 +1349,9 @@ affiche en lecture seule :
 
 - `transcription.md` : en-tête (titre, date, durée, participants), puis un paragraphe par tour de
   parole : « **14:03 Marc :** … », pauses marquées « *[pause 14:20–14:25]* ».
+- `resume.md` et `resume.json` (`version` = 1) : le résumé. Les passages de `resume.json` sont des
+  rangs dans `segments` de `transcription.json`, à partir de 0. Un `resume.md` que vous avez retouché est
+  gardé sous le nom `resume (ancien).md` quand le résumé est refait.
 - `transcription.json` : structure stable et **versionnée** (`schema_version` = 1), pensée pour un
   envoi ultérieur à app.sooatek.com :
 
@@ -1367,6 +1392,7 @@ rien n'est proposé.
 | `always_on_top` | true | fenêtre réunion au-dessus |
 | `output_dir` | (absent) | dossier des transcriptions (défaut : Documents\Sooavoice\Réunions) |
 | `verifier_mots` | true | chercher les mots à vérifier après une réunion ; false : le son est effacé dès la validation des noms |
+| `resumer` | true | rédiger le résumé après une réunion, si le grand modèle du correcteur (4B) est installé |
 | `remote_speakers` | 0 | interlocuteurs distants au démarrage d'une réunion (0 = auto) ; modifiable dans la fenêtre réunion |
 | `cluster_threshold` | 0.6 | 1re étape de sherpa-onnx : distance cosinus maximale entre deux fenêtres d'un même groupe (plus petit = plus de groupes) ; sert surtout à couper aux changements de voix |
 | `merge_similarity` | 0.65 | regroupement des voix : similarité moyenne au-dessus de laquelle deux groupes sont la même personne (plus grand = plus d'intervenants) |

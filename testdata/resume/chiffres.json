@@ -1,0 +1,13 @@
+{
+  "titre": "Budget du salon",
+  "decisions": [{ "mots": ["18|dix-huit", "stand|mètres"] }, { "mots": ["brochure", "2 500|2500"] }],
+  "actions": [
+    { "mots": ["bon de commande|signer|réserver"], "qui": "Solenne Artaud", "echeance": "lundi 11 janvier" },
+    { "mots": ["fichiers|imprimeur"], "qui": "Hugo Mérand", "echeance": "5 mars" }
+  ],
+  "questions": [{ "mots": ["participants|part|vient|billets|train"] }],
+  "points": [{ "mots": ["stand|budget"] }, { "mots": ["imprim|brochure"] }],
+  "admis_decisions": [{ "mots": ["reparle|jeudi"] }, { "mots": ["acompte", "4 140|trente|30"] }, { "mots": ["fichiers", "5 mars"] }, { "mots": ["réserv|emplacement", "15 janvier"] }],
+  "admis_actions": [{ "mots": ["reparler|jeudi"] }, { "mots": ["liste", "participants"] }, { "mots": ["acompte|solde"] }],
+  "interdits": [["12 mètres", "prend"], ["9 600"]]
+}

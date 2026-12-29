@@ -5,6 +5,7 @@
 //! - [`phrases`] : découpe en phrases, pour corriger phrase par phrase et recoller à l'identique.
 //! - [`llama`] : client du modèle local (llama-server lancé en sous-processus, ou Ollama) et
 //!   chaîne complète [`corriger_texte`].
+//! - [`resume`] : résumé d'une réunion par le même modèle, et son propre gardien.
 //!
 //! Seul [`llama`] fait des entrées-sorties (réseau local, processus) ; le reste est pur.
 
@@ -12,6 +13,7 @@ pub mod garde;
 pub mod llama;
 pub mod passe;
 pub mod phrases;
+pub mod resume;
 
 mod jetons;
 mod lexique;

@@ -375,6 +375,38 @@ pub fn vram_libre_nvidia(nom: &str) -> Option<u64> {
     vram_dans(&String::from_utf8_lossy(&out.stdout), nom)
 }
 
+/// Comment obtenir un modèle, pour la page Réunions. `menu` : le raccourci du menu Démarrer donnerait
+/// bien celui-là sur ce poste.
+pub fn aide_modele(nom: &str, menu: bool, modeles: &Path) -> String {
+    let dossier_app = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default();
+    match comment_telecharger(nom, &dossier_app, menu && raccourci_correcteur().is_some_and(|p| p.is_file())) {
+        Some(c) => format!("Pour le télécharger {c}"),
+        None => format!("Placez le fichier {nom} dans {}.", modeles.display()),
+    }
+}
+
+/// Corrections en cours : le résumé de réunion leur laisse la place.
+static CORRECTIONS: AtomicU64 = AtomicU64::new(0);
+
+pub fn correction_en_cours() -> bool {
+    CORRECTIONS.load(Ordering::Relaxed) > 0
+}
+
+struct EnCours;
+
+impl EnCours {
+    fn commence() -> Self {
+        CORRECTIONS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for EnCours {
+    fn drop(&mut self) {
+        CORRECTIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Raccourci « Sooavoice - télécharger le correcteur » du menu Démarrer (créé par l'installateur).
 fn raccourci_correcteur() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
@@ -861,6 +893,10 @@ pub trait Lanceur: Send {
 pub struct LanceurLlama {
     /// Journal du serveur (sans texte dicté) ; None = jeté.
     pub journal: Option<PathBuf>,
+    /// Contexte en jetons ; 0 : celui du correcteur.
+    pub contexte: u32,
+    /// Serveur de fond : sur le processeur, il ne prend que ce que les autres laissent.
+    pub discret: bool,
 }
 
 impl Lanceur for LanceurLlama {
@@ -887,6 +923,11 @@ impl Lanceur for LanceurLlama {
         cfg.device = device;
         cfg.attente_chargement = ATTENTE_CHARGEMENT;
         cfg.journal = self.journal.clone();
+        cfg.discret = self.discret;
+        if self.contexte > 0 {
+            cfg.contexte = self.contexte;
+            cfg.sans_cache = true;
+        }
         let client = Client::lancer_avec(&cfg, |enfant| {
             if let Some(j) = job.as_ref()
                 && let Err(e) = j.assign(enfant)
@@ -1044,7 +1085,7 @@ impl Environnement {
         let dossier_llama = if s.dossier_llama.trim().is_empty() { dossier_app.join("llama") } else { PathBuf::from(s.dossier_llama.trim()) };
         Ok(Self {
             materiel: Box::new(materiel_detecte),
-            lanceur: Box::new(LanceurLlama { journal: crate::config::logs_dir().ok().map(|d| d.join("correcteur-serveur.log")) }),
+            lanceur: Box::new(LanceurLlama { journal: crate::config::logs_dir().ok().map(|d| d.join("correcteur-serveur.log")), contexte: 0, discret: false }),
             occupe: Arc::new(crate::engine::transcription_en_cours),
             dossier_llama,
             dossier_app,
@@ -1323,7 +1364,11 @@ impl Boucle {
     /// processeur : passe seule, nouvel essai (et nouvelle mesure) après REESSAI.
     fn selon_vram(&mut self, p: Plan) -> std::result::Result<Plan, String> {
         let besoin = besoin_vram_mio(&nom_du_modele(&p));
-        let libre = (self.vram_libre)(self.carte.as_deref().unwrap_or(""));
+        let mut libre = (self.vram_libre)(self.carte.as_deref().unwrap_or(""));
+        // Un résumé de réunion en cours sur la carte la rend : la correction passe devant.
+        if libre.is_some_and(|l| l < besoin) && crate::meeting::redacteur::ceder_la_carte() {
+            libre = (self.vram_libre)(self.carte.as_deref().unwrap_or(""));
+        }
         if libre.is_some_and(|l| l >= besoin) {
             return Ok(p);
         }
@@ -1396,6 +1441,7 @@ impl Boucle {
     }
 
     fn corriger(&mut self, r: Requete) {
+        let _en_cours = EnCours::commence();
         let debut = Instant::now();
         let vocab = self.vocab();
         let (moteur, passage) = if r.annulation.est_annulee() {
@@ -2360,7 +2406,7 @@ mod tests {
         };
         let journal = std::env::temp_dir().join(format!("sooavoice-essai-correcteur-{}.log", std::process::id()));
         let debut = Instant::now();
-        let mut s = LanceurLlama { journal: Some(journal.clone()) }.lancer(&plan).expect("lancement");
+        let mut s = LanceurLlama { journal: Some(journal.clone()), contexte: 0, discret: false }.lancer(&plan).expect("lancement");
         let pid = s.client.pid().expect("pid");
         println!("serveur prêt en {:?} (pid {pid})", debut.elapsed());
         let snap = VocabSnapshot {

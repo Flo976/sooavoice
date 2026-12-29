@@ -1,0 +1,24 @@
+Moi: Bon, le sujet du jour, c'est le choix du prestataire pour la refonte du site. On a deux propositions, Novalys et Atelier Brume.
+Marceau Dufrène: Pour moi c'est clair, on prend Novalys. Ils sont moins chers et ils peuvent commencer tout de suite.
+Ysée Lantier: Je ne suis pas du tout d'accord. Novalys n'a jamais fait de site marchand, on va perdre des mois.
+Marceau Dufrène: Ils apprendront, ce n'est pas si compliqué.
+Ysée Lantier: C'est ce qu'on avait dit la dernière fois, et on a tout refait.
+Moi: Attendez. Marceau, le prix, c'est vraiment le premier critère ?
+Marceau Dufrène: Le prix et le délai, oui.
+Moi: Bon, dans ce cas on part avec Novalys, et on leur demande des références.
+Ysée Lantier: Je préviens, je ne suis pas favorable. Regardez au moins leur contrat, il n'y a aucune garantie après la livraison.
+Marceau Dufrène: Ah bon ? Je n'avais pas vu ça.
+Ysée Lantier: C'est en page 7. Après la mise en ligne, chaque correction est facturée. Chez Atelier Brume, la garantie est de douze mois.
+Marceau Dufrène: Ah oui, là effectivement ça change tout. Si on paie chaque correction, ils ne sont plus moins chers.
+Moi: Exactement. Donc finalement on ne prend pas Novalys, on choisit Atelier Brume. Marceau, ça te va ?
+Marceau Dufrène: Oui, je change d'avis, Atelier Brume c'est plus sûr.
+Ysée Lantier: Très bien, merci.
+Moi: Ysée, tu les connais, tu peux leur annoncer la nouvelle ?
+Ysée Lantier: Oui, je les appelle cet après-midi.
+Moi: Et il faut prévenir Novalys aussi. Marceau, tu t'en charges ?
+Marceau Dufrène: Non, je préfère pas, c'est toi qui avais le contact.
+Moi: D'accord, je leur écris moi-même.
+Ysée Lantier: Et pour la date de lancement, on garde le mois de juin ?
+Moi: Je ne sais pas, il faut voir avec eux ce qui est possible.
+Marceau Dufrène: Moi je dirais septembre, mais bon.
+Moi: On verra. Merci à tous les deux.

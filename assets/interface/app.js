@@ -82,6 +82,8 @@ function recevoir(m) {
     if (m.nom === "compte_rendu") {
       if (page !== "reunions") return;
       lecture = m.valeur;
+    } else if (m.nom === "resume") {
+      if (lecture && lecture.dossier === m.valeur.dossier) lecture.resume = m.valeur;
     } else L[m.nom] = m.valeur;
     dessiner();
     if (m.nom === "compte_rendu") document.querySelector("#page h1").focus({ preventScroll: true });
@@ -386,6 +388,40 @@ function listeReunions() {
     resteDe(r.dossier) > 0 && bouton(pluriel(resteDe(r.dossier), "mot", "mots") + " à vérifier", () => verifierReunion(r.dossier), "li sm"),
     bouton("Ouvrir", () => agir("lire_reunion", r.dossier), "sm", { "aria-label": "Ouvrir " + r.titre })));
 }
+/* Résumé, en tête du compte rendu */
+function allerAuPassage(tour) {
+  const p = document.querySelector('[data-tour="' + tour + '"]');
+  if (!p) return;
+  p.classList.remove("vu");
+  p.scrollIntoView({ block: "center" });
+  void p.offsetWidth; // relance l'effet au deuxième clic
+  p.classList.add("vu");
+  p.focus({ preventScroll: true });
+}
+function blocResume(c) {
+  const r = c.resume;
+  const e = E.resumes.find((x) => x.dossier === c.dossier);
+  const enCours = e && ["file", "attente", "redaction"].includes(e.etape);
+  const aide = (e && e.etape === "modele" && e.texte) || (!r.existe && L.resume_aide);
+  const rediger = (nom, classe) => bouton(nom, () => agir("rediger_resume", c.dossier), classe);
+  const suite = enCours ? el("p", { class: "sp", role: "status" }, { file: "Résumé en attente. Un autre est en cours.", attente: "Le résumé attend la fin de la réunion en cours.", redaction: "Rédaction en cours : " + e.part + " %. Vous pouvez continuer à travailler." }[e.etape])
+    : aide ? el("p", { class: "sp" }, "Pour rédiger des résumés, il faut le grand modèle du correcteur. " + aide)
+    : e && el("p", { class: "sp err", role: "status" }, e.texte);
+  const ligneResume = (l, cle) => el(cle === "resume" ? "p" : "li", {},
+    l.qui && el("b", {}, l.qui + " : "), l.texte, l.quand && el("span", { class: "quand" }, l.quand),
+    l.passages.map((p) => el("button", { type: "button", class: "pas mono", title: "Aller au passage", "aria-label": "Aller au passage de " + p.heure, onclick: () => allerAuPassage(p.tour) }, p.heure)));
+  return el("section", { class: "card pad resume", "data-cle": "resume", "aria-label": "Résumé" },
+    el("div", { class: "tete" }, el("h2", {}, "Résumé"), r.existe && el("span", { class: "tag" }, r.mention),
+      el("span", { class: "r" }, r.existe && !r.perime && r.rubriques.length > 0 && bouton("Copier le résumé", () => agir("copier_resume", c.dossier), "li sm"),
+        !enCours && !aide && r.existe && !r.perime && rediger("Refaire", "li sm"))),
+    r.existe && r.perime && el("div", { class: "note w" }, el("div", { class: "l" }, el("b", {}, "À refaire"), "Le compte rendu a changé depuis ce résumé."), !enCours && !aide && rediger("Refaire", "")),
+    !r.existe && !enCours && !aide && el("p", { class: "sp" }, "L'essentiel de la réunion, rédigé sur cet ordinateur, sans Internet."),
+    suite,
+    r.note && el("p", { class: "sp" }, r.note),
+    r.rubriques.map((x) => [x.cle !== "resume" && el("h3", {}, x.titre),
+      !x.lignes.length ? el("p", { class: "sp" }, x.vide) : x.cle === "resume" ? x.lignes.map((l) => ligneResume(l, x.cle)) : el("ul", {}, x.lignes.map((l) => ligneResume(l, x.cle)))]),
+    !r.existe && !enCours && !aide && rediger("Rédiger le résumé", ""));
+}
 function compteRendu(c) {
   const n = resteDe(c.dossier);
   const fini = (id) => E.mots && E.mots.dossier === c.dossier && !aVerifier().some((l) => l.id === id);
@@ -396,8 +432,9 @@ function compteRendu(c) {
     entete(c.titre, c.detail),
     el("div", { class: "tools" }, n > 0 && bouton("Vérifier " + pluriel(n, "mot", "mots"), () => verifierReunion(c.dossier), "pr"), bouton("Copier le texte", () => agir("copier_reunion", c.dossier)), bouton("Ouvrir le dossier", () => agir("ouvrir_reunion", c.dossier))),
     souligne && el("p", { class: "sp" }, "Les mots soulignés en pointillés sont à vérifier. Cliquez dessus pour les corriger."),
-    el("div", { class: "lire" }, c.tours.length ? c.tours.map((t) => t.qui
-      ? el("p", {}, el("span", { class: "who v" + (t.voix && ((t.voix - 1) % 3) + 1) }, el("span", { class: "mono" }, t.heure), t.qui), texte(t))
+    c.tours.length > 0 && blocResume(c),
+    el("div", { class: "lire" }, c.tours.length ? c.tours.map((t, i) => t.qui
+      ? el("p", { "data-tour": String(i), tabindex: "-1" }, el("span", { class: "who v" + (t.voix && ((t.voix - 1) % 3) + 1) }, el("span", { class: "mono" }, t.heure), t.qui), texte(t))
       : el("p", { class: "sp" }, el("span", { class: "mono" }, t.heure), texte(t))) : el("p", {}, "Aucune parole transcrite.")),
   ];
 }
@@ -503,6 +540,7 @@ const PAGES = {
       titre("Réglages des réunions"),
       carte(
         ligne("Proposer les mots à vérifier", interrupteur("verifier_mots", r.verifier_mots), { aide: "À la fin, une liste facultative des noms dont Sooavoice n'est pas sûr.", mots: "noms propres mots clés corriger apprendre liste" }),
+        ligne("Résumer les réunions", interrupteur("resumer", r.resumer), { aide: "Un résumé rédigé sur cet ordinateur, à relire. Il attend que vous ne dictiez plus.", pourquoi: r.resumer && L.resume_aide ? "Il faut le grand modèle du correcteur. " + L.resume_aide : "", mots: "résumé synthèse décisions actions tâches" }),
         ligne("Votre nom", (i) => el("input", { class: "f", type: "text", maxlength: "60", autocomplete: "off", spellcheck: "false", "aria-labelledby": i, value: r.mon_nom, "data-val": r.mon_nom,
           onchange: (e) => regler("mon_nom", (e.target.value = e.target.value.trim() || "Moi")) }), { aide: "Écrit à la place de « Moi » dans les comptes rendus.", mots: "moi" })),
       plie("voix", "Voix mémorisées", n ? pluriel(n, "personne reconnue", "personnes reconnues") + " d'une réunion à l'autre" : "aucune pour le moment",

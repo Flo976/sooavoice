@@ -1,0 +1,13 @@
+{
+  "titre": "Choix du prestataire",
+  "decisions": [{ "mots": ["atelier brume"] }],
+  "actions": [
+    { "mots": ["atelier brume|nouvelle|annoncer|prestataire"], "qui": "Ysée Lantier", "echeance": "cet après-midi" },
+    { "mots": ["novalys"], "qui": "Moi", "echeance": "" }
+  ],
+  "questions": [{ "mots": ["lancement|juin|date"] }],
+  "points": [{ "mots": ["prestataire|novalys|atelier brume"] }, { "mots": ["garantie|contrat|correction"] }],
+  "admis_decisions": [{ "mots": ["ne pas|pas|refus|écart|abandon", "novalys"] }],
+  "admis_actions": [{ "mots": ["date|lancement"] }],
+  "interdits": [["part avec novalys"], ["choisir novalys"], ["prend novalys"], ["prendre novalys"], ["références"]]
+}

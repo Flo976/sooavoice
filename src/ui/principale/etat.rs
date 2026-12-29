@@ -56,6 +56,8 @@ pub struct Etat {
     pub mots: Option<Mots>,
     /// Fin de réunion (pour sa fenêtre).
     pub fin: Option<Fin>,
+    /// Résumés en cours, en attente, ou qui ont échoué.
+    pub resumes: Vec<Resume>,
     /// Ordinateurs Linux associés.
     pub linux: Vec<String>,
     /// Ordinateur qui transcrit à la place de celui-ci.
@@ -137,6 +139,7 @@ pub struct Commandes {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ReglagesReunions {
     pub verifier_mots: bool,
+    pub resumer: bool,
     pub mon_nom: String,
     pub dossier: String,
     /// Dossier choisi par l'utilisateur, et non celui d'origine.
@@ -220,6 +223,16 @@ pub struct LigneMot {
     pub bon: String,
     /// Entré au vocabulaire.
     pub retenu: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Resume {
+    pub dossier: String,
+    /// « file », « attente » (une réunion est en cours), « redaction », « modele » (absent) ou « echec ».
+    pub etape: &'static str,
+    /// Sur 100.
+    pub part: u8,
+    pub texte: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -377,6 +390,7 @@ pub(crate) mod tests {
             suite_sans_majuscule: true,
             reunions: ReglagesReunions {
                 verifier_mots: true,
+                resumer: true,
                 mon_nom: "Moi".into(),
                 dossier: r"C:\Exemple\Documents\Sooavoice\Réunions".into(),
                 dessus: true,

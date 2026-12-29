@@ -9,6 +9,48 @@ Réglages par défaut sauf mention : turbo f16 + flash attention, faisceau 5, pr
 de voix de synthèse Windows. Le critère « < 5 % de WER sur ~10 min lues par Florent » reste à
 vérifier avec `sooavoice.exe bench` (voir UTILISATION.md § 6).
 
+## Résumé de réunion (29 décembre 2026)
+
+RTX 5070 Ti, llama-server Vulkan (contexte 8192), Qwen3.5 Q4_K_M. 13 réunions **inventées**
+(`testdata/resume`, environ 5 400 mots) : 22 décisions, 34 actions, 14 questions, 33 points attendus.
+Carte et processeur partagés avec d'autres travaux : durées à ± 50 %.
+
+```
+sooavoice.exe bench-resume testdata\resume [--modele 2b] [--cpu] [--detail]
+```
+
+| Mesure | 4B, carte | 2B, carte (résumé et points seulement) |
+|---|---|---|
+| Décisions trouvées | 14 sur 22 | non demandées |
+| Actions trouvées, avec la bonne personne | 23 sur 34 | non demandées |
+| Échéances | 18 sur 30 | non demandées |
+| Questions ouvertes | 6 sur 14 | non demandées |
+| Points abordés | 27 sur 33 | 12 sur 33 |
+| **Décisions et actions inventées** | **0** | non demandées |
+| Phrases fausses repérées | 0 | 4 |
+| Les 13 réunions | 159 s | 132 s |
+
+- **Le 2B n'est pas retenu.** Il écrit « On prend Novalys », choix abandonné ensuite, ou « a réservé une
+  chambre ». Il prend aussi des propositions pour des décisions.
+- **Un tiers des décisions et des tâches manque** (4B). C'est le prix du gardien et de la relecture : dans
+  le doute, l'élément est retiré. L'interface dit « à relire ».
+- **Ce que vaut ce zéro.** Le gardien a été réglé sur ces mêmes réunions. Au premier passage sur des
+  réunions jamais vues : `reserve-*`, 1 action et 2 phrases fausses ; `neuve-*` et `inedite-*`, aucune
+  décision ni action fausse (2 réunions chacune). Le compteur reconnaît des mots : une relecture à l'œil a
+  trouvé 2 erreurs qu'il ne voyait pas (une échéance, une décision inversée), corrigées depuis. **Une vraie
+  réunion, avec des erreurs de transcription, n'a pas été mesurée.**
+- **Une question déjà répondue** peut rester dans « Questions ouvertes » (vu une fois).
+
+| Durée, 4B | Carte | Processeur |
+|---|---|---|
+| `courte` | 10 s | 77 s (526 s pendant des compilations) |
+| `longue` (environ 2 000 mots) | 42 s | 419 s |
+| 14 256 mots bout à bout, soit environ 1 h 30 | 225 s | non mesuré (sans doute près d'une heure) |
+
+Mémoire de llama-server : jusqu'à 10 Go avec ses réglages d'origine, à cause de sa copie des anciennes
+requêtes. Copie éteinte pour le résumé (`--cache-ram 0`) : 3,5 Go sur la carte, 4,6 Go sur le processeur.
+Deux fois avant ce réglage, le serveur s'est arrêté en route, cause inconnue ; l'application le relance.
+
 ## Aperçu en direct : maquette (28 décembre 2026)
 
 RTX 5070 Ti, turbo f16 + flash attention, voix de synthèse au rythme réel, une passe gloutonne toutes

@@ -13,6 +13,7 @@ pub mod donnees;
 pub mod etat;
 mod fenetre;
 pub mod pont;
+pub mod resume;
 mod webview;
 
 pub use fenetre::{CLASSE, Fenetre, Genre, Place, prevenir_du_theme};
