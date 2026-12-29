@@ -1788,10 +1788,15 @@ Ce qui est fait maintenant (`meeting/regroup.rs`, `final_pass::Grouping`) :
   reçoit sa propre empreinte CAM++ ;
 - **auto** : regroupement hiérarchique des morceaux à lien **moyen** pondéré par la durée,
   arrêté sous `merge_similarity` (0,65, calibré) ; nombre de voix = groupes ≥
-  `min_group_seconds` (20 s) ; puis attribution comme pour N fixé ;
+  `min_group_seconds` (20 s), plus les groupes plus courts (≥ 5 % de la parole et ≥ 6 s) dont la
+  similarité moyenne avec chaque voix déjà comptée est < 0,5 ; puis attribution comme pour N fixé, sans les
+  passes de réaffectation ;
+  enfin `regroup::merge_known` réunit les groupes dont le centre est à ≥ 0,80 de la même voix
+  mémorisée ;
 - **N fixé** (`remote_speakers`, fenêtre réunion, ou « Ils étaient N ») : `num_clusters = N`
   passé à sherpa si connu avant l'arrêt ; même regroupement des morceaux poursuivi jusqu'à N
-  grands groupes (≥ `min_group_seconds`), les petits rattachés au groupe le plus proche
+  grands groupes (≥ `min_group_seconds`, abaissé à 2 % de la parole, 3 s au moins, quand le nombre
+  vient de l'utilisateur), les petits rattachés au groupe le plus proche
   (absorption), puis 5 passes de réaffectation de chaque morceau au centroïde le plus proche ;
   les morceaux sans empreinte suivent le groupe majoritaire de leur groupe sherpa ;
 - `FinalOutput::regroup(n)` refait tout cela sur les empreintes gardées en mémoire (quelques

@@ -368,6 +368,84 @@ forte (50 groupes contre 4 au même seuil sherpa). Si une vraie réunion à un i
 encore 2 groupes ou plus, cliquer **1** dans la fenêtre réunion (ou « Ils étaient 1 ») règle le
 cas, et les scores affichés à l'écran de nommage diront s'il faut baisser `merge_similarity`.
 
+### Qui parle : cause des erreurs et corrections (29 décembre 2026)
+
+**Constat** : réunion n° 2 (2 min 09 s, 4 voix distantes), 65,8 % du temps au bon intervenant, alors
+que le texte est bon. Avant l'arrivée de `min_group_seconds`, la même réunion donnait 100 %.
+
+**Cause : le nombre de voix, pas les empreintes.** Les quatre voix parlent 26, 23, 19 et 17 s ;
+deux sont sous les 20 s de `min_group_seconds`, donc rattachées à une autre. Avec « 4 » imposé, la
+même réunion donne 100 %. Écartés par la mesure : frontières et tours courts (chaque morceau attribué
+au mieux donnerait 100 %), calcul et référence (100 % de parole couverte ; le calcul, réécrit à part,
+redonne les mêmes chiffres). Même constat sur les autres essais : nombre connu, 98 % en moyenne ;
+en automatique, 87 à 93 %.
+
+**Méthode.** Trois voix ne suffisaient pas : 62 réunions fabriquées avec les 10 voix Supertonic et
+les 3 voix françaises de Windows (3 à 60 min, 1 à 4 distants, voix rare ; son propre, canal fixe par
+personne, coloration par tour normale ou forte ; Opus 12-16 kbit/s). Deux lots fixés avant toute
+mesure, avec des voix différentes : **réglage** (F1-F3, M1-M3, Julie ; plus les anciennes d1, d2, d3
+et la n° 2) et **contrôle** (F4, F5, M4, M5, Hortense, Paul). Les longues réunions sont aussi
+coupées en extraits de 2 à 12 min (504 et 652 ; une voix y compte à partir de 3 s de parole), qui ne
+sont pas indépendants entre eux. Seuils figés avant d'ouvrir le lot de contrôle ; seul l'arrêt de la
+réaffectation (point 4) a été confirmé après. Balayages faits hors de l'appli sur les empreintes
+exportées, puis cinq réunions revérifiées avec `reunion-fichier` : mêmes chiffres. Le programme qui
+fabrique ces réunions n'est pas dans le dépôt.
+
+**Gardé**
+
+1. *Voix courte mais nettement différente* : sous `min_group_seconds`, un groupe compte s'il tient au
+   moins 5 % de la parole (6 s au moins) et si sa similarité moyenne avec chaque voix déjà comptée
+   est < 0,5. Au-delà de 400 s de parole distante, rien ne change.
+2. *Nombre imposé* : une voix garde sa place dès 2 % de la parole (3 s au moins), au lieu de 20 s.
+3. *Voix mémorisées* (automatique seulement) : deux groupes à ≥ 0,80 de la même empreinte sont la même
+   personne. À ce seuil, sur le lot de réglage, 0,1 % des comparaisons confondent deux voix
+   (13 % au seuil de nommage de 0,6). Vérifié avec le vrai programme : d1-paul-forte, 61,2 → 100 %
+   après mémorisation de Paul dans une autre réunion.
+4. *Plus de réaffectation finale en automatique* : elle ne changeait que les réunions où une voix est
+   comptée en trop, et chaque fois en moins bien (11 cas sur 11). Gardée pour le nombre imposé.
+
+| Lot de contrôle, temps au bon intervenant (piste système) | Avant | Après | Après, voix toutes mémorisées |
+|---|---|---|---|
+| Réunions entières (32), automatique | 93,2 % | 93,8 % | 95,9 % |
+| Extraits de 2 à 12 min (652), automatique | 91,4 % | **94,7 %** | 96,8 % |
+| — dont 1 voix, son propre, fixe ou normal (195) | 99,8 % | 99,8 % | 99,8 % |
+| — dont 1 voix, coloration forte (104) | 82,5 % | 82,8 % | 92,9 % |
+| — dont 2 voix, propre, fixe ou normal (187) | 95,0 % | 98,5 % | 98,6 % |
+| — dont 3 voix, propre, fixe ou normal (55) | 86,6 % | 98,9 % | 98,9 % |
+| — dont 4 voix, propre, fixe ou normal (53) | 84,3 % | 96,0 % | 96,9 % |
+| Extraits, nombre imposé juste | 97,4 % | 98,6 % | — |
+| Réunions où une voix ne garde que 8 à 30 s (177), nombre imposé juste | 91,5 % | 96,9 % | — |
+
+Lot de réglage : extraits 91,6 → 93,5 % (94,4 % avec les voix mémorisées) ; nombre imposé
+95,2 → 96,9 %. Réunion n° 2 : 65,8 → **83,9 %** (3 voix sur 4 : Julie et Hortense, similarité 0,62,
+restent confondues ; « Ils étaient 4 » donne 100 %).
+
+**Le gain est dans les réunions courtes à plusieurs.** Sur les réunions entières, le nombre de voix
+trouvé est juste aussi souvent qu'avant (23 sur 32).
+
+**Une seule personne à distance** : aucune réunion entière n'est découpée plus qu'avant, dont trois
+d'une heure (une voix trouvée). Sur les 299 extraits à une voix du contrôle, un seul de plus est
+découpé (coloration forte). Au total 113 extraits du contrôle s'améliorent, 9 se dégradent, surtout en
+coloration forte. À 2 voix en coloration forte, le nombre imposé perd un peu (97,2 → 95,2 %).
+
+**Essayé, non gardé**
+
+| Essai (lot de réglage, en partie fabriqué à ce moment-là) | Résultat |
+|---|---|
+| `min_group_seconds` abaissé sans condition de différence | plus de découpages d'une seule voix (47 → 59 % des extraits forts) |
+| `merge_similarity` 0,55 à 0,62 | une seule voix mieux tenue, mais deux voix proches fondues (extraits à 2 voix : 93 → 83 à 91 %) |
+| similarité corrigée de la dispersion de chaque groupe | même échange : une même voix colorée (0,73-0,76) et deux voix proches (jusqu'à 0,81) se recouvrent |
+| réattribution au centre le plus proche, calculé sans le morceau lui-même | rien de net |
+| k-moyennes à plusieurs départs | coupe la voix dominante au lieu de garder la voix rare |
+| ERes2Net base (mêmes morceaux) | sépare un peu moins bien que CAM++, pas de gain au meilleur seuil |
+| WeSpeaker ResNet34 (mêmes morceaux) | nettement moins bon, même avec le nombre connu (94 % contre 99 %) |
+
+**Ce que seules de vraies voix diront** : si les éclats d'une vraie voix (rire, toux, autre micro)
+restent au-dessus de 0,5 avec le reste ; quels scores une vraie personne obtient d'une réunion à
+l'autre face au seuil de 0,80 ; si deux collègues qui se ressemblent passent sous 0,65. Le cas le plus
+sûr reste d'indiquer le nombre de personnes. Une réunion longue avec une voix rare n'est pas
+améliorée en automatique (la voix reste rattachée), seulement avec le nombre imposé.
+
 ### Commandes vocales : « Sooa » en tête du prompt (2 novembre 2026)
 
 36 commandes synthétisées (Julie, Paul, Hortense × débits 0,9 et 1,15 × « Soua colle », « Soua

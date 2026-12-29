@@ -11,17 +11,36 @@
 //!
 //! 1. **re-fusion / estimation** ([`estimate_count`]) : regroupement hiérarchique à lien moyen
 //!    des morceaux, tant que deux groupes ont une similarité moyenne ≥ `merge_similarity` ; le
-//!    nombre de voix = groupes d'au moins `min_group_s` secondes ;
+//!    nombre de voix = groupes d'au moins `min_group_s` secondes, plus les groupes plus courts mais
+//!    nettement différents des autres (réunion courte, voix peu présente) ;
 //! 2. **attribution** ([`fixed`], aussi utilisé pour « Ils étaient N ») : même regroupement des
 //!    morceaux poursuivi jusqu'à N grands groupes, les petits (< `min_group_s`) rattachés au
-//!    groupe le plus proche, puis réaffectation de chaque morceau au centroïde le plus proche
-//!    ([`refine`]). Les groupes de sherpa ne servent qu'aux morceaux trop courts pour avoir une
-//!    empreinte, et à découper la parole aux changements de voix.
+//!    groupe le plus proche, puis, si N est donné par l'utilisateur, réaffectation de chaque morceau
+//!    au centroïde le plus proche ([`refine`]). Les groupes de sherpa ne servent qu'aux morceaux trop courts pour avoir une
+//!    empreinte, et à découper la parole aux changements de voix ;
+//! 3. **voix mémorisées** ([`merge_known`], automatique seulement) : deux groupes qui ressemblent
+//!    tous les deux beaucoup à la même voix mémorisée sont la même personne.
 //!
 //! Tout se fait sur des empreintes déjà calculées : refaire le regroupement prend quelques
 //! millisecondes (pas de nouvelle segmentation ni de nouvelle transcription).
 
 use super::voiceprint::{cosine, l2_normalize};
+
+/// Voix de moins de `min_group_s` secondes : comptée quand même si elle a au moins cette part de la
+/// parole…
+const SMALL_VOICE_SHARE: f64 = 0.05;
+/// … et au moins cette durée (secondes)…
+const SMALL_VOICE_MIN_S: f64 = 6.0;
+/// … et si sa similarité moyenne avec chaque voix déjà comptée reste sous ce seuil. Au-dessus, c'est
+/// peut-être un éclat de la même personne : on préfère ne pas découper un seul interlocuteur.
+const SMALL_VOICE_MAX_SIMILARITY: f32 = 0.5;
+/// Nombre imposé : part et durée minimales d'un groupe pour garder sa place. Plus bas qu'en
+/// automatique : on sait que la voix existe, même si elle a peu parlé.
+const FIXED_SHARE: f64 = 0.02;
+const FIXED_MIN_S: f64 = 3.0;
+/// Similarité entre le centre d'un groupe et une voix mémorisée au-dessus de laquelle on est sûr que
+/// c'est elle. Plus haut que le seuil de nommage (0,6) : une fusion à tort mélange deux personnes.
+pub const KNOWN_VOICE_SIMILARITY: f32 = 0.8;
 
 /// Un morceau de la piste système, avec son groupe courant.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,28 +138,101 @@ fn dist(u: &Unit, t: f64) -> f64 {
 }
 
 /// Regroupement automatique : estimation du nombre de voix ([`estimate_count`]) puis même
-/// attribution que le nombre fixé ([`fixed`]).
+/// attribution que le nombre fixé ([`fixed`]), sans la réaffectation.
 ///
 /// Mesuré (docs/MESURES.md) : fusionner les centroïdes des groupes de sherpa ne suffit pas, car
 /// sur une voix dégradée sherpa forme des groupes qui MÉLANGENT déjà deux personnes (deux voix
 /// féminines : 50 % juste avant tout regroupement) ; leurs centroïdes se ressemblent et tout
-/// finit en un seul intervenant. On compte donc les voix au niveau des morceaux, puis la
-/// réaffectation morceau par morceau de `fixed` sépare les groupes mélangés.
+/// finit en un seul intervenant. On compte et on regroupe donc au niveau des morceaux,
+/// sans repartir des groupes de sherpa.
 pub fn auto(units: &[Unit], labels: &[usize], s: &RegroupSettings) -> Vec<usize> {
     let n = estimate_count(units, s.merge_similarity, s.min_group_s);
-    fixed(units, labels, n, s.min_group_s)
+    // Pas de réaffectation ici : quand le nombre estimé est trop grand (une voix coupée en deux), elle
+    // rend les deux parts plus égales, donc plus fausses. Mesuré : jamais utile en automatique.
+    attribute(units, labels, n, adapted_min(units, SMALL_VOICE_SHARE, SMALL_VOICE_MIN_S, s.min_group_s), 0)
+}
+
+/// Nombre d'intervenants donné par l'utilisateur : [`fixed`], avec une durée minimale adaptée à la
+/// réunion (une personne qui a dit deux phrases garde sa place).
+pub fn imposed(units: &[Unit], labels: &[usize], n: usize, min_group_s: f64) -> Vec<usize> {
+    fixed(units, labels, n, adapted_min(units, FIXED_SHARE, FIXED_MIN_S, min_group_s))
+}
+
+/// Durée minimale d'une voix, selon la parole de la réunion : `share` du total, au moins `floor`,
+/// jamais plus que le réglage `cap` (une réunion longue garde donc le réglage).
+fn adapted_min(units: &[Unit], share: f64, floor: f64, cap: f64) -> f64 {
+    let speech: f64 = units.iter().filter(|u| u.embedding.is_some()).map(Unit::seconds).sum();
+    (share * speech).max(floor).min(cap)
+}
+
+/// Fond ensemble les groupes dont le centre ressemble le plus à la même voix mémorisée, avec une
+/// similarité ≥ `threshold` pour chacun (`known` : empreintes du même modèle). Une personne connue,
+/// découpée en deux parce que sa voix a changé (micro, distance), redevient une seule personne.
+pub fn merge_known(units: &[Unit], labels: &[usize], known: &[&[f32]], threshold: f32) -> Vec<usize> {
+    let mut owner: Vec<Option<usize>> = vec![None; known.len()];
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    for g in groups_of(units, labels) {
+        let best = g
+            .centroid()
+            .and_then(|c| known.iter().enumerate().map(|(i, k)| (i, cosine(&c, k))).max_by(|a, b| a.1.total_cmp(&b.1)))
+            .filter(|(_, s)| *s >= threshold);
+        let to = match best {
+            Some((i, _)) => *owner[i].get_or_insert(g.label),
+            None => g.label,
+        };
+        map.push((g.label, to));
+    }
+    let merged: Vec<usize> = labels.iter().map(|l| map.iter().find(|(o, _)| o == l).map_or(*l, |(_, n)| *n)).collect();
+    renumber(units, &merged)
 }
 
 /// Nombre de voix : regroupement hiérarchique des morceaux (avec empreinte) à lien MOYEN pondéré
 /// par la durée (similarité cosinus moyenne entre deux groupes, mise à jour de Lance-Williams),
 /// arrêté quand les deux groupes les plus proches sont sous `link_similarity` ; on compte les
-/// groupes d'au moins `min_group_s` secondes (au moins 1). Les petits groupes restants sont des
-/// éclats (toux, « oui », bruit) que l'attribution rattachera.
+/// groupes d'au moins `min_group_s` secondes (au moins 1).
+///
+/// Dans une réunion courte, chacun peut parler moins que ça : un groupe plus petit compte aussi s'il a
+/// assez de parole ([`adapted_min`]) et s'il est nettement différent de chaque voix déjà comptée. Les
+/// autres petits groupes sont des éclats (toux, « oui », bruit) que l'attribution rattachera.
 pub fn estimate_count(units: &[Unit], link_similarity: f32, min_group_s: f64) -> usize {
     match upgma(units, Stop::Similarity(link_similarity), min_group_s) {
-        Some((clusters, w)) => clusters.iter().zip(&w).filter(|(_, w)| **w >= min_group_s).count().max(1),
+        Some((clusters, w)) => {
+            let small_min = adapted_min(units, SMALL_VOICE_SHARE, SMALL_VOICE_MIN_S, min_group_s);
+            let mut order: Vec<usize> = (0..clusters.len()).filter(|&c| w[c] >= small_min).collect();
+            order.sort_by(|&a, &b| w[b].total_cmp(&w[a]));
+            let mut voices: Vec<Vec<f32>> = Vec::new();
+            for c in order {
+                let m = mean_vector(units, &clusters[c]);
+                if w[c] >= min_group_s || voices.iter().all(|v| dot(v, &m) < SMALL_VOICE_MAX_SIMILARITY) {
+                    voices.push(m);
+                }
+            }
+            voices.len().max(1)
+        }
         None => count(&units.iter().map(|u| u.label).collect::<Vec<_>>()).max(1),
     }
+}
+
+/// Moyenne des empreintes normalisées d'un groupe, pondérée par la durée et NON renormalisée : le
+/// produit scalaire de deux de ces moyennes est la similarité moyenne entre les deux groupes.
+fn mean_vector(units: &[Unit], members: &[usize]) -> Vec<f32> {
+    let mut sum: Vec<f32> = Vec::new();
+    let mut total = 0f32;
+    for &i in members {
+        let Some(e) = &units[i].embedding else { continue };
+        let mut e = e.clone();
+        l2_normalize(&mut e);
+        let w = units[i].seconds().max(0.1) as f32;
+        sum.resize(e.len(), 0.0);
+        sum.iter_mut().zip(&e).for_each(|(a, x)| *a += x * w);
+        total += w;
+    }
+    sum.iter_mut().for_each(|x| *x /= total.max(0.1));
+    sum
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// Arrêt du regroupement hiérarchique.
@@ -255,6 +347,11 @@ fn join(sim: &mut [f32], w: &mut [f64], members: &mut [Vec<usize>], alive: &mut 
 /// majoritaire (en durée) des morceaux qui partageaient leur groupe de diarisation, sinon le
 /// morceau voisin dans le temps. Moins de `n` voix distinctes : on garde ce qu'il y a.
 pub fn fixed(units: &[Unit], labels: &[usize], n: usize, min_group_s: f64) -> Vec<usize> {
+    attribute(units, labels, n, min_group_s, 5)
+}
+
+/// Corps de [`fixed`], avec `passes` passes de réaffectation ([`refine`]).
+fn attribute(units: &[Unit], labels: &[usize], n: usize, min_group_s: f64, passes: usize) -> Vec<usize> {
     let n = n.max(1);
     if n == 1 {
         return vec![0; units.len()];
@@ -289,7 +386,7 @@ pub fn fixed(units: &[Unit], labels: &[usize], n: usize, min_group_s: f64) -> Ve
         });
         out[k] = pick.unwrap_or(0);
     }
-    let out = refine(units, &out, 5);
+    let out = refine(units, &out, passes);
     renumber(units, &out)
 }
 
@@ -442,5 +539,102 @@ mod tests {
     fn renumerotation_par_ordre_de_parole() {
         let units = vec![u(5.0, 1.0, 7, None), u(1.0, 1.0, 3, None), u(9.0, 1.0, 7, None)];
         assert_eq!(renumber(&units, &[7, 3, 7]), vec![1, 0, 1]);
+    }
+
+    const REGLAGES: RegroupSettings = RegroupSettings { min_group_s: 20.0, merge_similarity: 0.65 };
+    const X: [f32; 3] = [1.0, 0.0, 0.0];
+    const Y: [f32; 3] = [0.0, 1.0, 0.0];
+    const Z: [f32; 3] = [0.0, 0.0, 1.0];
+    /// Similarité 0,6 avec X : même voix un peu changée, ou deux voix proches.
+    const PRESQUE_X: [f32; 3] = [0.6, 0.8, 0.0];
+
+    fn auto_de(units: &[Unit]) -> Vec<usize> {
+        let labels: Vec<usize> = units.iter().map(|u| u.label).collect();
+        auto(units, &labels, &REGLAGES)
+    }
+
+    #[test]
+    fn reunion_courte_chacun_parle_moins_que_le_minimum() {
+        // Deux minutes à trois : 24, 16 et 12 s de parole. Les voix sous 20 s restent distinctes.
+        let units = vec![
+            u(0.0, 12.0, 0, Some(X)),
+            u(12.0, 8.0, 0, Some(Y)),
+            u(20.0, 6.0, 0, Some(Z)),
+            u(26.0, 12.0, 0, Some(X)),
+            u(38.0, 8.0, 0, Some(Y)),
+            u(46.0, 6.0, 0, Some(Z)),
+        ];
+        assert_eq!(auto_de(&units), vec![0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn un_seul_interlocuteur_n_est_pas_decoupe_par_un_eclat() {
+        // Une personne, dont 15 s sonnent autrement (similarité 0,6) : une seule voix.
+        let mut units: Vec<Unit> = (0..10).map(|k| u(k as f64 * 10.0, 8.0, 0, Some(X))).collect();
+        units.push(u(100.0, 15.0, 0, Some(PRESQUE_X)));
+        assert_eq!(count(&auto_de(&units)), 1, "éclat trop ressemblant");
+        // Un bruit très différent mais bref ne compte pas non plus.
+        units.pop();
+        units.push(u(100.0, 5.0, 0, Some(Z)));
+        assert_eq!(count(&auto_de(&units)), 1, "éclat trop court");
+    }
+
+    #[test]
+    fn reunion_longue_garde_le_minimum_regle() {
+        // Dix minutes de parole d'une personne et 15 s d'autre chose : 5 % du total font plus que
+        // les 20 s du réglage, rien ne change par rapport au réglage.
+        let mut units: Vec<Unit> = (0..60).map(|k| u(k as f64 * 12.0, 10.0, 0, Some(X))).collect();
+        units.push(u(800.0, 15.0, 0, Some(Z)));
+        assert_eq!(count(&auto_de(&units)), 1);
+        units.push(u(820.0, 6.0, 0, Some(Z))); // 21 s : au-dessus du réglage
+        assert_eq!(count(&auto_de(&units)), 2);
+        // « 0 = jamais rattachée » reste vrai.
+        let labels = vec![0; units.len()];
+        units.truncate(61);
+        let r = auto(&units, &labels[..61], &RegroupSettings { min_group_s: 0.0, merge_similarity: 0.65 });
+        assert_eq!(count(&r), 2);
+    }
+
+    #[test]
+    fn une_voix_coupee_en_deux_garde_sa_part_principale() {
+        // Une voix qui change peu à peu (angles de 0 à 90°), comptée deux fois. L'automatique garde
+        // le découpage du regroupement ; la réaffectation déplacerait le morceau à 62°.
+        let angles = [0.0f32, 5.0, 10.0, 15.0, 32.0, 40.0, 48.0, 62.0, 85.0, 88.0, 90.0];
+        let units: Vec<Unit> =
+            angles.iter().enumerate().map(|(k, a)| u(k as f64 * 20.0, 15.0, 0, Some([a.to_radians().cos(), a.to_radians().sin(), 0.0]))).collect();
+        let labels = vec![0; units.len()];
+        let r = RegroupSettings { min_group_s: 20.0, merge_similarity: 0.65 };
+        let a = auto(&units, &labels, &r);
+        assert_eq!(a, vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(fixed(&units, &labels, 2, 20.0), vec![0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1], "nombre donné : réaffectation gardée");
+    }
+
+    #[test]
+    fn nombre_impose_garde_une_voix_peu_presente() {
+        // « Ils étaient 2 » : une personne à deux timbres (similarité 0,6), l'autre n'a dit que 8 s.
+        let mut units: Vec<Unit> = Vec::new();
+        for k in 0..6 {
+            units.push(u(k as f64 * 20.0, 9.0, 0, Some(X)));
+            units.push(u(k as f64 * 20.0 + 10.0, 9.0, 0, Some(PRESQUE_X)));
+        }
+        units.push(u(130.0, 8.0, 0, Some(Z)));
+        let r = imposed(&units, &[0; 13], 2, 20.0);
+        assert!(r[..12].iter().all(|l| *l == 0), "{r:?}");
+        assert_eq!(r[12], 1, "la voix peu présente garde sa place");
+    }
+
+    #[test]
+    fn voix_memorisee_recolle_une_personne_decoupee() {
+        // Groupes 0 et 1 : la même personne connue (0,95 et 0,81) ; groupe 2 : quelqu'un d'autre.
+        let connue: [f32; 3] = [0.95, 0.312, 0.0];
+        let units = vec![u(0.0, 30.0, 0, Some(X)), u(30.0, 30.0, 0, Some(PRESQUE_X)), u(60.0, 30.0, 0, Some(Z)), u(90.0, 0.5, 0, None)];
+        let l = [0, 1, 2, 1];
+        assert_eq!(merge_known(&units, &l, &[&connue], KNOWN_VOICE_SIMILARITY), vec![0, 0, 1, 0]);
+        // Ressemblance moyenne seulement : on ne recolle pas.
+        let loin: [f32; 3] = [0.75, 0.0, 0.66];
+        assert_eq!(merge_known(&units, &l, &[&loin], KNOWN_VOICE_SIMILARITY), l);
+        // Chacun a sa propre voix mémorisée : deux personnes, même si la première leur va aussi.
+        assert_eq!(merge_known(&units, &l, &[&connue, &PRESQUE_X], KNOWN_VOICE_SIMILARITY), l);
+        assert_eq!(merge_known(&units, &l, &[], KNOWN_VOICE_SIMILARITY), l);
     }
 }
