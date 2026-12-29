@@ -286,6 +286,24 @@ fn rien_a_montrer() {
     assert_eq!(chercher(&i, "newsl ").trouvees, 0);
 }
 
+/// Mot rare d'abord, mots proches d'abord, petite faute acceptée dans un mot long seulement.
+#[test]
+fn rarete_proximite_et_fautes() {
+    let d = Dossier::nouveau("notes");
+    let loin = format!("Moi: Le budget {} du marketing.", "reste à voir avec chacun des services concernés ".repeat(4));
+    let mut lignes = vec!["Moi: Parlons du budget marketing de cette année.", "Moi: Rien.", "Moi: Rien."];
+    lignes.extend(["Moi: Le devis de la grande salle blanche arrive lundi matin.", "Moi: Rien."].repeat(30));
+    lignes.extend(["Moi: Rien.", "Moi: La girafe dort."]);
+    ecrire(&d.0, "Ancienne", "2026-12-01T10:00", &lignes);
+    ecrire(&d.0, "Récente", "2026-12-28T10:00", &[&loin, "Moi: Rien.", "Moi: Rien.", "Moi: La restauration est terminée."]);
+    let i = lire_tout(&d.0);
+    let premier = |q: &str| passages(&chercher(&i, q)).first().cloned().unwrap_or_default();
+    assert!(premier("devis girafe").contains("La girafe dort"), "{}", premier("devis girafe"));
+    assert!(premier("budget marketing").contains("budget marketing"), "{}", premier("budget marketing"));
+    assert!(premier("restaurapion").contains("restauration"));
+    assert_eq!(premier("devos"), "", "trop court pour deviner");
+}
+
 #[test]
 fn titre_seul_et_mots_mis_en_valeur() {
     let (_d, i) = corpus("titre");
