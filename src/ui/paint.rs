@@ -72,6 +72,18 @@ impl Canvas {
         }
     }
 
+    /// Dessine par `f` sans jamais déborder de `r` (contenu qui défile sous une partie fixe).
+    pub fn clipped(&self, r: RECT, f: impl FnOnce()) {
+        use windows::Win32::Graphics::Gdi::{IntersectClipRect, RestoreDC, SaveDC};
+        // SAFETY : découpage du contexte mémoire, rendu tel qu'avant.
+        unsafe {
+            let avant = SaveDC(self.dc);
+            IntersectClipRect(self.dc, r.left, r.top, r.right, r.bottom);
+            f();
+            let _ = RestoreDC(self.dc, avant);
+        }
+    }
+
     /// Texte dans `r` ; renvoie la hauteur utilisée.
     pub fn text(&self, s: &str, r: RECT, kind: FontKind, size: i32, color: Rgb, flags: DRAW_TEXT_FORMAT) -> i32 {
         let mut w: Vec<u16> = s.encode_utf16().collect();
@@ -351,6 +363,13 @@ pub fn place_x(x: i32) -> i32 {
 /// Capture d'une fenêtre (même hors écran) en PNG (aperçus de l'interface).
 #[cfg(test)]
 pub fn capture_png(hwnd: HWND, path: &std::path::Path) -> std::io::Result<()> {
+    let (w, h, rgb) = capture_rgb(hwnd);
+    write_png(path, w, h, &rgb)
+}
+
+/// Capture d'une fenêtre (même hors écran), cadre compris : largeur, hauteur, RGB 8 bits.
+#[cfg(test)]
+pub fn capture_rgb(hwnd: HWND) -> (i32, i32, Vec<u8>) {
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let mut r = RECT::default();
@@ -380,7 +399,7 @@ pub fn capture_png(hwnd: HWND, path: &std::path::Path) -> std::io::Result<()> {
     for p in px.chunks_exact(4) {
         rgb.extend_from_slice(&[p[2], p[1], p[0]]);
     }
-    write_png(path, w, h, &rgb)
+    (w, h, rgb)
 }
 
 /// Écrit une image RGB 8 bits (`w`×`h`, lignes de haut en bas) en PNG (aperçus de l'interface).

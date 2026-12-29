@@ -446,79 +446,81 @@ fn paint(hwnd: HWND, s: &mut State, target: Option<windows::Win32::Graphics::Gdi
         let area = RECT { left: 0, top, right: rc.right, bottom: rc.bottom };
         let inner_w = rc.right - p(space::S4) * 2;
         let mut y = top + p(space::S4) - s.scroll;
-        let banner = match &s.phase {
-            Phase::Finalizing(t) => Some((format!("Transcription finale : {t}"), pal.accent_text, pal.accent_soft)),
-            Phase::Naming => Some(("Transcription finale prête : nommez les intervenants dans la fenêtre ouverte.".to_string(), pal.accent_text, pal.accent_soft)),
-            Phase::Done(d) => Some((format!("Transcription enregistrée dans {}", d.display()), pal.ok, pal.ok_bg)),
-            Phase::Failed(e) => Some((format!("Échec de la transcription finale : {e}"), pal.danger, pal.bg_subtle)),
-            _ => None,
-        };
-        if let Some((t, fg, bg)) = banner {
-            let h = c.measure(&t, inner_w - p(space::S4) * 2, FontKind::Text, size::SMALL) + p(space::S3) * 2;
-            let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + h };
-            c.round_rect(r, theme::radius::SM, Some(bg), Some(bg));
-            let tr = RECT { left: r.left + p(space::S4), top: r.top + p(space::S3), right: r.right - p(space::S4), bottom: r.bottom };
-            c.text(&t, tr, FontKind::Text, size::SMALL, fg, LEFT_WRAP);
-            y += h + p(space::S4);
-        }
-        if s.lines.is_empty() && matches!(s.phase, Phase::Recording | Phase::Paused) {
-            let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + p(80) };
-            c.text(
-                "La transcription apparaîtra ici dès les premières phrases. Votre micro = « Moi » ; le son de l'ordinateur = les autres participants.",
-                r,
-                FontKind::Text,
-                size::SMALL,
-                pal.text_3,
-                LEFT_WRAP,
-            );
-        }
-        for l in &s.lines {
-            match l {
-                Line::Entry { at, speaker, text } => {
-                    let (lc, chip) = speaker_colors(speaker.index, &pal);
-                    // ligne 1 : heure · pastille · nom
-                    let hr = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + p(20) };
-                    let tw = c.text_width("00:00", FontKind::Mono, size::LABEL);
-                    c.text(&at.format("%H:%M").to_string(), hr, FontKind::Mono, size::LABEL, pal.text_3, LINE);
-                    let cx = hr.left + tw + p(space::S2);
-                    let d = p(8);
-                    let cy = y + (p(20) - d) / 2;
-                    c.dot(RECT { left: cx, top: cy, right: cx + d, bottom: cy + d }, chip);
-                    let nr = RECT { left: cx + d + p(space::S2), top: y, right: hr.right, bottom: hr.bottom };
-                    c.text(&speaker.label, nr, FontKind::Strong, size::SMALL, lc, LINE);
-                    y += p(22);
-                    let h = c.measure(text, inner_w, FontKind::Text, size::BODY);
-                    let br = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + h };
-                    if br.bottom >= area.top && br.top <= area.bottom {
-                        c.text(text, br, FontKind::Text, size::BODY, pal.text, LEFT_WRAP);
+        // Le texte défile sous l'en-tête et la barre d'actions, jamais par-dessus.
+        c.clipped(area, || {
+            let banner = match &s.phase {
+                Phase::Finalizing(t) => Some((format!("Transcription finale : {t}"), pal.accent_text, pal.accent_soft)),
+                Phase::Naming => Some(("Transcription finale prête : nommez les intervenants dans la fenêtre ouverte.".to_string(), pal.accent_text, pal.accent_soft)),
+                Phase::Done(d) => Some((format!("Transcription enregistrée dans {}", d.display()), pal.ok, pal.ok_bg)),
+                Phase::Failed(e) => Some((format!("Échec de la transcription finale : {e}"), pal.danger, pal.bg_subtle)),
+                _ => None,
+            };
+            if let Some((t, fg, bg)) = banner {
+                let h = c.measure(&t, inner_w - p(space::S4) * 2, FontKind::Text, size::SMALL) + p(space::S3) * 2;
+                let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + h };
+                c.round_rect(r, theme::radius::SM, Some(bg), Some(bg));
+                let tr = RECT { left: r.left + p(space::S4), top: r.top + p(space::S3), right: r.right - p(space::S4), bottom: r.bottom };
+                c.text(&t, tr, FontKind::Text, size::SMALL, fg, LEFT_WRAP);
+                y += h + p(space::S4);
+            }
+            if s.lines.is_empty() && matches!(s.phase, Phase::Recording | Phase::Paused) {
+                let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + p(80) };
+                c.text(
+                    "La transcription apparaîtra ici dès les premières phrases. Votre micro = « Moi » ; le son de l'ordinateur = les autres participants.",
+                    r,
+                    FontKind::Text,
+                    size::SMALL,
+                    pal.text_3,
+                    LEFT_WRAP,
+                );
+            }
+            for l in &s.lines {
+                match l {
+                    Line::Entry { at, speaker, text } => {
+                        let (lc, chip) = speaker_colors(speaker.index, &pal);
+                        // ligne 1 : heure · pastille · nom
+                        let hr = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + p(20) };
+                        let tw = c.text_width("00:00", FontKind::Mono, size::LABEL);
+                        c.text(&at.format("%H:%M").to_string(), hr, FontKind::Mono, size::LABEL, pal.text_3, LINE);
+                        let cx = hr.left + tw + p(space::S2);
+                        let d = p(8);
+                        let cy = y + (p(20) - d) / 2;
+                        c.dot(RECT { left: cx, top: cy, right: cx + d, bottom: cy + d }, chip);
+                        let nr = RECT { left: cx + d + p(space::S2), top: y, right: hr.right, bottom: hr.bottom };
+                        c.text(&speaker.label, nr, FontKind::Strong, size::SMALL, lc, LINE);
+                        y += p(22);
+                        let h = c.measure(text, inner_w, FontKind::Text, size::BODY);
+                        let br = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + h };
+                        if br.bottom >= area.top && br.top <= area.bottom {
+                            c.text(text, br, FontKind::Text, size::BODY, pal.text, LEFT_WRAP);
+                        }
+                        y += h + p(space::S4);
                     }
-                    y += h + p(space::S4);
-                }
-                Line::Pause { from, to } => {
-                    let t = match to {
-                        Some(to) => format!("[pause {from}–{to}]"),
-                        None => format!("[pause depuis {from}]"),
-                    };
-                    let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + p(20) };
-                    let mid = y + p(10);
-                    c.fill(RECT { left: r.left, top: mid, right: r.right, bottom: mid + p(1) }, pal.line);
-                    let tw = c.text_width(&t, FontKind::Mono, size::LABEL) + p(space::S3) * 2;
-                    let cx = (r.left + r.right - tw) / 2;
-                    c.fill(RECT { left: cx, top: y, right: cx + tw, bottom: y + p(20) }, pal.bg);
-                    c.text(&t, RECT { left: cx, top: y, right: cx + tw, bottom: y + p(20) }, FontKind::Mono, size::LABEL, pal.text_3, windows::Win32::Graphics::Gdi::DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-                    y += p(20) + p(space::S4);
-                }
-                Line::Notice(t) => {
-                    let h = c.measure(t, inner_w - p(space::S3) * 2, FontKind::Text, size::SMALL) + p(space::S2) * 2;
-                    let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + h };
-                    c.round_rect(r, theme::radius::SM, Some(pal.bg_subtle), Some(pal.line));
-                    let tr = RECT { left: r.left + p(space::S3), top: r.top + p(space::S2), right: r.right - p(space::S3), bottom: r.bottom };
-                    c.text(t, tr, FontKind::Text, size::SMALL, pal.text_2, LEFT_WRAP);
-                    y += h + p(space::S4);
+                    Line::Pause { from, to } => {
+                        let t = match to {
+                            Some(to) => format!("[pause {from}–{to}]"),
+                            None => format!("[pause depuis {from}]"),
+                        };
+                        let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + p(20) };
+                        let mid = y + p(10);
+                        c.fill(RECT { left: r.left, top: mid, right: r.right, bottom: mid + p(1) }, pal.line);
+                        let tw = c.text_width(&t, FontKind::Mono, size::LABEL) + p(space::S3) * 2;
+                        let cx = (r.left + r.right - tw) / 2;
+                        c.fill(RECT { left: cx, top: y, right: cx + tw, bottom: y + p(20) }, pal.bg);
+                        c.text(&t, RECT { left: cx, top: y, right: cx + tw, bottom: y + p(20) }, FontKind::Mono, size::LABEL, pal.text_3, windows::Win32::Graphics::Gdi::DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+                        y += p(20) + p(space::S4);
+                    }
+                    Line::Notice(t) => {
+                        let h = c.measure(t, inner_w - p(space::S3) * 2, FontKind::Text, size::SMALL) + p(space::S2) * 2;
+                        let r = RECT { left: p(space::S4), top: y, right: rc.right - p(space::S4), bottom: y + h };
+                        c.round_rect(r, theme::radius::SM, Some(pal.bg_subtle), Some(pal.line));
+                        let tr = RECT { left: r.left + p(space::S3), top: r.top + p(space::S2), right: r.right - p(space::S3), bottom: r.bottom };
+                        c.text(t, tr, FontKind::Text, size::SMALL, pal.text_2, LEFT_WRAP);
+                        y += h + p(space::S4);
+                    }
                 }
             }
-        }
-        let _ = area;
+        });
         s.content_h = y + s.scroll - top;
     };
     match target {
@@ -814,6 +816,56 @@ pub(crate) mod tests {
             pump(50);
         }
         theme::force_dark(None);
+        paint::OFFSCREEN.with(|o| o.set(false));
+    }
+
+    /// Longue réunion, défilée à plusieurs hauteurs : l'en-tête et la barre d'actions ne changent pas
+    /// d'un pixel.
+    #[test]
+    #[ignore = "crée une fenêtre (hors écran) dans la session de l'utilisateur"]
+    fn le_texte_defile_sous_l_en_tete() {
+        if crate::win::in_service_session() {
+            return;
+        }
+        paint::OFFSCREEN.with(|o| o.set(true));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let w = MeetingWindow::create("Point hebdo", Some((0, 0, 420, 500)), true, EventSink::detached(tx)).unwrap();
+        let phrase = "Une phrase assez longue pour occuper plusieurs lignes dans la fenêtre de la réunion. ".repeat(6);
+        for i in 0..12 {
+            w.push_entry(chrono::Local::now(), LiveSpeaker { index: i % 3, label: format!("Intervenant {i}") }, &phrase);
+            w.push_pause_start("14:05");
+            w.push_notice(&phrase);
+        }
+        // Phase au texte fixe : pas de chronomètre qui change entre deux captures.
+        w.set_phase(Phase::Finalizing("transcription".into()));
+        pump(200);
+        // Haut de la fenêtre (cadre, en-tête, barre d'actions), sans la barre de défilement.
+        let haut = || {
+            let (l, h, rgb) = paint::capture_rgb(w.hwnd);
+            let mut c = windows::Win32::Foundation::POINT::default();
+            let mut r = RECT::default();
+            let dpi = unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(w.hwnd, &mut c);
+                let _ = GetWindowRect(w.hwnd, &mut r);
+                GetDpiForWindow(w.hwnd)
+            };
+            let lignes = c.y - r.top + theme::px(HEADER_H + TOOLBAR_H, dpi);
+            assert!(lignes < h);
+            let pas = (l * 3) as usize;
+            let garde = pas - theme::px(40, dpi) as usize * 3;
+            (rgb.chunks_exact(pas).take(lignes as usize).flat_map(|x| x[..garde].to_vec()).collect::<Vec<u8>>(), rgb)
+        };
+        let (reference, mut tout) = haut();
+        for _ in 0..25 {
+            unsafe { SendMessageW(w.hwnd, WM_MOUSEWHEEL, Some(WPARAM(37 << 16)), Some(LPARAM(0))) };
+            pump(20);
+            let (h, t) = haut();
+            assert!(h == reference, "du texte dépasse sur l'en-tête");
+            assert!(t != tout, "la fenêtre a défilé");
+            tout = t;
+        }
+        drop(w);
+        pump(50);
         paint::OFFSCREEN.with(|o| o.set(false));
     }
 
