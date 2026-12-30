@@ -1,0 +1,9 @@
+Sooavoice pour Linux : dictée vocale locale (x86_64, Ubuntu 22.04, Debian 12 ou plus récents).
+
+Installer, sans droits d'administration :   ./installer.sh
+Télécharger les modèles (1,9 Go) :          ~/.local/bin/sooavoice modeles
+Lancer :                                    menu des applications, ou ~/.local/bin/sooavoice
+Retirer (vos données restent) :             ~/.local/opt/sooavoice/desinstaller.sh
+
+Mode d'emploi et limites : programme/LISEZMOI.md
+Licence : programme/LICENSE.md ; composants tiers : programme/licences
