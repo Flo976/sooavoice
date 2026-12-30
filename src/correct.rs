@@ -1380,11 +1380,12 @@ impl Boucle {
             warn!(pid = ?pid, "correcteur : llama-server s'est arrêté en cours de session");
             let actif = self.actif.clone().unwrap_or_else(|| plan.clone());
             self.arreter_serveur("arrêté de lui-même");
-            if self.relance_faite && !self.renoncer_a_la_carte(&actif, "llama-server s'y arrête de lui-même") {
+            if !self.relance_faite {
+                self.relance_faite = true;
+            } else if !self.renoncer_a_la_carte(&actif, "llama-server s'y arrête de lui-même") {
                 self.bulle_panne = false;
                 return Err(self.en_panne("llama-server arrêté de lui-même en cours de session, deux fois".into()));
             }
-            self.relance_faite = true;
         }
         if let Some(r) = self.sante.en_panne(Instant::now()) {
             return Err(r.to_string());
@@ -2579,12 +2580,12 @@ mod tests {
         let b = banc_mac("mac", false);
         assert_eq!(demander(&b.service.handle(), "les fichiers sont prets").moteur, Moteur::Modele(Palier::Carte));
         assert!(b.events.try_iter().next().is_none());
-        // Mort deux fois sur la carte : le processeur aussi.
-        for palier in [Palier::Carte, Palier::Processeur] {
+        // Mort deux fois sur la carte : le processeur, qui a lui aussi droit à une relance.
+        for palier in [Palier::Carte, Palier::Processeur, Palier::Processeur] {
             b.mort.store(true, Ordering::SeqCst);
             assert_eq!(demander(&b.service.handle(), "les fichiers sont prets").moteur, Moteur::Modele(palier));
         }
-        assert_eq!(b.plans.lock().unwrap().iter().map(|p| p.ngl).collect::<Vec<_>>(), [99, 99, 0]);
+        assert_eq!(b.plans.lock().unwrap().iter().map(|p| p.ngl).collect::<Vec<_>>(), [99, 99, 0, 0]);
         b.service.shutdown();
         let _ = std::fs::remove_dir_all(&b.dossier);
 

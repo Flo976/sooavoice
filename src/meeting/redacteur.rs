@@ -195,6 +195,8 @@ pub trait Moteur {
     fn pret(&mut self) -> Result<Prise, Echec>;
     fn demander(&mut self, systeme: &str, message: &str, schema: &str, jetons: u32, arret: &dyn Fn() -> bool) -> Result<String, Erreur>;
     fn arreter(&mut self);
+    /// Le serveur est tombé pendant une demande ; appelé une fois arrêté.
+    fn tombe(&mut self) {}
     /// Une dictée ou une correction est en cours.
     fn occupe(&self) -> bool;
     /// Fin du résumé : le modèle pourra être choisi de nouveau.
@@ -327,6 +329,13 @@ impl Moteur for Reel {
         SUR_LA_CARTE.store(false, Ordering::SeqCst);
     }
 
+    /// Hors de Windows, un pilote qui tombe retomberait : la relance se fait sur le processeur.
+    fn tombe(&mut self) {
+        if self.lieux.systeme != Systeme::Windows && self.choix.is_some_and(|c| c.sur_carte) {
+            self.carte_rendue = Some(Instant::now() + Duration::from_secs(600));
+        }
+    }
+
     fn occupe(&self) -> bool {
         crate::engine::transcription_en_cours() || correct::correction_en_cours() || CEDER.load(Ordering::SeqCst)
     }
@@ -427,6 +436,7 @@ impl Modele for Patient<'_> {
                 Err(Erreur::Modele(e)) => {
                     warn!(motif = %e, "résumé : serveur muet, relancé");
                     self.moteur.arreter();
+                    self.moteur.tombe();
                     self.relances += 1;
                     if self.relances > RELANCES {
                         return Err(Erreur::Modele(e));
@@ -749,6 +759,18 @@ mod tests {
         assert!(!r.place().partagee);
         let p = r.plan(choix(false));
         assert_eq!((p.palier, p.ngl, p.peripherique, p.exe), (Palier::Processeur, 0, Peripherique::Force("none".into()), racine.join("llama-server")));
+        // Tombé pendant la rédaction : la carte est laissée, sauf sous Windows où rien ne change.
+        r.carte_rendue = None;
+        r.choix = Some(choix(false));
+        r.tombe();
+        assert!(r.place().partagee, "le processeur n'accuse pas la carte");
+        r.choix = Some(choix(true));
+        r.tombe();
+        assert!(!r.place().partagee);
+        r.carte_rendue = None;
+        r.lieux.systeme = Systeme::Windows;
+        r.tombe();
+        assert!(r.carte_rendue.is_none());
         let _ = std::fs::remove_dir_all(&racine);
     }
 

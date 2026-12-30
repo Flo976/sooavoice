@@ -52,6 +52,8 @@ fn variante() -> &'static str {
         "NVIDIA (CUDA)"
     } else if cfg!(feature = "vulkan") {
         "Vulkan"
+    } else if cfg!(feature = "metal") {
+        "Metal"
     } else {
         "processeur seul"
     }

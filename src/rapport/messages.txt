@@ -68,6 +68,7 @@ connaissance : menu Démarrer relu (*
 connaissance : scan complet (*
 connaissance : surveillance impossible de *
 copie de sauvegarde de la configuration : *
+correcteur : carte graphique abandonnée, modèle sur le processeur | motif -modele
 correcteur : carte introuvable dans llama-server --list-devices, choix de llama.cpp | -carte
 correcteur : carte trop occupée, modèle sur le processeur | libre_mio besoin_mio -modele
 correcteur : correction calculée | requete phrases acceptees refusees erreurs modifiee annulee moteur ms
@@ -82,6 +83,7 @@ correcteur : llama-server s'est arrêté en cours de session | -pid
 correcteur : modèle abîmé, passe sans modèle seule | -modele motif
 correcteur : modèle du palier absent, l'autre modèle livré est pris | -attendu -pris
 correcteur : modèle vérifié | issue ms
+correcteur : llama-server non surveillé (*
 correcteur : mémo de vérification non écrit (*
 correcteur : palier choisi | palier -carte -modele delai_ms
 correcteur : pas de dictionnaire fr-FR (*
@@ -90,6 +92,7 @@ correcteur : préchauffage sans modèle | motif
 correcteur : serveur du modèle arrêté | -pid motif
 correcteur : serveur du modèle prêt | palier -pid -port chargement_ms chauffe_ms
 correcteur : sonde hors du job Windows (*
+correcteur : sonde non surveillée (*
 correcteur indisponible : *
 correction auto : abandonnée | motif
 correction auto : caractères composés, pas de correction | segment
