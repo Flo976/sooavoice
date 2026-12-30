@@ -4763,13 +4763,24 @@ impl App {
             let (voix, modele, sink) = (applied.remember.clone(), fin.out.embedding_model.clone(), self.sink.clone());
             if !voix.is_empty() {
                 let fil = std::thread::Builder::new().name("sv-empreintes".into()).spawn(move || {
-                    let faites = store.and_then(|s| voix.iter().try_for_each(|r| s.remember(&r.name, r.matched_id.as_deref(), &r.embedding, &modele).map(|_| ())));
-                    let (text, kind) = match faites {
-                        Ok(()) if voix.len() == 1 => ("Une voix mémorisée.".to_string(), ToastKind::Info),
-                        Ok(()) => ("Voix mémorisées.".to_string(), ToastKind::Info),
-                        Err(e) => (format!("Empreinte non enregistrée : {e:#}"), ToastKind::Error),
+                    let dire = |text: String, kind| sink.send(AppEvent::Notify { text, kind });
+                    let echec = |e: anyhow::Error| dire(format!("Empreinte non enregistrée : {e:#}"), ToastKind::Error);
+                    let store = match store {
+                        Ok(s) => s,
+                        Err(e) => return echec(e),
                     };
-                    sink.send(AppEvent::Notify { text, kind });
+                    let mut faites = 0;
+                    for r in &voix {
+                        match store.remember(&r.name, r.matched_id.as_deref(), &r.embedding, &modele) {
+                            Ok(_) => faites += 1,
+                            Err(e) => echec(e),
+                        }
+                    }
+                    match faites {
+                        0 => {}
+                        1 => dire("Une voix mémorisée.".into(), ToastKind::Info),
+                        _ => dire("Voix mémorisées.".into(), ToastKind::Info),
+                    }
                 });
                 if let Err(e) = fil {
                     toast::show(&format!("Empreinte non enregistrée : {e}"), ToastKind::Error);
