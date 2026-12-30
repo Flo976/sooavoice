@@ -1,0 +1,41 @@
+# Contrôle du portage macOS : compile et lance les essais. Aucun secret, aucune publication.
+name: mac
+on:
+  push:
+    branches: [portage-mac]
+permissions:
+  contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  essais:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.6"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Machine
+        run: sw_vers; uname -m; xcodebuild -version; rustc --version; cmake --version | head -1; system_profiler SPDisplaysDataType | head -20
+      - name: Programme
+        run: cargo build --release --locked --no-default-features --features metal
+      - name: Contrôle du programme
+        if: success()
+        run: |
+          file target/release/sooavoice
+          otool -L target/release/sooavoice
+          otool -l target/release/sooavoice | grep -A2 -E 'LC_RPATH|LC_BUILD_VERSION'
+          DYLD_LIBRARY_PATH=$PWD/target/release target/release/sooavoice --version
+          DYLD_LIBRARY_PATH=$PWD/target/release target/release/sooavoice devices
+      - name: Essais des crates
+        if: always()
+        run: cargo test --release --locked --no-fail-fast -p sooavoice-mac -p sooavoice-proto -p sooavoice-correcteur
+      - name: Essais de l'application
+        if: always()
+        run: |
+          export DYLD_LIBRARY_PATH=$PWD/target/release
+          cargo test --release --locked --no-default-features --features metal --bins
