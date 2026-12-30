@@ -1,4 +1,4 @@
-# Contrôle du portage macOS : compile et lance les essais. Aucun secret, aucune publication.
+# Portage macOS : compile, lance les essais, fabrique le .dmg et l'essaie. Aucun secret, aucune publication.
 name: mac
 on:
   push:
@@ -8,13 +8,16 @@ permissions:
 concurrency:
   group: mac-${{ github.ref }}
   cancel-in-progress: true
+defaults:
+  run:
+    shell: bash # avec pipefail
+env:
+  MACOSX_DEPLOYMENT_TARGET: "14.6"
+  CARGO_INCREMENTAL: "0"
 jobs:
-  programme:
+  paquet:
     runs-on: macos-15
     timeout-minutes: 60
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "14.6"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -23,48 +26,68 @@ jobs:
       - name: Rust
         run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
       - name: Machine
-        run: sw_vers; uname -m; xcodebuild -version; rustc --version; cmake --version | head -1; system_profiler SPDisplaysDataType | head -20
+        run: sw_vers; uname -m; xcodebuild -version; rustc --version; cmake --version; df -h / | tail -1; system_profiler SPDisplaysDataType
       - name: Programme
         run: cargo build --release --locked --no-default-features --features metal
-      - name: Contrôle du programme
-        if: success()
-        run: |
-          file target/release/sooavoice
-          otool -L target/release/sooavoice
-          otool -l target/release/sooavoice | grep -A2 -E 'LC_RPATH|LC_BUILD_VERSION'
-          DYLD_LIBRARY_PATH=$PWD/target/release target/release/sooavoice --version
-          DYLD_LIBRARY_PATH=$PWD/target/release target/release/sooavoice devices
+      - name: Outil d'essai
+        run: cargo build --release --locked -p sooavoice-mac --example outil
+      - name: Paquet
+        run: scripts/mac/paquet.sh target/release paquet
+      - name: Essai du paquet
+        run: scripts/mac/essai-complet.sh paquet/*.dmg target/release/examples/outil captures
       # Voix de synthèse de macOS : aucun enregistrement réel.
       - name: Transcription réelle
         if: always()
         run: |
-          M="$HOME/Library/Application Support/Sooavoice/models"; mkdir -p "$M"
-          curl -fsSL --retry 3 -o "$M/ggml-small-q5_1.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
-          echo "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  $M/ggml-small-q5_1.bin" | shasum -a 256 -c
-          say -v '?' | grep fr_FR | head
           say -v Thomas -o essai.wav --data-format=LEI16@16000 "Bonjour, la réunion de demain matin commence à neuf heures."
-          export DYLD_LIBRARY_PATH=$PWD/target/release
-          for b in "" --cpu; do echo "=== transcription $b"; time target/release/sooavoice transcribe essai.wav --model "$M/ggml-small-q5_1.bin" $b; done
+          M="$HOME/Library/Application Support/Sooavoice/models/ggml-small-q5_1.bin"
+          for b in "" --cpu; do
+            echo "=== transcription $b"
+            time /Applications/Sooavoice.app/Contents/MacOS/sooavoice transcribe essai.wav --model "$M" $b | tee sortie.txt
+            grep -qi "réunion de demain matin" sortie.txt
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: sooavoice-mac
+          path: paquet
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: captures
+          path: captures
+          retention-days: 7
   essais:
     runs-on: macos-15
     timeout-minutes: 60
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "14.6"
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      # Même version que sur le PC de développement. Les plus récentes rangent autrement les fichiers compilés.
       - name: Rust
         run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
-      - name: Machine
-        run: sw_vers; uname -m; xcodebuild -version; rustc --version; cmake --version | head -1; system_profiler SPDisplaysDataType | head -20
       - name: Essais des crates
-        if: always()
         run: cargo test --release --locked --no-fail-fast -p sooavoice-mac -p sooavoice-proto -p sooavoice-correcteur
+      # Les programmes d'essai cherchent leurs bibliothèques comme l'application, dans « ../Frameworks ». Pas de
+      # DYLD_LIBRARY_PATH : il passe avant le chemin demandé, et l'essai d'une bibliothèque abîmée ouvrirait la bonne.
       - name: Essais de l'application
         if: always()
         run: |
-          export DYLD_LIBRARY_PATH=$PWD/target/release
+          mkdir -p target/release && ln -sfn . target/release/Frameworks
           cargo test --release --locked --no-default-features --features metal --bins
+      # Correcteur sur Metal puis sur processeur, avec le llama-server livré ; transcription avec les vrais modèles.
+      - name: Essais avec les modèles
+        if: always()
+        run: |
+          scripts/mac/paquet-llama.sh "$PWD/llama-essai" target/archives-mac
+          M="$HOME/Library/Application Support/Sooavoice/models"; mkdir -p "$M" target/Frameworks
+          cargo build --release --locked --no-default-features --features metal
+          cp target/release/*.dylib target/Frameworks/
+          target/release/sooavoice modeles --correcteur petit </dev/null | tail -5
+          say -v Thomas -o essai.wav --data-format=LEI16@16000 "Bonjour, la réunion de demain matin commence à neuf heures."
+          export SOOAVOICE_ESSAI_LLAMA="$PWD/llama-essai" SOOAVOICE_TEST_WAV="$PWD/essai.wav"
+          for t in essai_reel_du_service essai_reel_llama_cpu engine_real_models; do
+            cargo test --release --locked --no-default-features --features metal --bin sooavoice -- --ignored --nocapture "$t" 2>&1 | grep -v ggml_ || echec=1
+          done
+          [ -z "${echec:-}" ]
