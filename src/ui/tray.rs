@@ -527,12 +527,20 @@ impl Tray {
     /// Affiche le menu à une position de l'écran, en points.
     #[cfg(target_os = "linux")]
     pub fn show_menu_at(&self, _proprietaire: isize, x: i32, y: i32) {
-        use gtk::gdk::{Gravity, Rectangle, Screen};
-        use gtk::prelude::GtkMenuExt;
+        use gtk::gdk::{self, Gravity, Rectangle, Screen};
+        use gtk::glib::translate::ToGlibPtr;
+        use gtk::prelude::{GtkMenuExt, SeatExt};
         use tray_icon::menu::ContextMenu;
         let Some(racine) = Screen::default().and_then(|e| e.root_window()) else { return };
+        // Un appui daté de maintenant : sans lui, le menu se referme dès que le bouton droit se relève.
+        // `muda` fait de même.
+        let mut appui = gdk::Event::new(gdk::EventType::ButtonPress);
+        appui.set_device(racine.display().default_seat().and_then(|s| s.pointer()).as_ref());
+        let brut: *mut gdk::ffi::GdkEvent = appui.to_glib_none().0;
+        // SAFETY : évènement non nul, créé juste au-dessus avec le type ButtonPress, donc le champ `button`.
+        unsafe { (*brut).button.time = (gtk::glib::monotonic_time() / 1000) as u32 };
         let menu = self.built.menu.gtk_context_menu();
-        menu.popup_at_rect(&racine, &Rectangle::new(x, y, 1, 1), Gravity::NorthWest, Gravity::NorthWest, None);
+        menu.popup_at_rect(&racine, &Rectangle::new(x, y, 1, 1), Gravity::NorthWest, Gravity::NorthWest, Some(&appui));
     }
 
     #[cfg(target_os = "macos")]
@@ -644,11 +652,11 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::types::InputDeviceInfo;
 
-    fn state() -> MenuState {
+    pub(in crate::ui) fn state() -> MenuState {
         MenuState {
             mode: Mode::Coupe,
             hotkey_pilot: "Ctrl+Alt+Maj+O".into(),

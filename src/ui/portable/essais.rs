@@ -10,6 +10,7 @@ use super::{Evenement, Fenetre, Genre};
 use crate::types::{AppEvent, EventSink, MenuAction};
 use crate::ui::commun::{FormResult, LiveSpeaker, MeetingUiAction, NamingData, NamingSpeaker, Phase};
 use crate::ui::meeting_window::MeetingWindow;
+use crate::ui::tray::{Tray, tests::state as menu};
 use crate::ui::{forms, msgloop, theme};
 use crate::win::foreground::CHAMP_DE_PAGE;
 use crossbeam_channel::Receiver;
@@ -63,10 +64,15 @@ fn debordements(v: &WebView) -> Value {
 }
 
 fn capturer(id: isize, nom: &str) {
+    capturer_quoi(&id.to_string(), nom);
+}
+
+/// `quoi` : numéro d'une fenêtre, ou `root` pour tout l'écran.
+fn capturer_quoi(quoi: &str, nom: &str) {
     let d = std::env::var_os("SOOAVOICE_APERCUS").map_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/target/apercus").into(), std::path::PathBuf::from);
     std::fs::create_dir_all(&d).unwrap();
     pump(120);
-    let ok = Command::new("import").arg("-window").arg(id.to_string()).arg(d.join(format!("{nom}.png"))).status().unwrap().success();
+    let ok = Command::new("import").arg("-window").arg(quoi).arg(d.join(format!("{nom}.png"))).status().unwrap().success();
     assert!(ok, "capture {nom}");
 }
 
@@ -140,6 +146,7 @@ fn pages_de_linux() {
     page_tuee();
     qui_parlait();
     reunion_en_direct();
+    menu_de_l_icone();
     theme::force_dark(None);
 }
 
@@ -429,4 +436,26 @@ fn reunion_en_direct() {
 fn etat_x(id: isize) -> String {
     let s = Command::new("xprop").args(["-id", &id.to_string(), "WM_STATE"]).output().unwrap();
     String::from_utf8_lossy(&s.stdout).into_owned()
+}
+
+/// Clic droit sur une fenêtre de Sooavoice (le bouton flottant) : le menu s'ouvre sous la souris, reste
+/// ouvert quand le bouton se relève, et répond au clavier.
+fn menu_de_l_icone() {
+    let xdotool = |a: &[&str]| assert!(Command::new("xdotool").args(a).status().unwrap().success());
+    let (sink, r) = Recus::nouveau();
+    let etat = crate::types::UiStatus { listen: crate::types::ListenState::Off, backend: crate::types::BackendState::Loading, error: None, pilot: None, correction_auto: false, reunion: None };
+    let t = Tray::new(&etat, &menu(), sink).unwrap();
+    let _dessous = ouvrir(Genre::Principale, TAILLES[0], &exemple());
+    // libdbusmenu cache le menu une fois, juste après l'avoir donné à l'icône.
+    pump(1500);
+    xdotool(&["mousemove", "700", "700", "mousedown", "3"]);
+    pump(100);
+    t.show_menu_at(0, 700, 700);
+    pump(100);
+    xdotool(&["mouseup", "3"]);
+    pump(500);
+    capturer_quoi("root", "menu");
+    // Flèche bas, puis Entrée : la première ligne.
+    xdotool(&["key", "Down", "Return"]);
+    r.prochain("première ligne", |e| matches!(e, AppEvent::Menu(MenuAction::OuvrirFenetre)).then_some(()));
 }
