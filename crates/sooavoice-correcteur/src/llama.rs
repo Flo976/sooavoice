@@ -156,6 +156,8 @@ impl Client {
             .args(["-np", "1", "--cache-prompt", "--no-webui"])
             .args(["--reasoning", "off", "--reasoning-budget", "0"])
             .args(["--chat-template-kwargs", r#"{"enable_thinking":false}"#]);
+        #[cfg(target_os = "linux")]
+        cmd.args(["-t", &fils_du_poste().to_string()]);
         if cfg.sans_cache {
             cmd.args(["--cache-ram", "0", "--ctx-checkpoints", "2"]);
         }
@@ -431,6 +433,27 @@ fn reseau(e: std::io::Error, fin: Instant) -> Erreur {
     }
 }
 
+/// Fils de calcul sous Linux. llama.cpp en prend un par cœur, et chacun attend tous les autres : un seul
+/// cœur pris par un autre programme le rend dix fois plus lent, ou plus (mesuré : 20 fils sur 20 cœurs, moins
+/// de 40 jetons en 60 s ; 10 ou 15 fils, 16 à 18 par seconde). On laisse donc des cœurs libres.
+#[cfg(any(target_os = "linux", test))]
+fn nombre_de_fils(logiques: usize, physiques: Option<usize>) -> usize {
+    (logiques * 3 / 4).min(physiques.unwrap_or(logiques)).clamp(1, 8)
+}
+
+#[cfg(target_os = "linux")]
+fn fils_du_poste() -> usize {
+    // Un cœur physique : l'ensemble des processeurs logiques qui le partagent.
+    let coeurs: std::collections::HashSet<String> = std::fs::read_dir("/sys/devices/system/cpu")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("topology/thread_siblings_list")).ok())
+        .collect();
+    let logiques = std::thread::available_parallelism().map_or(4, |n| n.get());
+    nombre_de_fils(logiques, Some(coeurs.len()).filter(|n| *n > 0))
+}
+
 fn port_libre() -> Result<u16> {
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| Erreur::Reseau(format!("port libre : {e}")))?;
     l.local_addr().map(|a| a.port()).map_err(|e| Erreur::Reseau(e.to_string()))
@@ -698,6 +721,13 @@ pub fn corriger_une(source: &str, vocab: &Vocab, client: Option<&Client>) -> Det
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn des_coeurs_restent_libres() {
+        for (logiques, physiques, fils) in [(20, Some(20), 8), (8, Some(4), 4), (8, Some(8), 6), (4, Some(2), 2), (4, None, 3), (1, Some(1), 1)] {
+            assert_eq!(nombre_de_fils(logiques, physiques), fils, "{logiques} {physiques:?}");
+        }
+    }
 
     /// Serveur discret : priorité réduite dès son lancement. Serveur ordinaire : celle de l'appelant.
     #[cfg(unix)]
