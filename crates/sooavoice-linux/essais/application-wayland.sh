@@ -117,7 +117,7 @@ if xprop -root _NET_ACTIVE_WINDOW | grep -qv 0x0; then
 else echo "NON VÉRIFIÉ  fenêtre de Sooavoice devant : Mutter ne l'a pas activée"; fi
 n=$(compter 'écoute coupée'); "$X" basculer; verifier "basculer : écoute coupée" oui "$(journal_apres 10 'écoute coupée' "$n")"
 "$X" quitter; wait "$p"; verifier "quitter : code" 0 $?
-portail etat >/dev/null; lancer --autostart; sleep 2
+portail etat >/dev/null; lancer --autostart; photo 05-second; sleep 2
 verifier "second lancement : aucune question" oui "$(portail etat | grep -q '"questions": 1,' && echo oui)"
 "$X" quitter; wait "$p"; verifier "quitter : code" 0 $?
 journal >"$A/journal.txt"; verifier "aucune panique" "" "$(journal | grep -i panic)"

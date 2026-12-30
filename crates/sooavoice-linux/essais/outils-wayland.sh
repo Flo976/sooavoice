@@ -4,7 +4,7 @@
 # système. À lancer hors du bac, avec le réseau :
 #   crates/sooavoice-linux/essais/outils-wayland.sh DOSSIER [OUTILS]
 #   BAC_OUTILS=DOSSIER scripts/linux/bac.sh crates/sooavoice-linux/essais/wayland.sh …
-# OUTILS : les outils déjà dépliés du bac, repris dans DOSSIER (~/sooavoice-outils). Environ 1 Go.
+# OUTILS : les outils déjà dépliés du bac, repris dans DOSSIER (~/sooavoice-outils). Environ 500 Mo.
 set -euo pipefail
 [ $# -ge 1 ] || { sed -n '2,8p' "$0"; exit 2; }
 outils=${2:-$HOME/sooavoice-outils}
