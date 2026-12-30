@@ -1,9 +1,13 @@
 //! Fenêtre au premier plan sous X11. `class` : classe de la fenêtre (WM_CLASS) ; `process_name` : nom du
 //! processus (/proc/<pid>/comm), coupé à quinze caractères par le noyau.
+//!
+//! Sous Wayland, seules les fenêtres de Sooavoice sont reconnues ; toute autre a la classe
+//! [`FENETRE_INCONNUE`], sans processus, et les menus et les touches tenues ne se voient pas.
 
 use std::sync::atomic::Ordering;
 
 use sooavoice_linux::{Fenetre, Session, bureau, est_bureau_distant, est_terminal, fenetres, menu_ouvert, session};
+use sooavoice_linux::portail::FENETRE_INCONNUE;
 
 use super::commun::{focus_de_page, raison_de_refus};
 pub use super::commun::{CHAMP_DE_PAGE, TargetDetails, wait_modifiers_released};
@@ -22,8 +26,8 @@ pub fn target_details(w: &WindowInfo) -> TargetDetails {
     TargetDetails {
         class: class_name(w.hwnd),
         focus: if champ_de_page { focus_de_page() } else { 0 },
-        // Illisible : compté comme ouvert.
-        in_menu: menu_ouvert() != Some(false),
+        // Illisible sous X11 : compté comme ouvert.
+        in_menu: !sous_wayland() && menu_ouvert() != Some(false),
         champ_de_page,
     }
 }
@@ -37,7 +41,17 @@ pub fn class_name(id: isize) -> String {
 
 /// Ni classe ni processus : on ne sait pas ce qu'est cette fenêtre. Rien n'y est jamais effacé.
 pub(super) fn inconnue(process_name: &str, class: &str) -> bool {
-    process_name.is_empty() && class.is_empty()
+    process_name.is_empty() && (class.is_empty() || class == FENETRE_INCONNUE)
+}
+
+pub(super) fn sous_wayland() -> bool {
+    *session() == Session::Portail
+}
+
+/// Fenêtre d'un autre programme sous Wayland. Taper et coller y sont permis, puisqu'aucune n'est jamais
+/// connue ; ni fin de ligne ni tabulation, comme dans un terminal.
+pub(super) fn de_wayland(d: &TargetDetails) -> bool {
+    d.class == FENETRE_INCONNUE
 }
 
 /// Terminal reconnu, ou fenêtre inconnue : dans le doute, une phrase pourrait y être exécutée.
@@ -57,19 +71,19 @@ pub(super) fn refuse_reason(w: &WindowInfo, d: &TargetDetails) -> Option<NotType
     })
 }
 
-/// Pourquoi rien n'est possible dans cette session, quelle que soit la fenêtre. None : session X11.
+/// Pourquoi aucun raccourci global n'est possible dans cette session. None : session X11.
 pub fn sans_x11() -> Option<String> {
     match session() {
         Session::X11 => None,
-        Session::Portail => Some("session Wayland, pas encore prise en charge : ouvrez une session X11 (Xorg)".into()),
+        Session::Portail => Some("sous Wayland, c'est votre bureau qui les gère. Dans ses réglages, liez un raccourci à la commande « sooavoice basculer »".into()),
         Session::Aucune(e) => Some(e.clone()),
     }
 }
 
-/// Raison de ne rien taper nulle part : session sans X11, écran verrouillé ou dans un état inconnu.
+/// Raison de ne rien taper nulle part : aucun écran, écran verrouillé ou dans un état inconnu.
 pub(super) fn empechement() -> Option<NotTypedReason> {
-    if let Some(e) = sans_x11() {
-        return Some(NotTypedReason::SendInputRefused(e));
+    if let Session::Aucune(e) = session() {
+        return Some(NotTypedReason::SendInputRefused(e.clone()));
     }
     match ecran() {
         Ecran::Ouvert => None,
@@ -83,9 +97,9 @@ pub fn input_desktop_is_default() -> bool {
     ecran() == Ecran::Ouvert
 }
 
-/// Illisibles : comptées comme tenues.
+/// Illisibles : comptées comme tenues, sauf sous Wayland, où elles le sont toujours.
 pub fn modifiers_down() -> bool {
-    bureau().and_then(|b| b.modificateurs()) != Some(false)
+    !sous_wayland() && bureau().and_then(|b| b.modificateurs()) != Some(false)
 }
 
 /// Droits différents entre fenêtres : propre à Windows.
@@ -107,7 +121,7 @@ mod tests {
 
     #[test]
     fn terminaux() {
-        for (processus, classe) in [("xterm", "XTerm"), ("gnome-terminal-", ""), ("", "Gnome-terminal"), ("konsole", "konsole"), ("python3", "Guake"), ("kgx", "org.gnome.Console"), ("", "")] {
+        for (processus, classe) in [("xterm", "XTerm"), ("gnome-terminal-", ""), ("", "Gnome-terminal"), ("konsole", "konsole"), ("python3", "Guake"), ("kgx", "org.gnome.Console"), ("", ""), ("", FENETRE_INCONNUE)] {
             assert!(is_terminal(processus, classe), "{processus:?} {classe:?}");
         }
         for (processus, classe) in [("gedit", "Gedit"), ("code", "Code"), ("", "Firefox"), ("soffice.bin", "")] {

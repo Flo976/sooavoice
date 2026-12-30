@@ -54,6 +54,11 @@ impl Typable {
         Ok(out)
     }
 
+    /// Symbole qui produit ce caractère. None : absent de la disposition.
+    pub fn keysym(&self, c: char) -> Option<u32> {
+        self.chars.get(&c).copied()
+    }
+
     /// Premier caractère de `text` absent de la disposition (None : tout est tapable).
     pub fn first_missing(&self, text: &str) -> Option<char> {
         text.chars().find(|c| !self.contains(*c))

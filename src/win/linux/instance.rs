@@ -1,7 +1,8 @@
 //! Instance unique, sous Linux et macOS : un verrou de fichier, que le système rend à la mort du
 //! processus, et un socket par lequel un autre lancement parle à l'instance en cours.
 //!
-//! Une demande par connexion, une ligne : « fenetre » (deuxième lancement) ou « quitter ». Réponse :
+//! Une demande par connexion, une ligne : « fenetre » (deuxième lancement) ou « quitter »,
+//! ou « basculer ». Réponse :
 //! « oui » si l'application l'a reçue, « pas encore » si elle démarre. « ici » demande seulement si
 //! quelqu'un est là.
 
@@ -23,6 +24,9 @@ pub enum Demande {
     Fenetre,
     /// `sooavoice quitter` : arrêt propre.
     Quitter,
+    /// `sooavoice basculer` : démarre ou arrête l'écoute, comme le raccourci. Pour un raccourci du bureau,
+    /// seul possible sous Wayland.
+    Basculer,
 }
 
 type Recevoir = Arc<dyn Fn(Demande) + Send + Sync>;
@@ -68,6 +72,12 @@ pub fn acquire(prevenir: bool) -> Result<Option<SingleInstance>> {
 /// Demande à l'instance en cours de s'arrêter proprement. Faux si elle n'a pas reçu la demande.
 pub fn ask_running_to_quit() -> bool {
     dossier().is_ok_and(|d| demander(&d, "quitter"))
+}
+
+/// Démarre ou arrête l'écoute de l'instance en cours. Faux si elle n'a pas reçu la demande.
+#[allow(dead_code)] // `sooavoice basculer`, à brancher dans main.rs
+pub fn basculer() -> bool {
+    dossier().is_ok_and(|d| demander(&d, "basculer"))
 }
 
 /// Vrai si une instance tourne et répond.
@@ -140,6 +150,7 @@ fn repondre(c: UnixStream, receveur: &Place) -> std::io::Result<()> {
     let demande = match ligne.trim_end() {
         "fenetre" => Some(Demande::Fenetre),
         "quitter" => Some(Demande::Quitter),
+        "basculer" => Some(Demande::Basculer),
         "ici" => None,
         _ => return Ok(()),
     };
@@ -199,6 +210,8 @@ mod tests {
         assert!(rx.is_empty());
         assert!(demander(&d, "quitter"));
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Demande::Quitter]);
+        assert!(demander(&d, "basculer"));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Demande::Basculer]);
         assert!(!demander(&d, "autre chose") && rx.is_empty());
         assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
         // Place rendue : on redevient la première instance.
@@ -213,7 +226,7 @@ mod tests {
         let d = dossier_d_essai("demarre");
         let receveur = Place::default();
         let _premiere = acquerir(&d, true, receveur.clone()).unwrap().unwrap();
-        assert!(!demander(&d, "quitter") && demander(&d, "ici"));
+        assert!(!demander(&d, "quitter") && !demander(&d, "basculer") && demander(&d, "ici"));
         // Prête pendant que l'autre lancement réessaie : la demande arrive.
         let (tx, rx) = crossbeam_channel::unbounded();
         let r = receveur.clone();

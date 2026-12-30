@@ -1,6 +1,9 @@
 //! Frappe sous X11 : vraies touches (XTEST), collage par Ctrl+V avec preuve de lecture. Mêmes garde-fous et
 //! même ordre que sous Windows. La crate contrôle en plus, avant chaque touche, la fenêtre, les touches
 //! tenues et la disposition : tout le texte lui est donné d'un coup, sans découpage ici.
+//!
+//! Sous Wayland, par le portail du bureau : la fenêtre est inconnue ([`foreground::de_wayland`]), donc ni fin
+//! de ligne ni tabulation, « Alefa » seulement si les terminaux sont autorisés, et jamais d'effacement.
 
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
@@ -64,19 +67,33 @@ pub fn inject_into(text: &str, settings: &InjectionSettings, target: &WindowInfo
     if text.is_empty() {
         return InjectOutcome::Typed { utf16_units: 0 };
     }
-    let refus = garde_fous(Some(target), Some(details), settings).err().or_else(|| terminal_refusal(settings, target, details));
+    let refus = garde_fous(Some(target), Some(details), settings).err().or_else(|| refus_terminal(settings, target, details, false));
     if let Some(r) = refus {
         return leave_in_clipboard(text, r, 0, 0);
     }
     // Terminal autorisé : jamais de fin de ligne ni de tabulation.
     let terminal = foreground::is_terminal(&target.process_name, &details.class);
     let text = if terminal { terminal_safe(text) } else { Cow::Borrowed(text) };
+    let maj = terminal && !foreground::de_wayland(details);
     // Un caractère sans touche, et plus de touche libre à lui prêter : à coller.
     if use_clipboard(&text, settings) || !tapable(&text) {
-        coller(&text, settings, target.hwnd, terminal)
+        coller(&text, settings, target.hwnd, maj)
     } else {
         taper(&text, target.hwnd)
     }
+}
+
+/// [`terminal_refusal`] ; sous Wayland, où n'importe quelle fenêtre peut être un terminal, pour Entrée
+/// seulement.
+fn refus_terminal(settings: &InjectionSettings, target: &WindowInfo, details: &TargetDetails, entree: bool) -> Option<NotTypedReason> {
+    if !foreground::de_wayland(details) {
+        return terminal_refusal(settings, target, details);
+    }
+    (entree && !settings.allow_terminals).then(|| {
+        NotTypedReason::SendInputRefused(
+            "sous Wayland, impossible de savoir si cette fenêtre est un terminal ; pour permettre Entrée partout : Dictée, Réglages rares, « Dicter aussi dans les fenêtres de commande »".into(),
+        )
+    })
 }
 
 /// Erreur : caractères tapés, et raison.
@@ -96,7 +113,7 @@ fn taper(text: &str, cible: isize) -> InjectOutcome {
 /// Collage, puis retour du contenu précédent, seulement après la preuve que la cible a lu le texte. Sans
 /// preuve, le texte reste dans le presse-papiers. Un contenu qui ne pourrait pas être rendu n'est pas
 /// remplacé : le texte est alors tapé, s'il peut l'être.
-fn coller(text: &str, settings: &InjectionSettings, cible: isize, terminal: bool) -> InjectOutcome {
+fn coller(text: &str, settings: &InjectionSettings, cible: isize, maj: bool) -> InjectOutcome {
     let prepare = presse_papiers::sauver().and_then(|s| Ok((s, presse_papiers::offrir(text)?)));
     let (sauvegarde, offre) = match prepare {
         Ok(p) => p,
@@ -110,7 +127,7 @@ fn coller(text: &str, settings: &InjectionSettings, cible: isize, terminal: bool
         let in_clipboard = presse_papiers::lire().is_ok_and(|t| t.as_deref() == Some(text));
         InjectOutcome::NotTyped(NotTyped { reason, typed_chars: 0, total_chars: text.chars().count(), in_clipboard })
     };
-    if let Err(r) = presser(cible, touche_coller(terminal)) {
+    if let Err(r) = presser(cible, touche_coller(maj)) {
         return echec(r);
     }
     if !offre.attendre_lecture(Instant::now() + LECTURE) {
@@ -124,8 +141,9 @@ fn coller(text: &str, settings: &InjectionSettings, cible: isize, terminal: bool
     InjectOutcome::Pasted
 }
 
-fn touche_coller(terminal: bool) -> Touche {
-    if terminal { Touche::CollerTerminal } else { Touche::Coller }
+/// `maj` : Ctrl+Maj+V, celui des terminaux.
+fn touche_coller(maj: bool) -> Touche {
+    if maj { Touche::CollerTerminal } else { Touche::Coller }
 }
 
 fn presser(cible: isize, t: Touche) -> Result<(), NotTypedReason> {
@@ -161,10 +179,11 @@ fn envoi_unique(
     let (Some(w), Some(d)) = (target, details) else {
         return Err(NotTypedReason::NoWindow);
     };
-    if let Some(r) = terminal_refusal(settings, w, d) {
+    let touche = touche(foreground::is_terminal(&w.process_name, &d.class) && !foreground::de_wayland(d));
+    if let Some(r) = refus_terminal(settings, w, d, touche == Touche::Entree) {
         return Err(r);
     }
-    presser(w.hwnd, touche(foreground::is_terminal(&w.process_name, &d.class)))
+    presser(w.hwnd, touche)
 }
 
 /// Fenêtre inconnue : refusée même si les terminaux sont autorisés.
@@ -206,6 +225,7 @@ pub fn provisoire_possible(settings: &InjectionSettings, target: &WindowInfo, de
         && foreground::empechement().is_none()
         && !foreground::modifiers_down()
         && foreground::refuse_reason(target, details).is_none()
+        && !foreground::de_wayland(details)
         && terminal_refusal(settings, target, details).is_none()
 }
 

@@ -32,6 +32,8 @@ pub(super) enum Reveil {
     Taches,
     /// Deuxième lancement : montrer la grande fenêtre.
     Fenetre,
+    /// `sooavoice basculer`.
+    Basculer,
     Quitter,
 }
 
@@ -45,6 +47,7 @@ thread_local! {
     static ENVOI: RefCell<Option<EventLoopProxy<Reveil>>> = const { RefCell::new(None) };
     static ARRET: Cell<bool> = const { Cell::new(false) };
     static SECONDE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    static BASCULE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static ECOUTES: RefCell<HashMap<WindowId, Ecoute>> = RefCell::default();
     static ECHEANCES: RefCell<Vec<(Instant, Tache)>> = const { RefCell::new(Vec::new()) };
     /// Vrai quand un réveil de l'App est déjà en file.
@@ -113,6 +116,12 @@ impl MsgWindow {
     pub fn create() -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
+            // Sous Wayland, une fenêtre ne peut ni choisir sa place, ni rester au-dessus : le bouton et les
+            // bulles passent par XWayland. Pas par une variable : les programmes lancés d'ici en hériteraient.
+            let wayland = *sooavoice_linux::session() == sooavoice_linux::Session::Portail;
+            if wayland && std::env::var_os("DISPLAY").is_some() && std::env::var_os("GDK_BACKEND").is_none() {
+                gtk::gdk::set_allowed_backends("x11");
+            }
             // tao s'arrête net sans écran ; GTK, lui, le dit.
             gtk::init().map_err(|_| anyhow::anyhow!("aucun écran graphique (DISPLAY ou WAYLAND_DISPLAY)"))?;
             // Nom des fenêtres pour le bureau : celui du fichier sooavoice.desktop.
@@ -134,6 +143,7 @@ impl MsgWindow {
         recevoir(move |d| {
             let r = match d {
                 Demande::Fenetre => Reveil::Fenetre,
+                Demande::Basculer => Reveil::Basculer,
                 Demande::Quitter => {
                     // Une question ouverte occupe la boucle : elle vaut un refus.
                     #[cfg(target_os = "linux")]
@@ -170,6 +180,12 @@ impl MsgWindow {
     pub fn on_second_instance(&self, f: Box<dyn Fn()>) {
         SECONDE.with(|s| *s.borrow_mut() = Some(f.into()));
     }
+
+    /// Appelé à chaque `sooavoice basculer`.
+    #[allow(dead_code)] // à brancher dans app.rs
+    pub fn on_basculer(&self, f: Box<dyn Fn()>) {
+        BASCULE.with(|s| *s.borrow_mut() = Some(f.into()));
+    }
 }
 
 /// Tourne jusqu'à [`quit`]. Rend le code de sortie : 1, boucle absente.
@@ -202,6 +218,12 @@ pub fn run(on_wake: &mut dyn FnMut(), on_tick: &mut dyn FnMut()) -> i32 {
             Event::UserEvent(Reveil::Quitter) => ARRET.set(true),
             Event::UserEvent(Reveil::Fenetre) | Event::Reopen { .. } => {
                 let f = SECONDE.with(|s| s.borrow().clone());
+                if let Some(f) = f {
+                    f();
+                }
+            }
+            Event::UserEvent(Reveil::Basculer) => {
+                let f = BASCULE.with(|s| s.borrow().clone());
                 if let Some(f) = f {
                     f();
                 }

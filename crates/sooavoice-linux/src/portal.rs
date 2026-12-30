@@ -1,13 +1,13 @@
-//! Wayland (GNOME, Ubuntu 25.10 et suivantes : plus de session X11) : frappe par le portail
+//! Wayland (GNOME, dont Ubuntu 25.10 et suivantes : plus de session X11 ; KDE) : frappe par le portail
 //! RemoteDesktop de xdg-desktop-portal, et temps d'inactivité par Mutter (IdleMonitor).
 //!
 //! Sous Wayland, un programme ne peut pas envoyer de frappes aux fenêtres des autres (xdotool /
 //! XTEST n'atteint que les fenêtres XWayland). Le portail RemoteDesktop est la voie officielle :
-//! GNOME demande une fois l'autorisation (« Autoriser le contrôle à distance ? »), puis un jeton
+//! le bureau demande une fois l'autorisation (« Autoriser le contrôle à distance ? »), puis un jeton
 //! (`portail.token`, 0600, dans le dossier donné par l'appelant, [`Jeton`]) la rappelle aux sessions suivantes
-//! sans nouvelle question. Pendant qu'une session est ouverte, GNOME affiche un témoin dans la
-//! barre du haut ; l'arrêter depuis ce témoin ferme la session : le relais en rouvre une (sans
-//! question, grâce au jeton) à la phrase suivante.
+//! sans nouvelle question (sous KDE : à condition d'y avoir permis de s'en souvenir). Pendant qu'une
+//! session est ouverte, GNOME affiche un témoin dans la barre du haut ; l'arrêter depuis ce témoin ferme la
+//! session : le relais en rouvre une (sans question, grâce au jeton) à la phrase suivante.
 //!
 //! Les symboles (keysyms) envoyés sont ceux de la disposition active (lue par XWayland,
 //! `keymap::Typable::keysyms`) : Mutter retrouve la touche et applique lui-même Maj ou AltGr.
@@ -27,7 +27,7 @@ pub const XK_SHIFT_L: u32 = 0xffe1;
 pub const XK_ALT_L: u32 = 0xffe9;
 pub const XK_BACKSPACE: u32 = 0xff08;
 
-/// Après un refus dans le dialogue de GNOME, pas de nouvelle question pendant ce délai (sinon
+/// Après un refus dans le dialogue du bureau, pas de nouvelle question pendant ce délai (sinon
 /// chaque phrase dictée rouvrirait le dialogue) : les phrases vont au presse-papiers.
 const REFUSAL_PAUSE: Duration = Duration::from_secs(300);
 
@@ -131,16 +131,20 @@ async fn open_async(token: Option<String>) -> Result<(Live, Option<String>), ash
     Ok((Live { proxy, session }, new_token))
 }
 
+const ABSENT: &str = "portail RemoteDesktop absent (GNOME : paquet xdg-desktop-portal-gnome ; KDE : xdg-desktop-portal-kde ; ailleurs, pas de frappe possible)";
+
 fn describe(e: &ashpd::Error) -> String {
     match e {
-        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => "autorisation refusée dans le dialogue de GNOME".into(),
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => "autorisation refusée dans la fenêtre du bureau".into(),
         ashpd::Error::NoResponse => "le portail n'a pas accordé le clavier".into(),
-        ashpd::Error::PortalNotFound(_) => "portail RemoteDesktop absent (paquet xdg-desktop-portal-gnome ?)".into(),
+        ashpd::Error::PortalNotFound(_) => ABSENT.into(),
+        // Pas de portail du tout, ou un portail sans RemoteDesktop.
+        e if ["ServiceUnknown", "NameHasNoOwner", "UnknownInterface", "UnknownMethod"].iter().any(|n| e.to_string().contains(n)) => ABSENT.into(),
         e => format!("portail RemoteDesktop : {e}"),
     }
 }
 
-/// Ouvre la session si besoin (dialogue de GNOME la première fois ; le verrou reste pris pendant
+/// Ouvre la session si besoin (dialogue du bureau la première fois ; le verrou reste pris pendant
 /// le dialogue : une phrase arrivée entre-temps attend la réponse).
 fn ensure(st: &mut State, jeton: &Jeton) -> Result<(), String> {
     if st.live.is_some() {
@@ -153,7 +157,7 @@ fn ensure(st: &mut State, jeton: &Jeton) -> Result<(), String> {
         Ok((live, token)) => {
             if let Some(t) = token {
                 if let Err(e) = save_token(jeton, &t) {
-                    (jeton.journal)(&format!("jeton du portail non enregistré ({e}) : GNOME redemandera l'autorisation"));
+                    (jeton.journal)(&format!("jeton du portail non enregistré ({e}) : le bureau redemandera l'autorisation"));
                 }
             }
             st.live = Some(live);
@@ -173,7 +177,7 @@ fn ensure(st: &mut State, jeton: &Jeton) -> Result<(), String> {
     }
 }
 
-/// Ouvre la session à l'avance (au démarrage du service) : le dialogue d'autorisation de GNOME,
+/// Ouvre la session à l'avance (au démarrage du service) : le dialogue d'autorisation du bureau,
 /// s'il doit apparaître, apparaît à l'ouverture de session plutôt qu'au milieu d'une dictée.
 pub fn prepare(jeton: &Jeton) -> Result<(), String> {
     ensure(&mut state(), jeton)
@@ -207,6 +211,36 @@ pub fn send(jeton: &Jeton, events: &[KeyEvent], delay: Duration) -> Result<(), S
     Ok(())
 }
 
+/// Session ouverte, d'après la dernière demande.
+pub fn ouverte() -> bool {
+    state().live.is_some()
+}
+
+/// Arrêt d'un envoi par [`send_open`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arret {
+    /// Événements partis avant l'arrêt. Zéro : la session n'existait plus, une autre peut être ouverte.
+    pub envoyes: usize,
+    pub raison: String,
+}
+
+/// Comme [`send`], mais n'ouvre jamais de session, donc jamais de dialogue, et dit combien d'événements
+/// sont partis.
+pub fn send_open(events: &[KeyEvent], delay: Duration) -> Result<(), Arret> {
+    let mut st = state();
+    for (envoyes, &e) in events.iter().enumerate() {
+        if envoyes > 0 && e.1 && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let r = st.live.as_ref().map_or_else(|| Err("session fermée".to_string()), |l| notify(l, e).map_err(|e| describe(&e)));
+        if let Err(raison) = r {
+            st.live = None;
+            return Err(Arret { envoyes, raison });
+        }
+    }
+    Ok(())
+}
+
 fn notify(live: &Live, (ks, down): KeyEvent) -> Result<(), ashpd::Error> {
     let state = if down { KeyState::Pressed } else { KeyState::Released };
     pollster::block_on(live.proxy.notify_keyboard_keysym(&live.session, ks as i32, state, Default::default()))
@@ -220,9 +254,9 @@ pub fn summary(jeton: &Jeton) -> String {
     } else if let Some(e) = &st.last_error {
         format!("pas de session RemoteDesktop ({e})")
     } else if load_token(jeton).is_some() {
-        "autorisation GNOME enregistrée (session ouverte à la première phrase)".into()
+        "autorisation du bureau enregistrée (session ouverte à la première phrase)".into()
     } else {
-        "autorisation GNOME pas encore donnée (dialogue à la première phrase)".into()
+        "autorisation du bureau pas encore donnée (dialogue à la première phrase)".into()
     }
 }
 

@@ -7,6 +7,9 @@ const FIN = document.documentElement.dataset.vue !== "principale";
 const AUTRE = window.autreVue;
 // Vrai hors de Windows, où manquent le mode pilote, la voix, le relais et l'exercice des commandes.
 const ailleurs = () => E.systeme !== "windows";
+// Session Wayland : ni raccourcis à nous, ni fenêtre connue, donc rien qui efface ou réécrit.
+const wayland = () => E.systeme === "linux" && !E.capacites.raccourcis_globaux;
+const SANS_WAYLAND = "Impossible sous Wayland : Sooavoice ne voit pas où est le curseur.";
 
 /* ---------- briques ---------- */
 const SVG = "http://www.w3.org/2000/svg";
@@ -271,13 +274,16 @@ function commandes() {
     el("table", {}, el("thead", {}, el("tr", {}, ["Dites", "Sooavoice", "Actif"].map((t) => el("th", { scope: "col" }, t)))),
       el("tbody", {}, COMMANDES.map(([cle, fr, enMg, effet]) => {
         const i = id();
+        const efface = wayland() && ["efface", "efface_tout", "corrige"].includes(cle);
+        const bloque = wayland() && cle === "entree" && !E.terminaux;
         const absent = mg && !enMg;
         return el("tr", {}, el("td", { id: i }, el("b", {}, (mg && enMg) || fr)),
-          el("td", {}, effet, absent && el("span", { class: "sp" }, " (français seulement)")),
-          el("td", {}, interrupteur("commande_" + cle, E.commandes[cle], { off: absent })(i)));
+          el("td", {}, effet, absent && el("span", { class: "sp" }, " (français seulement)"), efface && el("span", { class: "sp" }, " (impossible sous Wayland)"),
+            bloque && el("span", { class: "sp" }, " (à permettre dans Réglages rares)")),
+          el("td", {}, interrupteur("commande_" + cle, E.commandes[cle], { off: absent || efface })(i)));
       }))),
-    ligne("Nombre de mots effacés à chaque fois", liste("mots_effaces", E.commandes.mots, avec([3, 4, 5, 6].map((n) => [n, n + " mots"]), E.commandes.mots, pluriel(E.commandes.mots, "mot", "mots")), { off: !E.commandes.efface }),
-      { off: !E.commandes.efface, pourquoi: E.commandes.efface ? "" : "La commande qui efface est coupée.", mots: "fafao efface" }));
+    ligne("Nombre de mots effacés à chaque fois", liste("mots_effaces", E.commandes.mots, avec([3, 4, 5, 6].map((n) => [n, n + " mots"]), E.commandes.mots, pluriel(E.commandes.mots, "mot", "mots")), { off: !E.commandes.efface || wayland() }),
+      { off: !E.commandes.efface || wayland(), pourquoi: wayland() ? "Rien n'est effacé sous Wayland." : E.commandes.efface ? "" : "La commande qui efface est coupée.", mots: "fafao efface" }));
 }
 
 /* Vocabulaire */
@@ -304,7 +310,7 @@ const VOCABULAIRE = {
             el("button", { type: "button", "aria-label": "Retirer " + m, title: "Retirer", onclick: () => agir("retirer_mot", m) }, icone("croix", true)))))
         : carte(vide("Aucun mot pour le moment. Ajoutez un nom que Sooavoice écrit mal.")),
       el("p", { class: "sp apres" }, "Les plus récents sont en premier : ce sont les mieux reconnus.",
-        E.raccourcis.ajout && [" Ailleurs, sélectionnez un mot et faites ", touche(E.raccourcis.ajout), " pour l'ajouter."]),
+        E.raccourcis.ajout && !wayland() && [" Ailleurs, sélectionnez un mot et faites ", touche(E.raccourcis.ajout), " pour l'ajouter."]),
     ];
   },
   remplacements() {
@@ -650,7 +656,7 @@ const PAGES = {
           el("b", {}, l), el("small", {}, v === "pilote" && !E.pilote.disponible ? "Indisponible sur ce PC." : d)))),
       el("div", { class: "quick" },
         el("span", { class: "l" }, "Micro : " + nomMicro() + ". Langue : " + (E.malgache ? "malgache" : "français") + ". ", bouton("Changer", () => aller("dictee", "Micro"), "li sm")),
-        el("span", { id: c }, "Correction automatique"), interrupteur("correction_auto", E.correction_auto)(c)),
+        el("span", { id: c }, "Correction automatique"), interrupteur("correction_auto", E.correction_auto, { off: wayland() })(c)),
       el("div", { class: "cols" },
         el("section", {}, titre("Dernières dictées"),
           carte(dictees(), E.historique_actif && el("div", { class: "line" }, bouton("Voir tout l'historique", () => aller("historique"), "li sm")))),
@@ -676,18 +682,18 @@ const PAGES = {
         ligne("Langue de la dictée", choix("langue", E.malgache ? "mg" : "fr", [["fr", "Français"], ["mg", "Malgache"]], { off: enReunion() || E.malgache_charge }), {
           aide: E.malgache_charge ? "Chargement du malgache… Vous pouvez continuer en français." : "Le malgache prend environ 1 Go de mémoire au premier chargement.",
           pourquoi: enReunion() ? "Impossible à changer pendant une réunion." : "", mots: "malagasy francais" }),
-        ligne("Écrire pendant que je parle", interrupteur("apercu_direct", E.apercu_direct, { off: E.apercu_empeche }), { off: !!E.apercu_empeche, aide: "Les mots apparaissent au fur et à mesure.", pourquoi: E.apercu_empeche, mots: "frappe en direct temps réel aperçu" })),
+        ligne("Écrire pendant que je parle", interrupteur("apercu_direct", E.apercu_direct, { off: wayland() || E.apercu_empeche }), { off: wayland() || !!E.apercu_empeche, aide: "Les mots apparaissent au fur et à mesure.", pourquoi: wayland() ? SANS_WAYLAND : E.apercu_empeche, mots: "frappe en direct temps réel aperçu" })),
       titre("Correction automatique"),
       carte(
-        ligne("Corriger tout seul après une pause", interrupteur("correction_auto", E.correction_auto), { aide: "Fautes et accords. Une bulle permet d'annuler.", mots: "orthographe fautes amboary" }),
-        ligne("Attendre avant de corriger", liste("delai_silence", s, avec([1, 2, 3, 5, 10].map((n) => [n, pluriel(n, "seconde", "secondes")]), s, pluriel(s, "seconde", "secondes")), { off: !E.correction_auto }),
-          { off: !E.correction_auto, pourquoi: E.correction_auto ? "" : "La correction automatique est coupée.", mots: "délai silence" })),
+        ligne("Corriger tout seul après une pause", interrupteur("correction_auto", E.correction_auto, { off: wayland() }), { off: wayland(), aide: "Fautes et accords. Une bulle permet d'annuler.", pourquoi: wayland() ? SANS_WAYLAND : "", mots: "orthographe fautes amboary" }),
+        ligne("Attendre avant de corriger", liste("delai_silence", s, avec([1, 2, 3, 5, 10].map((n) => [n, pluriel(n, "seconde", "secondes")]), s, pluriel(s, "seconde", "secondes")), { off: !E.correction_auto || wayland() }),
+          { off: !E.correction_auto || wayland(), pourquoi: E.correction_auto || wayland() ? "" : "La correction automatique est coupée.", mots: "délai silence" })),
       titre("Commandes vocales"),
       commandes(),
       plie("rares-dictee", "Réglages rares", ailleurs() ? "fenêtres de commande, majuscules" : "apprentissage de votre voix, fenêtres de commande, majuscules", carte(
         !ailleurs() && ligne("Apprendre les commandes avec ma voix", contenu(bouton("Commencer…", () => demander({ titre: "Apprendre les commandes", texte: "Vous direz chaque mot cinq fois. Sooavoice se ferme pendant l'exercice, puis redémarre seul.", oui: "Commencer", faire: ouvrir("commandes") }), "", { disabled: enReunion() })),
           { aide: "Cinq essais par mot. Sooavoice se ferme, puis redémarre seul.", pourquoi: enReunion() ? "Impossible pendant une réunion." : "", mots: "entrainement voix apetaho fafao alefa amboary" }),
-        ligne("Dicter aussi dans les fenêtres de commande", interrupteur("terminaux", E.terminaux), { aide: ({ linux: "Terminal, Konsole…", mac: "Terminal, iTerm…" }[E.systeme] || "PowerShell, Terminal…") + " Attention : une phrase dictée pourrait y être exécutée.", mots: "console terminaux terminal" }),
+        ligne("Dicter aussi dans les fenêtres de commande", interrupteur("terminaux", E.terminaux), { aide: wayland() ? "Sous Wayland, Sooavoice ne sait pas dans quelle fenêtre il écrit : il écrit partout, sans jamais aller à la ligne. Ce réglage permet la commande « " + (E.malgache ? "Envoie" : "Alefa") + " ». Attention : dans un terminal, elle exécuterait la phrase." : ({ linux: "Terminal, Konsole…", mac: "Terminal, iTerm…" }[E.systeme] || "PowerShell, Terminal…") + " Attention : une phrase dictée pourrait y être exécutée.", mots: "console terminaux terminal" }),
         ligne("Continuer la phrase sans majuscule", interrupteur("suite_sans_majuscule", E.suite_sans_majuscule), { aide: "Quand vous reprenez au milieu d'une phrase.", mots: "casse continuation" }))),
     ];
   },
@@ -810,7 +816,8 @@ const PAGES = {
       carte(ligne(E.textes.demarrer, interrupteur("demarrage", E.demarrage), { aide: ailleurs() ? "Sooavoice attend sans ouvrir de fenêtre, micro coupé." : "Sooavoice attend près de l'horloge, micro coupé.", mots: "lancement session" })),
       titre("Fonctionnement"),
       carte(ligne("Vitesse de transcription", commande, { aide: vitesse, mots: "gpu moteur cpu carte graphique processeur" })),
-      plie("raccourcis", "Raccourcis clavier", "ils marchent dans toutes les applications",
+      wayland() ? plie("raccourcis", "Raccourcis clavier", "à régler dans votre bureau",
+        el("p", { class: "apres" }, "Sous Wayland, seul votre bureau peut donner un raccourci à Sooavoice. Dans ses réglages, page Clavier (GNOME) ou Raccourcis (KDE), ajoutez un raccourci personnalisé avec la commande ", el("b", {}, "sooavoice basculer"), ". Il démarre et arrête la dictée. Pour ajouter un mot, passez par la page Vocabulaire.")) : plie("raccourcis", "Raccourcis clavier", "ils marchent dans toutes les applications",
         carte(
           Object.keys(ACTIONS).filter((a) => a !== "pilote" || !ailleurs()).map(raccourci),
           !ailleurs() && ligne("Parler au mode pilote, touche maintenue", contenu(touche(k.touche), bouton("Modifier…", () => aller("pilote", "Touche à maintenir"), "sm", { "aria-label": "Modifier la touche du mode pilote" })), { mots: "clavier raccourci" })),

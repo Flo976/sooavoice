@@ -1,4 +1,5 @@
-//! Services de l'application. Hors d'une session X11, tout est refusé.
+//! Services de l'application. Sous X11, tout ; sous Wayland, la frappe et le presse-papiers seulement
+//! ([`portail`]) ; sans l'un ni l'autre, rien.
 //!
 //! Aucune de ces fonctions ne doit tourner sur le fil principal quand la fenêtre visée appartient à
 //! Sooavoice : c'est ce fil qui répond alors au presse-papiers et à la lecture du champ.
@@ -9,10 +10,12 @@ pub mod champ;
 mod clavier;
 pub mod fenetres;
 pub mod notification;
+pub mod portail;
 pub mod presse_papiers;
 pub mod saisies;
 mod serveur;
 pub mod session_bureau;
+mod wayland;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Touche {
@@ -60,13 +63,13 @@ pub enum Session {
     Aucune(String),
 }
 
-/// Lue une fois, au premier appel. `Portail` : Wayland, où [`bureau`] ne rend encore rien.
+/// Lue une fois, au premier appel. `Portail` : Wayland.
 pub fn session() -> &'static Session {
     static SESSION: std::sync::OnceLock<Session> = std::sync::OnceLock::new();
     SESSION.get_or_init(|| {
         let present = |nom| std::env::var_os(nom).is_some_and(|v| !v.is_empty());
         let genre = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
-        if wayland(present("WAYLAND_DISPLAY"), &genre) {
+        if sous_wayland(present("WAYLAND_DISPLAY"), &genre) {
             return Session::Portail;
         }
         match clavier::x11() {
@@ -78,7 +81,7 @@ pub fn session() -> &'static Session {
 
 /// WAYLAND_DISPLAY l'emporte : sous Wayland, DISPLAY existe aussi (XWayland), et XTEST n'atteindrait
 /// que les fenêtres de XWayland.
-fn wayland(affichage: bool, genre: &str) -> bool {
+fn sous_wayland(affichage: bool, genre: &str) -> bool {
     affichage || genre.eq_ignore_ascii_case("wayland")
 }
 
@@ -86,14 +89,24 @@ fn wayland(affichage: bool, genre: &str) -> bool {
 pub fn bureau() -> Option<&'static dyn Bureau> {
     match session() {
         Session::X11 => clavier::x11().as_ref().ok().map(|b| b as &dyn Bureau),
-        _ => None,
+        Session::Portail => Some(&portail::Portail),
+        Session::Aucune(_) => None,
     }
+}
+
+/// Ce que seule une session X11 permet : fenêtres, menus, frappes de l'utilisateur. Sous Wayland, XWayland
+/// répondrait, mais pour ses seules fenêtres.
+fn x11_entier() -> Option<&'static clavier::X11> {
+    if *session() == Session::X11 { clavier::x11().as_ref().ok() } else { None }
 }
 
 /// Faux : un caractère manque au clavier et il n'y a plus de touche libre pour lui (ou la disposition est
 /// illisible). Rien ne serait tapé : ce texte est à coller.
 pub fn tapable(texte: &str) -> bool {
-    matches!(session(), Session::X11) && clavier::x11().as_ref().is_ok_and(|b| b.tapable(texte))
+    match session() {
+        Session::Portail => portail::tapable(texte),
+        _ => x11_entier().is_some_and(|b| b.tapable(texte)),
+    }
 }
 
 /// Terminaux que le relais ne nomme pas.
@@ -127,10 +140,7 @@ pub fn est_bureau_distant(noms: &[&str]) -> bool {
 
 /// Un menu est ouvert : il recevrait les touches. None : illisible.
 pub fn menu_ouvert() -> Option<bool> {
-    match session() {
-        Session::X11 => clavier::x11().as_ref().ok()?.menu_ouvert(),
-        _ => None,
-    }
+    x11_entier()?.menu_ouvert()
 }
 
 #[cfg(test)]
@@ -139,10 +149,10 @@ mod tests {
 
     #[test]
     fn wayland_l_emporte() {
-        assert!(wayland(true, "x11"), "XDG_SESSION_TYPE périmé");
-        assert!(wayland(false, "Wayland"));
-        assert!(!wayland(false, "x11"));
-        assert!(!wayland(false, ""));
+        assert!(sous_wayland(true, "x11"), "XDG_SESSION_TYPE périmé");
+        assert!(sous_wayland(false, "Wayland"));
+        assert!(!sous_wayland(false, "x11"));
+        assert!(!sous_wayland(false, ""));
     }
 
     #[test]
