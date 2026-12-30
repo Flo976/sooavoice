@@ -296,7 +296,7 @@ pub mod bureau {
     use gtk::{gio, glib};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
     /// Toujours écrite aussi sur la sortie d'erreur.
@@ -442,12 +442,39 @@ pub mod bureau {
         }
     }
 
-    /// Préférence commune à GNOME, KDE et aux autres. Un portail muet n'est plus interrogé.
+    /// Préférence commune à GNOME, KDE et aux autres, lue sur un autre fil : le portail est lent à
+    /// l'ouverture de la session, et l'interface dessine. Seule la première lecture est attendue, un peu.
+    /// Un échec garde la dernière réponse, et le portail est laissé tranquille un moment.
     fn selon_le_portail() -> Option<u32> {
-        static MUET: AtomicBool = AtomicBool::new(false);
-        if MUET.load(Ordering::Relaxed) {
-            return None;
+        #[derive(Default)]
+        struct Etat {
+            valeur: Option<u32>,
+            en_cours: bool,
+            pas_avant: Option<Instant>,
         }
+        static ETAT: Mutex<Etat> = Mutex::new(Etat { valeur: None, en_cours: false, pas_avant: None });
+        static LU: Condvar = Condvar::new();
+        let verrou = || ETAT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut e = verrou();
+        let premiere = e.pas_avant.is_none() && !e.en_cours;
+        if !e.en_cours && e.pas_avant.is_none_or(|t| Instant::now() >= t) {
+            let lire = move || {
+                let v = lire_le_portail();
+                let mut e = verrou();
+                e.en_cours = false;
+                e.valeur = v.or(e.valeur);
+                e.pas_avant = Some(Instant::now() + if v.is_some() { Duration::ZERO } else { Duration::from_secs(30) });
+                LU.notify_all();
+            };
+            e.en_cours = std::thread::Builder::new().name("sv-theme".into()).spawn(lire).is_ok();
+        }
+        if premiere {
+            e = LU.wait_timeout_while(e, Duration::from_millis(300), |e| e.en_cours).unwrap_or_else(|p| p.into_inner()).0;
+        }
+        e.valeur
+    }
+
+    fn lire_le_portail() -> Option<u32> {
         let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
         let r = bus.call_sync(
             Some("org.freedesktop.portal.Desktop"),
@@ -457,7 +484,7 @@ pub mod bureau {
             Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
             None,
             gio::DBusCallFlags::NONE,
-            1000,
+            5000,
             gio::Cancellable::NONE,
         );
         match r {
@@ -470,9 +497,7 @@ pub mod bureau {
                 v.get::<u32>()
             }
             Err(e) => {
-                if e.matches(gio::IOErrorEnum::TimedOut) {
-                    MUET.store(true, Ordering::Relaxed);
-                }
+                tracing::debug!("thème du portail : {e}");
                 None
             }
         }
@@ -567,6 +592,23 @@ mod essais {
                 Err(e) => std::fs::write(f(), format!("{e:#}")).unwrap(),
                 Ok(_) => panic!("protégé sans trousseau"),
             },
+            // Le fil de l'interface n'attend pas l'utilisateur, même en demandant plusieurs voix.
+            Some("trousseau muet") => {
+                secret::fil_de_l_interface();
+                let faux = [&b"SVS1"[..], &[0; 40]].concat();
+                let t = std::time::Instant::now();
+                for _ in 0..20 {
+                    let e = format!("{:#}", secret::ouvrir(Usage::Empreintes, &faux).unwrap_err());
+                    assert!(e.contains("ne répond pas"), "{e}");
+                }
+                assert!(secret::proteger(Usage::Empreintes, b"x").is_err());
+                assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+                // Un autre fil laisse à l'utilisateur le temps de taper son mot de passe.
+                let autre = std::thread::spawn(move || secret::ouvrir(Usage::Empreintes, &faux).is_ok());
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                assert!(!autre.is_finished());
+                std::fs::write(f(), "libre").unwrap();
+            }
             Some("relire") => assert_eq!(secret::ouvrir(Usage::Empreintes, &std::fs::read(f()).unwrap()).unwrap(), b"entre deux lancements"),
             _ => {}
         }
@@ -588,6 +630,23 @@ mod essais {
         let message = std::fs::read_to_string(&f).unwrap_or_default();
         let _ = std::fs::remove_file(&f);
         assert!(s.success() && message.contains("aucun trousseau"), "{message}");
+    }
+
+    /// Un service qui accepte la connexion sans jamais répondre, comme un trousseau qui attend son mot
+    /// de passe.
+    #[test]
+    fn trousseau_muet_ne_fige_pas_l_interface() {
+        let (f, s) = (fichier("trousseau-muet"), fichier("bus-muet"));
+        let _muet = std::os::unix::net::UnixListener::bind(&s).unwrap();
+        let r = role(module_path!(), "role_du_trousseau", "trousseau muet")
+            .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}", s.display()))
+            .env("SOOAVOICE_ESSAI_FICHIER", &f)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        let fini = std::fs::read_to_string(&f).unwrap_or_default();
+        let _ = (std::fs::remove_file(&f), std::fs::remove_file(&s));
+        assert!(r.success() && fini == "libre");
     }
 
     /// Avec un vrai trousseau : bac.sh --trousseau.

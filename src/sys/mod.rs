@@ -37,6 +37,8 @@ pub mod secret {
         Relais,
         Empreintes,
     }
+    #[cfg(unix)]
+    pub use super::systeme::secret::fil_de_l_interface;
     pub use super::systeme::secret::{ouvrir, proteger};
 }
 

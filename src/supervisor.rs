@@ -402,8 +402,8 @@ mod tests_linux {
             }
         }
         let s = s.unwrap();
-        drop(e);
-        std::thread::sleep(Duration::from_millis(300));
+        // Comme `LiveSession` à sa disparition : la file est vidée, les fichiers sont fermés.
+        e.finish().unwrap();
         noter(&format!("arrêt propre {s}"));
         // Fin de l'application : le serveur, lui, n'est arrêté que par le gardien.
         std::process::exit(0);

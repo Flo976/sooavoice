@@ -33,9 +33,8 @@ pub mod secret {
     use anyhow::{Context, Result, anyhow, bail};
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+    use std::thread::ThreadId;
     use std::time::{Duration, Instant};
 
     pub type Cle = [u8; 32];
@@ -82,72 +81,88 @@ pub mod secret {
 
     /// Le système peut demander le mot de passe du trousseau : le temps de le taper.
     const DELAI: Duration = Duration::from_secs(30);
+    /// Sur le fil de l'interface, assez pour un trousseau ouvert, jamais pour attendre l'utilisateur : une
+    /// réunion doit commencer à enregistrer. La demande continue sans nous, la clé servira ensuite.
+    const DELAI_INTERFACE: Duration = Duration::from_millis(400);
     /// Après un échec, pas de nouvelle demande pendant ce temps : une liste de vingt voix ne doit pas
     /// ouvrir vingt fois la même fenêtre.
     const REPIT: Duration = Duration::from_secs(10);
-
-    static CLE: Mutex<Option<Cle>> = Mutex::new(None);
-    static ECHEC: Mutex<Option<(Instant, String)>> = Mutex::new(None);
-    /// Une demande a dépassé [`DELAI`] et attend toujours.
-    static EN_ATTENTE: AtomicBool = AtomicBool::new(false);
     const ATTENTE: &str = "le trousseau du système ne répond pas : une fenêtre attend peut-être son mot de passe";
+
+    #[derive(Default)]
+    struct Etat {
+        cle: Option<Cle>,
+        /// Début de la demande en cours.
+        demande: Option<Instant>,
+        echec: Option<(Instant, String)>,
+    }
+
+    static ETAT: Mutex<Etat> = Mutex::new(Etat { cle: None, demande: None, echec: None });
+    static REPONSE: Condvar = Condvar::new();
+    static INTERFACE: OnceLock<ThreadId> = OnceLock::new();
+
+    fn etat() -> MutexGuard<'static, Etat> {
+        ETAT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ce fil est celui de l'interface : le trousseau ne l'arrêtera pas.
+    pub fn fil_de_l_interface() {
+        let _ = INTERFACE.set(std::thread::current().id());
+    }
 
     /// La clé du trousseau, demandée une fois par lancement. `creer` : la fabriquer si elle n'existe pas.
     fn cle(creer: bool) -> Result<Cle> {
-        if let Ok(c) = CLE.try_lock()
-            && let Some(c) = *c
-        {
-            return Ok(c);
-        }
-        if EN_ATTENTE.load(Ordering::SeqCst) {
-            bail!(ATTENTE);
-        }
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("sv-trousseau".into())
-            .spawn(move || {
-                let _ = tx.send(chercher(creer));
-                EN_ATTENTE.store(false, Ordering::SeqCst);
-            })
-            .context("fil du trousseau")?;
-        match rx.recv_timeout(DELAI) {
-            Ok(r) => r,
-            Err(_) => {
-                EN_ATTENTE.store(true, Ordering::SeqCst);
-                // Réponse arrivée entre-temps : le fil a pu baisser le drapeau avant qu'on le lève.
-                if let Ok(r) = rx.try_recv() {
-                    EN_ATTENTE.store(false, Ordering::SeqCst);
-                    return r;
-                }
-                bail!(ATTENTE)
+        let delai = if INTERFACE.get() == Some(&std::thread::current().id()) { DELAI_INTERFACE } else { DELAI };
+        let mut e = etat();
+        let mut attendu = false;
+        loop {
+            if let Some(c) = e.cle {
+                return Ok(c);
             }
+            // Compté depuis le début de la demande : vingt voix n'attendent pas vingt fois.
+            if let Some(debut) = e.demande {
+                let reste = delai.saturating_sub(debut.elapsed());
+                if reste.is_zero() {
+                    bail!(ATTENTE);
+                }
+                e = REPONSE.wait_timeout(e, reste).unwrap_or_else(|p| p.into_inner()).0;
+                attendu = true;
+                continue;
+            }
+            if let Some((quand, raison)) = &e.echec
+                && quand.elapsed() < REPIT
+            {
+                bail!(raison.clone());
+            }
+            // Demande finie sans clé ni échec : le trousseau n'en a pas, et personne ne devait la créer.
+            if attendu && !creer {
+                bail!("la clé de Sooavoice n'est pas dans le trousseau de ce compte");
+            }
+            // Une demande à la fois : deux premières fois ne fabriquent pas deux clés.
+            std::thread::Builder::new()
+                .name("sv-trousseau".into())
+                .spawn(move || {
+                    let r = std::panic::catch_unwind(|| chercher(creer)).unwrap_or_else(|_| Err(anyhow!("trousseau : erreur interne")));
+                    let mut e = etat();
+                    e.demande = None;
+                    e.echec = r.as_ref().err().map(|r| (Instant::now(), format!("{r:#}")));
+                    e.cle = r.unwrap_or_default();
+                    REPONSE.notify_all();
+                })
+                .context("fil du trousseau")?;
+            e.demande = Some(Instant::now());
         }
     }
 
-    fn chercher(creer: bool) -> Result<Cle> {
-        // Un fil à la fois : deux premières demandes ne fabriquent pas deux clés.
-        let mut gardee = CLE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = *gardee {
-            return Ok(c);
-        }
-        let mut echec = ECHEC.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((quand, raison)) = &*echec
-            && quand.elapsed() < REPIT
-        {
-            bail!(raison.clone());
-        }
-        let trouvee = trousseau::lire().and_then(|c| match c {
+    fn chercher(creer: bool) -> Result<Option<Cle>> {
+        match trousseau::lire()? {
             None if creer => {
                 let mut c = [0u8; 32];
                 getrandom::getrandom(&mut c).map_err(|e| anyhow!("générateur aléatoire : {e}"))?;
                 trousseau::creer(&c).map(Some)
             }
             c => Ok(c),
-        });
-        *echec = trouvee.as_ref().err().map(|e| (Instant::now(), format!("{e:#}")));
-        let c = trouvee?.context("la clé de Sooavoice n'est pas dans le trousseau de ce compte")?;
-        *gardee = Some(c);
-        Ok(c)
+        }
     }
 }
 
@@ -157,8 +172,8 @@ pub mod processus {
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     /// Vrai si un processus de ce PID existe encore, même à un autre utilisateur.
@@ -434,20 +449,23 @@ pub mod processus {
     struct Lien {
         processus: Option<Child>,
         socket: BufReader<UnixStream>,
+        /// Réponses pas encore lues, à des ordres dont on n'a pas attendu la fin.
+        en_retard: u32,
     }
 
-    /// Un seul gardien par application, lancé au premier besoin.
-    static LIEN: Mutex<Option<Lien>> = Mutex::new(None);
+    /// Le gardien des prochains liens, lancé au premier besoin. Un gardien trop lent est remplacé ici,
+    /// mais ses propres liens le gardent : ses enfants ne sont pas arrêtés pour autant.
+    static LIEN: Mutex<Option<Arc<Mutex<Lien>>>> = Mutex::new(None);
     /// Lancement du programme compris.
     const DELAI_LANCEMENT: Duration = Duration::from_secs(10);
-    const DELAI_REPONSE: Duration = Duration::from_secs(2);
+    const DELAI_REPONSE: Duration = Duration::from_secs(5);
 
     impl Lien {
         fn lancer() -> io::Result<Self> {
             // Les deux bouts se ferment dans tout autre processus lancé d'ici (CLOEXEC).
             let (ici, la_bas) = UnixStream::pair()?;
             let processus = commande_du_gardien()?.stdin(OwnedFd::from(la_bas)).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-            let mut l = Self { processus: Some(processus), socket: BufReader::new(ici) };
+            let mut l = Self { processus: Some(processus), socket: BufReader::new(ici), en_retard: 0 };
             l.socket.get_ref().set_read_timeout(Some(DELAI_LANCEMENT))?;
             l.demander("?")?;
             l.socket.get_ref().set_read_timeout(Some(DELAI_REPONSE))?;
@@ -456,12 +474,19 @@ pub mod processus {
 
         fn demander(&mut self, ordre: &str) -> io::Result<bool> {
             self.socket.get_mut().write_all(format!("{ordre}\n").as_bytes())?;
-            let mut r = String::new();
-            self.socket.read_line(&mut r)?;
-            match r.as_str() {
-                "1\n" => Ok(true),
-                "0\n" => Ok(false),
-                _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "le gardien s'est arrêté")),
+            self.en_retard += 1;
+            loop {
+                let mut r = String::new();
+                self.socket.read_line(&mut r)?;
+                let fait = match r.as_str() {
+                    "1\n" => true,
+                    "0\n" => false,
+                    _ => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "le gardien s'est arrêté")),
+                };
+                self.en_retard -= 1;
+                if self.en_retard == 0 {
+                    return Ok(fait);
+                }
             }
         }
     }
@@ -492,20 +517,8 @@ pub mod processus {
         Ok(super::essais::gardien_d_essai())
     }
 
-    /// Envoie un ordre au gardien en cours. Un gardien qui ne répond plus est abandonné.
-    fn ordonner(lien: &mut Option<Lien>, ordre: &str) -> io::Result<bool> {
-        let r = match lien.as_mut() {
-            Some(l) => l.demander(ordre),
-            None => return Err(io::Error::new(io::ErrorKind::NotConnected, "le gardien s'est arrêté")),
-        };
-        if r.is_err() {
-            *lien = None;
-        }
-        r
-    }
-
-    fn verrou() -> std::sync::MutexGuard<'static, Option<Lien>> {
-        LIEN.lock().unwrap_or_else(|e| e.into_inner())
+    fn ordonner(lien: &Mutex<Lien>, ordre: &str) -> io::Result<bool> {
+        lien.lock().unwrap_or_else(|e| e.into_inner()).demander(ordre)
     }
 
     /// Processus arrêtés avec l'application, même tuée de force, ou dès que ce lien disparaît. Seuls les
@@ -515,6 +528,7 @@ pub mod processus {
     /// son inscription.
     pub struct LienEnfants {
         numero: u64,
+        gardien: Arc<Mutex<Lien>>,
         #[cfg(test)]
         inscrits: Mutex<Vec<u32>>,
     }
@@ -522,20 +536,22 @@ pub mod processus {
     impl LienEnfants {
         pub fn new() -> io::Result<Self> {
             static SUIVANT: AtomicU64 = AtomicU64::new(1);
-            let mut l = verrou();
-            // Le gardien précédent a pu être tué.
-            if ordonner(&mut l, "?").is_err() {
-                *l = Some(Lien::lancer()?);
-            }
+            let mut l = LIEN.lock().unwrap_or_else(|e| e.into_inner());
+            // Le gardien précédent a pu être tué, ou ne plus suivre sur une machine très chargée.
+            let gardien = match l.as_ref().filter(|g| ordonner(g, "?").is_ok()) {
+                Some(g) => g.clone(),
+                None => l.insert(Arc::new(Mutex::new(Lien::lancer()?))).clone(),
+            };
             Ok(Self {
                 numero: SUIVANT.fetch_add(1, Ordering::Relaxed),
+                gardien,
                 #[cfg(test)]
                 inscrits: Mutex::default(),
             })
         }
 
         pub fn assign(&self, enfant: &Child) -> io::Result<()> {
-            if !ordonner(&mut verrou(), &format!("+ {} {}", self.numero, enfant.id()))? {
+            if !ordonner(&self.gardien, &format!("+ {} {}", self.numero, enfant.id()))? {
                 return Err(io::Error::other("le gardien n'a pas trouvé ce processus"));
             }
             #[cfg(test)]
@@ -548,8 +564,14 @@ pub mod processus {
             self.inscrits.lock().unwrap().contains(&enfant.id())
         }
 
+        /// Numéro du gardien de ce lien.
+        #[cfg(test)]
+        pub fn gardien(&self) -> u32 {
+            self.gardien.lock().unwrap().processus.as_ref().unwrap().id()
+        }
+
         pub fn terminate(&self) -> bool {
-            ordonner(&mut verrou(), &format!("- {}", self.numero)).unwrap_or(false)
+            ordonner(&self.gardien, &format!("- {}", self.numero)).unwrap_or(false)
         }
     }
 
@@ -664,6 +686,45 @@ mod essais {
         assert!(libre.try_wait().unwrap().is_none());
         libre.kill().unwrap();
         libre.wait().unwrap();
+    }
+
+    /// Un gardien arrêté un moment, comme sur une machine très chargée : un nouveau lien en prend un
+    /// autre, les enfants du premier vivent, et son lien les commande encore ensuite. Dans une copie à
+    /// part : les autres essais partagent leur gardien.
+    #[test]
+    fn gardien_lent_garde_ses_enfants() {
+        if mon_role().as_deref() != Some("gardien lent") {
+            let s = role(module_path!(), "gardien_lent_garde_ses_enfants", "gardien lent").stdout(Stdio::null()).status().unwrap();
+            assert!(s.success());
+            return;
+        }
+        let signal = |pid: u32, s| {
+            // SAFETY : le gardien lancé par cet essai.
+            assert_eq!(unsafe { libc::kill(pid as i32, s) }, 0);
+        };
+        let a = LienEnfants::new().unwrap();
+        let (mut a1, mut a2, mut b1) = (dormeur(), dormeur(), dormeur());
+        a.assign(&a1).unwrap();
+        signal(a.gardien(), libc::SIGSTOP);
+        // L'arrêt n'est complet qu'à son annonce : d'ici là, un de ses fils peut encore répondre.
+        let mut etat = 0;
+        // SAFETY : enfant de ce processus ; WUNTRACED annonce son arrêt sans prendre son code de sortie.
+        assert_eq!(unsafe { libc::waitpid(a.gardien() as i32, &mut etat, libc::WUNTRACED) }, a.gardien() as i32);
+        assert!(libc::WIFSTOPPED(etat));
+        let b = LienEnfants::new().unwrap();
+        assert_ne!(a.gardien(), b.gardien());
+        b.assign(&b1).unwrap();
+        signal(a.gardien(), libc::SIGCONT);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(a1.try_wait().unwrap().is_none(), "enfant du gardien lent arrêté");
+        // Les réponses en retard ne passent pas pour celles des nouveaux ordres.
+        a.assign(&a2).unwrap();
+        assert!(a.terminate());
+        assert!(!a1.wait().unwrap().success() && !a2.wait().unwrap().success());
+        assert!(b1.try_wait().unwrap().is_none());
+        drop(b);
+        assert!(!b1.wait().unwrap().success());
+        std::process::exit(0);
     }
 
     #[test]

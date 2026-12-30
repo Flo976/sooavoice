@@ -2276,6 +2276,9 @@ use reglages::{Commande, ouvrir_dossier};
 /// Lance l'application (mode normal). Renvoie le code de sortie. `ouvrir` : lancée par l'utilisateur,
 /// elle montre sa grande fenêtre.
 pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Result<i32> {
+    // Un trousseau fermé ne doit pas figer les fenêtres.
+    #[cfg(unix)]
+    crate::sys::secret::fil_de_l_interface();
     // 1. Instance unique : la 2e instance prévient la 1re (bulle) et s'arrête.
     let Some(_instance) = instance::acquire(!autostart_flag)? else {
         return Ok(0);
@@ -2390,8 +2393,9 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         Ok(a) => (Some(a), None),
         Err(e) => {
             let msg = format!(
-                "modèle VAD introuvable ou invalide ({}) : lancer scripts\\fetch-models.ps1 ({e:#})",
-                vad_path.display()
+                "modèle VAD introuvable ou invalide ({}) : {} ({e:#})",
+                vad_path.display(),
+                crate::engine::OBTENIR_LES_MODELES
             );
             error!("{msg}");
             (None, Some(msg))
@@ -2623,6 +2627,14 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
             }
         }
     };
+    // Un signal d'arrêt vaut une fin de session : une réunion en cours garde son enregistrement.
+    #[cfg(unix)]
+    {
+        let s = sink.clone();
+        if let Err(e) = crate::supervisor::sur_arret(move |_| s.send(AppEvent::FinDeSession)) {
+            warn!("signaux d'arrêt non suivis : {e}");
+        }
+    }
     let a1 = app.clone();
     let a2 = app.clone();
     let mut on_wake = move || {
@@ -3130,6 +3142,12 @@ impl App {
                 dialogs::open_add_word(Some(&t), &words, self.sink.clone());
             }
             AppEvent::SessionLocked(locked) => self.on_session_lock(locked),
+            #[cfg(unix)]
+            AppEvent::FinDeSession => {
+                info!("signal d'arrêt reçu : arrêt rapide");
+                self.shutdown_now();
+                msgloop::quit();
+            }
             AppEvent::Hotkey(HotkeyAction::AddSelectionToVocab) => self.capture_selection(),
             AppEvent::Menu(m) => self.on_menu(m),
             AppEvent::Float(FloatEvent::ToggleCorrectionAuto) => self.toggle_correction_auto(),
@@ -3476,8 +3494,9 @@ impl App {
             }
             Err(e) => {
                 let msg = format!(
-                    "modèle VAD introuvable ou invalide ({}) : lancer scripts\\fetch-models.ps1 ({e:#})",
-                    self.vad_path.display()
+                    "modèle VAD introuvable ou invalide ({}) : {} ({e:#})",
+                    self.vad_path.display(),
+                    crate::engine::OBTENIR_LES_MODELES
                 );
                 self.audio_unavailable = Some(msg);
             }
@@ -4726,14 +4745,38 @@ impl App {
         if applied.consent_without_name > 0 {
             toast::show("Voix non mémorisée : un nom est nécessaire.", ToastKind::Warning);
         }
-        let mut remembered = 0;
-        for r in &applied.remember {
-            let Ok(store) = &store else { break };
-            match store.remember(&r.name, r.matched_id.as_deref(), &r.embedding, &fin.out.embedding_model) {
-                Ok(_) => remembered += 1,
-                Err(err) => toast::show(&format!("Empreinte non enregistrée : {err:#}"), ToastKind::Error),
+        #[cfg(windows)]
+        let remembered = {
+            let mut n = 0;
+            for r in &applied.remember {
+                let Ok(store) = &store else { break };
+                match store.remember(&r.name, r.matched_id.as_deref(), &r.embedding, &fin.out.embedding_model) {
+                    Ok(_) => n += 1,
+                    Err(err) => toast::show(&format!("Empreinte non enregistrée : {err:#}"), ToastKind::Error),
+                }
             }
-        }
+            n
+        };
+        // Le trousseau peut attendre son mot de passe : l'enregistrement se fait et s'annonce à part.
+        #[cfg(unix)]
+        let remembered = {
+            let (voix, modele, sink) = (applied.remember.clone(), fin.out.embedding_model.clone(), self.sink.clone());
+            if !voix.is_empty() {
+                let fil = std::thread::Builder::new().name("sv-empreintes".into()).spawn(move || {
+                    let faites = store.and_then(|s| voix.iter().try_for_each(|r| s.remember(&r.name, r.matched_id.as_deref(), &r.embedding, &modele).map(|_| ())));
+                    let (text, kind) = match faites {
+                        Ok(()) if voix.len() == 1 => ("Une voix mémorisée.".to_string(), ToastKind::Info),
+                        Ok(()) => ("Voix mémorisées.".to_string(), ToastKind::Info),
+                        Err(e) => (format!("Empreinte non enregistrée : {e:#}"), ToastKind::Error),
+                    };
+                    sink.send(AppEvent::Notify { text, kind });
+                });
+                if let Err(e) = fil {
+                    toast::show(&format!("Empreinte non enregistrée : {e}"), ToastKind::Error);
+                }
+            }
+            0
+        };
         if applied.merged > 0 {
             info!(fusionnes = applied.merged, "intervenants de même nom fusionnés");
         }

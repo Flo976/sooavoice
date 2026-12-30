@@ -22,16 +22,18 @@ pub fn set_enabled(on: bool) -> Result<()> {
     regler(&fichier()?, &std::env::current_exe().context("chemin du programme")?, on)
 }
 
-/// Au lancement : l'inscription n'est réécrite que si le programme qu'elle désigne n'existe plus.
+/// Au lancement : l'inscription n'est réécrite que si elle est active et que le programme qu'elle désigne
+/// n'existe plus. Une désactivation faite dans le bureau reste, une ligne arrangée à la main aussi.
 pub fn refresh_if_missing() -> Result<Option<RunKeyCheck>> {
     rafraichir(&fichier()?, &std::env::current_exe().context("chemin du programme")?)
 }
 
 fn rafraichir(f: &Path, exe: &Path) -> Result<Option<RunKeyCheck>> {
-    let Some(t) = lire(f)? else { return Ok(None) };
+    let Some(t) = lire(f)?.filter(|t| actif(t)) else { return Ok(None) };
     let etat = match valeur(&t, "Exec").and_then(programme) {
         Some(p) if p == exe => RunKeyCheck::Current,
-        Some(p) if p.is_file() => RunKeyCheck::OtherExisting(p),
+        // « env VAR=… sooavoice », par exemple : ce nom est cherché dans PATH, pas ici.
+        Some(p) if !p.is_absolute() || p.is_file() => RunKeyCheck::OtherExisting(p),
         p => RunKeyCheck::Missing(p.unwrap_or_default()),
     };
     if matches!(etat, RunKeyCheck::Missing(_)) {
@@ -184,6 +186,15 @@ mod tests {
         assert_eq!(rafraichir(&f, &autre).unwrap(), Some(RunKeyCheck::Missing(exe.clone())));
         assert_eq!(rafraichir(&f, &autre).unwrap(), Some(RunKeyCheck::Current));
         assert!(regler(&f, &exe, true).is_err(), "programme absent");
+        // Désactivé dans le bureau, puis programme déplacé : rien n'est réactivé.
+        let coupe = contenu("/nulle/part/sooavoice").replace("enabled=true", "enabled=false");
+        // Ligne arrangée à la main : gardée.
+        let a_la_main = contenu("/x").replace("\"/x\"", "env GDK_BACKEND=x11 /nulle/part/sooavoice");
+        for (t, attendu) in [(coupe, None), (a_la_main, Some(RunKeyCheck::OtherExisting("env".into())))] {
+            std::fs::write(&f, &t).unwrap();
+            assert_eq!(rafraichir(&f, &autre).unwrap(), attendu);
+            assert_eq!(lire(&f).unwrap().unwrap(), t);
+        }
         regler(&f, &autre, false).unwrap();
         regler(&f, &autre, false).unwrap();
         assert!(!f.exists());

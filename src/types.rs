@@ -783,6 +783,9 @@ pub enum AppEvent {
     SelectionCaptured(String),
     /// Session verrouillée / déconnectée (true) ou rouverte (false).
     SessionLocked(bool),
+    /// SIGTERM, SIGINT ou SIGHUP (surveillant, fin de session, terminal) : arrêt propre, sans question.
+    #[cfg(unix)]
+    FinDeSession,
     /// Mode réunion : phrase transcrite en direct.
     MeetingLive(Transcript),
     /// Mode réunion : événement d'une des deux captures.

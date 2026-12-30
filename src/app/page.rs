@@ -387,6 +387,25 @@ impl App {
         });
     }
 
+    /// La liste arrive par événement : le trousseau peut attendre son mot de passe.
+    #[cfg(unix)]
+    fn donner_voix(&self) {
+        let sink = self.sink.clone();
+        let fil = std::thread::Builder::new().name("sv-voix-liste".into()).spawn(move || {
+            match meeting::voiceprint::default_dir().and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d)) {
+                Ok(s) => {
+                    let d = pont::donnees("voix", &donnees::voix(&s.list().0, chrono::Local::now().date_naive()));
+                    sink.send(AppEvent::Principale(Evenement::Donnees(d)));
+                }
+                Err(e) => warn!("voix mémorisées : {e:#}"),
+            }
+        });
+        if let Err(e) = fil {
+            warn!("voix mémorisées : {e}");
+        }
+    }
+
+    #[cfg(windows)]
     fn donner_voix(&self) {
         let Some(f) = &self.fenetre else { return };
         let r = meeting::voiceprint::default_dir().and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d));
