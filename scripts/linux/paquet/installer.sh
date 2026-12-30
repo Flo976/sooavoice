@@ -51,10 +51,12 @@ rm -rf "$dossier.ancien"
 mv "$dossier.nouveau" "$dossier"
 rm -rf "$dossier.ancien"
 
-if [ -e "$HOME/.local/bin/sooavoice" ] && [ ! -L "$HOME/.local/bin/sooavoice" ]; then
+# Remplacé : un lien cassé, ou le nôtre. Un lien vers un autre programme reste.
+lien=$HOME/.local/bin/sooavoice
+if [ -e "$lien" ] && [ "$(readlink "$lien" || true)" != "$dossier/sooavoice" ]; then
     echo "Remarque : ~/.local/bin/sooavoice existe déjà et n'est pas de Sooavoice ; il est laissé tel quel."
 else
-    ln -sfn "$dossier/sooavoice" "$HOME/.local/bin/sooavoice"
+    ln -sfn "$dossier/sooavoice" "$lien"
 fi
 
 # Exec d'un lanceur : guillemets, avec les protections de la norme (comme src/win/linux/autostart.rs).

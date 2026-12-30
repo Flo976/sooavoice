@@ -5,5 +5,7 @@ Télécharger les modèles (1,9 Go) :          ~/.local/bin/sooavoice modeles
 Lancer :                                    menu des applications, ou ~/.local/bin/sooavoice
 Retirer (vos données restent) :             ~/.local/opt/sooavoice/desinstaller.sh
 
+Session X11 conseillée. Sous Wayland, la dictée est réduite et à l'essai : programme/WAYLAND.md
+
 Mode d'emploi et limites : programme/LISEZMOI.md
 Licence : programme/LICENSE.md ; composants tiers : programme/licences

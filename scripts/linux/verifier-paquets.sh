@@ -40,6 +40,10 @@ vide "propriétaire root, sans droit spécial ni écriture pour tous" \
 vide "ni modèle ni fichier de travail" "$(find "$tmp" -name '*.gguf' -o -name '*.bin' -o -name '*.onnx' -o -name '*.log' -o -name '*.wav' -o -name '*.d')"
 vide "lanceur valide" "$(sed 's|@PROGRAMME@|/opt/sooavoice/sooavoice|' "$(dirname "$T")/sooavoice.desktop" | cmp - "$tmp/deb/usr/share/applications/sooavoice.desktop" 2>&1
     ! command -v desktop-file-validate >/dev/null || desktop-file-validate "$tmp/deb/usr/share/applications/sooavoice.desktop" 2>&1)"
+for f in LISEZMOI.md WAYLAND.md; do [ -s "$D/$f" ] || vide "mode d'emploi présent : $f" "absent"; done
+printf 'flags : avx2 fma f16c\n' >"$tmp/recent"; printf 'flags : fma f16c avx\n' >"$tmp/ancien"
+egal "processeur trop ancien refusé à l'installation" "0 1" \
+    "$(for c in recent ancien; do CPUINFO=$tmp/$c sh "$tmp/deb/DEBIAN/preinst" install >/dev/null 2>&1; echo $?; done | xargs)"
 for f in LICENSE.md licences/rust.html licences/{LICENCES-TIERS,llama.cpp,sherpa-onnx,onnxruntime-ThirdPartyNotices,code-compile,MPL-2.0,dictionnaire-francais,police-Inter,police-JetBrainsMono}.txt; do
     [ -s "$D/$f" ] || vide "licence présente : $f" "absente"
 done

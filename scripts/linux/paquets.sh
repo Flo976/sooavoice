@@ -26,6 +26,7 @@ bash "$ici/paquet-llama.sh" "$P" "$cache"
 
 install -m 644 "$depot/LICENSE.md" "$P/"
 install -m 644 "$depot/docs/LINUX.md" "$P/LISEZMOI.md"
+install -m 644 "$depot/docs/WAYLAND.md" "$P/"
 L=$P/licences
 install -m 644 "$ici"/licences/*.txt "$depot/installer/LICENCES-TIERS.txt" "$L/"
 install -m 644 "$cache"/onnxruntime-*-ThirdPartyNotices.txt "$L/onnxruntime-ThirdPartyNotices.txt"
@@ -62,7 +63,7 @@ for f in "$travail"/icones/*.png; do
 done
 { cat "$depot/LICENSE.md"; printf '\n---\n\nLicences des composants livrés : /opt/sooavoice/licences\n'; } >"$D/usr/share/doc/sooavoice/copyright"
 sed -e "s/@VERSION@/${version/-/\~}/" -e "s/@TAILLE@/$(du -sk --exclude=DEBIAN "$D" | cut -f1)/" "$ici/paquet/control" >"$D/DEBIAN/control"
-install -m 755 "$ici/paquet/prerm" "$D/DEBIAN/"
+install -m 755 "$ici/paquet/preinst" "$ici/paquet/prerm" "$D/DEBIAN/"
 (cd "$D" && find opt usr -type f -print0 | sort -z | xargs -0 md5sum) >"$D/DEBIAN/md5sums"
 chmod -R u=rwX,go=rX "$D"
 dpkg-deb --root-owner-group -Zxz -b "$D" "$sortie/$nom.deb" >/dev/null

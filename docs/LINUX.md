@@ -5,7 +5,9 @@ Dictée vocale locale : vous parlez, chaque phrase est tapée au curseur. Tout r
 ## Ce qu'il faut
 
 - Ubuntu 22.04, Debian 12 ou plus récents, 64 bits (x86_64) ; processeur avec AVX2 (depuis 2014 environ).
-- Une session **X11** (Xorg). À l'écran de connexion : la roue dentée, puis « Ubuntu sur Xorg » ou « Plasma (X11) ».
+- De préférence, une session **X11** (Xorg). À l'écran de connexion, la roue dentée propose « Ubuntu sur Xorg » sous
+  Ubuntu 22.04 et 24.04. À partir d'Ubuntu 25.10, GNOME n'a plus de session X11 : prenez un autre bureau (Xfce, ou
+  Plasma avec le paquet `plasma-session-x11`), ou restez sous Wayland, avec moins de fonctions (voir « Limites »).
 - PipeWire ou PulseAudio, déjà présents sur ces systèmes, et un microphone.
 - Conseillé : une carte graphique avec un pilote Vulkan. Sans elle, le processeur fait le travail, plus lentement.
 
@@ -51,7 +53,8 @@ l'horloge n'apparaît pas (GNOME sans l'extension AppIndicator), rouvrez Sooavoi
 
 ## Limites
 
-- **Wayland n'est pas pris en charge** par cette version : elle le dit et ne tape rien. Ouvrez une session X11.
+- **Wayland** : dictée seule, à titre d'essai. Il faut autoriser la frappe et lier soi-même un raccourci ; « Fafao » et
+  « Amboary » n'y marchent pas. À lire avant : [WAYLAND.md](WAYLAND.md), aussi dans le dossier du programme.
 - Absents sous Linux : mode pilote, lecture à voix haute, touche à maintenir pour parler.
 - Mémoriser la voix des intervenants demande un trousseau (GNOME Keyring ou KWallet). Sans lui, rien n'est gardé.
 - « Amboary » corrige seulement dans les applications dont le texte se lit par l'accessibilité.

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Avant l'installation : refuse un processeur sur lequel Sooavoice s'arrêterait dès le lancement.
+set -e
+case $1 in install | upgrade) ;; *) exit 0 ;; esac
+for i in avx2 fma f16c; do
+    grep -qw "$i" "${CPUINFO:-/proc/cpuinfo}" || {
+        echo "Ce processeur est trop ancien pour Sooavoice : il lui manque $i (présent depuis 2014 environ)." >&2
+        exit 1
+    }
+done
