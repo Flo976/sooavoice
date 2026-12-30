@@ -1,9 +1,11 @@
 //! Capture audio et conversion en PCM f32 mono 16 kHz (format attendu par Whisper et Silero).
 //!
 //! - Fichiers : [`load_wav_16k_mono`], [`resample`] (CLI `transcribe` / `bench`).
-//! - Micro : thread « sv-audio » ([`AudioHandle`]) : cpal (WASAPI partagé) → mono → 16 kHz
-//!   (rubato, en flux) → [`Segmenter`] → file de [`SpeechSegment`]. Au repos, aucun flux n'est ouvert
-//!   (le micro est libéré et l'indicateur de confidentialité de Windows s'éteint).
+//! - Micro : thread « sv-audio » ([`AudioHandle`]) : cpal (WASAPI partagé, PulseAudio, Core Audio) →
+//!   mono → 16 kHz (rubato, en flux) → [`Segmenter`] → file de [`SpeechSegment`]. Au repos, aucun flux
+//!   n'est ouvert (le micro est libéré et l'indicateur de confidentialité du système s'éteint).
+//! - Son de l'ordinateur : la sortie ouverte comme une entrée (WASAPI, Core Audio), ou son moniteur
+//!   (PulseAudio, et PipeWire par pipewire-pulse).
 //! - Rejeu d'un WAV (banc `--replay`) par la même chaîne, au rythme réel ou au plus vite.
 
 #![allow(dead_code)] // AudioHandle est branché par app.rs (intégrateur)
@@ -32,25 +34,34 @@ pub const WHISPER_SAMPLE_RATE: u32 = SAMPLE_RATE;
 const WATCHDOG: Duration = Duration::from_secs(2);
 /// Délai entre deux tentatives de réouverture d'un micro perdu.
 const RETRY_EVERY: Duration = Duration::from_secs(2);
-/// Vérification du périphérique par défaut de Windows (mode « par défaut »).
+/// Vérification du périphérique par défaut du système (mode « par défaut »).
 const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// Le même contrôle pour le son de l'ordinateur sous Linux (voir `MicStream::entree`).
+const MONITOR_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// Tampon demandé sous Linux. Sans taille fixée, PulseAudio livre avec jusqu'à 2 s de retard. Trop court,
+/// il perd du son : cpal en fait aussi la limite de la file du serveur, qui jette tout bloc plus long
+/// (25 ms pour une carte sans minuterie, cas des machines virtuelles).
+const TAMPON_LINUX_MS: u32 = 40;
 /// Au plus un avertissement (bulle) toutes les 30 s pour les erreurs passagères.
 const WARNING_EVERY: Duration = Duration::from_secs(30);
 /// File de segments en attente du moteur au-delà de laquelle on prévient (moteur en retard).
 const OUT_BACKLOG_WARN: usize = 6;
-/// Délai d'initialisation du flux WASAPI.
+/// Délai d'initialisation du flux.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Silence ajouté après un WAV rejoué, pour que la dernière phrase se termine par une vraie pause.
 const REPLAY_TAIL_SILENCE: usize = SAMPLE_RATE as usize;
 
-/// Capture du son de l'ordinateur : WASAPI ne livre rien quand rien ne joue. Au-delà de ce délai
-/// sans données, du silence est injecté (le découpage en phrases et l'enregistrement avancent).
+/// Capture du son de l'ordinateur : WASAPI, entre autres, ne livre rien quand rien ne joue. Au-delà
+/// de ce délai sans données, du silence est injecté (le découpage en phrases et l'enregistrement avancent).
 const LOOPBACK_SILENCE_AFTER: Duration = Duration::from_millis(300);
 /// Marge laissée avant « maintenant » quand on injecte du silence (données réelles en route).
 const LOOPBACK_SILENCE_MARGIN: Duration = Duration::from_millis(100);
 
+#[cfg(windows)]
 const PRIVACY_MSG: &str = "Accès au micro refusé : Paramètres > Confidentialité > Microphone > \
                            Autoriser les applications de bureau";
+#[cfg(not(windows))]
+const PRIVACY_MSG: &str = "Accès au micro refusé par le serveur de son de cette session";
 
 // ======================================================================= fichiers WAV
 
@@ -219,14 +230,51 @@ fn device_info(d: &cpal::Device, default_id: Option<&str>) -> InputDeviceInfo {
     InputDeviceInfo { is_default: default_id == Some(id.as_str()), id: DeviceId(id), name }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn hote() -> cpal::Host {
+    cpal::default_host()
+}
+
+/// Le service de son. Un seul pour tout le programme : avec PulseAudio, chaque hôte de cpal ouvre une
+/// connexion et un fil qui ne se ferment pas (pulseaudio 0.3.2), et le serveur en accepte 64 au plus.
+/// Il est remplacé si le serveur ne répond plus, ou s'il n'était pas encore là (repli sur ALSA).
+#[cfg(target_os = "linux")]
+pub fn hote() -> Arc<cpal::Host> {
+    static HOTE: std::sync::Mutex<Option<Arc<cpal::Host>>> = std::sync::Mutex::new(None);
+    let mut garde = HOTE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = garde.as_ref().filter(|h| h.id() == cpal::HostId::PulseAudio && h.devices().is_ok()) {
+        return h.clone();
+    }
+    let neuf = Arc::new(cpal::default_host());
+    *garde = Some(neuf.clone());
+    neuf
+}
+
+/// Ce périphérique d'entrée n'est pas un micro : il rend le son de l'ordinateur (moniteur de
+/// PulseAudio, appareil que cpal crée sur Mac pendant une réunion).
+fn rend_le_son_du_pc(id: &str) -> bool {
+    (id.starts_with("pulseaudio:") && id.ends_with(".monitor")) || id.starts_with("coreaudio:com.cpal.LoopbackRecord")
+}
+
+/// ALSA seul (ni PulseAudio ni PipeWire) énumère aussi des convertisseurs et chaque carte sous plusieurs
+/// noms : ne garder que l'entrée par défaut et, par carte, celle qui convertit les formats.
+fn greffon_alsa(id: &str) -> bool {
+    let Some(pcm) = id.strip_prefix("alsa:") else { return false };
+    let carte = pcm.strip_prefix("plughw:CARD=").is_some_and(|c| !c.split(',').next().unwrap_or("").bytes().all(|b| b.is_ascii_digit()));
+    pcm != "default" && !carte
+}
+
 /// Énumère les micros (rapide, appelable depuis le thread UI à l'ouverture du menu).
 pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>> {
-    let host = cpal::default_host();
+    let host = hote();
     let default_id = host.default_input_device().and_then(|d| cpal_id_string(&d));
     let devices = host
         .input_devices()
         .map_err(|e| anyhow!("énumération des micros : {e}"))?;
-    Ok(devices.map(|d| device_info(&d, default_id.as_deref())).collect())
+    Ok(devices
+        .map(|d| device_info(&d, default_id.as_deref()))
+        .filter(|d| !rend_le_son_du_pc(&d.id.0) && !greffon_alsa(&d.id.0))
+        .collect())
 }
 
 // ======================================================================= thread audio
@@ -394,11 +442,24 @@ struct MicStream {
     /// Son de l'ordinateur : silence injecté jusqu'à cet instant (le prochain bloc réel qui le
     /// chevauche est élagué d'autant).
     injected_until: Option<Instant>,
+    /// Son de l'ordinateur sous Linux : l'entrée par défaut à l'ouverture. Quand elle change (micro
+    /// branché, casque retiré), PulseAudio peut déplacer un enregistrement du moniteur vers le micro,
+    /// sans que cpal le dise : la piste du PC contiendrait la voix de l'utilisateur. On rouvre donc.
+    entree: Option<String>,
+}
+
+fn controle(loopback: bool) -> Duration {
+    if cfg!(target_os = "linux") && loopback { MONITOR_CHECK_EVERY } else { DEFAULT_CHECK_EVERY }
+}
+
+/// Entrée par défaut, seulement là où elle peut prendre la place du son de l'ordinateur.
+fn entree_a_suivre(host: &cpal::Host, loopback: bool) -> Option<String> {
+    if cfg!(target_os = "linux") && loopback { host.default_input_device().and_then(|d| cpal_id_string(&d)) } else { None }
 }
 
 struct MicState {
     requested: Option<DeviceId>,
-    /// Capture du son de l'ordinateur (loopback WASAPI d'un périphérique de sortie).
+    /// Capture du son de l'ordinateur (requested : périphérique de SORTIE).
     loopback: bool,
     stream: Option<MicStream>,
     /// Micro perdu : prochaine tentative de réouverture.
@@ -585,7 +646,7 @@ impl Worker {
                     loopback,
                     stream: None,
                     retry_at: None,
-                    next_default_check: Instant::now() + DEFAULT_CHECK_EVERY,
+                    next_default_check: Instant::now() + controle(loopback),
                 };
                 match open_mic(req.as_ref(), loopback) {
                     Ok(s) => {
@@ -807,13 +868,13 @@ impl Worker {
             if d > 0 {
                 self.dropped_total += d;
             }
-            // Mode « par défaut » : suivre le périphérique par défaut de Windows.
+            // Mode « par défaut » : suivre le périphérique par défaut du système.
             if lost.is_none() && !reopen_silently && m.requested.is_none() && now >= m.next_default_check {
-                m.next_default_check = now + DEFAULT_CHECK_EVERY;
-                let host = cpal::default_host();
+                m.next_default_check = now + controle(m.loopback);
+                let host = hote();
                 let cur = if m.loopback { host.default_output_device() } else { host.default_input_device() }
                     .and_then(|d| cpal_id_string(&d));
-                if cur.as_deref().is_some_and(|c| c != s.info.id.0) {
+                if cur.as_deref().is_some_and(|c| c != s.info.id.0) || entree_a_suivre(&host, m.loopback) != s.entree {
                     reopen_silently = true;
                 }
             }
@@ -844,19 +905,20 @@ impl Worker {
         };
 
         if lost.is_none() && reopen_silently {
-            m.stream = None;
+            let avant = m.stream.take().map(|s| s.info.id);
             let req = m.requested.clone();
             let loopback = m.loopback;
             self.flush_segmenter();
             match open_mic(req.as_ref(), loopback) {
                 Ok(s) => {
-                    if loopback {
+                    // Hors de Windows, le flux peut aussi se rouvrir sur la même sortie.
+                    if loopback && (cfg!(windows) || avant.as_ref() != Some(&s.info.id)) {
                         self.emit(AudioEvent::OutputChanged(s.info.name.clone()));
                     }
                     self.emit(AudioEvent::Started(s.info.clone()));
                     if let Some((_, Active::Mic(m))) = self.active.as_mut() {
                         m.stream = Some(s);
-                        m.next_default_check = now + DEFAULT_CHECK_EVERY;
+                        m.next_default_check = now + controle(m.loopback);
                     }
                 }
                 Err(OpenError::Unavailable(r)) | Err(OpenError::Fatal(r)) => lost = Some(r),
@@ -881,7 +943,7 @@ impl Worker {
             match open_mic(m.requested.as_ref(), m.loopback) {
                 Ok(s) => {
                     m.retry_at = None;
-                    m.next_default_check = now + DEFAULT_CHECK_EVERY;
+                    m.next_default_check = now + controle(m.loopback);
                     let info = s.info.clone();
                     m.stream = Some(s);
                     self.segmenter.reset();
@@ -929,14 +991,54 @@ fn classify(e: &cpal::Error, what: &str) -> OpenError {
         cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::DeviceBusy | cpal::ErrorKind::HostUnavailable => {
             OpenError::Unavailable(msg)
         }
+        // Pendant un redémarrage du serveur de son, cpal se replie sur ALSA, dont l'échec n'a pas de sens
+        // précis : on retente au lieu d'arrêter l'écoute.
+        _ if cfg!(target_os = "linux") => OpenError::Unavailable(msg),
         _ => OpenError::Fatal(msg),
     }
 }
 
-/// Ouvre le micro, ou (loopback) la capture du son d'un périphérique de SORTIE : cpal active
-/// le mode loopback de WASAPI quand on ouvre un flux d'entrée sur un périphérique de rendu.
+/// La source qui rend ce que joue cette sortie.
+#[cfg(target_os = "linux")]
+fn moniteur(host: &cpal::Host, sortie: &DeviceId) -> std::result::Result<cpal::Device, OpenError> {
+    format!("{}.monitor", sortie.0)
+        .parse()
+        .ok()
+        .and_then(|id| host.device_by_id(&id))
+        .ok_or_else(|| OpenError::Unavailable("La sortie audio n'a pas de moniteur : son de l'ordinateur indisponible".into()))
+}
+
+/// Démarre le flux. Avec PulseAudio, cpal attend le premier son sans limite de temps.
+#[cfg(target_os = "linux")]
+fn demarrer(stream: cpal::Stream) -> std::result::Result<cpal::Stream, OpenError> {
+    let (tx, rx) = bounded(1);
+    // Resté seul, ce fil lâche le flux dès que le démarrage aboutit ou échoue.
+    std::thread::spawn(move || {
+        let r = stream.play().map(|()| stream);
+        let _ = tx.send(r);
+    });
+    match rx.recv_timeout(OPEN_TIMEOUT) {
+        Ok(r) => r.map_err(|e| classify(&e, "démarrage du micro")),
+        Err(_) => Err(OpenError::Unavailable("Le périphérique audio ne donne aucun son".into())),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn demarrer(stream: cpal::Stream) -> std::result::Result<cpal::Stream, OpenError> {
+    stream.play().map_err(|e| classify(&e, "démarrage du micro"))?;
+    Ok(stream)
+}
+
+/// Ouvre le micro, ou (loopback) la capture du son d'un périphérique de SORTIE : cpal active le mode
+/// loopback de WASAPI, ou un « tap » de Core Audio, quand on ouvre un flux d'entrée sur une sortie.
+/// Sous Linux, c'est le moniteur de la sortie qui est ouvert.
 fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result<MicStream, OpenError> {
-    let host = cpal::default_host();
+    let host = hote();
+    #[cfg(target_os = "linux")]
+    if loopback && host.id() != cpal::HostId::PulseAudio {
+        // Ou bien le serveur de son redémarre : on retentera.
+        return Err(OpenError::Unavailable("Le son de l'ordinateur demande PulseAudio ou PipeWire (pipewire-pulse)".into()));
+    }
     let default_dev = if loopback { host.default_output_device() } else { host.default_input_device() };
     let default_id = default_dev.as_ref().and_then(cpal_id_string);
     let device = match requested {
@@ -952,10 +1054,19 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
                 .ok_or_else(|| OpenError::Unavailable("Le micro choisi est débranché ou introuvable".into()))?
         }
     };
+    // Celui de la sortie, pas du moniteur : tick_mic le compare à la sortie par défaut.
     let info = device_info(&device, default_id.as_deref());
+    if !loopback && requested.is_none() && rend_le_son_du_pc(&info.id.0) {
+        // Sans micro, PulseAudio propose le moniteur de la sortie : le son du PC serait dicté.
+        return Err(OpenError::Unavailable("Aucun micro disponible".into()));
+    }
     let supported = if loopback { device.default_output_config() } else { device.default_input_config() }
         .map_err(|e| classify(&e, if loopback { "configuration de la sortie audio" } else { "configuration du micro" }))?;
-    let format = supported.sample_format();
+    #[cfg(target_os = "linux")]
+    let device = if loopback { moniteur(&host, &info.id)? } else { device };
+    let entree = entree_a_suivre(&host, loopback);
+    // PulseAudio convertit lui-même, et beaucoup de micros USB sont en 24 bits, que `build` ne lit pas.
+    let format = if info.id.0.starts_with("pulseaudio:") { cpal::SampleFormat::F32 } else { supported.sample_format() };
     let config: cpal::StreamConfig = supported.config();
     let channels = config.channels as usize;
     let conv = StreamResampler::new(config.sample_rate)
@@ -966,20 +1077,33 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
     let (err_tx, err_rx) = unbounded::<cpal::Error>();
     let dropped = Arc::new(AtomicU64::new(0));
 
+    let tampons = if cfg!(target_os = "linux") {
+        vec![cpal::BufferSize::Fixed(config.sample_rate / 1000 * TAMPON_LINUX_MS), config.buffer_size]
+    } else {
+        vec![config.buffer_size]
+    };
     use cpal::SampleFormat as F;
-    let d = dropped.clone();
-    let stream = match format {
-        F::F32 => build::<f32>(&device, &config, channels, tx, err_tx, d),
-        F::I16 => build::<i16>(&device, &config, channels, tx, err_tx, d),
-        F::I32 => build::<i32>(&device, &config, channels, tx, err_tx, d),
-        F::U16 => build::<u16>(&device, &config, channels, tx, err_tx, d),
-        F::I8 => build::<i8>(&device, &config, channels, tx, err_tx, d),
-        F::U8 => build::<u8>(&device, &config, channels, tx, err_tx, d),
-        F::F64 => build::<f64>(&device, &config, channels, tx, err_tx, d),
-        other => return Err(OpenError::Fatal(format!("format audio non pris en charge : {other}"))),
+    let ouvrir = |tampon: cpal::BufferSize| {
+        let config = cpal::StreamConfig { buffer_size: tampon, ..config.clone() };
+        let (tx, err_tx, d) = (tx.clone(), err_tx.clone(), dropped.clone());
+        Ok(match format {
+            F::F32 => build::<f32>(&device, &config, channels, tx, err_tx, d),
+            F::I16 => build::<i16>(&device, &config, channels, tx, err_tx, d),
+            F::I32 => build::<i32>(&device, &config, channels, tx, err_tx, d),
+            F::U16 => build::<u16>(&device, &config, channels, tx, err_tx, d),
+            F::I8 => build::<i8>(&device, &config, channels, tx, err_tx, d),
+            F::U8 => build::<u8>(&device, &config, channels, tx, err_tx, d),
+            F::F64 => build::<f64>(&device, &config, channels, tx, err_tx, d),
+            other => return Err(OpenError::Fatal(format!("format audio non pris en charge : {other}"))),
+        })
+    };
+    let mut essai = ouvrir(tampons[0])?;
+    for t in &tampons[1..] {
+        if essai.is_err() {
+            essai = ouvrir(*t)?;
+        }
     }
-    .map_err(|e| classify(&e, "ouverture du micro"))?;
-    stream.play().map_err(|e| classify(&e, "démarrage du micro"))?;
+    let stream = demarrer(essai.map_err(|e| classify(&e, "ouverture du micro"))?)?;
 
     Ok(MicStream {
         _stream: stream,
@@ -991,6 +1115,7 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
         dropped,
         fed_until: None,
         injected_until: None,
+        entree,
     })
 }
 
@@ -1029,9 +1154,37 @@ where
 
 // ======================================================================= tests
 
+#[cfg(all(test, target_os = "linux"))]
+mod essais_linux;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moniteurs_et_greffons_hors_de_la_liste_des_micros() {
+        for id in ["pulseaudio:bac.monitor", "pulseaudio:alsa_output.pci-0000_00_1f.3.analog-stereo.monitor", "coreaudio:com.cpal.LoopbackRecordAggregateDevice.12.0"] {
+            assert!(rend_le_son_du_pc(id), "{id}");
+        }
+        for id in ["pulseaudio:alsa_input.usb-Blue.mono-fallback", "coreaudio:BuiltInMicrophoneDevice", "wasapi:{0.0.1.00000000}.{abc}", "wasapi:x.monitor"] {
+            assert!(!rend_le_son_du_pc(id) && !greffon_alsa(id), "{id}");
+        }
+        for id in ["alsa:default", "alsa:plughw:CARD=PCH,DEV=0"] {
+            assert!(!greffon_alsa(id), "{id}");
+        }
+        for id in ["alsa:null", "alsa:samplerate", "alsa:hw:CARD=PCH,DEV=0", "alsa:plughw:CARD=0,DEV=0", "alsa:sysdefault:CARD=PCH"] {
+            assert!(greffon_alsa(id), "{id}");
+        }
+    }
+
+    /// Un refus est définitif partout ; une panne sans cause connue se retente sous Linux.
+    #[test]
+    fn pannes_a_retenter() {
+        let e = |k| classify(&cpal::Error::with_message(k, "x"), "ouverture du micro");
+        assert!(matches!(e(cpal::ErrorKind::PermissionDenied), OpenError::Fatal(m) if m == PRIVACY_MSG));
+        assert!(matches!(e(cpal::ErrorKind::DeviceNotAvailable), OpenError::Unavailable(_)));
+        assert_eq!(matches!(e(cpal::ErrorKind::BackendError), OpenError::Unavailable(_)), cfg!(target_os = "linux"));
+    }
 
     #[test]
     fn resample_keeps_duration() {
@@ -1092,6 +1245,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(windows))]
+    use crate::engine::models_dir;
+
+    #[cfg(windows)]
     fn models_dir() -> PathBuf {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"))
             .join("Sooavoice")
