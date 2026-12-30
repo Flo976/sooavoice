@@ -15,6 +15,38 @@ pub mod champ {
     }
 }
 
+pub mod trousseau {
+    //! Clé gardée par le Trousseau d'accès.
+
+    use super::secret::Cle;
+    use anyhow::{Context, Result, anyhow};
+    use security_framework::os::macos::keychain::SecKeychain;
+    use security_framework::passwords::get_generic_password;
+
+    const SERVICE: &str = "com.sooatek.sooavoice";
+    const COMPTE: &str = "cle-v1";
+    const ABSENTE: i32 = -25300; // errSecItemNotFound
+    const DEJA_LA: i32 = -25299; // errSecDuplicateItem
+
+    /// La clé de Sooavoice ; None si elle n'a jamais été créée. macOS peut demander l'accord de l'utilisateur.
+    pub fn lire() -> Result<Option<Cle>> {
+        match get_generic_password(SERVICE, COMPTE) {
+            Ok(c) => Ok(Some(c.as_slice().try_into().context("la clé de Sooavoice dans le Trousseau est abîmée")?)),
+            Err(e) if e.code() == ABSENTE => Ok(None),
+            Err(e) => Err(anyhow!("Trousseau : {e}")),
+        }
+    }
+
+    /// Ajoute cette clé, sans jamais remplacer celle d'un autre lancement. Rend celle à employer.
+    pub fn creer(cle: &Cle) -> Result<Cle> {
+        match SecKeychain::default().and_then(|t| t.add_generic_password(SERVICE, COMPTE, cle)) {
+            Err(e) if e.code() != DEJA_LA => return Err(anyhow!("Trousseau : {e}")),
+            _ => {}
+        }
+        lire()?.context("le Trousseau n'a pas gardé la clé")
+    }
+}
+
 pub mod son {
     pub use sooavoice_mac::son::arreter;
 
@@ -95,9 +127,20 @@ pub mod dossiers {
 pub mod processus {
     pub use super::super::unix::processus::*;
 
-    /// Illisible pour l'instant.
+    /// Mémoire vive libre ou reprise sans attendre, en Mio ; 0 si elle est illisible.
     pub fn ram_libre() -> u64 {
-        0
+        // SAFETY : structure locale, avec sa taille en nombre d'entiers ; port de cette machine.
+        unsafe {
+            let mut m: libc::vm_statistics64 = std::mem::zeroed();
+            let mut n = libc::HOST_VM_INFO64_COUNT;
+            #[allow(deprecated)] // la crate mach2, conseillée à la place, ferait une dépendance de plus
+            let machine = libc::mach_host_self();
+            if libc::host_statistics64(machine, libc::HOST_VM_INFO64, (&raw mut m).cast(), &mut n) != libc::KERN_SUCCESS {
+                return 0;
+            }
+            let page = u64::try_from(libc::sysconf(libc::_SC_PAGESIZE)).unwrap_or(0);
+            (u64::from(m.free_count) + u64::from(m.inactive_count)) * page >> 20
+        }
     }
 }
 
