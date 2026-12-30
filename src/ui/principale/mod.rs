@@ -68,3 +68,6 @@ pub enum Evenement {
 
 #[cfg(all(test, windows))]
 mod essais;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../portable/essais.rs"]
+mod essais;
