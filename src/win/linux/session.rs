@@ -97,7 +97,7 @@ fn suivre() {
         TENTATIVE.store(0, Ordering::Release);
         poser(Ecran::Inconnu);
         if essai == 1 {
-            tracing::warn!("{e} : rien ne sera tapé tant qu'il ne répond pas");
+            tracing::warn!("suivi de la session : {e} ; rien ne sera tapé d'ici là");
         }
         std::thread::sleep(ENTRE_TENTATIVES);
     }

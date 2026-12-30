@@ -1,6 +1,7 @@
 //! Windows, processeur, mémoire et cartes graphiques. Ni nom de machine, ni nom d'utilisateur, ni numéro de
 //! série.
 
+use super::propre;
 use winreg::RegKey;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 
@@ -17,11 +18,6 @@ fn cle(chemin: &str) -> Option<RegKey> {
 
 fn texte(k: &RegKey, nom: &str) -> Option<String> {
     k.get_value::<String, _>(nom).ok().map(|s| s.trim().to_string()).filter(|s| propre(s))
-}
-
-/// Nom de matériel ou numéro de version : court, sans rien qui ressemble à un chemin ou à une adresse.
-fn propre(s: &str) -> bool {
-    !s.is_empty() && s.chars().count() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || " .,-_()+®™/".contains(c) || (c == '@' && s.contains("GHz")))
 }
 
 /// Windows traduit certains noms (« Carte vidéo de base Microsoft » : pilote de la carte absent). Une carte
