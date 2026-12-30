@@ -1,6 +1,6 @@
-//! Démarrage avec la session : pas encore porté.
+//! Démarrage avec la session (SMAppService).
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 pub use super::commun::RunKeyCheck;
 
@@ -12,6 +12,7 @@ pub fn set_enabled(on: bool) -> Result<()> {
     sooavoice_mac::demarrage::regler(on).map_err(anyhow::Error::msg)
 }
 
+/// macOS suit lui-même l'application déplacée : rien à réécrire.
 pub fn refresh_if_missing() -> Result<Option<RunKeyCheck>> {
-    bail!(crate::sys::pas_encore("démarrage automatique"))
+    Ok(is_enabled()?.then_some(RunKeyCheck::Current))
 }
