@@ -75,7 +75,6 @@ pub fn ask_running_to_quit() -> bool {
 }
 
 /// Démarre ou arrête l'écoute de l'instance en cours. Faux si elle n'a pas reçu la demande.
-#[allow(dead_code)] // `sooavoice basculer`, à brancher dans main.rs
 pub fn basculer() -> bool {
     dossier().is_ok_and(|d| demander(&d, "basculer"))
 }

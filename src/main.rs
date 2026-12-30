@@ -79,6 +79,10 @@ enum Cmd {
     Bench(BenchArgs),
     /// Demande à l'instance en cours de s'arrêter proprement
     Quitter,
+    /// Démarre ou arrête l'écoute de l'instance en cours : à lier à un raccourci du bureau, seul moyen sous
+    /// Wayland
+    #[cfg(not(windows))]
+    Basculer,
     /// Apprentissage des commandes vocales (Apetaho, Fafao, Fafao daholo, Alefa, Amboary) : 5 essais par
     /// mot au micro, transcription comme en dictée, variantes proposées pour config.toml
     ApprendreCommandes {
@@ -575,6 +579,13 @@ fn real_main() -> Result<i32> {
                 println!("Arrêt demandé à Sooavoice.");
             } else {
                 println!("Aucune instance de Sooavoice dans cette session.");
+                return Ok(1);
+            }
+        }
+        #[cfg(not(windows))]
+        Some(Cmd::Basculer) => {
+            if !win::instance::basculer() {
+                eprintln!("Sooavoice ne tourne pas dans cette session, ou démarre encore.");
                 return Ok(1);
             }
         }

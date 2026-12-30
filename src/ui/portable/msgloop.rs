@@ -184,7 +184,6 @@ impl MsgWindow {
     }
 
     /// Appelé à chaque `sooavoice basculer`.
-    #[allow(dead_code)] // à brancher dans app.rs
     pub fn on_basculer(&self, f: Box<dyn Fn()>) {
         BASCULE.with(|s| *s.borrow_mut() = Some(f.into()));
     }

@@ -575,6 +575,13 @@ fn lancer_correction(ctx: &OutputCtx, segment: u64, backend: BackendKind, auto: 
         notify(&format!("« Amboary » : curseur sur l'écran {ecran}, rien corrigé."), ToastKind::Info);
         return None;
     }
+    // Wayland : jamais possible. Le dire, plutôt que « rien de nouveau ».
+    #[cfg(target_os = "linux")]
+    if let Err(r) = cc.effacement_permis() {
+        info!(segment, "{nom} : {}", r.describe());
+        notify(&format!("« Amboary » : {}, rien corrigé.", r.describe()), ToastKind::Info);
+        return None;
+    }
     // Sans suivi des frappes, impossible de savoir si le curseur a bougé : rien.
     let capture = if cc.effacement_permis().is_ok() && userinput::active() {
         let b = cc.buffer();
@@ -2366,6 +2373,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     {
         let s = sink.clone();
         msgwin.on_second_instance(Box::new(move || s.send(AppEvent::SecondInstance)));
+        #[cfg(not(windows))]
+        {
+            let s = sink.clone();
+            msgwin.on_basculer(Box::new(move || s.send(AppEvent::Hotkey(HotkeyAction::ToggleListening))));
+        }
     }
 
     // 4. Vocabulaire et canaux du pipeline.
