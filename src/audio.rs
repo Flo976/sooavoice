@@ -57,10 +57,16 @@ const LOOPBACK_SILENCE_AFTER: Duration = Duration::from_millis(300);
 /// Marge laissée avant « maintenant » quand on injecte du silence (données réelles en route).
 const LOOPBACK_SILENCE_MARGIN: Duration = Duration::from_millis(100);
 
+/// macOS ne signale pas une autorisation refusée : il livre des zéros. Délai avant d'en parler.
+const ZEROS_SUSPECTS: Duration = Duration::from_secs(30);
+
 #[cfg(windows)]
 const PRIVACY_MSG: &str = "Accès au micro refusé : Paramètres > Confidentialité > Microphone > \
                            Autoriser les applications de bureau";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const PRIVACY_MSG: &str = "Accès au micro refusé : Réglages Système > Confidentialité et sécurité > \
+                           Microphone > autoriser Sooavoice";
+#[cfg(not(any(windows, target_os = "macos")))]
 const PRIVACY_MSG: &str = "Accès au micro refusé par le serveur de son de cette session";
 
 // ======================================================================= fichiers WAV
@@ -465,6 +471,32 @@ struct MicState {
     /// Micro perdu : prochaine tentative de réouverture.
     retry_at: Option<Instant>,
     next_default_check: Instant,
+    /// Mac seulement.
+    zeros: Option<Zeros>,
+}
+
+/// Repère une piste qui n'a jamais contenu autre chose que des zéros.
+struct Zeros {
+    depuis: Instant,
+    /// Un vrai son est passé, ou l'avertissement est donné.
+    fini: bool,
+}
+
+impl Zeros {
+    fn new(now: Instant) -> Self {
+        Self { depuis: now, fini: false }
+    }
+
+    fn entendre(&mut self, sons: &[f32]) {
+        self.fini = self.fini || sons.iter().any(|v| *v != 0.0);
+    }
+
+    /// Vrai une seule fois, après `ZEROS_SUSPECTS`.
+    fn suspects(&mut self, now: Instant) -> bool {
+        let oui = !self.fini && now.saturating_duration_since(self.depuis) >= ZEROS_SUSPECTS;
+        self.fini |= oui;
+        oui
+    }
 }
 
 struct WavState {
@@ -647,6 +679,7 @@ impl Worker {
                     stream: None,
                     retry_at: None,
                     next_default_check: Instant::now() + controle(loopback),
+                    zeros: cfg!(target_os = "macos").then(|| Zeros::new(Instant::now())),
                 };
                 match open_mic(req.as_ref(), loopback) {
                     Ok(s) => {
@@ -764,6 +797,9 @@ impl Worker {
         };
         let at = chunks.last().map(|c| c.at).unwrap_or_else(Instant::now);
         s.last_data = at;
+        if let Some(z) = m.zeros.as_mut() {
+            chunks.iter().for_each(|c| z.entendre(&c.mono));
+        }
         let mut out = Vec::new();
         let mut err = None;
         for c in &chunks {
@@ -880,6 +916,8 @@ impl Worker {
             }
         }
         let loopback = m.loopback;
+        let a_zero = m.stream.is_some() && m.zeros.as_mut().is_some_and(|z| z.suspects(now));
+        let muette = if a_zero { message_zeros(loopback) } else { None };
         let silence_from = m.stream.as_ref().and_then(|s| {
             let fed = s.fed_until.unwrap_or(s.last_data);
             (loopback && lost.is_none() && now.saturating_duration_since(s.last_data) > LOOPBACK_SILENCE_AFTER)
@@ -900,6 +938,10 @@ impl Worker {
                 self.feed(vec![0.0; n], fed + samples_to_dur(n));
             }
         }
+        if let Some(t) = muette {
+            tracing::warn!("audio : {t}");
+            self.emit(AudioEvent::Warning(t.into()));
+        }
         let Some((_, Active::Mic(m))) = self.active.as_mut() else {
             return;
         };
@@ -919,6 +961,7 @@ impl Worker {
                     if let Some((_, Active::Mic(m))) = self.active.as_mut() {
                         m.stream = Some(s);
                         m.next_default_check = now + controle(m.loopback);
+                        m.zeros.iter_mut().for_each(|z| z.depuis = now);
                     }
                 }
                 Err(OpenError::Unavailable(r)) | Err(OpenError::Fatal(r)) => lost = Some(r),
@@ -944,6 +987,7 @@ impl Worker {
                 Ok(s) => {
                     m.retry_at = None;
                     m.next_default_check = now + controle(m.loopback);
+                    m.zeros.iter_mut().for_each(|z| z.depuis = now);
                     let info = s.info.clone();
                     m.stream = Some(s);
                     self.segmenter.reset();
@@ -996,6 +1040,32 @@ fn classify(e: &cpal::Error, what: &str) -> OpenError {
         _ if cfg!(target_os = "linux") => OpenError::Unavailable(msg),
         _ => OpenError::Fatal(msg),
     }
+}
+
+/// Ce qu'il faut dire d'une piste restée à zéro. None : rien d'anormal.
+#[cfg(target_os = "macos")]
+fn message_zeros(loopback: bool) -> Option<&'static str> {
+    use sooavoice_mac::{Autorisation, accordee};
+    if loopback {
+        // Rien ne permet de demander à macOS si cette autorisation est donnée.
+        Some("Aucun son de l'ordinateur depuis 30 s. Si les autres participants parlent, autorisez Sooavoice à \
+              enregistrer l'audio du système : Réglages Système > Confidentialité et sécurité")
+    } else {
+        (!accordee(Autorisation::Micro)).then_some(PRIVACY_MSG)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn message_zeros(_loopback: bool) -> Option<&'static str> {
+    None
+}
+
+/// Mac : cpal n'écoute une sortie que si elle n'a pas aussi une entrée. Pour un casque vu comme un seul
+/// appareil, il ouvrirait le micro, et la piste des autres contiendrait la voix de l'utilisateur.
+fn refus_de_sortie(mac: bool, nom: &str, a_une_entree: impl FnOnce() -> bool) -> Option<String> {
+    (mac && a_une_entree()).then(|| {
+        format!("la sortie « {nom} » a aussi un micro, qui serait enregistré à la place du son de l'ordinateur. Choisissez une autre sortie, par exemple les haut-parleurs")
+    })
 }
 
 /// La source qui rend ce que joue cette sortie.
@@ -1059,6 +1129,9 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
     if !loopback && requested.is_none() && rend_le_son_du_pc(&info.id.0) {
         // Sans micro, PulseAudio propose le moniteur de la sortie : le son du PC serait dicté.
         return Err(OpenError::Unavailable("Aucun micro disponible".into()));
+    }
+    if loopback && let Some(r) = refus_de_sortie(cfg!(target_os = "macos"), &info.name, || device.supports_input()) {
+        return Err(OpenError::Unavailable(r));
     }
     let supported = if loopback { device.default_output_config() } else { device.default_input_config() }
         .map_err(|e| classify(&e, if loopback { "configuration de la sortie audio" } else { "configuration du micro" }))?;
@@ -1177,6 +1250,14 @@ mod tests {
         }
     }
 
+    /// Mac : un casque à la fois entrée et sortie ferait enregistrer le micro à la place du son du PC.
+    #[test]
+    fn sortie_avec_micro_refusee_sur_mac_seulement() {
+        assert!(refus_de_sortie(true, "Casque", || true).unwrap().contains("« Casque »"));
+        assert_eq!(refus_de_sortie(true, "Haut-parleurs", || false), None);
+        assert_eq!(refus_de_sortie(false, "Casque", || panic!("rien à demander ailleurs que sur Mac")), None);
+    }
+
     /// Un refus est définitif partout ; une panne sans cause connue se retente sous Linux.
     #[test]
     fn pannes_a_retenter() {
@@ -1184,6 +1265,20 @@ mod tests {
         assert!(matches!(e(cpal::ErrorKind::PermissionDenied), OpenError::Fatal(m) if m == PRIVACY_MSG));
         assert!(matches!(e(cpal::ErrorKind::DeviceNotAvailable), OpenError::Unavailable(_)));
         assert_eq!(matches!(e(cpal::ErrorKind::BackendError), OpenError::Unavailable(_)), cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn piste_de_zeros_signalee_une_fois() {
+        let t = Instant::now();
+        let mut z = Zeros::new(t);
+        z.entendre(&[0.0, -0.0]);
+        assert!(!z.suspects(t + ZEROS_SUSPECTS / 2));
+        assert!(z.suspects(t + ZEROS_SUSPECTS));
+        assert!(!z.suspects(t + ZEROS_SUSPECTS * 2), "une seule fois");
+        let mut z = Zeros::new(t);
+        z.entendre(&[0.0, 1e-7]);
+        z.entendre(&[0.0]);
+        assert!(!z.suspects(t + ZEROS_SUSPECTS), "un vrai son est passé");
     }
 
     #[test]
