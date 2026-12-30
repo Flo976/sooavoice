@@ -8,9 +8,13 @@ license = "PolyForm-Noncommercial-1.0.0"
 publish = false
 
 [features]
-# Ce que seule l'application emploie (XTEST, XInput2, XFixes, AT-SPI) : le relais, compilé sur la
+# Ce que seule l'application emploie (XTEST, XInput2, X-Resource, AT-SPI) : le relais, compilé sur la
 # machine cible, ne l'active pas.
-application = ["x11rb/xtest", "x11rb/xinput", "x11rb/xfixes"]
+application = ["x11rb/xtest", "x11rb/xinput", "x11rb/xfixes", "x11rb/res"]
+
+[[example]]
+name = "banc"
+required-features = ["application"]
 
 # Mêmes versions que crates/sooavoice-relais.
 [target.'cfg(target_os = "linux")'.dependencies]

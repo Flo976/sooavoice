@@ -40,7 +40,7 @@ pub const REMOTE_DESKTOPS: &[&str] = &[
     "rustdesk", "vinagre", "krdc", "virt-viewer", "remote-viewer", "org.gnome.connections", "gnome-connections",
 ];
 
-fn matches_any(list: &[&str], names: &[&str]) -> bool {
+pub(crate) fn matches_any(list: &[&str], names: &[&str]) -> bool {
     names.iter().any(|n| !n.is_empty() && list.iter().any(|l| n.eq_ignore_ascii_case(l)))
 }
 
