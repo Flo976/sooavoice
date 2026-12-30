@@ -179,6 +179,7 @@ pub mod secret {
     mod empreintes {
         use anyhow::{Result, anyhow};
 
+        /// Entropie supplémentaire de DPAPI : un blob d'une autre appli ne se déchiffre pas ici.
         const DPAPI_ENTROPY: &[u8] = b"Sooavoice empreintes vocales v1";
 
         /// Chiffre pour l'utilisateur Windows courant (DPAPI, sans interface).

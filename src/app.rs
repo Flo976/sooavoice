@@ -204,8 +204,8 @@ pub struct CleanCtx {
     pub words: Arc<AtomicU32>,
     /// Contexte perdu : Ctrl+Retour arrière × N (désactivé par défaut).
     pub fallback_ctrl_backspace: bool,
-    /// Décide si l'on peut effacer (`win::effacement_permis`).
-    pub capacites: win::Capacites,
+    /// Ce que le système permet, relu à chaque geste : une autorisation peut venir ou partir en route.
+    capacites: Box<dyn Fn() -> win::Capacites + Send + Sync>,
     /// Numéro d'activation de l'écoute (l'App l'incrémente à chaque mise en route).
     pub epoch: Arc<AtomicU64>,
     /// Gestes injectés des sous-commandes du pilote (voir [`Gestes`]), sur le même epoch.
@@ -233,7 +233,7 @@ impl CleanCtx {
             all_enabled,
             words,
             fallback_ctrl_backspace: settings.clean_fallback_ctrl_backspace,
-            capacites: win::capacites(),
+            capacites: Box::new(win::capacites),
             gestes: Arc::new(Gestes::new(epoch.clone())),
             epoch,
             typed: Mutex::new(TypedBuffer::default()),
@@ -279,6 +279,11 @@ impl CleanCtx {
             CleanKind::All if self.all_enabled.load(Ordering::Relaxed) => Some(Command::CleanAll),
             _ => None,
         }
+    }
+
+    /// À demander juste avant d'effacer (`win::effacement_permis`).
+    fn effacement_permis(&self) -> Result<(), NotTypedReason> {
+        win::effacement_permis((self.capacites)())
     }
 
     /// Contexte de frappe actuel pour cette fenêtre et ce contrôle.
@@ -571,7 +576,7 @@ fn lancer_correction(ctx: &OutputCtx, segment: u64, backend: BackendKind, auto: 
         return None;
     }
     // Sans suivi des frappes, impossible de savoir si le curseur a bougé : rien.
-    let capture = if win::effacement_permis(cc.capacites).is_ok() && userinput::active() {
+    let capture = if cc.effacement_permis().is_ok() && userinput::active() {
         let b = cc.buffer();
         b.a_corriger(&tctx).map(|(debut, reste)| {
             (b.text_in(&tctx).unwrap_or_default().to_string(), debut, reste.to_string(), b.segments_depuis(debut))
@@ -776,7 +781,7 @@ impl reecriture::Clavier for ClavierReel<'_> {
     }
 
     fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)> {
-        win::effacement_permis(self.cc.capacites).map_err(|r| (0, r))?;
+        self.cc.effacement_permis().map_err(|r| (0, r))?;
         let hwnd = self.cible.as_ref().map_or(0, |w| w.hwnd);
         inject::send_backspaces(n, false, hwnd, self.injection)
     }
@@ -1297,7 +1302,7 @@ pub fn taper_en_direct(
 ) {
     let Some(cc) = ctx.clean.as_ref() else { return };
     // Ce texte se reprend en effaçant.
-    if win::effacement_permis(cc.capacites).is_err() {
+    if cc.effacement_permis().is_err() {
         return;
     }
     // Saisie en cours ailleurs (correction, pilote) : ce texte est sauté, le suivant le remplacera.
@@ -2017,7 +2022,7 @@ fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Comman
             };
         }
         // Avant tout le reste, repli par Ctrl+Retour arrière compris.
-        win::effacement_permis(cc.capacites)?;
+        cc.effacement_permis()?;
         if let Some(h) = ctx.only_into
             && h != hwnd
         {
@@ -5577,7 +5582,11 @@ mod tests {
         }
         let reglages = CommandSettings { clean_fallback_ctrl_backspace: true, ..CommandSettings::default() };
         let essai = |c: win::Capacites, cmd| {
-            let cc = Arc::new(CleanCtx { capacites: c, ..CleanCtx::for_tests(&reglages) });
+            // Les capacités changent après la création du contexte : c'est leur valeur au moment d'agir qui compte.
+            let actuelles = Arc::new(Mutex::new(win::Capacites { fenetre_lisible: !c.fenetre_lisible, saisies_suivies: !c.saisies_suivies, ..c }));
+            let lues = actuelles.clone();
+            let cc = Arc::new(CleanCtx { capacites: Box::new(move || *lues.lock().unwrap()), ..CleanCtx::for_tests(&reglages) });
+            *actuelles.lock().unwrap() = c;
             assert!(cc.fallback_ctrl_backspace);
             let (tx, rx) = unbounded();
             let ctx = OutputCtx {

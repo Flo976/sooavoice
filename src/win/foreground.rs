@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::Foundation::HWND;
 use windows::core::PWSTR;
 
-use super::commun::focus_de_page;
+use super::commun::{focus_de_page, raison_de_refus};
 pub use super::commun::{CHAMP_DE_PAGE, CURSEUR_DE_PAGE, TargetDetails, est_focus_de_page, wait_modifiers_released};
 use crate::types::{NotTypedReason, WindowInfo};
 
@@ -126,25 +126,20 @@ pub fn input_desktop_is_default() -> bool {
 /// Raison de NE PAS taper dans cette fenêtre (règles pures, testables) ; None = on peut taper.
 /// `own_pid` : processus de Sooavoice ; `current_elevated` : Sooavoice tourne-t-il en admin ?
 pub fn refuse_reason(w: &WindowInfo, d: &TargetDetails, own_pid: u32, current_elevated: bool) -> Option<NotTypedReason> {
-    if d.in_menu {
-        return Some(NotTypedReason::MenuOpen);
-    }
-    if w.pid == own_pid {
-        let editable = d.champ_de_page || OWN_EDITABLE_CLASSES.iter().any(|c| d.class.eq_ignore_ascii_case(c));
-        return (!editable).then_some(NotTypedReason::OwnWindow);
-    }
-    if is_shell_class(&d.class) {
-        return Some(NotTypedReason::Shell);
-    }
-    if !current_elevated {
-        match w.elevated {
-            Some(true) => return Some(NotTypedReason::Elevated),
-            // Jeton illisible (processus protégé) : UIPI jetterait probablement les frappes.
-            None if w.pid != 0 => return Some(NotTypedReason::ElevationUnknown),
-            _ => {}
+    raison_de_refus(w, d, own_pid, OWN_EDITABLE_CLASSES, || {
+        if is_shell_class(&d.class) {
+            return Some(NotTypedReason::Shell);
         }
-    }
-    None
+        if !current_elevated {
+            match w.elevated {
+                Some(true) => return Some(NotTypedReason::Elevated),
+                // Jeton illisible (processus protégé) : UIPI jetterait probablement les frappes.
+                None if w.pid != 0 => return Some(NotTypedReason::ElevationUnknown),
+                _ => {}
+            }
+        }
+        None
+    })
 }
 
 /// Fenêtre au premier plan maintenant (GetForegroundWindow + processus + élévation).

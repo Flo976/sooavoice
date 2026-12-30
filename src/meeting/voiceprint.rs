@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 
 /// Extension des fichiers d'empreinte (contenu chiffré).
 pub const EXT: &str = "empreinte";
-/// Entropie supplémentaire de DPAPI : un blob d'une autre appli ne se déchiffre pas ici.
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Voiceprint {

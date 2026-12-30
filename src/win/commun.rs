@@ -61,6 +61,26 @@ pub struct TargetDetails {
     pub champ_de_page: bool,
 }
 
+/// Raison de NE PAS taper dans cette fenêtre, dans l'ordre commun aux systèmes ; None = on peut taper.
+/// `saisies` : classes des fenêtres de Sooavoice (`own_pid`) où l'on peut dicter, en plus d'un champ de
+/// page. `ailleurs` : règles du système pour les autres programmes, jamais demandées pour les nôtres.
+pub(super) fn raison_de_refus(
+    w: &WindowInfo,
+    d: &TargetDetails,
+    own_pid: u32,
+    saisies: &[&str],
+    ailleurs: impl FnOnce() -> Option<NotTypedReason>,
+) -> Option<NotTypedReason> {
+    if d.in_menu {
+        return Some(NotTypedReason::MenuOpen);
+    }
+    if w.pid == own_pid {
+        let editable = d.champ_de_page || saisies.iter().any(|c| d.class.eq_ignore_ascii_case(c));
+        return (!editable).then_some(NotTypedReason::OwnWindow);
+    }
+    ailleurs()
+}
+
 /// Attend le relâchement de Ctrl, Alt, Maj, Win ; false si toujours enfoncés après `timeout`.
 pub fn wait_modifiers_released(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
@@ -264,6 +284,28 @@ mod tests {
         assert!(!demande_la_fenetre(&a(&["--autostart"])));
         assert!(!demande_la_fenetre(&a(&["run"])), "lancé par la tâche, peut-être au démarrage de Windows");
         assert!(!demande_la_fenetre(&a(&["--apres-plantage=3221226505"])));
+    }
+
+    #[test]
+    fn refus_communs() {
+        let w = |pid| WindowInfo { hwnd: 1, pid, process_name: "x".into(), elevated: None };
+        let d = |class: &str| TargetDetails { class: class.into(), ..Default::default() };
+        let refus = |pid, d: &TargetDetails, ailleurs| raison_de_refus(&w(pid), d, 100, &["Saisie"], || ailleurs);
+        let jamais = |pid, d: &TargetDetails| {
+            raison_de_refus(&w(pid), d, 100, &["Saisie"], || panic!("règle du système demandée à tort"))
+        };
+        // Autre programme : le système décide.
+        assert_eq!(refus(5, &d("Saisie"), None), None);
+        assert_eq!(refus(5, &d("x"), Some(NotTypedReason::Shell)), Some(NotTypedReason::Shell));
+        // Menu ouvert : refus avant tout, même dans une fenêtre de saisie de Sooavoice.
+        for pid in [5, 100] {
+            assert_eq!(jamais(pid, &TargetDetails { in_menu: true, champ_de_page: true, ..d("Saisie") }), Some(NotTypedReason::MenuOpen));
+        }
+        // Fenêtres de Sooavoice : seulement ses saisies et les champs de ses pages.
+        assert_eq!(jamais(100, &d("Flottant")), Some(NotTypedReason::OwnWindow));
+        assert_eq!(jamais(100, &d("")), Some(NotTypedReason::OwnWindow));
+        assert_eq!(jamais(100, &d("saisie")), None);
+        assert_eq!(jamais(100, &TargetDetails { champ_de_page: true, ..d("Flottant") }), None);
     }
 
     /// Ne peut pas envoyer de touche : la règle elle-même, dans tous les cas.

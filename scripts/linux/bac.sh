@@ -7,11 +7,12 @@
 #   --trousseau        vrai gnome-keyring, déverrouillé (sinon, aucun service de secrets)
 #   --son              PulseAudio privé : sortie fictive « bac », son moniteur est l'entrée par défaut
 #   --sans-outils      sans les outils dépliés de ~/sooavoice-outils : le système tel qu'installé
-#   --lire CHEMIN      rend visible un chemin de plus, en lecture seule
+#   --lire CHEMIN      rend visible un chemin de plus, en lecture seule (aucun dossier caché du dossier
+#                      personnel, sauf .cargo, .rustup et .cache)
 #   --ecrire CHEMIN    rend visible un chemin de plus, en écriture (jamais sous /mnt)
 #   --env NOM=VALEUR   variable de plus (l'environnement d'origine n'est pas transmis)
 #
-# Variables : BAC_MODELES (dossier des modèles), BAC_OUTILS (outils dépliés), BAC_ECRAN.
+# Variables : BAC_MODELES (dossier des modèles, soumis aux mêmes refus), BAC_OUTILS (outils dépliés), BAC_ECRAN.
 #
 # Visibles : le système en lecture seule ; ce dépôt, en écriture s'il n'est pas sous /mnt ; cargo et
 # rustup ; les modèles, en lecture seule, dans $XDG_DATA_HOME/Sooavoice/models. Le reste du dossier
@@ -174,19 +175,34 @@ esac
 
 # --- 1. Dehors : contrôle des options, puis création du bac ----------------------------------------
 visible() { # refuse ce qui ouvrirait l'écran, le son, Windows ou des données personnelles
-    local c base
+    local c base maison
+    maison=$(realpath -- "$HOME")
     c=$(realpath -e -- "$1" 2>/dev/null) || erreur "chemin introuvable : $1"
     base=${c%/}
-    case $HOME/ in "$base"/*) erreur "refusé, contient le dossier personnel : $c" ;; esac
+    case $maison/ in "$base"/*) erreur "refusé, contient le dossier personnel : $c" ;; esac
     case ${c,,}/ in
         /mnt/ | /mnt/?/ | /mnt/wsl/* | /mnt/wslg/* | /run/* | /proc/* | /tmp/ | /tmp/.x11-unix/* | /init/)
             erreur "refusé : $c" ;;
-        "${HOME,,}"/.config/* | "${HOME,,}"/.local/* | "${HOME,,}"/.ssh/*)
-            erreur "refusé, données personnelles : $c" ;;
         /mnt/?/users/*/dev/?* | /mnt/?/users/*/appdata/local/temp/?*) ;;
         /mnt/?/users/*) erreur "refusé, données personnelles : $c" ;;
     esac
+    # Dossiers cachés : clés, jetons et réglages. Seuls ceux de la compilation sont permis.
+    case $c/ in
+        "$maison"/.cargo/* | "$maison"/.rustup/* | "$maison"/.cache/*) ;;
+        "$maison"/.*) erreur "refusé, dossier caché du dossier personnel : $c" ;;
+    esac
     printf '%s\n' "$c"
+}
+
+dossier_modeles() { # le dossier de Sooavoice sous Windows, et lui seul, échappe à la règle ci-dessus
+    local c
+    c=$(realpath -e -- "$1" 2>/dev/null) || erreur "dossier des modèles introuvable : $1"
+    [ -d "$c" ] || erreur "BAC_MODELES n'est pas un dossier : $c"
+    case ${c,,} in
+        /mnt/?/users/*/*/appdata/local/sooavoice/models) ;;
+        /mnt/?/users/*/appdata/local/sooavoice/models) printf '%s\n' "$c"; return ;;
+    esac
+    visible "$c"
 }
 
 lire=() ecrire=() vars=() trousseau='' son='' outils=${BAC_OUTILS-$HOME/sooavoice-outils}
@@ -237,7 +253,7 @@ if [ -z "$modeles" ]; then
         [ ! -d "$c" ] || { modeles=$c; break; }
     done
 fi
-[ -z "$modeles" ] || [ -d "$modeles" ] || erreur "dossier des modèles introuvable : $modeles"
+[ -z "$modeles" ] || modeles=$(dossier_modeles "$modeles")
 [ -n "$modeles" ] || echo "bac.sh : aucun modèle trouvé, BAC_MODELES peut en donner le dossier" >&2
 
 case $HOME in /home/*) personnel=/home ;; *) personnel=$HOME ;; esac

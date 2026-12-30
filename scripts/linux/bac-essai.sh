@@ -20,7 +20,8 @@ refuse() { local t=$1 c=0; shift; bac "$@" >"$tmp/sortie" 2>&1 || c=$?; [ $c = 1
 
 mkdir -p "$HOME/.cache"
 tmp=$(mktemp -d "$HOME/.cache/bac-essai.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+cache=$(mktemp -d "$HOME/.bac-essai.XXXXXX")
+trap 'rm -rf "$tmp" "$cache"' EXIT
 outils=${BAC_OUTILS-$HOME/sooavoice-outils}
 wsl=''; [ ! -d /mnt/wslg ] || wsl=1
 
@@ -86,6 +87,12 @@ oui "--ecrire l'autorise" bac --ecrire "$tmp" touch "$tmp/nouveau"
 echoue_dedans "système en lecture seule" touch /usr/essai-bac
 refuse "--lire du dossier personnel refusé" --lire "$HOME" true
 refuse "--lire de / refusé" --lire / true
+touch "$cache/jeton"
+refuse "dossier caché refusé" --lire "$cache" true
+refuse "un fichier dedans aussi" --lire "$cache/jeton" true
+refuse "même par un lien" --lire "$(ln -s "$cache" "$tmp/lien-cache" && echo "$tmp/lien-cache")" true
+refuse "--ecrire aussi" --ecrire "$cache" true
+for d in .cargo .rustup; do [ ! -d "$HOME/$d" ] || oui "$d permis" bac --lire "$HOME/$d" true; done
 refuse "--ecrire sous /mnt refusé" --ecrire /mnt/c/ProgramData true
 m=${BAC_MODELES-}
 [ -n "$m" ] || for m in /mnt/c/Users/*/AppData/Local/Sooavoice/models; do break; done
@@ -100,6 +107,15 @@ echoue_dedans "écriture refusée" bash -c 'touch "$XDG_DATA_HOME/Sooavoice/mode
 [ -d "$m" ] && [ ! -e "$m/essai-bac" ]; note $? "et rien n'est arrivé dans le vrai dossier"
 oui "rien d'autre de Sooavoice" bac bash -c '[ "$(ls -A "$XDG_DATA_HOME/Sooavoice")" = models ]'
 
+mkdir "$tmp/modeles"; touch "$tmp/modeles/marque"
+BAC_MODELES=$tmp/modeles oui "BAC_MODELES : autre dossier" bac bash -c 'test -e "$XDG_DATA_HOME/Sooavoice/models/marque"'
+BAC_MODELES=$cache refuse "BAC_MODELES : dossier caché refusé" true
+BAC_MODELES=$HOME refuse "BAC_MODELES : dossier personnel refusé" true
+BAC_MODELES=$tmp/lien-cache refuse "BAC_MODELES : même par un lien" true
+BAC_MODELES=$tmp/modeles/marque refuse "BAC_MODELES : fichier refusé" true
+BAC_MODELES=$tmp/absent refuse "BAC_MODELES : dossier absent refusé" true
+[ ! -d "$m" ] || BAC_MODELES=$(dirname "$m") refuse "BAC_MODELES : dossier de Sooavoice refusé" true
+
 echo "# D-Bus et trousseau"
 oui "bus de session privé" bac bash -c 'dbus-send --session --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ListNames && [ ! -e /run/user ]'
 echoue_dedans "sans --trousseau, aucun service de secrets" bash -c 'echo clair | secret-tool store --label=essai cle essai'
@@ -109,7 +125,7 @@ non "le secret n'a pas survécu" bac --trousseau bash -c 'secret-tool lookup cle
 
 echo "# Processus"
 marque=$((RANDOM + 100000))
-trap 'rm -rf "$tmp"; pkill -f "^sleep $marque"' EXIT
+trap 'rm -rf "$tmp" "$cache"; pkill -f "^sleep $marque"' EXIT
 bac bash -c "setsid sleep $marque & disown; sleep 0.2" >/dev/null 2>&1
 non "un processus détaché meurt avec le bac" pgrep -f "^sleep $marque"
 "$ici/bac.sh" sleep $marque >/dev/null 2>&1 & p=$!

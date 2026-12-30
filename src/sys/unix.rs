@@ -66,10 +66,26 @@ pub mod processus {
         base.into()
     }
 
-    /// Les bibliothèques sont liées au lancement, sans chargement différé : si ce code tourne, elles
-    /// sont là.
-    pub fn charger_bibliotheque(_: &str) -> io::Result<()> {
-        Ok(())
+    /// Charge une bibliothèque (nom ou chemin complet), pour la durée du processus.
+    pub fn charger_bibliotheque(nom: &str) -> io::Result<()> {
+        // Un nom vide désignerait ce programme lui-même, toujours chargé.
+        if nom.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "nom de bibliothèque vide"));
+        }
+        let c = std::ffi::CString::new(nom)?;
+        // SAFETY : nom terminé par zéro ; la bibliothèque n'est jamais déchargée. `dlerror` rend le
+        // message de ce fil, copié aussitôt.
+        unsafe {
+            if !libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL).is_null() {
+                return Ok(());
+            }
+            let e = libc::dlerror();
+            Err(io::Error::other(if e.is_null() {
+                format!("{nom} : chargement impossible")
+            } else {
+                std::ffi::CStr::from_ptr(e).to_string_lossy().into_owned()
+            }))
+        }
     }
 
     pub fn bibliotheque_chargeable(nom: &str) -> bool {
@@ -173,5 +189,26 @@ pub mod bureau {
 
     pub fn preparer_fil_principal() -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::processus::{bibliotheque_chargeable, charger_bibliotheque};
+
+    #[test]
+    fn bibliotheque_vraiment_chargee() {
+        let presente = if cfg!(target_os = "macos") { "/usr/lib/libSystem.B.dylib" } else { "libc.so.6" };
+        charger_bibliotheque(presente).unwrap();
+        for absente in ["", "libsooavoice-absente.so", "/nulle/part/libc.so.6", "libc.so.6\0"] {
+            assert!(!bibliotheque_chargeable(absente), "{absente:?}");
+        }
+        assert!(charger_bibliotheque("libsooavoice-absente.so").unwrap_err().to_string().contains("libsooavoice-absente"));
+        // Un fichier présent, mais qui n'est pas une bibliothèque.
+        let f = std::env::temp_dir().join(format!("sooavoice-fausse-{}.so", std::process::id()));
+        std::fs::write(&f, "texte").unwrap();
+        let r = bibliotheque_chargeable(f.to_str().unwrap());
+        std::fs::remove_file(&f).unwrap();
+        assert!(!r);
     }
 }
