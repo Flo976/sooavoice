@@ -6,6 +6,7 @@ Une commande par ligne sur l'entrée, une réponse JSON par ligne sur la sortie,
 événements déjà reçus traités.
 """
 
+import ctypes
 import json
 import sys
 import time
@@ -16,6 +17,9 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
 
+if not sys.argv[1]:
+    # Fenêtre inconnue : ni classe, ni nom de processus.
+    ctypes.CDLL(None).prctl(15, b"", 0, 0, 0)
 GLib.set_prgname(sys.argv[1].lower())
 Gdk.set_program_class(sys.argv[1])
 

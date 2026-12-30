@@ -20,7 +20,7 @@ use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::serveur::{Exclusif, Panne, Rep, Serveur};
-use super::{presse_papiers, saisies, Bureau, Fenetre, Touche};
+use super::{presse_papiers, saisies, Bureau, Fenetre, Touche, AUCUNE_FENETRE, MENU_OUVERT, TOUCHE_TENUE};
 use crate::keymap::{keysym_to_char, XK_RETURN, XK_TAB};
 use crate::portal::{XK_BACKSPACE, XK_CONTROL_L, XK_SHIFT_L};
 
@@ -32,9 +32,7 @@ const MAJ: u16 = 1;
 const VERR_MAJ: u16 = 2;
 const CTRL: u16 = 4;
 
-const TENUE: &str = "une touche Ctrl, Alt, Maj ou Super est tenue";
 const AUTRE_FENETRE: &str = "la fenêtre active a changé";
-const SANS_FENETRE: &str = "aucune fenêtre connue au premier plan";
 
 /// Entre deux touches : en dessous, des applications perdent ou inversent des caractères (relais).
 const DELAI: Duration = Duration::from_millis(8);
@@ -365,6 +363,10 @@ impl X11 {
         self.s.menu_ouvert().ok()
     }
 
+    pub fn est_du_bureau(&self, id: u64) -> Option<bool> {
+        self.s.est_du_bureau(id.try_into().ok()?).ok()
+    }
+
     pub fn fenetres(&self) -> Vec<Fenetre> {
         let active = self.s.active().ok().flatten();
         let liste = self.s.liste().unwrap_or_default();
@@ -394,7 +396,7 @@ impl X11 {
     /// La fenêtre contrôlée par l'appelant est toujours au premier plan.
     fn cible(&self, voulue: u64) -> Result<Window, String> {
         match self.s.active().map_err(|p| p.0)? {
-            None => Err(SANS_FENETRE.into()),
+            None => Err(AUCUNE_FENETRE.into()),
             Some(f) if u64::from(f) != voulue => Err(AUTRE_FENETRE.into()),
             Some(f) => Ok(f),
         }
@@ -410,7 +412,7 @@ impl X11 {
             return Err(AUTRE_FENETRE.into());
         }
         if mods & g.speciaux != 0 {
-            return Err(TENUE.into());
+            return Err(TOUCHE_TENUE.into());
         }
         if u8::from(etat.group) != g.groupe {
             return Err("la disposition du clavier a changé".into());
@@ -431,7 +433,7 @@ impl X11 {
     }
 
     fn refuser_menu(&self) -> Result<(), String> {
-        if self.s.menu_ouvert().map_err(|p| p.0)? { Err("un menu est ouvert".into()) } else { Ok(()) }
+        if self.s.menu_ouvert().map_err(|p| p.0)? { Err(MENU_OUVERT.into()) } else { Ok(()) }
     }
 
     fn evenement(&self, genre: u8, code: Keycode) -> Rep<()> {
@@ -448,7 +450,7 @@ impl X11 {
             let (delai, raison) = match self.verifier(g)? {
                 None => {
                     let mods = self.envoyer(k, a).map_err(|p| p.0)?;
-                    return if mods & g.speciaux & !a.mods != 0 { Err(TENUE.into()) } else { Ok(()) };
+                    return if mods & g.speciaux & !a.mods != 0 { Err(TOUCHE_TENUE.into()) } else { Ok(()) };
                 }
                 Some(Attente::SansFenetre) => (SANS_FENETRE_MAX, AUTRE_FENETRE),
                 Some(Attente::VerrMaj) => (VERR_MAJ_MAX, "la touche Verr. Maj est tenue"),

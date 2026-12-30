@@ -8,6 +8,7 @@ use std::time::Duration;
 pub mod champ;
 mod clavier;
 pub mod fenetres;
+pub mod notification;
 pub mod presse_papiers;
 pub mod saisies;
 mod serveur;
@@ -95,14 +96,33 @@ pub fn tapable(texte: &str) -> bool {
     matches!(session(), Session::X11) && clavier::x11().as_ref().is_ok_and(|b| b.tapable(texte))
 }
 
+/// Terminaux que le relais ne nomme pas.
+const AUTRES_TERMINAUX: &[&str] = &[
+    "lxterm", "koi8rxterm", "x-terminal-emulator", "org.kde.konsole", "org.kde.yakuake", "qmlkonsole", "org.gnome.terminal",
+    "pantheon-terminal", "cosmic-term", "com.system76.cosmicterm", "ddterm", "com.github.amezin.ddterm", "mlterm", "roxterm",
+    "kterm", "zutty", "sterm", "evilvte", "tym", "putty", "termius", "termius-app", "warp-terminal", "waveterm", "electerm",
+    "extraterm",
+];
+
+/// Raisons d'arrêt que l'application distingue ; les autres sont dites telles quelles.
+pub const TOUCHE_TENUE: &str = "une touche Ctrl, Alt, Maj ou Super est tenue";
+pub const MENU_OUVERT: &str = "un menu est ouvert";
+pub const AUCUNE_FENETRE: &str = "aucune fenêtre connue au premier plan";
+
+/// Le noyau coupe le nom d'un processus à quinze caractères (« gnome-terminal- »).
+fn nomme(liste: &[&str], noms: &[&str]) -> bool {
+    let coupe = |n: &str| n.len() == 15 && liste.iter().any(|l| l.as_bytes().get(..15).is_some_and(|d| d.eq_ignore_ascii_case(n.as_bytes())));
+    crate::x11::matches_any(liste, noms) || noms.iter().any(|n| coupe(n))
+}
+
 /// Un de ces noms (classe de la fenêtre, nom du processus) est celui d'un terminal.
 pub fn est_terminal(noms: &[&str]) -> bool {
-    crate::x11::matches_any(crate::x11::TERMINALS, noms)
+    nomme(crate::x11::TERMINALS, noms) || nomme(AUTRES_TERMINAUX, noms)
 }
 
 /// Un de ces noms est celui d'un bureau à distance : la frappe partirait sur une autre machine.
 pub fn est_bureau_distant(noms: &[&str]) -> bool {
-    crate::x11::matches_any(crate::x11::REMOTE_DESKTOPS, noms)
+    nomme(crate::x11::REMOTE_DESKTOPS, noms)
 }
 
 /// Un menu est ouvert : il recevrait les touches. None : illisible.
@@ -131,6 +151,10 @@ mod tests {
         assert!(est_terminal(&["", "wezterm-gui"]));
         assert!(!est_terminal(&["Gedit", "gedit"]));
         assert!(!est_terminal(&["", ""]));
+        // Noms coupés par le noyau, et noms voisins.
+        assert!(est_terminal(&["", "gnome-terminal-"]) && est_terminal(&["org.kde.konsole", ""]));
+        assert!(!est_terminal(&["", "gnome-text-edit"]) && !est_terminal(&["Terminator2"]));
+        assert!(est_bureau_distant(&["", "gnome-connectio"]));
         assert!(est_bureau_distant(&["org.remmina.Remmina", "remmina"]));
     }
 }

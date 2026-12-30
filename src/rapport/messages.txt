@@ -409,3 +409,20 @@ résumé : la transcription a changé pendant la rédaction, nouvel essai
 résumé : non rédigé | -motif
 recherche : un compte rendu illisible est ignoré
 recherche dans les réunions : *
+# Linux et Mac seulement.
+Sooavoice tourne déjà, mais n'a pas répondu
+bulle demandée hors du fil principal | genre
+choix d'un dossier : *
+correcteur : dictionnaire français illisible (*
+correcteur : dictionnaire français ouvert | ms
+fin de session : l'arrêt n'a pas pu se terminer
+lecture d'un extrait : *
+lecture des capacités : *
+ouverture refusée par « *
+presse-papiers non rendu : *
+question non posée : *
+signal d'arrêt reçu : arrêt rapide
+signaux d'arrêt non suivis : *
+suivi de la session : *
+suivi des frappes : *
+suivi des frappes impossible, rien ne sera effacé : *

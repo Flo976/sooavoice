@@ -9,6 +9,14 @@ use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+/// Rien à montrer.
+const AUCUN: &str = if cfg!(windows) {
+    "Aucun plantage gardé par Windows depuis 30 jours."
+} else if cfg!(target_os = "macos") {
+    "Aucun plantage n'est lu ici : macOS les garde dans l'application Console, « Rapports de plantage »."
+} else {
+    "Aucun plantage n'est gardé ici : une relance après un arrêt brutal se voit dans le journal."
+};
 /// Plantages montrés, les plus récents.
 const MAX: usize = 5;
 const AGE_MAX: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -254,7 +262,7 @@ pub fn recents(dossier: &Path) -> Vec<String> {
             Err(_) => l.push("Un plantage dont le fichier est illisible.".into()),
         }
     }
-    if l.is_empty() { vec!["Aucun plantage gardé par Windows depuis 30 jours.".into()] } else { l }
+    if l.is_empty() { vec![AUCUN.into()] } else { l }
 }
 
 #[cfg(test)]
@@ -423,7 +431,7 @@ pub mod tests {
         assert_eq!(noms, [0, 1, 2, 3, 4].map(|i| format!("sooavoice.exe.{i}.dmp")));
         assert_eq!(recents(&d).len(), 5);
         let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(recents(&d), ["Aucun plantage gardé par Windows depuis 30 jours."]);
+        assert_eq!(recents(&d), [AUCUN]);
     }
 
     /// Vrais plantages de ce PC, en lecture seule : durée et forme de la sortie.

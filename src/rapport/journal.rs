@@ -18,6 +18,9 @@ const FICHIERS: usize = 3;
 const MASQUE: &str = "(masqué)";
 const DETAIL: &str = "(détail masqué)";
 
+/// Suivi du numéro d'une erreur du système.
+const ERREUR: &str = if cfg!(windows) { "erreur Windows" } else { "erreur du système" };
+
 /// Fils nommés par le code.
 const FILS: &[&str] = &[
     "main", "sv-annuler", "sv-appairage", "sv-audio", "sv-canal", "sv-canal-claude", "sv-canal-client", "sv-canal-garde",
@@ -27,6 +30,31 @@ const FILS: &[&str] = &[
     "sv-pilote-sortie", "sv-preavis-ordre", "sv-rapport", "sv-reunion-etiq", "sv-reunion-fin", "sv-reunion-rec", "sv-recherche", "sv-resume",
     "sv-resume-perime",
     "sv-screen", "sv-selection", "sv-touche", "sv-verrou-garde", "sv-voix",
+    // Linux et Mac
+    #[cfg(not(windows))]
+    "sv-capacites",
+    #[cfg(not(windows))]
+    "sv-economiseur",
+    #[cfg(not(windows))]
+    "sv-extrait",
+    #[cfg(not(windows))]
+    "sv-gardien",
+    #[cfg(not(windows))]
+    "sv-instance",
+    #[cfg(not(windows))]
+    "sv-ouvrir",
+    #[cfg(not(windows))]
+    "sv-session",
+    #[cfg(not(windows))]
+    "sv-signaux",
+    #[cfg(not(windows))]
+    "sv-theme",
+    #[cfg(not(windows))]
+    "sv-trousseau",
+    #[cfg(not(windows))]
+    "sv-verrou",
+    #[cfg(not(windows))]
+    "sv-voix-liste",
 ];
 
 /// Valeurs de texte qui peuvent sortir, écrites par le code. « # » : un nombre. Une valeur composée
@@ -156,7 +184,7 @@ pub fn motif(raison: &str) -> String {
     BackendState::CpuFallback { reason: raison.into() }.motif()
 }
 
-/// Un détail ne laisse sortir que ses codes d'erreur Windows.
+/// Un détail ne laisse sortir que ses codes d'erreur du système.
 fn detail(texte: &str) -> String {
     let mut codes: Vec<String> = Vec::new();
     for mot in texte.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -171,7 +199,7 @@ fn detail(texte: &str) -> String {
             && !n.is_empty()
             && codes.len() < 4
         {
-            codes.push(format!("erreur Windows {n}"));
+            codes.push(format!("{ERREUR} {n}"));
         }
     }
     if codes.is_empty() { DETAIL.into() } else { format!("(détail masqué ; {})", codes.join(", ")) }
@@ -181,6 +209,11 @@ fn detail(texte: &str) -> String {
 fn code_windows(mot: &str) -> bool {
     let Some(h) = mot.strip_prefix("0x") else { return false };
     h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()) && matches!(h.as_bytes()[0], b'8' | b'c' | b'C')
+}
+
+/// Linux : 128 + le signal, ou 101, écrit par `app::run` comme un code de Windows (« 0x00000086 »).
+fn code_de_sortie(mot: &str) -> bool {
+    !cfg!(windows) && mot.strip_prefix("0x000000").is_some_and(|h| h.len() == 2 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Champs d'une ligne : dans l'ordre de la liste, certains pouvant manquer (valeur absente).
@@ -230,7 +263,7 @@ fn couper<'a>(s: &'a str, suivants: &[(&'static str, bool)]) -> (&'a str, &'a st
 fn valeur_sure(v: &str) -> Option<String> {
     let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
     let nu = v.strip_prefix("Some(").and_then(|v| v.strip_suffix(')')).unwrap_or(v);
-    if matches!(nu, "true" | "false" | "None") || nombre(nu) || code_windows(nu) || mot_connu(v) {
+    if matches!(nu, "true" | "false" | "None") || nombre(nu) || code_windows(nu) || code_de_sortie(nu) || mot_connu(v) {
         return Some(v.into());
     }
     let (debut, corps) = DEBUTS.iter().find_map(|d| v.strip_prefix(d).map(|c| (*d, c)))?;
@@ -377,7 +410,7 @@ mod tests {
         assert_eq!(l.len(), 5, "{t}");
         assert!(l[0].contains(" phrase pour une autre machine segment=7 ecran=(masqué) …"), "{t}");
         assert!(l[1].contains("WARN") && l[1].ends_with(r"relancé par le surveillant après un arrêt brutal code=0xC0000409"), "{t}");
-        assert!(l[2].ends_with("historique : (détail masqué ; erreur Windows 5)"), "{t}");
+        assert!(l[2].ends_with(&format!("historique : (détail masqué ; {ERREUR} 5)")), "{t}");
         assert!(l[3].ends_with("INFO (ligne masquée)") && l[4] == SUITE, "{t}");
     }
 
@@ -394,6 +427,18 @@ mod tests {
         assert!(t.ends_with("segment=4 motif=(masqué)"), "{t}");
         assert_eq!(n("segment jeté segment=2 audio_ms=700 motif=pas de parole (no_speech = 0.93)"), "sv-output segment jeté segment=2 audio_ms=700 motif=pas de parole (no_speech = 0.93)");
         assert_eq!(n("historique : 3 fichier(s) de plus de 30 jours supprimé(s)"), "sv-output historique : 3 fichier(s) de plus de 30 jours supprimé(s)");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn lignes_de_linux_et_mac() {
+        assert_eq!(n("relancé par le surveillant après un arrêt brutal code=0x00000086"), "sv-output relancé par le surveillant après un arrêt brutal code=0x00000086");
+        assert_eq!(n("ouverture refusée par « xdg-open » (exit status: 3)"), "sv-output ouverture refusée par « (détail masqué)");
+        assert_eq!(n("lecture des capacités : secret (os error 2)"), "sv-output lecture des capacités : (détail masqué ; erreur du système 2)");
+        let t = n("suivi de la session : secret");
+        assert!(t.starts_with("sv-output suivi de la session : (détail masqué"), "{t}");
+        assert!(nettoyer("2026-12-29 18:00:00.123  INFO sv-session écoute activée").unwrap().contains(" sv-session "));
+        assert!(!code_de_sortie("0x0000008") && !code_de_sortie("0x00001086") && !code_de_sortie("0x000000zz"));
     }
 
     /// Champ ajouté au code, ou champ sensible rendu numérique : masqué.
