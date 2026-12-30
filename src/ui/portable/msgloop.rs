@@ -138,6 +138,8 @@ impl MsgWindow {
                     // Une question ouverte occupe la boucle : elle vaut un refus.
                     #[cfg(target_os = "linux")]
                     crate::sys::bureau::refuser_les_questions();
+                    #[cfg(target_os = "macos")]
+                    sooavoice_mac::bureau::refuser_les_questions();
                     Reveil::Quitter
                 }
             };
@@ -213,7 +215,10 @@ pub fn run(on_wake: &mut dyn FnMut(), on_tick: &mut dyn FnMut()) -> i32 {
                 }
             }
             #[cfg(target_os = "macos")]
-            Event::NewEvents(tao::event::StartCause::Init) => super::principale::navigateur::au_demarrage_du_mac(),
+            Event::NewEvents(tao::event::StartCause::Init) => {
+                demandes_du_mac();
+                super::principale::navigateur::au_demarrage_du_mac();
+            }
             _ => {}
         }
         for f in echues() {
@@ -232,6 +237,9 @@ pub fn run(on_wake: &mut dyn FnMut(), on_tick: &mut dyn FnMut()) -> i32 {
             super::principale::navigateur::suivre_le_theme();
         }
         *flux = if ARRET.get() {
+            // Un menu ouvert retiendrait la fin de la boucle.
+            #[cfg(target_os = "macos")]
+            sooavoice_mac::menu::fermer();
             ControlFlow::ExitWithCode(0)
         } else if cfg!(target_os = "linux") {
             ControlFlow::Wait
@@ -246,6 +254,19 @@ pub fn run(on_wake: &mut dyn FnMut(), on_tick: &mut dyn FnMut()) -> i32 {
     BOUCLE.with(|b| *b.borrow_mut() = Some(boucle));
     ARRET.set(false);
     code
+}
+
+/// Quitter et rouvrir demandés par macOS ou le Dock. Une question ouverte occupe la boucle : comme pour la
+/// commande `quitter`, elle vaut un refus.
+#[cfg(target_os = "macos")]
+fn demandes_du_mac() {
+    let Some(mtm) = sooavoice_mac::MainThreadMarker::new() else { return };
+    let quitter = || {
+        tracing::info!("fermeture demandée par macOS ou le Dock");
+        sooavoice_mac::bureau::refuser_les_questions();
+        envoyer(Reveil::Quitter);
+    };
+    sooavoice_mac::session::recevoir_les_demandes(Box::new(quitter), Box::new(|| envoyer(Reveil::Fenetre)), mtm);
 }
 
 /// Termine [`run`] avec le code 0.

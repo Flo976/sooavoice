@@ -173,7 +173,7 @@ impl Vue {
 pub struct Ecrans {
     pub ecrans: Vec<Cadre>,
     pub travail: Cadre,
-    hauteur: f64,
+    pub(crate) hauteur: f64,
 }
 
 fn cadre(r: NSRect) -> Cadre {

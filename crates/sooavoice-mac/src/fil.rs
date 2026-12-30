@@ -67,6 +67,14 @@ impl Minuterie {
     }
 }
 
+/// Exécute `f` au prochain tour de la boucle principale, hors du rappel en cours : elle peut y ouvrir un
+/// menu ou un dialogue sans retenir les autres événements. Pas la file principale du système : elle
+/// s'arrête tant qu'un de ses blocs n'a pas fini.
+pub fn plus_tard(f: Box<dyn FnOnce()>, mtm: MainThreadMarker) {
+    // Oubliée, pas annulée : la boucle garde la minuterie jusqu'à son déclenchement.
+    std::mem::forget(Minuterie::lancer(Duration::ZERO, f, mtm));
+}
+
 impl Drop for Minuterie {
     fn drop(&mut self) {
         self.0.invalidate();

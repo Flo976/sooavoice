@@ -1,43 +1,111 @@
 //! Dialogues et réglages du bureau.
 
 use crate::fil;
+use objc2::MainThreadMarker;
 use objc2::rc::autoreleasepool;
-use objc2_app_kit::{NSApplication, NSEvent, NSModalResponseOK, NSOpenPanel};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSModalResponseOK, NSOpenPanel};
 use objc2_core_foundation::{
-    CFOptionFlags, CFString, CFUserNotification, kCFUserNotificationAlternateResponse, kCFUserNotificationCautionAlertLevel,
-    kCFUserNotificationStopAlertLevel,
+    CFDictionary, CFOptionFlags, CFString, CFUserNotification, kCFUserNotificationAlertHeaderKey, kCFUserNotificationAlertMessageKey,
+    kCFUserNotificationAlternateButtonTitleKey, kCFUserNotificationAlternateResponse, kCFUserNotificationCautionAlertLevel,
+    kCFUserNotificationDefaultButtonTitleKey, kCFUserNotificationStopAlertLevel,
 };
-use objc2_foundation::{NSString, NSURL, NSUserDefaults, ns_string};
+use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSString, NSURL, NSUserDefaults, ns_string};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// Les deux bits du bouton choisi, dans la réponse.
 const REPONSE: CFOptionFlags = 3;
 
-/// Fenêtre montrée par le système lui-même : elle ne demande ni boucle d'événements ni fil principal, et
-/// bloque jusqu'à la réponse.
-fn alerte(niveau: CFOptionFlags, texte: &str, bouton: &str, autre: Option<&str>) -> Result<CFOptionFlags, String> {
-    let (titre, texte, bouton) = (CFString::from_static_str("Sooavoice"), CFString::from_str(texte), CFString::from_str(bouton));
-    let autre = autre.map(CFString::from_str);
+/// L'application s'arrête de toute façon : plus personne ne répondra.
+static ARRET: AtomicBool = AtomicBool::new(false);
+
+/// Répond « Non » à la question affichée et à toutes les suivantes. De n'importe quel fil.
+pub fn refuser_les_questions() {
+    ARRET.store(true, Ordering::SeqCst);
+}
+
+/// Message suivi de l'arrêt du programme, avant toute boucle d'événements. Erreur : pas montré.
+/// Le système le montre lui-même : ni boucle ni fil principal, mais l'appel bloque jusqu'à la réponse.
+pub fn erreur_fatale(message: &str) -> Result<(), String> {
+    let (titre, texte, bouton) = (CFString::from_static_str("Sooavoice"), CFString::from_str(message), CFString::from_static_str("OK"));
     let mut reponse = 0;
     // SAFETY : chaînes vivantes pendant l'appel ; `reponse` reçoit un entier. Délai 0 : sans limite.
     let r = unsafe {
         CFUserNotification::display_alert(
-            0.0, niveau, None, None, None, Some(&titre), Some(&texte), Some(&bouton), autre.as_deref(), None, &mut reponse,
+            0.0, kCFUserNotificationStopAlertLevel, None, None, None, Some(&titre), Some(&texte), Some(&bouton), None, None, &mut reponse,
         )
     };
-    if r == 0 { Ok(reponse & REPONSE) } else { Err(format!("macOS n'a pas pu afficher le message (code {r})")) }
-}
-
-/// Message suivi de l'arrêt du programme, avant toute boucle d'événements. Erreur : pas montré.
-pub fn erreur_fatale(message: &str) -> Result<(), String> {
-    alerte(kCFUserNotificationStopAlertLevel, message, "OK", None).map(drop)
+    if r == 0 { Ok(()) } else { Err(format!("macOS n'a pas pu afficher le message (code {r})")) }
 }
 
 /// Oui ou non. Erreur : question pas posée. « Non » est le bouton par défaut : c'est aussi ce que donnent
-/// Entrée et une fermeture sans choix.
+/// Entrée, une fermeture sans choix et [`refuser_les_questions`].
+///
+/// Sur le fil principal, les événements continuent d'être traités : sans cela, la demande de quitter que
+/// macOS envoie à la fermeture de la session attendrait une réponse.
 pub fn confirmer(texte: &str) -> Result<bool, String> {
-    alerte(kCFUserNotificationCautionAlertLevel, texte, "Non", Some("Oui")).map(|r| r == kCFUserNotificationAlternateResponse)
+    let texte = texte.to_string();
+    let Some(mtm) = MainThreadMarker::new() else { return poser(&texte) };
+    let (envoi, reponse) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("sv-question".into())
+        .spawn(move || {
+            let _ = envoi.send(poser(&texte));
+        })
+        .map_err(|e| format!("fil de la question : {e}"))?;
+    let app = NSApplication::sharedApplication(mtm);
+    loop {
+        match reponse.try_recv() {
+            Ok(r) => return r,
+            Err(mpsc::TryRecvError::Disconnected) => return Err("question interrompue".into()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        autoreleasepool(|_| {
+            let fin = NSDate::dateWithTimeIntervalSinceNow(0.05);
+            // SAFETY : mode constant de Foundation.
+            let mode = unsafe { NSDefaultRunLoopMode };
+            if let Some(e) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&fin), mode, true) {
+                app.sendEvent(&e);
+            }
+        });
+    }
+}
+
+/// Bloque ce fil jusqu'à la réponse, ou jusqu'à [`refuser_les_questions`].
+fn poser(texte: &str) -> Result<bool, String> {
+    if ARRET.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    // SAFETY : clés constantes de CoreFoundation.
+    let cles = unsafe {
+        [
+            kCFUserNotificationAlertHeaderKey,
+            kCFUserNotificationAlertMessageKey,
+            kCFUserNotificationDefaultButtonTitleKey,
+            kCFUserNotificationAlternateButtonTitleKey,
+        ]
+    };
+    let [Some(titre), Some(message), Some(non), Some(oui)] = cles else { return Err("dialogues du système absents".into()) };
+    let valeurs = ["Sooavoice", texte, "Non", "Oui"].map(CFString::from_str);
+    let options = CFDictionary::<CFString, CFString>::from_slices(&[titre, message, non, oui], &valeurs.each_ref().map(|v| &**v));
+    let mut erreur = 0;
+    // SAFETY : dictionnaire { CFString : CFString }, comme le veulent ces clés ; `erreur` reçoit un entier. Délai 0 :
+    // sans limite.
+    let q = unsafe { CFUserNotification::new(None, 0.0, kCFUserNotificationCautionAlertLevel, &mut erreur, Some(options.as_opaque())) };
+    let Some(q) = q.filter(|_| erreur == 0) else { return Err(format!("macOS n'a pas pu afficher la question (code {erreur})")) };
+    loop {
+        let mut reponse = 0;
+        // SAFETY : `reponse` reçoit un entier. Autre que 0 : pas encore de réponse.
+        if unsafe { q.receive_response(0.2, &mut reponse) } == 0 {
+            return Ok(reponse & REPONSE == kCFUserNotificationAlternateResponse);
+        }
+        if ARRET.load(Ordering::SeqCst) {
+            q.cancel();
+            return Ok(false);
+        }
+    }
 }
 
 /// Appelé hors du fil principal, et bloque le sien. Ok(None) : annulé.

@@ -1,7 +1,7 @@
 //! Suivi des frappes et des clics de l'utilisateur (`sooavoice_mac::saisies`). Sans l'autorisation
 //! « Surveillance de l'entrée », `active` est faux et rien n'est jamais effacé.
 
-use sooavoice_mac::{Autorisation, MainThreadMarker, accordee, demander, fenetre, saisies};
+use sooavoice_mac::{Autorisation, accordee, demander, saisies};
 
 pub fn seq() -> u64 {
     saisies::jonction()
@@ -29,8 +29,6 @@ pub fn start() {
     }
 }
 
-pub fn restore_foreground_after_menu() {
-    if let Some(mtm) = MainThreadMarker::new() {
-        fenetre::rendre_la_main(mtm);
-    }
-}
+/// Rien à rendre : sous macOS, ni les menus ni le bouton flottant ne prennent le premier plan. Si Sooavoice est
+/// devant, c'est que l'utilisateur est dans sa fenêtre.
+pub fn restore_foreground_after_menu() {}

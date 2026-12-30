@@ -5,7 +5,7 @@
 //! `son` et `demarrage` : leurs signatures sont fixées. Un service impossible rend une erreur, jamais
 //! un faux succès.
 //!
-//! Fils : `panneau`, `bulle` et `session::Suivi` vivent sur le fil principal. Le reste s'appelle de
+//! Fils : `panneau`, `menu`, `bulle` et `session::Suivi` vivent sur le fil principal. Le reste s'appelle de
 //! partout ; `son` et `bureau::choisir_dossier` y passent d'eux-mêmes.
 
 pub mod regles;
@@ -29,6 +29,8 @@ pub mod demarrage;
 pub mod fenetre;
 #[cfg(target_os = "macos")]
 mod fil;
+#[cfg(target_os = "macos")]
+pub mod menu;
 #[cfg(target_os = "macos")]
 pub mod panneau;
 #[cfg(target_os = "macos")]
