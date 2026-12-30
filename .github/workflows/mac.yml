@@ -9,7 +9,7 @@ concurrency:
   group: mac-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  essais:
+  programme:
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -19,6 +19,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Même version que sur le PC de développement. Les plus récentes rangent autrement les fichiers compilés.
+      - name: Rust
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
       - name: Machine
         run: sw_vers; uname -m; xcodebuild -version; rustc --version; cmake --version | head -1; system_profiler SPDisplaysDataType | head -20
       - name: Programme
@@ -31,6 +34,32 @@ jobs:
           otool -l target/release/sooavoice | grep -A2 -E 'LC_RPATH|LC_BUILD_VERSION'
           DYLD_LIBRARY_PATH=$PWD/target/release target/release/sooavoice --version
           DYLD_LIBRARY_PATH=$PWD/target/release target/release/sooavoice devices
+      # Voix de synthèse de macOS : aucun enregistrement réel.
+      - name: Transcription réelle
+        if: always()
+        run: |
+          M="$HOME/Library/Application Support/Sooavoice/models"; mkdir -p "$M"
+          curl -fsSL --retry 3 -o "$M/ggml-small-q5_1.bin" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+          echo "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb  $M/ggml-small-q5_1.bin" | shasum -a 256 -c
+          say -v '?' | grep fr_FR | head
+          say -v Thomas -o essai.wav --data-format=LEI16@16000 "Bonjour, la réunion de demain matin commence à neuf heures."
+          export DYLD_LIBRARY_PATH=$PWD/target/release
+          for b in "" --cpu; do echo "=== transcription $b"; time target/release/sooavoice transcribe essai.wav --model "$M/ggml-small-q5_1.bin" $b; done
+  essais:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.6"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Même version que sur le PC de développement. Les plus récentes rangent autrement les fichiers compilés.
+      - name: Rust
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+      - name: Machine
+        run: sw_vers; uname -m; xcodebuild -version; rustc --version; cmake --version | head -1; system_profiler SPDisplaysDataType | head -20
       - name: Essais des crates
         if: always()
         run: cargo test --release --locked --no-fail-fast -p sooavoice-mac -p sooavoice-proto -p sooavoice-correcteur

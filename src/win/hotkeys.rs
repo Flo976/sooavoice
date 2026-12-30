@@ -689,6 +689,8 @@ mod tests {
     }
 
     /// Enregistre de vrais raccourcis système (combinaisons rares, retirées à la fin).
+    /// Pas sur Mac, où un programme n'a droit qu'à un gestionnaire : voir `paire_refusee_sur_mac`.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn enregistrement_et_retour_arriere() {
         if crate::win::in_service_session() {
@@ -731,18 +733,26 @@ mod tests {
         if crate::win::in_service_session() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        let _un_seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut a = Hotkeys::new(EventSink::detached(tx)).unwrap();
-        let autre = GlobalHotKeyManager::new().unwrap();
+        // L'autre application. Sur Mac, le même gestionnaire, sans que `a` note ces raccourcis.
+        #[cfg(not(target_os = "macos"))]
+        let second = GlobalHotKeyManager::new().unwrap();
+        #[cfg(not(target_os = "macos"))]
+        macro_rules! autre { () => { second } }
+        #[cfg(target_os = "macos")]
+        macro_rules! autre { () => { a.manager } }
         let hk = |s: &str| parse_hotkey(s).unwrap().hotkey();
         let [x, y, z, libre] = ["F17", "F18", "F19", "F20"].map(|f| rare(&format!("Ctrl+Shift+Win+{f}")));
         let (x, y, z) = (x.as_str(), y.as_str(), z.as_str());
         a.set_extra(HotkeyAction::MeetingToggle, x).unwrap();
         a.set_extra(HotkeyAction::MeetingPause, y).unwrap();
-        autre.register(hk(z)).unwrap();
+        autre!().register(hk(z)).unwrap();
         for (mauvais, quoi) in [(z, "pris ailleurs"), ("M", "illisible"), (y, "déjà à Sooavoice")] {
             assert!(a.set_extra(HotkeyAction::MeetingToggle, mauvais).is_err(), "{quoi}");
-            assert!(autre.register(hk(x)).is_err(), "ancien raccourci perdu : {quoi}");
+            assert!(autre!().register(hk(x)).is_err(), "ancien raccourci perdu : {quoi}");
         }
         // Tous ou aucun.
         assert!(a.set_all(&[(HotkeyAction::MeetingToggle, &libre), (HotkeyAction::MeetingPause, z)]).is_err());
@@ -754,13 +764,41 @@ mod tests {
 
         a.suspendre();
         a.suspendre();
-        autre.register(hk(x)).expect("suspendu, il est libre");
+        autre!().register(hk(x)).expect("suspendu, il est libre");
         assert_eq!(a.reprendre(), [HotkeyAction::MeetingPause], "pris entre-temps");
         assert!(a.reprendre().is_empty());
-        assert!(autre.register(hk(y)).is_err(), "repris");
+        assert!(autre!().register(hk(y)).is_err(), "repris");
         for s in [x, z] {
-            autre.unregister(hk(s)).unwrap();
+            autre!().unregister(hk(s)).unwrap();
         }
+    }
+
+    /// macOS refuse un second gestionnaire dans le même programme : ces essais passent un par un.
+    #[cfg(target_os = "macos")]
+    static UN_SEUL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Mac : une paire dont un raccourci est déjà pris est refusée, et l'ancienne reste.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn paire_refusee_sur_mac() {
+        let _un_seul = UN_SEUL.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut a = Hotkeys::new(EventSink::detached(tx)).unwrap();
+        let pris = parse_hotkey("Ctrl+Alt+Shift+F1").unwrap().hotkey();
+        a.manager.register(pris).unwrap();
+        a.apply(&HotkeySettings { toggle: "Ctrl+Alt+Shift+F3".into(), add_selection: "Ctrl+Alt+Shift+F4".into() }).unwrap();
+        let avant = a.active.clone();
+        let err = a
+            .apply(&HotkeySettings { toggle: "Ctrl+Alt+Shift+F10".into(), add_selection: "Ctrl+Alt+Shift+F1".into() })
+            .unwrap_err();
+        assert!(matches!(err, HotkeyError::AlreadyRegistered(_)), "{err}");
+        assert_eq!(a.active, avant);
+        for h in avant.values() {
+            assert!(a.manager.register(*h).is_err(), "ancien raccourci perdu");
+        }
+        let meme = HotkeySettings { toggle: "Ctrl+Alt+Shift+F10".into(), add_selection: "ctrl+shift+alt+f10".into() };
+        assert!(matches!(a.apply(&meme), Err(HotkeyError::Parse(_))));
+        a.manager.unregister(pris).unwrap();
     }
 
     #[test]
