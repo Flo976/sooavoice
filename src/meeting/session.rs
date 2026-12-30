@@ -185,7 +185,7 @@ impl LiveSession {
             a.shutdown();
         }
         if let Some(f) = self.forwarder.take() {
-            let _ = f.join();
+            crate::audio::attendre_fin(f);
         }
         let rec = self.recorder.take().ok_or_else(|| anyhow!("enregistrement absent"))?.finish()?;
         tracing::info!(secondes = format!("{:.0}", rec.seconds), "réunion arrêtée");

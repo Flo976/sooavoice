@@ -160,7 +160,7 @@ if autorise accessibilite; then
         clic_droit; verifier "réunion : menu ouvert" oui "$(oui attendre 5 menu_ouvert)"; photo 21-menu
         "$O" touche haut; "$O" touche retour; photo 22-question 3; "$O" fenetres "$p"
         verifier "question : le menu est refermé, l'application attend" oui "$(sans_menu && kill -0 "$p" && echo oui || echo non)"
-        n=$(compter 'arrêt demandé'); verifier "question : pas d'arrêt sans réponse" non "$(sleep 3; plus_que 'arrêt demandé' "$n" && echo oui || echo non)"
+        n=$(compter 'arrêt demandé'); photo 23-question 0; verifier "question : pas d'arrêt sans réponse" non "$(sleep 3; plus_que 'arrêt demandé' "$n" && echo oui || echo non)"
         "$O" quitter "$p"; arretee "fin de session, question ouverte"
         verifier "réunion : enregistrement gardé" oui "$(oui plus_que 'audio gardé' 0)"
     else
@@ -195,9 +195,12 @@ fi
 
 note "== Application téléchargée (marque de quarantaine), par la voie normale"
 xattr -w com.apple.quarantine "0181;$(printf %x "$(date +%s)");Safari;" "$APP"
-open "$APP" 2>&1 | tail -2 & sleep 8; photo 40-quarantaine 0
-p=$(processus); note "quarantaine : application $([ -n "$p" ] && echo "lancée" || echo "retenue par macOS") ; $(spctl --status 2>&1)"
-[ -z "$p" ] || { "$O" quitter "$p"; arretee "quarantaine : quitter"; }
+n=$(compter 'prêt (écoute'); open "$APP" >/dev/null 2>&1 & o=$!
+sleep 8; photo 40-quarantaine 0
+# macOS crée le processus, puis le retient tant que son message (« non ouverte ») est à l'écran.
+if plus_que 'prêt (écoute' "$n"; then note "quarantaine : macOS a laissé démarrer l'application (déjà ouverte sur cette machine)"
+else verifier "quarantaine : macOS refuse l'ouverture, comme le dit docs/MAC.md" oui "$([[ $(spctl --status 2>&1) == *enabled* ]] && echo oui || echo non)"; fi
+kill "$o" 2>/dev/null; p=$(processus); [ -z "$p" ] || kill -9 "$p"
 
 journal >"$A/journal.txt"; cp "$D/config.toml" "$A/" 2>/dev/null
 verifier "journal : aucune panique" "" "$(journal | grep -i panic)"
