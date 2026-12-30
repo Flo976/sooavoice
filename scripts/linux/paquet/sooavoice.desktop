@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sooavoice
+GenericName=Dictée vocale
+Comment=Dictée vocale locale : parlez, c'est tapé
+Exec=@PROGRAMME@
+Icon=sooavoice
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=dictée;voix;micro;transcription;réunion;
+StartupWMClass=Sooavoice

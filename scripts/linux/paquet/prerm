@@ -1,0 +1,20 @@
+#!/bin/sh
+# Suppression : arrête Sooavoice proprement (une réunion en cours est enregistrée). Rien n'est supprimé
+# dans les dossiers personnels : réglages, historique, réunions et modèles restent.
+set -e
+[ "$1" = remove ] || exit 0
+programme=/opt/sooavoice/sooavoice
+ouverts() {
+    for p in /proc/[0-9]*; do
+        # « (deleted) » suit le nom si le paquet a été mis à jour depuis le lancement.
+        case $(readlink "$p/exe" 2>/dev/null) in "$programme" | "$programme (deleted)") echo "${p#/proc/}" ;; esac
+    done
+}
+pids=$(ouverts)
+[ -n "$pids" ] || exit 0
+echo "Arrêt de Sooavoice…"
+# shellcheck disable=SC2086
+kill -TERM $pids 2>/dev/null || true
+i=0
+while [ -n "$(ouverts)" ] && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
+exit 0

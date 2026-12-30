@@ -23,6 +23,18 @@ Compilé dans sooavoice.exe
   https://github.com/ggml-org/whisper.cpp
 - Les crates Rust listés dans Cargo.lock, sous leurs licences respectives (MIT, Apache 2.0, BSD…).
 
+Paquets Linux (.deb et .tar.gz) : textes complets dans le dossier licences, à côté du programme
+- libsherpa-onnx-c-api.so : sherpa-onnx 2.0.4, licence Apache 2.0, et les bibliothèques qu'elle contient ;
+  libonnxruntime.so : ONNX Runtime 1.28.2, licence MIT. Textes : sherpa-onnx.txt et
+  onnxruntime-ThirdPartyNotices.txt.
+- llama/cpu et llama/vulkan : llama.cpp (build b13559), licence MIT, et le code tiers qu'il contient.
+  Texte : llama.cpp.txt. libgomp, OpenSSL et Vulkan viennent du système, pas du paquet.
+- Compilé dans le programme : whisper.cpp et ggml (MIT), les crates Rust, SQLite (domaine public). Textes :
+  code-compile.txt ; bibliothèque standard de Rust : rust.html.
+- Dictionnaire français Grammalecte 7.7, licence MPL 2.0, compris dans le programme sans modification. Textes :
+  dictionnaire-francais.txt et MPL-2.0.txt ; source : res/dictionnaire dans le dépôt de Sooavoice.
+- Polices Inter et JetBrains Mono, licence SIL OFL 1.1. Textes : police-Inter.txt et police-JetBrainsMono.txt.
+
 Modèles téléchargés par scripts\fetch-models.ps1 (ils ne sont pas dans l'installateur)
 - Whisper large-v3-turbo et small (OpenAI), licence MIT.
 - Silero VAD, licence MIT.
