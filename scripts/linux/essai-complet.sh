@@ -1,31 +1,37 @@
 #!/bin/bash
-# Essai de bout en bout de l'application Linux sous X11, sur le programme compilé : dictée, « Fafao »,
-# « Amboary », réunion, plantage, arrêts. Tout se passe dans le bac, avec un micro fictif et des voix de
+# Essai de bout en bout de l'application Linux sous X11 : installation, dictée, « Fafao », « Amboary »,
+# réunion, plantage, arrêts, désinstallation. Tout se passe dans le bac, avec un micro fictif et des voix de
 # synthèse. Compter dix minutes sans carte graphique.
 #
 #   scripts/linux/essai-complet.sh PROGRAMME CAPTURES [LLAMA]
 #
-#   PROGRAMME   sooavoice compilé ou installé, avec ses bibliothèques à côté
+#   PROGRAMME   paquet .tar.gz, installé dans le bac puis retiré à la fin ; ou sooavoice compilé, avec ses
+#               bibliothèques à côté
 #   CAPTURES    dossier à remplir (hors de /mnt) : images de chaque écran, journal de l'application
-#   LLAMA       dossier qui contient cpu/llama-server (par défaut, « llama » à côté du programme)
+#   LLAMA       dossier qui contient cpu/llama-server (par défaut, « llama » à côté du programme ;
+#               inutile avec un paquet, qui contient le sien)
 #
 # Voix, hors versionnement, fabriquées sous Windows : scripts\make-essai-linux.ps1 (VOIX, par défaut
 # testdata/essai-linux) et scripts\make-reunion-tts.ps1 -Dialogue 2 (REUNION, dossier avec micro.wav et
-# systeme.wav). ETAPES="dictee reunion arrets" n'en joue qu'une partie.
+# systeme.wav). ETAPES="dictee reunion arrets" n'en joue qu'une partie ;
+# RESUME, attente du résumé en secondes (600), à allonger sur un PC chargé.
 # Code de sortie : 0 si tout est réussi, 1 sinon.
 set -u
 ici=$(dirname "$(realpath "$0")")
 
 if [ "${BAC:-}" != 1 ]; then
-    [ $# -ge 2 ] || { sed -n '2,17p' "$0"; exit 2; }
+    [ $# -ge 2 ] || { sed -n '2,20p' "$0"; exit 2; }
     exe=$(realpath -e "$1") || exit 2
     mkdir -p "$2"; captures=$(realpath "$2")
-    llama=$(realpath -e "${3:-$(dirname "$exe")/llama}") || exit 2
+    case $exe in
+        *.tar.gz) llama=$(dirname "$exe") ;;
+        *) llama=$(realpath -e "${3:-$(dirname "$exe")/llama}") || exit 2 ;;
+    esac
     voix=$(realpath -e "${VOIX:-$ici/../../testdata/essai-linux}") || exit 2
     reunion=$(realpath -e "${REUNION:-$ici/../../testdata/reunion-out/2}") || exit 2
     BAC_ECRAN=1500x950x24 exec bash "$ici/bac.sh" --trousseau --son --lire "$(dirname "$exe")" --lire "$llama" \
         --lire "$voix" --lire "$reunion" --ecrire "$captures" --env VOIX="$voix" --env REUNION="$reunion" \
-        --env ETAPES="${ETAPES:-dictee reunion arrets}" -- bash "$ici/essai-complet.sh" "$exe" "$captures" "$llama"
+        --env ETAPES="${ETAPES:-dictee reunion arrets}" --env RESUME="${RESUME:-600}" -- bash "$ici/essai-complet.sh" "$exe" "$captures" "$llama"
 fi
 
 # --- Dans le bac -----------------------------------------------------------------------------------
@@ -33,7 +39,6 @@ X=$1 A=$2 L=$3
 outils=$ici/../../crates/sooavoice-linux/essais
 R=$XDG_RUNTIME_DIR T=$(mktemp -d)
 D=$XDG_DATA_HOME/Sooavoice C=$XDG_CONFIG_HOME/Sooavoice/config.toml
-export LD_LIBRARY_PATH; LD_LIBRARY_PATH=$(dirname "$X")
 # Modèles lus à travers Windows : les copier en mémoire évite des lectures une page à la fois.
 export LLAMA_ARG_LOAD_MODE=none
 CHARGE='mode CPU de secours'
@@ -57,7 +62,7 @@ existe() { compgen -G "$1"; }
 fenetre() { wmctrl -l | awk -v t="$1" '{ $1=$2=$3=""; sub(/^ +/, ""); if ($0 == t) n++ } END { exit !n }'; }
 fils() { pgrep -P "$p" -x sooavoice | head -1; }
 # Tout ce que l'application a pu laisser : elle-même, ses pages, le serveur du correcteur.
-restes() { pgrep -a 'sooavoice|WebKit|llama-server' | grep -v essai-complet; }
+restes() { local n; for n in sooavoice WebKit llama-server; do pgrep -a "$n"; done | grep -v essai-complet; }
 aucun_reste() { [ -z "$(restes)" ]; }
 
 lancer() { # lancer NOM : attend « prêt » et le modèle
@@ -96,6 +101,27 @@ cliquer() { # cliquer TITRE X Y : dans la fenêtre, depuis la droite ou le bas s
         awk '/Absolute|Width|Height/ { printf "%s ", $NF }')"
     xdotool mousemove $((x + ($2 < 0 ? l : 0) + $2)) $((y + ($3 < 0 ? h : 0) + $3)) click 1
 }
+
+paquet=
+if [[ $X == *.tar.gz ]]; then
+    # Étape 1 : dans un dossier personnel vide. Le programme n'a ensuite ni LD_LIBRARY_PATH ni réglage de
+    # llama-server : il doit tout trouver à côté de lui.
+    note "== Installation"
+    paquet=$X
+    mkdir "$T/paquet"; tar xzf "$paquet" -C "$T/paquet"
+    bash "$T"/paquet/*/installer.sh; verifier "installation : code" 0 $?
+    rm -r "$T/paquet"
+    X=$HOME/.local/opt/sooavoice/sooavoice L=
+    verifier "installation : commande" "$X" "$(realpath "$HOME/.local/bin/sooavoice")"
+    verifier "installation : lanceur" "Exec=\"$X\"" "$(grep ^Exec= "$XDG_DATA_HOME/applications/sooavoice.desktop")"
+    verifier "installation : icônes" 8 "$(find "$XDG_DATA_HOME/icons" -name sooavoice.png | wc -l)"
+    verifier "installation : le programme répond" 0 "$("$X" --version >&2; echo $?)"
+    # Remise en place par-dessus, comme une mise à jour.
+    mkdir "$T/paquet"; tar xzf "$paquet" -C "$T/paquet"; bash "$T"/paquet/*/installer.sh >/dev/null
+    verifier "réinstallation par-dessus : code" 0 $?; rm -r "$T/paquet"
+else
+    export LD_LIBRARY_PATH; LD_LIBRARY_PATH=$(dirname "$X")
+fi
 
 openbox --sm-disable >"$R/openbox" 2>&1 &
 attendre 10 eval 'xprop -root _NET_SUPPORTING_WM_CHECK | grep -q "#"'
@@ -162,6 +188,8 @@ if [[ $ETAPES == *dictee* ]]; then
     n=$(compter '« Amboary » (corriger)'); f=$SECONDS; dire amboary
     verifier "Amboary : correction faite" oui "$(journal_apres 240 '« Amboary » (corriger)' "$n")"
     note "correction en $((SECONDS - f)) s, chargement du modèle compris"
+    [ -z "$paquet" ] || verifier "Amboary : llama-server du paquet installé" "$(dirname "$X")/llama/cpu/llama-server" \
+        "$(readlink "/proc/$(pgrep -x llama-server | head -1)/exe")"
     verifier "Amboary : phrase corrigée" "Les factures que tu m'as envoyées hier sont arrivées ce matin." "$(zone texte | tr '’' "'")"
     photo 06-amboary
 
@@ -227,7 +255,7 @@ if [[ $ETAPES == *reunion* ]]; then
     verifier "réunion : piste de l'ordinateur" oui "$(grep -qi 'formulaire de contact' "${M[0]}" && echo oui)"
     verifier "réunion : moi et plusieurs personnes" oui "$(grep -q 'Moi' "${M[0]}" && [ "$(grep -o 'Intervenant [0-9]*' "${M[0]}" | sort -u | wc -l)" -ge 2 ] && echo oui)"
     note "résumé : attente (le modèle travaille sur le processeur)"
-    attendre "${RESUME:-600}" existe "$(dirname "${M[0]}")/resume.md"; verifier "réunion : résumé écrit" 0 $?
+    attendre "$RESUME" existe "$(dirname "${M[0]}")/resume.md"; verifier "réunion : résumé écrit" 0 $?
     verifier "réunion : le résumé a un contenu" oui "$(grep -q '^- ' "$(dirname "${M[0]}")/resume.md" && echo oui)"
     cp "$(dirname "${M[0]}")"/resume.* "$A/" 2>/dev/null; photo 24-fin 2
     for w in $(wmctrl -l | awk '/ (Fin de réunion|Réunion)$/{print $1}'); do wmctrl -i -c "$w"; done; sleep 2
@@ -270,6 +298,18 @@ else
 fi
 
 journal >"$A/journal.txt"
+if [ -n "$paquet" ]; then
+    note "== Désinstallation"
+    avant=$(find "$D" "$(dirname "$C")" "$HOME/Documents" -type f -not -path '*/models/*' | sort)
+    # Démarrage avec la session : l'inscription de ce programme part avec lui, celle d'un autre reste.
+    mkdir -p "$XDG_CONFIG_HOME/autostart"
+    printf '[Desktop Entry]\nExec="%s" --autostart\n' "$X" >"$XDG_CONFIG_HOME/autostart/sooavoice.desktop"
+    bash "$(dirname "$X")/desinstaller.sh"; verifier "désinstallation : code" 0 $?
+    verifier "désinstallation : plus rien du programme" "" \
+        "$(find "$HOME" -path "$D/models" -prune -o -iname '*sooavoice*' -print | grep -vE '^('"$D|$(dirname "$C")|$HOME/Documents/Sooavoice"')(/|$)')"
+    verifier "désinstallation : réglages, historique et réunions gardés" "$avant" \
+        "$(find "$D" "$(dirname "$C")" "$HOME/Documents" -type f -not -path '*/models/*' | sort)"
+fi
 verifier "journal : aucune panique" "" "$(journal | grep -i 'panic')"
 note "$echecs échec(s)"
 [ $echecs = 0 ]
