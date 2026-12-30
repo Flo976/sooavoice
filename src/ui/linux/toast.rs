@@ -149,7 +149,7 @@ struct Page {
 /// Texte d'une taille et d'une hauteur de ligne de la charte.
 fn texte_de(f: &gtk::Window, dpi: u32, texte: &str, gras: bool, taille: i32) -> pango::Layout {
     let l = f.create_pango_layout(Some(texte));
-    let mut police = FontDescription::from_string(&format!("{}, Inter, sans-serif", polices::famille()));
+    let mut police = FontDescription::from_string(&format!("{}, Inter, sans-serif", polices::famille(&l.context())));
     police.set_weight(if gras { Weight::Semibold } else { Weight::Normal });
     police.set_absolute_size(f64::from(theme::px(taille, dpi) * SCALE));
     l.set_font_description(Some(&police));
@@ -288,7 +288,9 @@ fn construire(texte: &str, genre: ToastKind, numero: u64, persistante: bool, act
 
 /// Inter, embarquée dans le programme, donnée à fontconfig pour ce seul processus.
 mod polices {
-    use std::ffi::{CString, c_char, c_int, c_void};
+    use gtk::glib::translate::ToGlibPtr;
+    use gtk::pango;
+    use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::io::Write;
     use std::os::fd::{FromRawFd, IntoRawFd};
     use std::sync::OnceLock;
@@ -296,10 +298,10 @@ mod polices {
     const POLICES: [&[u8]; 2] = [include_bytes!("../../../assets/fonts/inter-regular.ttf"), include_bytes!("../../../assets/fonts/inter-semibold.ttf")];
 
     /// Nom interne des fichiers embarqués, ou une police du système.
-    pub fn famille() -> &'static str {
+    pub fn famille(c: &pango::Context) -> &'static str {
         static CHARGEES: OnceLock<bool> = OnceLock::new();
         let ok = *CHARGEES.get_or_init(|| {
-            let ok = charger().is_some();
+            let ok = charger(c).is_some();
             if !ok {
                 tracing::warn!("bulles : police de la charte non chargée, celle du système la remplace");
             }
@@ -308,19 +310,24 @@ mod polices {
         if ok { "Sooa Inter" } else { "sans-serif" }
     }
 
-    /// Fichiers en mémoire, gardés ouverts : la police est relue pendant toute la vie du programme.
-    fn charger() -> Option<()> {
-        type Ajouter = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
-        // SAFETY : signature de `FcConfigAppFontAddFile`, stable ; la bibliothèque, déjà chargée par GTK, reste
-        // chargée. Configuration nulle : celle du processus.
-        let ajouter: Ajouter = unsafe {
-            let f = libc::dlopen(c"libfontconfig.so.1".as_ptr(), libc::RTLD_LAZY);
-            let s = if f.is_null() { f } else { libc::dlsym(f, c"FcConfigAppFontAddFile".as_ptr()) };
-            if s.is_null() {
-                return None;
-            }
-            std::mem::transmute::<*mut c_void, Ajouter>(s)
+    /// Fonction d'une bibliothèque que GTK a déjà chargée, et qui le reste.
+    fn fonction(bibliotheque: &CStr, nom: &CStr) -> Option<*mut c_void> {
+        // SAFETY : noms terminés par zéro.
+        let f = unsafe {
+            let b = libc::dlopen(bibliotheque.as_ptr(), libc::RTLD_LAZY);
+            if b.is_null() { b } else { libc::dlsym(b, nom.as_ptr()) }
         };
+        (!f.is_null()).then_some(f)
+    }
+
+    /// Fichiers en mémoire, gardés ouverts : la police est relue pendant toute la vie du programme.
+    fn charger(c: &pango::Context) -> Option<()> {
+        type Ajouter = unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int;
+        type Relire = unsafe extern "C" fn(*mut pango::ffi::PangoFontMap);
+        let ajouter = fonction(c"libfontconfig.so.1", c"FcConfigAppFontAddFile")?;
+        let relire = fonction(c"libpangoft2-1.0.so.0", c"pango_fc_font_map_config_changed")?;
+        // SAFETY : signatures publiques et stables de fontconfig et de Pango.
+        let (ajouter, relire) = unsafe { (std::mem::transmute::<*mut c_void, Ajouter>(ajouter), std::mem::transmute::<*mut c_void, Relire>(relire)) };
         for octets in POLICES {
             // SAFETY : descripteur neuf, à nous seuls.
             let mut f = unsafe {
@@ -332,11 +339,15 @@ mod polices {
             };
             f.write_all(octets).ok()?;
             let chemin = CString::new(format!("/proc/self/fd/{}", f.into_raw_fd())).ok()?;
-            // SAFETY : chaîne terminée par zéro, valide pendant l'appel.
+            // SAFETY : chaîne terminée par zéro, valide pendant l'appel. Configuration nulle : celle du processus.
             if unsafe { ajouter(std::ptr::null_mut(), chemin.as_ptr()) } == 0 {
                 return None;
             }
         }
+        // Pango a déjà lu les polices dès qu'un menu ou une fenêtre a écrit un mot.
+        let carte = c.font_map()?;
+        // SAFETY : sous X11, la carte des polices de GTK est toujours celle de fontconfig.
+        unsafe { relire(carte.to_glib_none().0) };
         Some(())
     }
 }

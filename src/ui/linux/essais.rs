@@ -136,6 +136,8 @@ fn gpu() -> BackendState {
 #[ignore = "ouvre des fenêtres : à lancer dans scripts/linux/bac.sh"]
 fn bouton_et_bulles_de_linux() {
     let _boucle = msgloop::MsgWindow::create().unwrap();
+    // Comme dans l'application, où le menu de l'icône écrit avant la première bulle.
+    assert!(gtk::Label::new(None).create_pango_layout(Some("Sooavoice")).pixel_size().0 > 0);
     let d = Dessous::ouvrir();
     bouton(&d);
     bulles(&d);
@@ -261,6 +263,8 @@ fn bulles(d: &Dessous) {
             let (id, c) = toast::essai().unwrap();
             pump(150);
             assert_eq!(cadre_x11(id), c);
+            let police = toast::fenetre().unwrap().pango_context().load_font(&gtk::pango::FontDescription::from_string("Sooa Inter")).unwrap();
+            assert_eq!(police.describe().family().as_deref(), Some("Sooa Inter"));
             assert_eq!((droite - c.2, bas - c.3), (8, 8), "sans bouton : dans le coin");
             capturer(&format!("bulle-{nom}-{t}"));
             places.push((c.2 - c.0, c.3 - c.1));
