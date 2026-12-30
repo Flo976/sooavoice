@@ -412,6 +412,7 @@ recherche dans les réunions : *
 # Linux et Mac seulement.
 Sooavoice tourne déjà, mais n'a pas répondu
 bulle demandée hors du fil principal | genre
+clé du relais illisible (trousseau changé ?) : *
 démarrage avec la session | actif
 démarrage avec la session : exécutable inscrit introuvable, remplacé par celui-ci | -ancien
 démarrage avec la session : un autre exécutable est inscrit, laissé tel quel | -inscrit
