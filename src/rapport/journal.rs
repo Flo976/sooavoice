@@ -46,6 +46,10 @@ const MOTS: &[&str] = &[
     "aucune fenêtre active", "la fenêtre active est celle de Sooavoice (menu ou icône)",
     "la fenêtre active est la barre des tâches ou le bureau", "un menu est ouvert",
     "écran verrouillé ou fenêtre de sécurité Windows", "collage non confirmé par l'application",
+    #[cfg(not(windows))]
+    crate::sys::textes::ECRAN_VERROUILLE,
+    #[cfg(not(windows))]
+    crate::sys::textes::TOUCHE_ENFONCEE,
     "non", "oui", "fin ajoutée sans correction", "commencée dans une autre fenêtre", "correction interrompue",
     "« soit » non accepté (enter_accept_soit = false)", "pause insuffisante avant (# ms)", "pause insuffisante après (# ms)",
     "pause insuffisante, phrase précédente inachevée (# ms)", "smart", "keep",

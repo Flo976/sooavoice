@@ -164,7 +164,7 @@ const secours = () => E.moteur.etat === "secours" && E.transcrire !== "cpu";
 const sansMicro = () => !E.micro.liste.length;
 const microAbsent = () => sansMicro() || E.micro.absent;
 function nomMicro() {
-  if (!E.micro.choisi) return "par défaut de Windows";
+  if (!E.micro.choisi) return E.textes.micro_defaut;
   const m = E.micro.liste.find((x) => x.id === E.micro.choisi);
   return m ? m.nom : "débranché";
 }
@@ -661,13 +661,13 @@ const PAGES = {
   },
 
   dictee() {
-    const micros = [["", "Par défaut de Windows"], ...E.micro.liste.map((m) => [m.id, m.nom])];
+    const micros = [["", E.textes.micro_defaut.replace(/^p/, "P")], ...E.micro.liste.map((m) => [m.id, m.nom])];
     if (E.micro.absent) micros.push([E.micro.choisi, "Micro choisi (débranché)"]);
     const s = E.delai_silence;
     return [
       entete("Dictée", "Sooavoice écrit ce que vous dites, dans n'importe quelle application."),
       carte(
-        ligne("Micro", liste("micro", E.micro.choisi, micros), { aide: microAbsent() ? "" : "Le micro par défaut suit le choix fait dans Windows.", pourquoi: sansMicro() ? "Aucun micro trouvé." : E.micro.absent ? "Le micro choisi n'est pas branché." : "", mots: "casque son audio entrée" }),
+        ligne("Micro", liste("micro", E.micro.choisi, micros), { aide: microAbsent() ? "" : E.textes.aide_micro, pourquoi: sansMicro() ? "Aucun micro trouvé." : E.micro.absent ? "Le micro choisi n'est pas branché." : "", mots: "casque son audio entrée" }),
         ligne("Langue de la dictée", choix("langue", E.malgache ? "mg" : "fr", [["fr", "Français"], ["mg", "Malgache"]], { off: enReunion() || E.malgache_charge }), {
           aide: E.malgache_charge ? "Chargement du malgache… Vous pouvez continuer en français." : "Le malgache prend environ 1 Go de mémoire au premier chargement.",
           pourquoi: enReunion() ? "Impossible à changer pendant une réunion." : "", mots: "malagasy francais" }),
@@ -797,12 +797,12 @@ const PAGES = {
       entete("Réglages", "Apparence, démarrage et fonctionnement de Sooavoice."),
       titre("Apparence"),
       carte(
-        ligne("Thème", choix("apparence", E.apparence, [["clair", "Clair"], ["sombre", "Sombre"], ["windows", "Comme Windows"]]), { aide: "Pour toutes les fenêtres de Sooavoice.", mots: "couleurs nuit" }),
+        ligne("Thème", choix("apparence", E.apparence, [["clair", "Clair"], ["sombre", "Sombre"], ["windows", E.textes.theme_du_systeme]]), { aide: "Pour toutes les fenêtres de Sooavoice.", mots: "couleurs nuit" }),
         ligne("Bouton flottant", interrupteur("bouton_visible", E.bouton_visible), { aide: "Un clic active ou coupe la dictée." }),
         ligne("Taille du bouton flottant", choix("bouton_taille", E.bouton_taille, tailles, { off: !E.bouton_visible }), {
           off: !E.bouton_visible, aide: taillePerso ? "Taille personnelle : " + E.bouton_taille + " pixels." : "", pourquoi: E.bouton_visible ? "" : "Le bouton flottant est masqué." })),
       titre("Démarrage"),
-      carte(ligne("Démarrer avec Windows", interrupteur("demarrage", E.demarrage), { aide: "Sooavoice attend près de l'horloge, micro coupé.", mots: "lancement session" })),
+      carte(ligne(E.textes.demarrer, interrupteur("demarrage", E.demarrage), { aide: "Sooavoice attend près de l'horloge, micro coupé.", mots: "lancement session" })),
       titre("Fonctionnement"),
       carte(ligne("Vitesse de transcription", commande, { aide: vitesse, mots: "gpu moteur cpu carte graphique processeur" })),
       plie("raccourcis", "Raccourcis clavier", "ils marchent dans toutes les applications",

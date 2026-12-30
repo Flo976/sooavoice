@@ -48,7 +48,7 @@ pub fn unprotect(key: &str) -> anyhow::Result<Secret> {
 
 /// Adresses IPv4 privées de ce PC (résolution de son propre nom).
 pub fn local_ipv4s() -> Vec<Ipv4Addr> {
-    let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into());
+    let name = crate::sys::bureau::nom_machine().unwrap_or_else(|| "localhost".into());
     let mut out: Vec<Ipv4Addr> = (name.as_str(), 0)
         .to_socket_addrs()
         .map(|it| {

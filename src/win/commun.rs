@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::types::{ActiveScreen, InjectMode, InjectOutcome, InjectionSettings, NotTyped, NotTypedReason, WindowInfo};
 
 /// Ce que ce système permet. Windows : tout.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Capacites {
     /// La fenêtre au premier plan est connue.
     pub fenetre_lisible: bool,

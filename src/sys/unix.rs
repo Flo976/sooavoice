@@ -161,6 +161,17 @@ pub mod bureau {
 
     pub fn identite_application() {}
 
+    /// Nom de cette machine sur le réseau.
+    pub fn nom_machine() -> Option<String> {
+        let mut t = [0u8; 256];
+        // SAFETY : tampon local, longueur exacte ; son dernier octet reste nul.
+        if unsafe { libc::gethostname(t.as_mut_ptr().cast(), t.len() - 1) } != 0 {
+            return None;
+        }
+        let nom = t.split(|o| *o == 0).next().and_then(|n| std::str::from_utf8(n).ok())?;
+        (!nom.is_empty()).then(|| nom.to_string())
+    }
+
     pub fn preparer_fil_principal() -> Result<(), String> {
         Ok(())
     }

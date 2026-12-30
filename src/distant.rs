@@ -121,9 +121,9 @@ impl Handler for Service {
 
     fn info(&self) -> PeerInfo {
         PeerInfo {
-            host: std::env::var("COMPUTERNAME").unwrap_or_default(),
+            host: crate::sys::bureau::nom_machine().unwrap_or_default(),
             port: self.port,
-            os: "windows".into(),
+            os: crate::sys::textes::CODE.into(),
             ..Default::default()
         }
     }
@@ -383,7 +383,7 @@ fn autoriser(nom: &str) -> Result<()> {
     l.push(Appareil { nom: nom.into(), key: crate::relay::protect(&secret)?, ajoute: aujourd_hui() });
     ecrire(&p, &l)?;
     println!("« {nom} » est autorisé. Sur cet appareil, lancer :\n");
-    println!("  sooavoice.exe distant connecter {} {}\n", std::env::var("COMPUTERNAME").unwrap_or_default(), secret.to_code());
+    println!("  {} distant connecter {} {}\n", crate::sys::processus::nom_exe("sooavoice"), crate::sys::bureau::nom_machine().unwrap_or_default(), secret.to_code());
     println!("Ce code vaut un mot de passe. Le nom du PC peut être remplacé par son adresse Tailscale.");
     Ok(())
 }

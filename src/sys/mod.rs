@@ -41,7 +41,6 @@ pub mod secret {
 }
 
 pub mod processus {
-    #[allow(unused_imports)] // `nom_exe` : lot K
     pub use super::systeme::processus::{
         LienEnfants, bibliotheque_chargeable, charger_bibliotheque, detache, nom_exe, ram_libre, sans_fenetre, vivant,
     };
@@ -59,9 +58,20 @@ pub mod son {
 
 pub mod bureau {
     pub use super::systeme::bureau::{
-        choisir_dossier, confirmer, delai_double_clic, erreur_fatale, identite_application, ouvrir, prefere_sombre,
+        choisir_dossier, confirmer, delai_double_clic, erreur_fatale, identite_application, nom_machine, ouvrir, prefere_sombre,
         preparer_console, preparer_fil_principal,
     };
+}
+
+pub mod textes {
+    //! Phrases qui nomment le système ou ses touches. Les mêmes constantes partout.
+    //! - `CODE` : Pour la page et les échanges avec un autre ordinateur : « windows », « linux » ou « mac ».
+    //! - `COLLER` : Raccourci « coller ».
+    //! - `MICRO_DEFAUT` : Suit « Micro : » ou le nom du micro.
+    //! - `AJOUTER_UNE_TOUCHE` : Raccourci saisi sans touche de modification.
+    //! - `FRAPPE_REFUSEE` : Suivi de la raison, entre parenthèses.
+    //! - `SANS_NAVIGATEUR` : Le navigateur embarqué manque.
+    pub use super::systeme::textes::*;
 }
 
 #[cfg(unix)]

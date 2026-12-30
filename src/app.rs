@@ -12,6 +12,7 @@ use crate::engine::EngineHandle;
 use crate::history::History;
 use crate::pilot::{Origine, PilotHandle, Utterance};
 use crate::relay::{self, RelayHub, SendResult};
+use crate::sys::textes;
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
 use crate::vocab::{self, AddOutcome, VocabStore};
@@ -1115,14 +1116,14 @@ impl Ecrivain {
             ),
             R::Different { original } => {
                 let copie = crate::win::clipboard::set_text_private(original).is_ok();
-                let fin = if copie { " La fin d'origine est dans le presse-papiers (Ctrl+V), à la place de votre copie." } else { "" };
+                let fin = if copie { format!(" La fin d'origine est dans le presse-papiers ({}), à la place de votre copie.", textes::COLLER) } else { String::new() };
                 (format!("{nom} : correction tapée, mais le champ ne montre pas le texte attendu (l'application l'a modifié ?) : vérifiez le texte.{fin}"), ToastKind::Warning)
             }
             R::NonEcrit(r) => (format!("{nom} : {quoi}, {}.", r.describe()), ToastKind::Warning),
             R::Restaure(r) => (texte_restaure(nom, quoi, r, presse_papiers), ToastKind::Warning),
             R::Perdu { original, raison } => {
                 let copie = crate::win::clipboard::set_text_private(original).is_ok();
-                let fin = if copie { " La fin d'origine est dans le presse-papiers (Ctrl+V)." } else { "" };
+                let fin = if copie { format!(" La fin d'origine est dans le presse-papiers ({}).", textes::COLLER) } else { String::new() };
                 (format!("{nom} : réécriture interrompue ({}), vérifiez le texte.{fin}", raison.describe()), ToastKind::Warning)
             }
             R::Reecrit { .. } | R::Inchange => return,
@@ -1764,8 +1765,9 @@ fn deliver_remote(t: &Transcript, ctx: &OutputCtx, screen: &str, source: synergy
             let (copied, count) = copy_for_remote(ctx, screen, &t.text, window);
             let bubble = if copied {
                 format!(
-                    "Curseur sur l'écran {screen} : {} ({why}). Ctrl+V sur cette machine pour coller.",
-                    if count > 1 { format!("{count} phrases copiées") } else { "phrase copiée".to_string() }
+                    "Curseur sur l'écran {screen} : {} ({why}). {} sur cette machine pour coller.",
+                    if count > 1 { format!("{count} phrases copiées") } else { "phrase copiée".to_string() },
+                    textes::COLLER
                 )
             } else {
                 format!("Curseur sur l'écran {screen} : phrase NON tapée ({why}), presse-papiers inaccessible : voir l'historique.")
@@ -1879,7 +1881,7 @@ fn run_paste_command(t: &Transcript, ctx: &OutputCtx, pc: &PasteCtx, last: &mut 
     if let Err(r) = result {
         let mut text = format!("« Apetaho » (coller) non exécuté : {}.", r.describe());
         if matches!(r, NotTypedReason::RemoteNoRelay(_)) {
-            text.push_str(" Collez avec Ctrl+V sur cette machine, ou associez-la à Sooavoice (Réglages, Réglages rares).");
+            text.push_str(&format!(" Collez avec {} sur cette machine, ou associez-la à Sooavoice (Réglages, Réglages rares).", textes::COLLER));
         }
         if matches!(r, NotTypedReason::OwnWindow | NotTypedReason::Shell | NotTypedReason::MenuOpen) {
             text.push_str(" Cliquez dans la fenêtre où coller.");
@@ -3007,7 +3009,7 @@ impl App {
     }
 
     fn regler_demarrage(&mut self, on: bool) -> Result<(), String> {
-        autostart::set_enabled(on).map_err(|e| format!("Démarrage avec Windows : {e:#}"))?;
+        autostart::set_enabled(on).map_err(|e| format!("{} : {e:#}", textes::DEMARRAGE))?;
         self.autostart = autostart::is_enabled().unwrap_or(on);
         info!(actif = self.autostart, "démarrage avec Windows");
         Ok(())
@@ -4773,7 +4775,7 @@ impl App {
         };
         let (list, bad) = meeting::voiceprint::VoiceprintStore::open(&dir).map(|s| s.list()).unwrap_or_default();
         if bad > 0 {
-            toast::show(&format!("{bad} empreinte(s) illisible(s) ignorée(s) (autre compte Windows ?)."), ToastKind::Warning);
+            toast::show(&format!("{bad} empreinte(s) illisible(s) ignorée(s) ({}).", textes::AUTRE_COMPTE), ToastKind::Warning);
         }
         let rows: Vec<VoiceprintRow> = list
             .iter()

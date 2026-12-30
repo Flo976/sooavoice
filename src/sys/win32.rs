@@ -261,7 +261,6 @@ pub mod processus {
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
     }
 
-    #[allow(dead_code)] // pour les chemins de llama-server (lot K)
     pub fn nom_exe(base: &str) -> String {
         format!("{base}.exe")
     }
@@ -570,6 +569,11 @@ pub mod bureau {
         }
     }
 
+    /// Nom de ce PC sur le réseau.
+    pub fn nom_machine() -> Option<String> {
+        std::env::var("COMPUTERNAME").ok()
+    }
+
     /// Identité explicite pour la barre des tâches (AppUserModelID).
     pub fn identite_application() {
         // SAFETY : chaîne statique terminée par zéro ; appelé avant toute fenêtre.
@@ -585,6 +589,26 @@ pub mod bureau {
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         if com.is_err() { Err(format!("{com:?}")) } else { Ok(()) }
     }
+}
+
+/// Phrases qui nomment le système ou ses touches.
+pub mod textes {
+    pub const CODE: &str = "windows";
+    #[allow(dead_code)] // pour les textes des lots suivants
+    pub const SYSTEME: &str = "Windows";
+    pub const COLLER: &str = "Ctrl+V";
+    pub const ACTION_COLLER: &str = "coller (Ctrl+V)";
+    pub const AIDE_MICRO: &str = "Le micro par défaut suit le choix fait dans Windows.";
+    pub const MICRO_DEFAUT: &str = "par défaut de Windows";
+    pub const DEMARRER: &str = "Démarrer avec Windows";
+    pub const DEMARRAGE: &str = "Démarrage avec Windows";
+    pub const THEME_DU_SYSTEME: &str = "Comme Windows";
+    pub const AJOUTER_UNE_TOUCHE: &str = "Ajoutez Ctrl, Alt ou Windows.";
+    pub const TOUCHE_ENFONCEE: &str = "touche Ctrl, Alt, Maj ou Win enfoncée";
+    pub const ECRAN_VERROUILLE: &str = "écran verrouillé ou fenêtre de sécurité Windows";
+    pub const FRAPPE_REFUSEE: &str = "Windows a refusé la frappe";
+    pub const AUTRE_COMPTE: &str = "autre compte Windows ?";
+    pub const SANS_NAVIGATEUR: &str = "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Les réglages courants sont dans le menu de l'icône (clic droit), sous « Réglages » ; les autres, dans config.toml.";
 }
 
 /// COM initialisé sur ce fil (défait à la fin si c'est nous qui l'avons fait).
@@ -603,6 +627,35 @@ impl Drop for Com {
         if self.0 {
             // SAFETY : équilibre l'appel réussi de `init`.
             unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(test)]
+mod essais_textes {
+    /// Les phrases montrées sous Windows, mot pour mot celles d'avant le portage.
+    #[test]
+    fn textes_de_windows_inchanges() {
+        use super::textes::*;
+        let attendus = [
+            (CODE, "windows"),
+            (SYSTEME, "Windows"),
+            (COLLER, "Ctrl+V"),
+            (ACTION_COLLER, "coller (Ctrl+V)"),
+            (AIDE_MICRO, "Le micro par défaut suit le choix fait dans Windows."),
+            (MICRO_DEFAUT, "par défaut de Windows"),
+            (DEMARRER, "Démarrer avec Windows"),
+            (DEMARRAGE, "Démarrage avec Windows"),
+            (THEME_DU_SYSTEME, "Comme Windows"),
+            (AJOUTER_UNE_TOUCHE, "Ajoutez Ctrl, Alt ou Windows."),
+            (TOUCHE_ENFONCEE, "touche Ctrl, Alt, Maj ou Win enfoncée"),
+            (ECRAN_VERROUILLE, "écran verrouillé ou fenêtre de sécurité Windows"),
+            (FRAPPE_REFUSEE, "Windows a refusé la frappe"),
+            (AUTRE_COMPTE, "autre compte Windows ?"),
+            (SANS_NAVIGATEUR, "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Les réglages courants sont dans le menu de l'icône (clic droit), sous « Réglages » ; les autres, dans config.toml."),
+        ];
+        for (t, attendu) in attendus {
+            assert_eq!(t, attendu);
         }
     }
 }

@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+#[cfg(test)]
 pub use crate::types::DEFAULT_SITES_LISTE_NOIRE;
 
 /// Navigateur d'une visite : Chrome (profil connu, ouvrable avec `--profile-directory`) ou Edge

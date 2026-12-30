@@ -97,7 +97,7 @@ fn controler_touches(
             let noms = [(t.ctrl, "Ctrl"), (t.alt, "Alt"), (t.maj, "Maj"), (t.win, "Win")];
             let touches = noms.iter().filter(|(on, _)| *on).map(|(_, n)| format!("{n}+")).collect::<String>() + "…";
             let seule = !(t.ctrl || t.alt || t.win);
-            (touches, Err(if seule { "Ajoutez Ctrl, Alt ou Windows." } else { "Cette touche ne convient pas. Essayez-en une autre." }))
+            (touches, Err(if seule { textes::AJOUTER_UNE_TOUCHE } else { "Cette touche ne convient pas. Essayez-en une autre." }))
         }
     }
 }
@@ -131,7 +131,7 @@ impl App {
         if self.sans_webview2 {
             warn!("WebView2 absent : grande fenêtre indisponible");
             toast::show(
-                "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Les réglages courants sont dans le menu de l'icône (clic droit), sous « Réglages » ; les autres, dans config.toml.",
+                textes::SANS_NAVIGATEUR,
                 ToastKind::Warning,
             );
             return;
@@ -775,6 +775,9 @@ impl App {
         let touche = if self.pilot.is_some() { crate::win::ptt::parse_key(&c.pilot.touche).map(|k| k.0) } else { None }.unwrap_or_default();
         etat::Etat {
             version: etat::VERSION,
+            systeme: textes::CODE,
+            capacites: crate::win::capacites(),
+            textes: etat::Textes::du_systeme(),
             mode: etat::mode(self.mode),
             sombre: crate::ui::theme::sombre(),
             apparence: etat::apparence(c.ui.apparence),
@@ -889,14 +892,14 @@ mod tests {
         let t = |ctrl, maj, vk| Touches { ctrl, alt: false, maj, win: false, vk };
         assert_eq!(controler_touches(t(true, true, 0x4D), |_| Ok(())), ("Ctrl+Maj+M".into(), Ok("Ctrl+Shift+M".into())));
         assert_eq!(controler_touches(t(true, false, 0x4D), |_| Err("pris")), ("Ctrl+M".into(), Err("pris")));
-        assert_eq!(controler_touches(t(false, true, 0x4D), |_| Ok(())), ("Maj+…".into(), Err("Ajoutez Ctrl, Alt ou Windows.")));
+        assert_eq!(controler_touches(t(false, true, 0x4D), |_| Ok(())), ("Maj+…".into(), Err(textes::AJOUTER_UNE_TOUCHE)));
         assert!(controler_touches(t(true, false, 0xBE), |_| Ok(())).1.is_err());
     }
 
     #[test]
     fn navigateurs_normal_et_administrateur_separes() {
         let b = std::path::Path::new(r"C:\d");
-        assert_eq!(dossier_navigateur(b, false), b.join(r"interface\normal"));
+        assert_eq!(dossier_navigateur(b, false), b.join("interface").join("normal"));
         assert_ne!(dossier_navigateur(b, false), dossier_navigateur(b, true));
     }
 }

@@ -8,6 +8,7 @@
 //! si ses entrées changent. L'ancien menu est gardé en vie une génération, au cas où il serait encore
 //! affiché pendant la reconstruction.
 
+use crate::sys::textes;
 use crate::types::{AppEvent, BackendState, DeviceId, EventSink, MenuAction, MenuState, Mode, UiStatus};
 use crate::ui::icons;
 use crate::voix::VOIX;
@@ -165,7 +166,7 @@ pub fn voix_label(nom: &str) -> String {
 /// Libellé d'un micro dans le sous-menu.
 pub fn device_label(name: &str, is_default: bool) -> String {
     let name = escape_menu_text(&icons::truncate_chars(name.trim(), 60));
-    if is_default { format!("{name} (par défaut de Windows)") } else { name }
+    if is_default { format!("{name} ({})", textes::MICRO_DEFAUT) } else { name }
 }
 
 /// `&` introduit un raccourci clavier dans les menus Win32 : on le double pour l'afficher.
@@ -353,7 +354,7 @@ fn reglages(menu: &MenuState) -> Vec<Ligne> {
         entree(ID_HOTKEYS, "Raccourcis…"),
         case(ID_FLOAT, "Bouton flottant", menu.float_visible),
         case(ID_APERCU, "Frappe en direct", menu.apercu_direct),
-        case(ID_AUTOSTART, "Démarrer avec Windows", menu.autostart),
+        case(ID_AUTOSTART, textes::DEMARRER, menu.autostart),
         case(ID_CPU_ONLY, "Utiliser le processeur (sans carte graphique)", menu.cpu_only),
         case(ID_QUALITY, "Priorité à la qualité (garder la carte graphique, même lente)", menu.quality_first),
         Ligne::Trait,
@@ -642,7 +643,7 @@ mod tests {
         let s = state();
         assert_eq!([voix_label("F1"), voix_label("M5"), voix_label("Windows")], ["F1 (femme)", "M5 (homme)", "Voix de Windows"]);
         assert_eq!(device_label("Casque R&D", false), "Casque R&&D");
-        assert_eq!(device_label("Micro", true), "Micro (par défaut de Windows)");
+        assert_eq!(device_label("Micro", true), format!("Micro ({})", textes::MICRO_DEFAUT));
         assert_eq!(correction_auto_text(&s), "Correction automatique (après 2 s de silence)");
         assert_eq!([delai_label(1), delai_label(5)], ["1 seconde", "5 secondes"]);
     }

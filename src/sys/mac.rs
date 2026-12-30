@@ -40,3 +40,21 @@ pub mod processus {
         0
     }
 }
+
+pub mod textes {
+    pub const CODE: &str = "mac";
+    pub const SYSTEME: &str = "macOS";
+    pub const COLLER: &str = "Cmd+V";
+    pub const ACTION_COLLER: &str = "coller (Cmd+V)";
+    pub const AIDE_MICRO: &str = "Le micro par défaut suit le choix fait dans les Réglages Système.";
+    pub const MICRO_DEFAUT: &str = "par défaut du système";
+    pub const DEMARRER: &str = "Démarrer à l'ouverture de la session";
+    pub const DEMARRAGE: &str = "Démarrage à l'ouverture de la session";
+    pub const THEME_DU_SYSTEME: &str = "Comme le système";
+    pub const AJOUTER_UNE_TOUCHE: &str = "Ajoutez Ctrl, Option ou Cmd.";
+    pub const TOUCHE_ENFONCEE: &str = "touche Ctrl, Option, Maj ou Cmd enfoncée";
+    pub const ECRAN_VERROUILLE: &str = "écran verrouillé";
+    pub const FRAPPE_REFUSEE: &str = "le système a refusé la frappe";
+    pub const AUTRE_COMPTE: &str = "autre compte, ou trousseau changé ?";
+    pub const SANS_NAVIGATEUR: &str = "La grande fenêtre ne peut pas s'ouvrir sur ce poste. Les réglages sont dans config.toml.";
+}

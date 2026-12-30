@@ -224,8 +224,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::path::Path;
 
+    /// Chemins de Windows : ailleurs, aucun installateur ne remplace l'application.
+    #[cfg(windows)]
     #[test]
     fn copie_que_l_installateur_remplacerait() {
         let p = Path::new;

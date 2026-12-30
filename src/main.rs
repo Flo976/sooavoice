@@ -1,4 +1,4 @@
-//! Sooavoice : dictée vocale locale pour Windows.
+//! Sooavoice : dictée vocale locale.
 //!
 //! Sans argument : l'application (icône de notification, bouton flottant, raccourcis).
 //! Sous-commandes en console : transcription de fichiers, banc de mesure, diagnostics.
@@ -54,7 +54,8 @@ use std::time::{Duration, Instant};
 #[derive(Parser)]
 #[command(name = "sooavoice", version, about = "Dictée vocale locale (Whisper)")]
 struct Cli {
-    /// Lancé par la clé Run de Windows (l'écoute est coupée au démarrage, comme toujours)
+    #[cfg_attr(windows, doc = "Lancé par la clé Run de Windows (l'écoute est coupée au démarrage, comme toujours)")]
+    #[cfg_attr(not(windows), doc = "Lancé à l'ouverture de la session (l'écoute est coupée au démarrage, comme toujours)")]
     #[arg(long)]
     autostart: bool,
     /// Relancé par le surveillant après un arrêt brutal (code de sortie du processus précédent)
@@ -88,14 +89,16 @@ enum Cmd {
         #[command(subcommand)]
         action: distant::Action,
     },
-    /// Rapport de problème dans un seul fichier .zip (Documents\Sooavoice\Rapports), même si l'application ne
+    #[cfg_attr(windows, doc = "Rapport de problème dans un seul fichier .zip (Documents\\Sooavoice\\Rapports), même si l'application ne")]
+    #[cfg_attr(not(windows), doc = "Rapport de problème dans un seul fichier .zip (Documents/Sooavoice/Rapports), même si l'application ne")]
     /// démarre plus. Ni texte dicté, ni son, ni nom, ni adresse ; rien n'est envoyé
     Rapport {
         /// Dossier où créer le fichier
         #[arg(long)]
         sortie: Option<PathBuf>,
     },
-    /// Liste les micros vus par Windows
+    #[cfg_attr(windows, doc = "Liste les micros vus par Windows")]
+    #[cfg_attr(not(windows), doc = "Liste les micros vus par le système")]
     Micros,
     /// Mode pilote sans micro : la phrase est injectée dans le pilote de l'application en cours
     /// et suit la voie réelle (voix, historique, journal, conversation Claude) ; les événements et
@@ -219,7 +222,8 @@ enum Cmd {
         files: Vec<PathBuf>,
         #[command(flatten)]
         engine: EngineArgs,
-        /// Applique le vocabulaire de %APPDATA%\Sooavoice (prompt si --prompt absent, nettoyage, remplacements)
+        #[cfg_attr(windows, doc = "Applique le vocabulaire de %APPDATA%\\Sooavoice (prompt si --prompt absent, nettoyage, remplacements)")]
+        #[cfg_attr(not(windows), doc = "Applique le vocabulaire de l'application (prompt si --prompt absent, nettoyage, remplacements)")]
         #[arg(long)]
         vocab: bool,
     },
@@ -270,13 +274,15 @@ enum Cmd {
         systeme: PathBuf,
         #[arg(long, default_value = "Réunion")]
         titre: String,
-        /// Dossier racine des transcriptions (défaut : Documents\Sooavoice\Réunions)
+        #[cfg_attr(windows, doc = "Dossier racine des transcriptions (défaut : Documents\\Sooavoice\\Réunions)")]
+        #[cfg_attr(not(windows), doc = "Dossier racine des transcriptions (défaut : Documents/Sooavoice/Réunions)")]
         #[arg(long)]
         sortie: Option<PathBuf>,
         /// Référence (reference.json de reunion-montage) : WER et attribution des intervenants
         #[arg(long)]
         reference: Option<PathBuf>,
-        /// Dossier des empreintes (défaut : %LOCALAPPDATA%\Sooavoice\voix)
+        #[cfg_attr(windows, doc = "Dossier des empreintes (défaut : %LOCALAPPDATA%\\Sooavoice\\voix)")]
+        #[cfg_attr(not(windows), doc = "Dossier des empreintes (défaut : celui de l'application)")]
         #[arg(long)]
         empreintes: Option<PathBuf>,
         /// Mémoriser des voix à la fin, ex. « s1=Marc,s2=Léa » (comme les cases cochées du nommage)
@@ -437,7 +443,8 @@ struct BenchArgs {
     /// Fichier de textes (défaut : assets/banc/textes.txt intégré)
     #[arg(long)]
     textes: Option<PathBuf>,
-    /// Textes personnels : %APPDATA%\Sooavoice\banc-perso.txt
+    #[cfg_attr(windows, doc = "Textes personnels : %APPDATA%\\Sooavoice\\banc-perso.txt")]
+    #[cfg_attr(not(windows), doc = "Textes personnels : banc-perso.txt, à côté de config.toml")]
     #[arg(long)]
     perso: bool,
     /// Forcer le CPU (modèle de secours)
@@ -449,7 +456,8 @@ struct BenchArgs {
     /// Taille du faisceau sur GPU (1 = glouton)
     #[arg(long)]
     beam: Option<u32>,
-    /// Modèle (fichier dans %LOCALAPPDATA%\Sooavoice\models ou chemin complet)
+    #[cfg_attr(windows, doc = "Modèle (fichier dans %LOCALAPPDATA%\\Sooavoice\\models ou chemin complet)")]
+    #[cfg_attr(not(windows), doc = "Modèle (fichier du dossier des modèles, ou chemin complet)")]
     #[arg(long)]
     model: Option<PathBuf>,
     /// Nombre maximal de phrases

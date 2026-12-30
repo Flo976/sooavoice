@@ -309,7 +309,7 @@ pub mod tests {
     /// Rien d'installé, dossiers absents : un rapport quand même.
     #[test]
     fn dossiers_absents() {
-        let rien = PathBuf::from(r"Q:\n-existe-pas");
+        let rien = PathBuf::from(if cfg!(windows) { r"Q:\n-existe-pas" } else { "/proc/n-existe-pas" });
         let s = Sources { config: rien.clone(), journaux: rien.clone(), modeles: rien.clone(), plantages: rien.clone() };
         let t = composer(&s, None);
         assert!(t.contains("Aucun journal.") && t.contains("Aucun plantage") && t.contains("rapport fait sans l'application"), "{t}");

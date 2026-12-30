@@ -2,6 +2,7 @@
 //! Aucune décision d'affichage n'est prise ici, sauf la traduction des types de l'application.
 
 use crate::types::{Apparence, BackendState, DeviceId, EngineSettings, HistoryEntry, InputDeviceInfo, Mode};
+use crate::win::Capacites;
 use serde::Serialize;
 
 /// Version de l'application, celle de Cargo.toml.
@@ -15,6 +16,11 @@ const TEXTE_MAX: usize = 240;
 pub struct Etat {
     /// Version de Sooavoice (`VERSION`).
     pub version: &'static str,
+    /// « windows », « linux » ou « mac ».
+    pub systeme: &'static str,
+    /// Ce que ce système permet : la page masque ou explique le reste.
+    pub capacites: Capacites,
+    pub textes: Textes,
     /// « coupe », « dictee » ou « pilote ».
     pub mode: &'static str,
     pub sombre: bool,
@@ -65,6 +71,22 @@ pub struct Etat {
     pub distant: Option<String>,
 }
 
+/// Phrases de la page qui nomment le système.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Textes {
+    pub micro_defaut: &'static str,
+    pub aide_micro: &'static str,
+    pub demarrer: &'static str,
+    pub theme_du_systeme: &'static str,
+}
+
+impl Textes {
+    pub fn du_systeme() -> Self {
+        use crate::sys::textes::*;
+        Self { micro_defaut: MICRO_DEFAUT, aide_micro: AIDE_MICRO, demarrer: DEMARRER, theme_du_systeme: THEME_DU_SYSTEME }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Moteur {
     /// « demarrage », « gpu », « secours », « distant » ou « panne ».
@@ -75,7 +97,7 @@ pub struct Moteur {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Micro {
-    /// Identifiant choisi ; vide : celui de Windows.
+    /// Identifiant choisi ; vide : celui du système.
     pub choisi: String,
     /// Le micro choisi n'est pas branché.
     pub absent: bool,
@@ -402,6 +424,9 @@ pub(crate) mod tests {
         let d = |cle: &str, h: &str, t: &str, a: &str| Dictee { cle: cle.into(), heure: h.into(), texte: t.into(), application: a.into() };
         Etat {
             version: VERSION,
+            systeme: crate::sys::textes::CODE,
+            capacites: crate::win::capacites(),
+            textes: Textes::du_systeme(),
             mode: "dictee",
             apparence: "clair",
             moteur: Moteur { etat: "gpu", detail: "Carte d'exemple".into() },

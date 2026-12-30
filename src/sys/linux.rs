@@ -52,3 +52,21 @@ pub mod processus {
             .map_or(0, |kio| kio >> 10)
     }
 }
+
+pub mod textes {
+    pub const CODE: &str = "linux";
+    pub const SYSTEME: &str = "Linux";
+    pub const COLLER: &str = "Ctrl+V";
+    pub const ACTION_COLLER: &str = "coller (Ctrl+V)";
+    pub const AIDE_MICRO: &str = "Le micro par défaut suit les réglages du son de votre bureau.";
+    pub const MICRO_DEFAUT: &str = "par défaut du système";
+    pub const DEMARRER: &str = "Démarrer à l'ouverture de la session";
+    pub const DEMARRAGE: &str = "Démarrage à l'ouverture de la session";
+    pub const THEME_DU_SYSTEME: &str = "Comme le système";
+    pub const AJOUTER_UNE_TOUCHE: &str = "Ajoutez Ctrl, Alt ou Super.";
+    pub const TOUCHE_ENFONCEE: &str = "touche Ctrl, Alt, Maj ou Super enfoncée";
+    pub const ECRAN_VERROUILLE: &str = "écran verrouillé";
+    pub const FRAPPE_REFUSEE: &str = "le système a refusé la frappe";
+    pub const AUTRE_COMPTE: &str = "autre compte, ou trousseau changé ?";
+    pub const SANS_NAVIGATEUR: &str = "La grande fenêtre ne peut pas s'ouvrir sur ce poste. Les réglages sont dans config.toml.";
+}

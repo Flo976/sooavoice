@@ -72,12 +72,12 @@ impl Keyword {
 
     fn action(self) -> &'static str {
         match self {
-            Self::Apetaho => "coller (Ctrl+V)",
+            Self::Apetaho => crate::sys::textes::ACTION_COLLER,
             Self::Fafao => "effacer les derniers mots dictés",
             Self::FafaoDaholo => "tout effacer (ce que Sooavoice a tapé ici)",
             Self::Alefa => "Entrée (valider), après une pause",
             Self::Amboary => "corriger ce que Sooavoice vient de taper",
-            Self::Colle => "coller (Ctrl+V)",
+            Self::Colle => crate::sys::textes::ACTION_COLLER,
             Self::Efface => "effacer les derniers mots dictés",
             Self::EffaceTout => "tout effacer (ce que Sooavoice a tapé ici)",
             Self::Envoie => "Entrée (valider), après une pause",

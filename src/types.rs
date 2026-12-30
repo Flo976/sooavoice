@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::sys::textes;
 use serde::{Deserialize, Serialize};
 
 /// Fréquence d'échantillonnage attendue par Whisper et Silero.
@@ -359,13 +360,13 @@ impl NotTypedReason {
         match self {
             NotTypedReason::Elevated => "fenêtre administrateur".into(),
             NotTypedReason::ElevationUnknown => "fenêtre protégée (droits illisibles)".into(),
-            NotTypedReason::ModifiersHeld => "touche Ctrl, Alt, Maj ou Win enfoncée".into(),
+            NotTypedReason::ModifiersHeld => textes::TOUCHE_ENFONCEE.into(),
             NotTypedReason::NoWindow => "aucune fenêtre active".into(),
             NotTypedReason::OwnWindow => "la fenêtre active est celle de Sooavoice (menu ou icône)".into(),
             NotTypedReason::Shell => "la fenêtre active est la barre des tâches ou le bureau".into(),
             NotTypedReason::MenuOpen => "un menu est ouvert".into(),
-            NotTypedReason::SecureDesktop => "écran verrouillé ou fenêtre de sécurité Windows".into(),
-            NotTypedReason::SendInputRefused(why) => format!("Windows a refusé la frappe ({why})"),
+            NotTypedReason::SecureDesktop => textes::ECRAN_VERROUILLE.into(),
+            NotTypedReason::SendInputRefused(why) => format!("{} ({why})", textes::FRAPPE_REFUSEE),
             NotTypedReason::PasteUnconfirmed => "collage non confirmé par l'application".into(),
             NotTypedReason::Clipboard(why) => format!("presse-papiers inaccessible ({why})"),
             NotTypedReason::TestWindowLost => "fenêtre de test plus au premier plan".into(),
@@ -407,8 +408,9 @@ impl NotTyped {
         let what = if partial { "La suite" } else { "Le texte" };
         let tail = if self.in_clipboard {
             format!(
-                " {what} est dans le presse-papiers (Ctrl+V pour coller) ; son contenu précédent est remplacé. \
-                 Les phrases précédentes restent dans l'historique."
+                " {what} est dans le presse-papiers ({} pour coller) ; son contenu précédent est remplacé. \
+                 Les phrases précédentes restent dans l'historique.",
+                textes::COLLER
             )
         } else {
             format!(" {what} n'a pas pu être mis dans le presse-papiers : retrouvez-le dans l'historique.")
