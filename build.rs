@@ -1,6 +1,7 @@
 //! Intègre dans sooavoice.exe le manifeste Windows (Common Controls v6, DPI PerMonitorV2), l'icône
 //! de l'application (ressource ICON 1 : Explorateur, barre des tâches, épingle) et les
-//! informations de version ; charge cuBLAS et sherpa-onnx en différé. Pas de dépendance de build :
+//! informations de version ; charge cuBLAS et sherpa-onnx en différé. Linux et macOS : dit où sont
+//! les bibliothèques livrées. Pas de dépendance de build :
 //! rc.exe (Windows SDK, trouvé par vcvars ou dans « Windows Kits ») et l'éditeur de liens MSVC.
 
 use std::path::{Path, PathBuf};
@@ -27,6 +28,15 @@ fn main() {
         // meeting::diarize::sherpa_available (sans la DLL, la dictée démarre normalement).
         println!("cargo:rustc-link-arg=/DELAYLOAD:sherpa-onnx-c-api.dll");
         println!("cargo:rustc-link-arg=delayimp.lib");
+    }
+    // Bibliothèques livrées avec l'application (sherpa-onnx, onnxruntime). Le chemin posé par la crate
+    // sherpa-onnx n'arrive pas jusqu'au programme : Cargo ne transmet pas l'instruction d'une dépendance.
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        // À côté du programme.
+        Ok("linux") => println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN"),
+        // Contents/MacOS/sooavoice → Contents/Frameworks.
+        Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks"),
+        _ => {}
     }
 }
 
