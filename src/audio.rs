@@ -271,7 +271,56 @@ fn greffon_alsa(id: &str) -> bool {
 }
 
 /// Énumère les micros (rapide, appelable depuis le thread UI à l'ouverture du menu).
+#[cfg(not(target_os = "macos"))]
 pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>> {
+    enumerer_micros()
+}
+
+/// Énumère les micros. Tant qu'une demande d'enregistrer le son du système est à l'écran, macOS fait
+/// attendre tous les appels au son : passé ce délai, la dernière liste connue, sans retenir l'appelant.
+#[cfg(target_os = "macos")]
+pub fn list_input_devices() -> Result<Vec<InputDeviceInfo>> {
+    use std::sync::{Mutex, atomic::AtomicBool};
+    static CONNUS: Mutex<Vec<InputDeviceInfo>> = Mutex::new(Vec::new());
+    static EN_COURS: AtomicBool = AtomicBool::new(false);
+    let connus = || CONNUS.lock().unwrap_or_else(|e| e.into_inner());
+    if EN_COURS.swap(true, Ordering::SeqCst) {
+        return Ok(connus().clone());
+    }
+    let (tx, rx) = bounded(1);
+    let fil = std::thread::Builder::new().name("sv-micros".into()).spawn(move || {
+        let r = enumerer_micros();
+        if let Ok(l) = &r {
+            *connus() = l.clone();
+        }
+        EN_COURS.store(false, Ordering::SeqCst);
+        let _ = tx.send(r);
+    });
+    if let Err(e) = fil {
+        EN_COURS.store(false, Ordering::SeqCst);
+        return Err(anyhow!("énumération des micros : {e}"));
+    }
+    rx.recv_timeout(Duration::from_secs(1)).unwrap_or_else(|_| Ok(connus().clone()))
+}
+
+/// Attend la fin d'un fil du son. Sur Mac, pas plus de 3 s : une demande d'autorisation à l'écran le retient,
+/// et l'arrêt de la réunion ou la fermeture de la session attendrait la réponse. Il finit alors seul.
+pub(crate) fn attendre_fin(fil: std::thread::JoinHandle<()>) {
+    #[cfg(target_os = "macos")]
+    {
+        let limite = Instant::now() + Duration::from_secs(3);
+        while !fil.is_finished() {
+            if Instant::now() >= limite {
+                tracing::warn!("un fil du son ne répond pas : laissé de côté");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let _ = fil.join();
+}
+
+fn enumerer_micros() -> Result<Vec<InputDeviceInfo>> {
     let host = hote();
     let default_id = host.default_input_device().and_then(|d| cpal_id_string(&d));
     let devices = host
@@ -417,7 +466,7 @@ impl AudioHandle {
     fn shutdown_inner(&mut self) {
         let _ = self.cmd.send(Cmd::Shutdown);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            attendre_fin(t);
         }
     }
 }

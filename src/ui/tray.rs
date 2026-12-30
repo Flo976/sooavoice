@@ -438,10 +438,10 @@ pub struct Tray {
     /// Menu précédent, gardé vivant une génération (il peut être encore affiché).
     _previous: Option<Menu>,
     status: UiStatus,
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     menu: MenuState,
     /// Menu ouvert par le bouton flottant, ou le dernier.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     du_bouton: std::cell::RefCell<Option<Menu>>,
 }
 
@@ -479,9 +479,9 @@ impl Tray {
             built,
             _previous: None,
             status: status.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             menu: menu.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(windows))]
             du_bouton: Default::default(),
         })
     }
@@ -499,7 +499,7 @@ impl Tray {
     }
 
     pub fn set_menu_state(&mut self, menu: &MenuState) {
-        #[cfg(target_os = "linux")]
+        #[cfg(not(windows))]
         {
             self.menu = menu.clone();
         }
@@ -570,8 +570,17 @@ impl Tray {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn show_menu_at(&self, _proprietaire: isize, _x: i32, _y: i32) {
-        tracing::warn!("{}", crate::sys::pas_encore("menu du bouton flottant"));
+    pub fn show_menu_at(&self, _proprietaire: isize, x: i32, y: i32) {
+        use tray_icon::menu::ContextMenu;
+        let Some(mtm) = sooavoice_mac::MainThreadMarker::new() else { return };
+        // Pas celui de l'icône, remplacé quand l'état change alors que celui-ci peut être ouvert.
+        let menu = match build_menu(&self.menu) {
+            Ok(b) => b.menu,
+            Err(e) => return tracing::warn!("menu du bouton flottant : {e:#}"),
+        };
+        // SAFETY : menu vivant, gardé dans `du_bouton` tant qu'il peut être ouvert.
+        unsafe { sooavoice_mac::menu::montrer(menu.ns_menu(), f64::from(x), f64::from(y), mtm) };
+        self.du_bouton.replace(Some(menu));
     }
 }
 

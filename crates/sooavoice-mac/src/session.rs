@@ -1,8 +1,9 @@
 //! Verrouillage, changement de compte et fin de l'application.
 //!
-//! La fermeture de session et l'extinction passent par la demande de quitter : macOS l'envoie à chaque
-//! application, et AppKit annonce `NSApplicationWillTerminate` juste avant l'arrêt. L'annonce de
-//! l'extinction elle-même n'est pas suivie : l'utilisateur peut encore l'annuler.
+//! La fermeture de session et l'extinction passent par la demande de quitter, que macOS envoie à chaque
+//! application ([`recevoir_les_demandes`]). `NSApplicationWillTerminate` ne sert plus que de filet, pour un
+//! arrêt décidé par AppKit. L'annonce de l'extinction elle-même n'est pas suivie : l'utilisateur peut encore
+//! l'annuler.
 
 use crate::regles::{EtatSession, Signal, session_ouverte};
 use crate::{clavier, fenetre};
@@ -16,7 +17,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFBoolean, CFNumber, CFString, CFType};
 use objc2_core_graphics::CGSessionCopyCurrentDictionary;
 use objc2_foundation::{
-    NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationName, NSNotificationSuspensionBehavior, ns_string,
+    NSAppleEventDescriptor, NSAppleEventManager, NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSNotificationName, NSNotificationSuspensionBehavior, ns_string,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -57,6 +58,48 @@ impl Observateur {
         // SAFETY : initialiseur de NSObject.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+type Demande = Box<dyn Fn()>;
+
+define_class!(
+    // SAFETY : NSObject n'impose rien à ses sous-classes ; pas de Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "SooavoiceDemandes"]
+    #[ivars = (Demande, Demande)]
+    struct Demandes;
+
+    impl Demandes {
+        #[unsafe(method(quitter:reponse:))]
+        fn quitter(&self, _: &NSAppleEventDescriptor, _: &NSAppleEventDescriptor) {
+            (self.ivars().0)();
+        }
+
+        #[unsafe(method(rouvrir:reponse:))]
+        fn rouvrir(&self, _: &NSAppleEventDescriptor, _: &NSAppleEventDescriptor) {
+            (self.ivars().1)();
+        }
+    }
+);
+
+/// Demandes de macOS et du Dock : `quitter` (aussi à la fermeture de la session et à l'extinction), et
+/// `rouvrir`. Elles remplacent celles d'AppKit, qui arrêterait le programme sur-le-champ, et de tao, qui se
+/// bloquerait si une question est ouverte : la boucle s'y occupe déjà d'un événement. À appeler une fois
+/// l'application lancée ; les rappels ne font que prévenir la boucle.
+pub fn recevoir_les_demandes(quitter: Demande, rouvrir: Demande, _mtm: MainThreadMarker) {
+    let d = Demandes::alloc().set_ivars((quitter, rouvrir));
+    // SAFETY : initialiseur de NSObject.
+    let d: Retained<Demandes> = unsafe { msg_send![super(d), init] };
+    let centre = NSAppleEventManager::sharedAppleEventManager();
+    let code = |c: &[u8; 4]| u32::from_be_bytes(*c);
+    // kAEQuitApplication, kAEReopenApplication, kAEOpenDocuments.
+    for (evenement, methode) in [(b"quit", sel!(quitter:reponse:)), (b"rapp", sel!(rouvrir:reponse:)), (b"odoc", sel!(rouvrir:reponse:))] {
+        // SAFETY : méthodes de la bonne signature ; les codes sont des entiers de 32 bits. Appelée directement : sa
+        // déclaration dans objc2 demanderait une dépendance de plus.
+        let _: () = unsafe { msg_send![&centre, setEventHandler: &*d, andSelector: methode, forEventClass: code(b"aevt"), andEventID: code(evenement)] };
+    }
+    // Le gestionnaire du système ne garde pas l'objet : il vit autant que le processus.
+    std::mem::forget(d);
 }
 
 /// Suivi actif tant que cette valeur vit. Fil principal seulement.

@@ -35,7 +35,10 @@ fn application(pid: i32) -> Option<Retained<NSRunningApplication>> {
 
 /// L'application de devant selon AX si l'autorisation est donnée (réponse immédiate, panneaux compris),
 /// sinon selon AppKit, qui n'est à jour que si la boucle principale tourne.
-fn pid_devant() -> Option<i32> {
+///
+/// AX se tait parfois sur l'application de devant tout en répondant sur ses champs : vu sur macOS 15 pendant
+/// qu'une demande d'autorisation du système est à l'écran.
+pub(crate) fn pid_devant() -> Option<i32> {
     let ax = autorisations::accordee(autorisations::Autorisation::Accessibilite).then(ax::pid_du_clavier).flatten();
     ax.or_else(|| Some(NSWorkspace::sharedWorkspace().frontmostApplication()?.processIdentifier())).filter(|p| *p > 0)
 }

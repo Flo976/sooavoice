@@ -1,7 +1,7 @@
 //! Champ qui a le clavier, par l'API AX.
 
 use crate::autorisations::{Autorisation, accordee, saisie_securisee};
-use crate::{ax, regles};
+use crate::{ax, fenetre, regles};
 use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::CFRetained;
@@ -10,7 +10,7 @@ fn actif() -> Option<CFRetained<AXUIElement>> {
     if !accordee(Autorisation::Accessibilite) {
         return None;
     }
-    let pid = ax::pid_du_clavier()?;
+    let pid = fenetre::pid_devant()?;
     // Une page de Sooavoice répond par le fil principal : lui poser la question depuis ce fil attendrait
     // pour rien.
     if u32::try_from(pid) == Ok(std::process::id()) && MainThreadMarker::new().is_some() {
