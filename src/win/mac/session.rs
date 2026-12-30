@@ -1,16 +1,35 @@
-//! Verrouillage et fin de session : pas encore porté.
+//! Verrouillage et fin de session de macOS. Fil principal.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
+use sooavoice_mac::MainThreadMarker;
+use sooavoice_mac::session::Suivi;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-/// Sans valeur tant que `create` n'est pas porté.
-pub enum SessionWindow {}
+type Fin = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+
+/// Le nom vient de Windows : ici, un suivi d'annonces, sans fenêtre.
+pub struct SessionWindow {
+    _suivi: Suivi,
+    fin: Fin,
+}
 
 impl SessionWindow {
-    pub fn create(_on_lock: Box<dyn Fn(bool)>) -> Result<Self> {
-        bail!(crate::sys::pas_encore("suivi de la session"))
+    pub fn create(on_lock: Box<dyn Fn(bool)>) -> Result<Self> {
+        let mtm = MainThreadMarker::new().context("suivi de la session hors du fil principal")?;
+        let fin: Fin = Rc::default();
+        let f = fin.clone();
+        let a_la_fin = Box::new(move || {
+            let prise = f.borrow_mut().take();
+            if let Some(f) = prise {
+                f();
+            }
+        });
+        Ok(Self { _suivi: Suivi::demarrer(on_lock, a_la_fin, mtm), fin })
     }
 
-    pub fn on_end_session(&self, _f: Box<dyn Fn()>) {
-        match *self {}
+    /// Appelé juste avant l'arrêt : Quitter (menu, Dock), fermeture de session, extinction.
+    pub fn on_end_session(&self, f: Box<dyn Fn()>) {
+        *self.fin.borrow_mut() = Some(f);
     }
 }
