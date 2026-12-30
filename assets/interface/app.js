@@ -1184,6 +1184,8 @@ document.addEventListener("keydown", (e) => {
     dessiner();
   } else if (e.key === "Enter" && e.target === champQ) {
     const r = autreResultat(champQ, true);
+    // Sinon WebKit donne la même touche au réglage trouvé, et le bascule.
+    if (r && ailleurs()) e.preventDefault();
     if (r) r.click();
   } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && (e.target === champDe() || e.target.closest(".res"))) {
     e.preventDefault();

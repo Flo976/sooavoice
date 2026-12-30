@@ -201,6 +201,14 @@ fn pages() {
         js(v, "attente.clear(); 0");
     }
     f.montrer(&e);
+    // Entrée dans la recherche, avec la vraie touche : le réglage trouvé est montré, pas changé.
+    js(v, "champQ.focus(); champQ.value = 'bouton flottant'; champQ.dispatchEvent(new Event('input')); 0");
+    pump(200);
+    r.0.try_iter().for_each(drop);
+    assert!(Command::new("xdotool").args(["key", "Return"]).status().unwrap().success());
+    attendre("réglage trouvé", || (js(v, "[page, document.activeElement.getAttribute('role')]") == json!(["reglages", "switch"])).then_some(()));
+    pump(300);
+    assert!(!r.0.try_iter().any(|e| matches!(e, AppEvent::Principale(Evenement::Demande { .. }))), "réglage basculé par Entrée");
     // « Ajouter un mot » avec une sélection : le champ est prêt, et la dictée peut y écrire.
     super::aller_a("vocabulaire", "Mots", Some("Kervadec"), None);
     pump(200);
