@@ -78,6 +78,8 @@ const MOTS: &[&str] = &[
     crate::sys::textes::ECRAN_VERROUILLE,
     #[cfg(not(windows))]
     crate::sys::textes::TOUCHE_ENFONCEE,
+    #[cfg(target_os = "macos")]
+    "la fenêtre active est le Dock ou le bureau",
     "non", "oui", "fin ajoutée sans correction", "commencée dans une autre fenêtre", "correction interrompue",
     "« soit » non accepté (enter_accept_soit = false)", "pause insuffisante avant (# ms)", "pause insuffisante après (# ms)",
     "pause insuffisante, phrase précédente inachevée (# ms)", "smart", "keep",

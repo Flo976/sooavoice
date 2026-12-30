@@ -66,21 +66,21 @@ pub mod bureau {
     pub fn erreur_fatale(message: &str) {
         commun::erreur_fatale(message);
         if let Err(e) = natif::erreur_fatale(message) {
-            tracing::warn!("{e}");
+            tracing::warn!("message non affiché : {e}");
         }
     }
 
     /// Question impossible à afficher : refus.
     pub fn confirmer(texte: &str) -> bool {
         natif::confirmer(texte).unwrap_or_else(|e| {
-            tracing::warn!("{e} ({texte})");
+            tracing::warn!("question non posée : {e} ({texte})");
             false
         })
     }
 
     pub fn choisir_dossier(_proprietaire: isize, depart: &Path) -> Option<PathBuf> {
         natif::choisir_dossier(depart).unwrap_or_else(|e| {
-            tracing::warn!("{e}");
+            tracing::warn!("choix d'un dossier : {e}");
             None
         })
     }

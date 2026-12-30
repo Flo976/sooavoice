@@ -577,9 +577,16 @@ fn verrouillage_et_fin_de_session() {
     // L'arrêt du poste attend la fin du rappel, qui enregistre la réunion.
     let fini = Arc::new(Mutex::new(None));
     let f = fini.clone();
+    // Occupée deux fois d'abord : l'arrêt attend encore.
+    let essais = std::cell::Cell::new(0);
     s.on_end_session(Box::new(move || {
+        essais.set(essais.get() + 1);
+        if essais.get() < 3 {
+            return false;
+        }
         pause(700);
         *f.lock().unwrap() = Some(Instant::now());
+        true
     }));
     l.ecrire("arret");
     boucle("rappel de fin", || fini.lock().unwrap().is_some());
@@ -624,6 +631,8 @@ fn sans_x11() {
     assert!(super::super::effacement_permis(c).is_err());
     assert!(selection::capture_selection(Duration::ZERO).unwrap_err().to_string().contains(&raison));
     assert!(clipboard::set_text_private("x").is_err() && clipboard::backup().is_err());
+    let e = hotkeys::Hotkeys::new(EventSink::detached(unbounded().0)).err().expect("aucun raccourci possible ici");
+    assert!(e.to_string().contains(&raison), "{e}");
     assert_eq!(crate::meeting::title::detect_meeting_title(), crate::meeting::title::DEFAULT_TITLE);
     taper_en_direct(&d.ctx, &mut None, 1, Instant::now(), "un deux trois quatre cinq", &|| true);
 }

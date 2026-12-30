@@ -399,6 +399,11 @@ pub struct Hotkeys {
 impl Hotkeys {
     /// Installe le gestionnaire GlobalHotKeyEvent → sink.send(AppEvent::Hotkey(..)) (Pressed seulement).
     pub fn new(sink: EventSink) -> anyhow::Result<Self> {
+        // `global-hotkey` réussit même sans serveur X, alors que rien n'est enregistré.
+        #[cfg(target_os = "linux")]
+        if let Some(e) = super::foreground::sans_x11() {
+            anyhow::bail!(e);
+        }
         let manager = GlobalHotKeyManager::new()
             .map_err(|e| anyhow::anyhow!("création du gestionnaire de raccourcis : {e}"))?;
         with_dispatch(|d| {

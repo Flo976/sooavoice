@@ -146,7 +146,12 @@ fn pages_de_linux() {
     page_tuee();
     qui_parlait();
     reunion_en_direct();
+    clavier_rendu_apres_le_titre();
+    titre_garde_si_la_page_meurt();
+    dialogue_de_dossier_sans_blocage();
     menu_de_l_icone();
+    // En dernier : après cela, plus aucune question n'est posée.
+    question_fermee_par_l_arret();
     theme::force_dark(None);
 }
 
@@ -441,6 +446,126 @@ fn reunion_en_direct() {
     }
 }
 
+fn xdotool(a: &[&str]) -> String {
+    let s = Command::new("xdotool").args(a).output().unwrap();
+    assert!(s.status.success(), "xdotool {a:?} : {}", String::from_utf8_lossy(&s.stderr));
+    String::from_utf8_lossy(&s.stdout).trim().to_string()
+}
+
+/// Réunion dont le dialogue du titre est ouvert et prêt à écrire.
+fn titre_demande(w: &MeetingWindow) {
+    attendre("page de la réunion", || w.essai().filter(|v| v.prete()).map(drop));
+    forms::open_title("Point hebdo", EventSink::detached(crossbeam_channel::unbounded().0));
+    attendre("clavier dans le titre", || (js(w.essai().unwrap().vue(), "document.activeElement.value || ''") == json!("Point hebdo")).then_some(()));
+    pump(300);
+    assert_eq!(xdotool(&["getactivewindow"]), w.essai().unwrap().id().to_string());
+}
+
+/// Le clavier revient à la fenêtre où l'on travaillait, que le titre soit enregistré ou abandonné.
+fn clavier_rendu_apres_le_titre() {
+    let recu = std::env::temp_dir().join(format!("xev-titre-{}", std::process::id()));
+    let mut dessous = Command::new("stdbuf")
+        .args(["-oL", "xev", "-name", "Travail", "-geometry", "500x300+20+600", "-event", "keyboard"])
+        .stdout(std::fs::File::create(&recu).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let travail = attendre("xev", || {
+        let s = Command::new("xdotool").args(["search", "--name", "^Travail$"]).output().unwrap();
+        s.status.success().then(|| String::from_utf8_lossy(&s.stdout).trim().to_string())
+    });
+    xdotool(&["windowactivate", "--sync", &travail]);
+    let (sink, r) = Recus::nouveau();
+    let w = MeetingWindow::create("Point hebdo", None, false, sink).unwrap();
+    for touche in ["Return", "Escape"] {
+        titre_demande(&w);
+        xdotool(&["type", "budget"]);
+        pump(200);
+        xdotool(&["key", touche]);
+        if touche == "Return" {
+            assert_eq!(r.formulaire(), FormResult::Title("budget".into()));
+        }
+        pump(400);
+        assert_eq!(xdotool(&["getactivewindow"]), travail, "{touche} : clavier non rendu");
+        let touches = || std::fs::read_to_string(&recu).unwrap().matches("KeyPress").count();
+        let avant = touches();
+        xdotool(&["key", "b"]);
+        attendre("touche reçue par l'autre programme", || (touches() > avant).then_some(()));
+    }
+    let _ = (dessous.kill(), dessous.wait(), std::fs::remove_file(&recu));
+}
+
+/// Page tuée pendant la saisie du titre : le texte commencé revient, et l'on peut continuer à écrire.
+fn titre_garde_si_la_page_meurt() {
+    let (sink, r) = Recus::nouveau();
+    let w = MeetingWindow::create("Point hebdo", None, false, sink).unwrap();
+    titre_demande(&w);
+    xdotool(&["type", "budget"]);
+    let valeur = || w.essai().map(|v| js(v.vue(), "document.activeElement.value || ''")).unwrap_or_default();
+    attendre("titre tapé", || (valeur() == json!("budget")).then_some(()));
+    pump(100);
+    tuer_les_pages();
+    attendre("titre retrouvé", || (w.essai().is_some_and(|v| v.prete()) && valeur() == json!("budget")).then_some(()));
+    tuer_les_pages();
+    r.prochain("avis", |e| matches!(e, AppEvent::Notify { .. }).then_some(()));
+    pump(50);
+    w.show();
+    attendre("titre retrouvé, fenêtre rouverte", || (w.essai().is_some_and(|v| v.prete()) && valeur() == json!("budget")).then_some(()));
+    pump(400);
+    xdotool(&["key", "End"]);
+    xdotool(&["type", " total"]);
+    attendre("la frappe y entre", || (valeur() == json!("budget total")).then_some(()));
+    xdotool(&["key", "Return"]);
+    assert_eq!(r.formulaire(), FormResult::Title("budget total".into()));
+}
+
+/// Pendant le choix d'un dossier, l'application répond toujours : événements des autres fils et arrêt.
+fn dialogue_de_dossier_sans_blocage() {
+    let ouvrir = || std::thread::spawn(|| crate::sys::bureau::choisir_dossier(0, std::path::Path::new("/usr")));
+    let visible = || Command::new("xdotool").args(["search", "--onlyvisible", "--name", "^Dossier des réunions$"]).output().unwrap();
+    let t = ouvrir();
+    attendre("dialogue", || visible().status.success().then_some(()));
+    // Second clic sur « Changer… » : le même dialogue, et rien n'est choisi par celui-là.
+    let second = ouvrir();
+    attendre("second refusé", || second.is_finished().then_some(()));
+    assert_eq!(String::from_utf8_lossy(&visible().stdout).lines().count(), 1);
+    assert_eq!(second.join().unwrap(), None);
+    capturer_quoi("root", "dossier");
+    let boucle = msgloop::MsgWindow::reveil_d_essai();
+    let vu = std::cell::Cell::new(false);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        boucle();
+    });
+    let debut = Instant::now();
+    msgloop::dans(Duration::from_secs(10), msgloop::quit);
+    msgloop::run(
+        &mut || {
+            vu.set(true);
+            msgloop::quit();
+        },
+        &mut || {},
+    );
+    assert!(vu.get() && debut.elapsed() < Duration::from_secs(5), "événement non traité pendant le dialogue");
+    assert!(!t.is_finished());
+    let id = String::from_utf8_lossy(&visible().stdout).trim().to_string();
+    xdotool(&["windowactivate", "--sync", &id, "key", "Escape"]);
+    attendre("dialogue fermé", || t.is_finished().then_some(()));
+    assert_eq!(t.join().unwrap(), None);
+}
+
+/// L'arrêt demandé ferme une question ouverte, avec la réponse « Non ».
+fn question_fermee_par_l_arret() {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(800));
+        crate::sys::bureau::refuser_les_questions();
+    });
+    let t = Instant::now();
+    assert!(!crate::sys::bureau::confirmer("Quitter quand même ?"));
+    assert!(t.elapsed() > Duration::from_millis(700) && t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(!crate::sys::bureau::confirmer("Encore ?"), "aucune autre question ensuite");
+}
+
 fn etat_x(id: isize) -> String {
     let s = Command::new("xprop").args(["-id", &id.to_string(), "WM_STATE"]).output().unwrap();
     String::from_utf8_lossy(&s.stdout).into_owned()
@@ -449,7 +574,6 @@ fn etat_x(id: isize) -> String {
 /// Clic droit sur une fenêtre de Sooavoice (le bouton flottant) : le menu s'ouvre sous la souris, reste
 /// ouvert quand le bouton se relève, et répond au clavier.
 fn menu_de_l_icone() {
-    let xdotool = |a: &[&str]| assert!(Command::new("xdotool").args(a).status().unwrap().success());
     let (sink, r) = Recus::nouveau();
     let etat = crate::types::UiStatus { listen: crate::types::ListenState::Off, backend: crate::types::BackendState::Loading, error: None, pilot: None, correction_auto: false, reunion: None };
     let t = Tray::new(&etat, &menu(), sink).unwrap();

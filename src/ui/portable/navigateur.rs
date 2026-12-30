@@ -108,6 +108,9 @@ pub(in crate::ui) struct Hote {
     rechargee: Cell<bool>,
     /// Place hors agrandissement et réduction.
     normale: Cell<Place>,
+    /// Fenêtre active avant que celle-ci ne prenne le clavier, à qui il sera rendu.
+    #[cfg(target_os = "linux")]
+    avant: RefCell<Option<gtk::gdk::Window>>,
 }
 
 thread_local! {
@@ -202,6 +205,8 @@ impl Hote {
             prete: Cell::new(false),
             rechargee: Cell::new(false),
             normale: Cell::new(o.place),
+            #[cfg(target_os = "linux")]
+            avant: RefCell::default(),
         });
         #[cfg(target_os = "linux")]
         {
@@ -301,8 +306,36 @@ impl Hote {
         self.fenetre.set_always_on_top(oui);
     }
 
-    /// Accepte ou refuse le clavier. Accepté, il est pris tout de suite.
+    /// Accepte ou refuse le clavier. Accepté, il est pris tout de suite ; refusé, il est rendu à la fenêtre
+    /// d'avant, sauf si l'utilisateur est déjà passé à une autre.
     pub fn clavier(&self, oui: bool) {
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::prelude::{GtkWindowExt, WidgetExt};
+            use tao::platform::unix::WindowExtUnix;
+            let f = self.fenetre.gtk_window();
+            if oui {
+                let active = GtkWindowExt::screen(f).and_then(|e| fenetre_active(&e)).filter(|a| Some(a) != f.window().as_ref());
+                if active.is_some() {
+                    *self.avant.borrow_mut() = active;
+                }
+            } else {
+                let avant = self.avant.borrow_mut().take();
+                if f.is_active()
+                    && let Some(a) = avant
+                {
+                    // Un refus à l'avenir ne retire pas un clavier déjà pris.
+                    a.focus(gtk::current_event_time());
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if !oui
+            && self.fenetre.is_focused()
+            && let Some(mtm) = sooavoice_mac::MainThreadMarker::new()
+        {
+            sooavoice_mac::fenetre::rendre_la_main(mtm);
+        }
         self.fenetre.set_focusable(oui);
         if oui {
             self.montrer(true);
@@ -591,4 +624,12 @@ mod tests {
         assert!(visible((1500, 0, 400, 1000), &z));
         assert!(!visible((5000, 0, 400, 1000), &z) && !visible((1500, 2000, 400, 1000), &z));
     }
+}
+
+/// Fenêtre active de l'écran, de n'importe quel programme (gtk-rs ne l'expose pas).
+#[cfg(target_os = "linux")]
+fn fenetre_active(e: &gtk::gdk::Screen) -> Option<gtk::gdk::Window> {
+    use gtk::glib::translate::{ToGlibPtr, from_glib_full};
+    // SAFETY : écran valide pendant l'appel ; la référence rendue, nulle s'il n'y en a pas, est à nous.
+    unsafe { from_glib_full(gtk::gdk::ffi::gdk_screen_get_active_window(e.to_glib_none().0)) }
 }

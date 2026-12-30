@@ -134,7 +134,12 @@ impl MsgWindow {
         recevoir(move |d| {
             let r = match d {
                 Demande::Fenetre => Reveil::Fenetre,
-                Demande::Quitter => Reveil::Quitter,
+                Demande::Quitter => {
+                    // Une question ouverte occupe la boucle : elle vaut un refus.
+                    #[cfg(target_os = "linux")]
+                    crate::sys::bureau::refuser_les_questions();
+                    Reveil::Quitter
+                }
             };
             let _ = p.lock().unwrap_or_else(|e| e.into_inner()).send_event(r);
         });
@@ -153,6 +158,12 @@ impl MsgWindow {
                 }
             }
         })
+    }
+
+    /// Le réveil de la boucle déjà créée, pour un essai qui n'a pas gardé celle-ci.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn reveil_d_essai() -> Arc<dyn Fn() + Send + Sync> {
+        Self(()).waker()
     }
 
     /// Appelé quand Sooavoice est lancée une deuxième fois, ou rouverte depuis le Dock.

@@ -412,6 +412,14 @@ recherche dans les réunions : *
 # Linux et Mac seulement.
 Sooavoice tourne déjà, mais n'a pas répondu
 bulle demandée hors du fil principal | genre
+démarrage avec la session | actif
+démarrage avec la session : exécutable inscrit introuvable, remplacé par celui-ci | -ancien
+démarrage avec la session : un autre exécutable est inscrit, laissé tel quel | -inscrit
+fermeture de la session : arrêt rapide
+fermeture de la session : l'application est occupée, arrêt demandé de nouveau
+message non affiché : *
+navigateur absent : grande fenêtre indisponible
+vérification du démarrage avec la session : *
 choix d'un dossier : *
 correcteur : dictionnaire français illisible (*
 correcteur : dictionnaire français ouvert | ms

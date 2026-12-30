@@ -1029,6 +1029,8 @@ function demander(q) {
   dessiner();
 }
 function fermerDialogue() {
+  // Pages sans état (réunion en direct) : leur dialogue s'annule par autres.js.
+  if (!E) return;
   if (E.saisie) agir("annuler_raccourci");
   question = null;
   // Un choix abandonné revient à l'état réel.
@@ -1072,7 +1074,7 @@ function codeVirtuel(e) {
 }
 // Saisie d'un raccourci : les touches partent à l'application, qui dit si elles conviennent.
 dialogue.addEventListener("keydown", (e) => {
-  if (!E.saisie) return;
+  if (!E || !E.saisie) return;
   const seule = !(e.ctrlKey || e.altKey || e.metaKey || e.getModifierState("AltGraph"));
   if (seule && ["Escape", "Tab", "Enter", " "].includes(e.key)) return;
   e.preventDefault();

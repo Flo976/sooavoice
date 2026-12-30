@@ -99,7 +99,7 @@ struct Etat {
     distance: Option<usize>,
     chrono: Chrono,
     lignes: Vec<Ligne>,
-    /// Titre proposé dans le dialogue « Renommer », s'il est ouvert.
+    /// Titre en cours de saisie dans le dialogue « Renommer », s'il est ouvert.
     renomme: Option<String>,
 }
 
@@ -271,6 +271,10 @@ impl Interne {
         match Hote::ouvrir(&o, Rc::downgrade(&page)) {
             Ok(h) => {
                 h.montrer(false);
+                // Le dialogue du titre était ouvert quand la page s'est arrêtée : il revient, prêt à écrire.
+                if self.etat.borrow().renomme.is_some() {
+                    h.clavier(true);
+                }
                 *self.hote.borrow_mut() = Some(h);
             }
             Err(e) => {
@@ -408,7 +412,19 @@ impl Page for Interne {
                 true
             }
             Some(Message::Action { nom, arg, .. }) => self.action(&nom, &arg),
-            Some(Message::Saisie { .. }) => false,
+            // Gardé ici : une page relancée retrouve le titre commencé.
+            Some(Message::Saisie { champ, valeur }) => {
+                let mut e = self.etat.borrow_mut();
+                match (e.renomme.as_mut(), valeur.as_str().filter(|t| champ == "titre" && t.chars().count() <= TITRE_MAX)) {
+                    (Some(r), Some(t)) => {
+                        *r = t.to_string();
+                        true
+                    }
+                    // Dernière frappe, arrivée après « Enregistrer ».
+                    (None, Some(_)) => true,
+                    _ => false,
+                }
+            }
             None => true,
         };
         if !compris {

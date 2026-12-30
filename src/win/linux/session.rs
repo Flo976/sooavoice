@@ -31,7 +31,8 @@ const ENTRE_TENTATIVES: Duration = Duration::from_secs(15);
 #[derive(Default)]
 struct Rappels {
     verrou: Option<Rc<dyn Fn(bool)>>,
-    fin: Option<Rc<dyn Fn()>>,
+    /// Faux : l'application est occupée, à redemander.
+    fin: Option<Rc<dyn Fn() -> bool>>,
 }
 
 thread_local! {
@@ -69,17 +70,24 @@ fn verrou(verrouille: bool) {
 
 /// Ne revient qu'une fois le travail fini : c'est ce que l'arrêt du poste attend.
 fn fin() {
+    crate::sys::bureau::refuser_les_questions();
     let (fini, attente) = mpsc::channel();
-    au_principal(move || {
-        let f = RAPPELS.with_borrow_mut(|r| r.fin.take());
-        if let Some(f) = f {
-            f();
-        }
-        let _ = fini.send(());
-    });
+    au_principal(move || demander_la_fin(fini));
     if attente.recv_timeout(FIN_MAX).is_err() {
         tracing::error!("fin de session : l'arrêt n'a pas pu se terminer");
     }
+}
+
+/// Fil principal. L'application peut être au milieu d'un geste (une question vient d'être refermée) : on
+/// redemande jusqu'à ce qu'elle ait vraiment tout enregistré.
+fn demander_la_fin(fini: mpsc::Sender<()>) {
+    let f = RAPPELS.with_borrow(|r| r.fin.clone());
+    if f.is_some_and(|f| !f()) {
+        glib::timeout_add_once(Duration::from_millis(50), move || demander_la_fin(fini));
+        return;
+    }
+    RAPPELS.with_borrow_mut(|r| r.fin = None);
+    let _ = fini.send(());
 }
 
 /// Tant que logind ne répond pas, l'état reste inconnu, donc fermé.
@@ -120,8 +128,9 @@ impl SessionWindow {
         Ok(Self { _fil_principal: std::marker::PhantomData })
     }
 
-    /// Appelé avant la fermeture de la session ou l'arrêt du poste, qui attend son retour.
-    pub fn on_end_session(&self, f: Box<dyn Fn()>) {
+    /// Appelé avant la fermeture de la session ou l'arrêt du poste, qui attend. `f` rend faux si elle n'a
+    /// rien pu faire encore : elle est alors rappelée.
+    pub fn on_end_session(&self, f: Box<dyn Fn() -> bool>) {
         RAPPELS.with_borrow_mut(|r| r.fin = Some(f.into()));
     }
 }

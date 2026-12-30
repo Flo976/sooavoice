@@ -107,7 +107,7 @@ function dessinerTitre() {
     return d.replaceChildren();
   }
   if (d.open) return;
-  const saisi = champ("Nouveau titre", "Réunion", 120, { value: R.renomme });
+  const saisi = champ("Nouveau titre", "Réunion", 120, { value: R.renomme, oninput: (e) => saisir("titre", e.target.value) });
   d.replaceChildren(el("form", { onsubmit: (e) => { e.preventDefault(); faire("titre", saisi.value); } },
     el("h1", { id: "dt" }, "Renommer la réunion"), el("div", { class: "addw" }, saisi),
     el("div", { class: "bt" }, bouton("Annuler", () => faire("annuler_titre")), el("button", { class: "btn pr" }, "Enregistrer"))));
