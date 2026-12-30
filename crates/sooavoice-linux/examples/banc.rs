@@ -760,11 +760,13 @@ mod linux {
     }
 
     fn sans_ecran() {
-        for (nom, v) in [("DISPLAY", ""), ("DISPLAY", ":98"), ("WAYLAND_DISPLAY", "wayland-0")] {
+        // Sous Wayland, seuls la frappe par le portail et le presse-papiers de XWayland restent.
+        let (rien, portail) = ("bureau=false saisies=false champ=None offre=false\n", "Portail bureau=true saisies=false champ=None offre=true\n");
+        for (nom, v, voulu) in [("DISPLAY", "", rien), ("DISPLAY", ":98", rien), ("WAYLAND_DISPLAY", "wayland-0", portail)] {
             let s = Command::new(std::env::current_exe().unwrap()).arg("etat").env(nom, v).output().unwrap();
             let s = String::from_utf8_lossy(&s.stdout);
             println!("    {nom}={v:?} : {}", s.trim());
-            assert!(s.ends_with("bureau=false saisies=false champ=None offre=false\n"), "{s}");
+            assert!(s.ends_with(voulu), "{s}");
         }
     }
 

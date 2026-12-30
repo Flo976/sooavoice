@@ -16,6 +16,10 @@ application = ["x11rb/xtest", "x11rb/xinput", "x11rb/xfixes", "x11rb/res"]
 name = "banc"
 required-features = ["application"]
 
+[[example]]
+name = "banc_wayland"
+required-features = ["application"]
+
 # Le relais, compilé sur la machine cible, les prend aussi d'ici.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
