@@ -16,10 +16,10 @@
 *{box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--line2) transparent}
 [hidden]{display:none!important}
 html,body{height:100%;margin:0}
-body{font:400 14px/21px Inter,"Segoe UI",sans-serif;color:var(--t1);background:var(--bg);display:flex;overflow:hidden;cursor:default;user-select:none}
+body{font:400 14px/21px Inter,"Segoe UI",sans-serif;color:var(--t1);background:var(--bg);display:flex;overflow:hidden;cursor:default;-webkit-user-select:none;user-select:none}
 button,input,select{font:inherit;color:inherit}
 button{cursor:pointer}
-input{user-select:text}
+input{-webkit-user-select:text;user-select:text}
 h1,h2,p,ul,ol{margin:0;padding:0}
 ul,ol{list-style:none}
 b,h1,h2{font-weight:600}
@@ -107,6 +107,7 @@ input[type=search]::-webkit-search-cancel-button{display:none}
 .seg input:checked+span{background:var(--soft);color:var(--acc);font-weight:600}
 .seg input:focus-visible+span{outline:2px solid var(--focus)}
 .modes{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.modes.a2{grid-template-columns:repeat(2,1fr)}
 .modes label{position:relative;border:1px solid var(--line);border-radius:12px;background:var(--surface);padding:12px 16px;cursor:pointer;display:block}
 .modes label:hover{border-color:var(--line2)}
 .modes input{position:absolute;opacity:0}
@@ -191,7 +192,7 @@ table+.row{border-top:1px solid var(--line)}
 .jour{margin:0;padding:12px 16px 4px;font-size:13px;line-height:19px;font-weight:600;color:var(--t3)}
 .line+.jour{border-top:1px solid var(--line)}
 .retour{margin:-6px 0 6px -10px}
-.lire{max-width:680px;margin-top:4px;font-size:15px;line-height:23px;user-select:text;cursor:auto}
+.lire{max-width:680px;margin-top:4px;font-size:15px;line-height:23px;-webkit-user-select:text;user-select:text;cursor:auto}
 .lire p{margin:0 0 14px;overflow-wrap:anywhere}
 .lire .who{display:block;font-size:13px;line-height:19px;font-weight:600;color:var(--acc)}
 .lire .v1{color:var(--s1)}.lire .v2{color:var(--s2)}.lire .v3{color:var(--s3)}
@@ -213,7 +214,7 @@ textarea.f{display:block;width:100%;height:auto;min-height:76px;padding:8px 12px
 textarea.f::placeholder{color:var(--t3);opacity:1}
 textarea.f+.sp{margin-top:6px}
 .creer{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0}
-.rapport{font-variant-ligatures:none;margin:0;max-height:420px;overflow:auto;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--surface);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;cursor:auto}
+.rapport{font-variant-ligatures:none;margin:0;max-height:420px;overflow:auto;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--surface);font-size:12px;line-height:18px;white-space:pre-wrap;overflow-wrap:anywhere;-webkit-user-select:text;user-select:text;cursor:auto}
 
 /* mots à vérifier */
 .word{border:1px solid var(--line);border-radius:12px;background:var(--surface);margin-bottom:8px}
@@ -244,12 +245,12 @@ mark{background:var(--warnbg);color:var(--warn);font-weight:600;border-radius:3p
 .lire+.sp,.tools+.sp{margin:-2px 0 12px}
 
 /* fenêtre de fin de réunion */
-[data-vue=fin] body{flex-direction:column}
-[data-vue=fin] .nav{display:none}
-[data-vue=fin] .page{padding:18px 24px}
-[data-vue=fin] .page h1{font-size:22px;line-height:28px}
-[data-vue=fin] .page h1+p{color:var(--t2);margin-bottom:14px;overflow-wrap:anywhere}
-[data-vue=fin] .saved{bottom:76px;right:24px}
+:is([data-vue=fin],[data-vue=noms],[data-vue=reunion]) body{flex-direction:column}
+:is([data-vue=fin],[data-vue=noms],[data-vue=reunion]) .nav{display:none}
+:is([data-vue=fin],[data-vue=noms]) .page{padding:18px 24px}
+:is([data-vue=fin],[data-vue=noms]) .page h1{font-size:22px;line-height:28px}
+:is([data-vue=fin],[data-vue=noms]) .page h1+p{color:var(--t2);margin-bottom:14px;overflow-wrap:anywhere}
+:is([data-vue=fin],[data-vue=noms]) .saved{bottom:76px;right:24px}
 .steps{display:flex;gap:4px 8px;align-items:center;flex-wrap:wrap;padding:10px 24px;border-bottom:1px solid var(--line);font-size:13px;color:var(--t3);flex:none}
 .steps li{display:flex;gap:8px;align-items:center}
 .steps li+li:before{content:"";width:24px;height:1px;background:var(--line2)}
@@ -272,7 +273,7 @@ dialog .bt{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
 @media (forced-colors:active){.sw[aria-checked=true]{background:Highlight}.it[aria-current]{outline:1px solid}}
 
 /* résumé d'une réunion */
-.resume{margin:16px 0 22px;user-select:text}
+.resume{margin:16px 0 22px;-webkit-user-select:text;user-select:text}
 .resume .tete{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .resume .tete h2{font-size:16px;line-height:22px}
 .resume .tete .r{margin-left:auto;display:flex}
@@ -286,5 +287,5 @@ dialog .bt{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
 .resume .note{margin:10px 0 0}
 .resume .err{color:var(--warn)}
 .quand{display:inline-block;margin-left:6px;padding:0 7px;border-radius:4px;background:var(--soft);color:var(--acc);font-size:12px;line-height:20px}
-.pas{margin-left:6px;padding:0 5px;border:0;border-radius:4px;background:none;color:var(--acc);user-select:none}
+.pas{margin-left:6px;padding:0 5px;border:0;border-radius:4px;background:none;color:var(--acc);-webkit-user-select:none;user-select:none}
 .pas:hover{background:var(--soft);text-decoration:underline}

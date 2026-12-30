@@ -23,3 +23,23 @@ pub fn fichier(nom: &str, genre: Genre, sombre: bool) -> Option<(Vec<u8>, &'stat
         _ => return None,
     })
 }
+
+/// Page propre à Linux et à macOS (`autres.js`) : la même, avec son contenu à elle.
+#[cfg(not(windows))]
+pub fn page_en_plus(nom: &str, vue: &str, titre: &str, sombre: bool) -> Option<(Vec<u8>, &'static str)> {
+    Some(match nom {
+        "" => {
+            let (page, genre) = fichier("", Genre::Principale, sombre)?;
+            let page = String::from_utf8(page).ok()?;
+            let page = page
+                .replace("data-vue=\"principale\"", &format!("data-vue=\"{vue}\""))
+                .replace("<title>Sooavoice<", &format!("<title>{titre}<"))
+                .replace("<link rel=\"stylesheet\" href=\"app.css\">", "<link rel=\"stylesheet\" href=\"app.css\">\n<link rel=\"stylesheet\" href=\"autres.css\">")
+                .replace("<script src=\"app.js\"", "<script src=\"autres.js\" defer></script>\n<script src=\"app.js\"");
+            (page.into_bytes(), genre)
+        }
+        "autres.css" => (include_bytes!("../../../assets/interface/autres.css").to_vec(), "text/css; charset=utf-8"),
+        "autres.js" => (include_bytes!("../../../assets/interface/autres.js").to_vec(), "text/javascript; charset=utf-8"),
+        _ => return fichier(nom, Genre::Principale, sombre),
+    })
+}
