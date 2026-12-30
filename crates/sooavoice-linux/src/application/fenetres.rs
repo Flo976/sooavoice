@@ -9,3 +9,9 @@ pub fn titres() -> Vec<Fenetre> {
     }
     clavier::x11().as_ref().map(|b| b.fenetres()).unwrap_or_default()
 }
+
+/// Cette fenêtre est le fond de l'écran ou un panneau du bureau. None : illisible.
+pub fn est_du_bureau(id: u64) -> Option<bool> {
+    bureau()?;
+    clavier::x11().as_ref().ok()?.est_du_bureau(id)
+}

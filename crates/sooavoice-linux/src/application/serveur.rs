@@ -32,6 +32,8 @@ x11rb::atom_manager! {
         _NET_WM_NAME,
         _NET_WM_PING,
         _NET_WM_WINDOW_TYPE,
+        _NET_WM_WINDOW_TYPE_DESKTOP,
+        _NET_WM_WINDOW_TYPE_DOCK,
         _NET_WM_WINDOW_TYPE_MENU,
         _NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
         _NET_WM_WINDOW_TYPE_POPUP_MENU,
@@ -181,6 +183,13 @@ impl Serveur {
             String::from_utf8_lossy(&ancien.value).into_owned()
         };
         Ok(Fenetre { id: f.into(), pid: self.pid(f).unwrap_or(0), classe, titre })
+    }
+
+    /// Fond de l'écran, ou panneau.
+    pub fn est_du_bureau(&self, f: Window) -> Rep<bool> {
+        let r = self.c.get_property(false, f, self.a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, 0, 8)?.reply()?;
+        let genres = [self.a._NET_WM_WINDOW_TYPE_DESKTOP, self.a._NET_WM_WINDOW_TYPE_DOCK];
+        Ok(r.value32().is_some_and(|mut v| v.any(|t| genres.contains(&t))))
     }
 
     /// Fenêtres ouvertes, de l'avant vers l'arrière.
