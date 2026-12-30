@@ -9,11 +9,13 @@
 //! - `suivi` : où on en est, sans fenêtre ni réseau. L'App (`app::maj`) relie le tout.
 //!
 //! Rien n'est envoyé à part la requête : ni identifiant, ni version, ni réglage.
+//!
+//! Linux et Mac (`portable`) : la nouvelle version est annoncée et sa page s'ouvre ; rien n'est téléchargé ici.
 
-#[cfg(not(windows))]
-mod absent;
 #[cfg(windows)]
 pub mod paquet;
+#[cfg(not(windows))]
+mod portable;
 pub mod publication;
 #[cfg(windows)]
 pub mod relais;
@@ -23,7 +25,7 @@ pub mod suivi;
 pub mod version;
 
 #[cfg(not(windows))]
-pub use absent::{paquet, relais, reseau};
+pub use portable::{paquet, relais, reseau};
 use publication::Publication;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,7 +78,10 @@ impl From<std::io::Error> for Echec {
     fn from(e: std::io::Error) -> Self {
         match e.raw_os_error() {
             // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+            #[cfg(windows)]
             Some(39 | 112) => Echec::DisquePlein,
+            #[cfg(not(windows))]
+            Some(libc::ENOSPC | libc::EDQUOT) => Echec::DisquePlein,
             _ => Echec::Disque(e.to_string()),
         }
     }
