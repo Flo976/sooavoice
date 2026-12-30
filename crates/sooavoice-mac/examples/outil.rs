@@ -11,7 +11,10 @@
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    std::process::exit(match mac::faire(&args) {
+    let r = mac::faire(&args);
+    // Un événement envoyé juste avant la fin du programme peut se perdre.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::process::exit(match r {
         Ok(true) => 0,
         Ok(false) => {
             eprintln!("mauvais appel : {args:?}");

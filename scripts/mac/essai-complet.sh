@@ -53,11 +53,24 @@ ouvrir() { # ouvrir NOM APPLICATION : comme le Finder
     open "$2" || note "open : code $?"
     prete "$1" "$n"
 }
-arretee() { # arretee NOM : attend la fin, sans reste
+arretee() { # arretee NOM : attend la fin, sans reste. Sinon, garde l'état des fils et libère la suite de l'essai.
     local t=$SECONDS
-    verifier "$1 : l'application s'arrête" oui "$(oui attendre 40 fini "$p")"; note "$1 : arrêtée en $((SECONDS - t)) s"
+    if attendre 40 fini "$p"; then verifier "$1 : l'application s'arrête" oui oui; note "$1 : arrêtée en $((SECONDS - t)) s"
+    else
+        verifier "$1 : l'application s'arrête" oui non; photo "bloquee-$p" 0; journal | tail -3
+        sample "$p" 2 -file "$A/bloquee-$p.txt" >/dev/null 2>&1; kill -9 "$p"; sleep 1
+    fi
     attendre 5 aucun_reste; verifier "$1 : aucun processus restant" "" "$(restes)"
 }
+lancer() { # lancer NOM : depuis ce terminal
+    local n; n=$(compter 'prêt (écoute'); lances=$(compter "$PRET")
+    "$X" >"$A/sortie-$1.txt" 2>&1 &
+    prete "$1" "$n"
+}
+PRET='modèle chargé\|mode CPU de secours'
+modele_pret() { verifier "$1 : modèle prêt" oui "$(oui attendre "$2" plus_que "$PRET" "$lances")"; }
+a_un_bouton() { [ -n "$(bouton)" ]; }
+clic_droit() { local x y l h; read -r x y l h <<<"$(bouton)"; [ -n "${h:-}" ] && "$O" clic-droit $((x + l / 2)) $((y + h / 2)); }
 autorise() { [[ $("$O" etat) == *"$1 oui"* ]]; }
 devant() { [[ $("$O" devant) == *"$1"* ]] && echo oui || echo non; }
 
@@ -73,37 +86,31 @@ verifier "dmg : raccourci vers Applications" /Applications "$(readlink "$M/Appli
 codesign --verify --deep --strict "$M/Sooavoice.app"; verifier "signature locale entière" 0 $?
 codesign -dv "$M/Sooavoice.app" 2>"$A/signature.txt"
 spctl -a -vv "$M/Sooavoice.app" >"$A/gatekeeper.txt" 2>&1; note "Gatekeeper (refus attendu, application non notariée) : $(head -1 "$A/gatekeeper.txt" | sed 's/.*: //')"
-
-note "== Ouverture depuis le .dmg, sans modèle"
-ouvrir "depuis le dmg" "$M/Sooavoice.app"
-verifier "grande fenêtre affichée" oui "$(oui attendre 20 grande)"
-photo 01-depuis-le-dmg 4
-"$O" fenetres "$p" | tee "$A/fenetres-1.txt"
-"$O" quitter "$p"; arretee "quitter (Dock)"
-attendre 20 hdiutil detach -quiet "$M" || { lsof +f -- "$M" | tee "$A/dmg-occupe.txt"; false; }; verifier "dmg : éjecté" 0 $?
-
-note "== Installée dans Applications"
 [ ! -e "$APP" ] || { note "$APP existe déjà"; exit 1; }
-hdiutil attach -quiet -nobrowse -readonly -mountpoint "$M" "$dmg"; ditto "$M/Sooavoice.app" "$APP"; hdiutil detach -quiet "$M"
+ditto "$M/Sooavoice.app" "$APP"; verifier "copiée dans Applications" 0 $?
+verifier "dmg : éjecté" oui "$(oui attendre 20 hdiutil detach -quiet "$M")"
 X=$APP/Contents/MacOS/sooavoice
 "$X" --version; "$X" micros | tee "$A/micros.txt"
+
+# Lancée d'ici, l'application a les autorisations de ce terminal, et pas les siennes. Ces essais passent en
+# premier : ensuite, la demande d'autorisation de macOS reste à l'écran, et personne n'y répond.
+note "== Sans modèle"
+lancer sans-modele
+verifier "grande fenêtre affichée" oui "$(oui attendre 20 grande)"; photo 01-sans-modele 4
+"$O" fenetres "$p" | tee "$A/fenetres-1.txt"
+"$O" quitter "$p"; arretee "quitter (Dock)"
+
 "$X" modeles --correcteur 2b >"$A/modeles.txt" 2>&1 </dev/null; verifier "modeles : téléchargés et vérifiés" 0 $?
 tail -3 "$A/modeles.txt"
-
-note "== Ouverte par le Finder"
-ouvrir finder "$APP"
-verifier "finder : grande fenêtre" oui "$(oui attendre 20 grande)"
-attendre 120 plus_que 'modèle chargé\|moteur prêt\|mode CPU de secours' 0
+note "== Avec les modèles : carte graphique, puis processeur"
+lancer metal; modele_pret metal 200; journal | grep -a 'modèle chargé\|mode CPU' | tail -1
 photo 02-accueil 4
-B=$(bouton); verifier "finder : bouton flottant" oui "$([ -n "$B" ] && echo oui || echo non)"
-note "une seconde ouverture ramène la fenêtre"
-open "$APP"; sleep 2; verifier "seconde ouverture : une seule application" 1 "$(applications | wc -l | tr -d ' ')"
 "$X" quitter; verifier "commande quitter" 0 $?; arretee "commande quitter"
+# La carte virtuelle de GitHub met près d'une minute par phrase : la suite se fait au processeur.
+sed -i '' 's/^prefer_gpu = true/prefer_gpu = false/' "$D/config.toml"
 
 note "== Clavier et souris (autorisations du terminal)"
-# Lancée d'ici, l'application a les autorisations de ce terminal, et pas les siennes.
-n=$(compter 'prêt (écoute'); "$X" >"$A/sortie.txt" 2>&1 & prete terminal "$n"
-attendre 20 grande; attendre 10 eval '[ -n "$(bouton)" ]'
+lancer terminal; attendre 20 grande; attendre 10 a_un_bouton; modele_pret processeur 60
 if autorise accessibilite; then
     printf 'Texte de depart ' >"$A/zone.txt"; open -a TextEdit "$A/zone.txt"; sleep 5
     "$O" touche cmd+bas; "$O" devant | tee "$A/devant.txt"
@@ -111,55 +118,49 @@ if autorise accessibilite; then
     verifier "AX : texte avant le curseur" oui "$(oui grep -q 'Texte de depart' "$A/devant.txt")"
     "$O" taper "Déjà l'été : ça coûte 3 €, « œuf » ✓ 👍"; sleep 1; "$O" devant | tee -a "$A/devant.txt"
     verifier "frappe : accents, symboles, émoji" oui "$(devant "Texte de depart Déjà l'été : ça coûte 3 €, « œuf » ✓ 👍")"
-    "$O" effacer 3; sleep 1
+    "$O" effacer 3; sleep 1; "$O" devant | grep avant_curseur
     verifier "effacement : trois caractères" oui "$(devant '« œuf » "')"
-    "$O" coller " collé"; verifier "collage par Cmd+V" oui "$(devant 'œuf »  collé"')"
+    "$O" coller "collé"; "$O" devant | grep avant_curseur; verifier "collage par Cmd+V" oui "$(devant 'œuf » collé"')"
     photo 10-textedit
 
-    n=$(compter 'écoute activée'); "$O" touche ctrl+alt+espace; sleep 3
-    if plus_que 'écoute activée' "$n"; then verifier "raccourci Ctrl+Option+Espace" oui oui; photo 11-ecoute; "$O" touche ctrl+alt+espace
-    else verifier "raccourci Ctrl+Option+Espace" oui non; photo 11-raccourci; fi
-    sleep 1
+    n=$(compter 'écoute activée'); "$O" touche ctrl+alt+espace; attendre 5 plus_que 'écoute activée' "$n"
+    verifier "raccourci Ctrl+Option+Espace" oui "$(oui plus_que 'écoute activée' "$n")"; photo 11-ecoute 2
+    # Le son du haut-parleur virtuel revient-il par le micro virtuel ?
+    n=$(journal | wc -l); say -v Thomas "Bonjour, la réunion de demain matin commence à neuf heures."
+    if attendre 25 eval '[ "$(devant "demain matin")" = oui ]'; then verifier "dictée entière : la phrase est tapée dans TextEdit" oui oui
+    else non_verifie "dictée entière : rien d'écrit, $(system_profiler SPAudioDataType | grep -c 'Default Input') micro par défaut"; journal | tail -n +$((n + 1)); fi
+    "$O" devant | tee "$A/dictee.txt"; photo 15-dictee 0
+    "$O" touche ctrl+alt+espace; sleep 1
     read -r bx by bl bh <<<"$(bouton)"; note "bouton : $bx $by $bl $bh"
     if [ -n "${bh:-}" ]; then
-        n=$(journal | wc -l); "$O" clic $((bx + bl / 2)) $((by + bh / 2)); sleep 3
-        verifier "bouton : le clic arrive" oui "$([ "$(journal | wc -l)" -gt "$n" ] && echo oui || echo non)"
+        n=$(compter "état d'écoute"); "$O" clic $((bx + bl / 2)) $((by + bh / 2))
+        verifier "bouton : un clic change l'écoute" oui "$(oui attendre 8 plus_que "état d'écoute" "$n")"
         verifier "bouton : TextEdit garde le clavier" oui "$(devant 'paquet com.apple.TextEdit')"
         photo 12-clic 0
-        "$O" clic-droit $((bx + bl / 2)) $((by + bh / 2))
-        verifier "bouton : menu du clic droit" oui "$(oui attendre 5 menu_ouvert)"; photo 13-menu
+        clic_droit; verifier "bouton : menu du clic droit" oui "$(oui attendre 5 menu_ouvert)"; photo 13-menu
         "$O" touche echap; verifier "bouton : menu refermé par Échap" oui "$(oui attendre 5 sans_menu)"
         "$O" glisser $((bx + bl / 2)) $((by + bh / 2)) $((bx - 200)) $((by - 100)); sleep 1
         verifier "bouton : déplacé à la souris" oui "$([ "$(bouton)" != "$bx $by $bl $bh" ] && echo oui || echo non)"; note "bouton : $(bouton)"
         photo 14-deplace 0
     else verifier "bouton : trouvé" oui non; fi
-else
-    non_verifie "frappe, raccourci, bouton, AX : l'accessibilité n'est pas accordée à ce terminal"
-fi
-"$O" presse-papiers; verifier "presse-papiers : aller-retour" 0 $?
+    "$O" presse-papiers; verifier "presse-papiers : aller-retour" 0 $?
 
-note "== Fin de session, menu ouvert"
-if autorise accessibilite && read -r bx by bl bh <<<"$(bouton)" && [ -n "${bh:-}" ]; then
-    "$O" clic-droit $((bx + bl / 2)) $((by + bh / 2)); attendre 5 menu_ouvert
-    "$O" quitter "$p"; arretee "quitter, menu ouvert"
-else "$O" quitter "$p"; arretee "quitter"; fi
-if autorise accessibilite; then
-    n=$(compter 'prêt (écoute'); "$X" >"$A/sortie-3.txt" 2>&1 & prete "seconde fois" "$n"
-    attendre 10 eval '[ -n "$(bouton)" ]'; read -r bx by bl bh <<<"$(bouton)"
-    "$O" clic-droit $((bx + bl / 2)) $((by + bh / 2)); verifier "menu ouvert de nouveau" oui "$(oui attendre 5 menu_ouvert)"
+    note "== Fin de session, menu ouvert"
+    clic_droit; verifier "menu ouvert" oui "$(oui attendre 5 menu_ouvert)"
+    "$O" quitter "$p"; arretee "demande de quitter, menu ouvert"
+    lancer seconde; attendre 10 a_un_bouton; modele_pret seconde 60
+    clic_droit; verifier "menu ouvert de nouveau" oui "$(oui attendre 5 menu_ouvert)"
     kill -TERM "$p"; arretee "signal d'arrêt, menu ouvert"
-fi
 
-note "== Réunion, puis fin de session avec une question ouverte"
-n=$(compter 'prêt (écoute'); "$X" >"$A/sortie-2.txt" 2>&1 & prete réunion "$n"
-attendre 20 grande
-if autorise accessibilite; then
-    n=$(compter 'réunion démarrée (micro'); "$O" touche ctrl+alt+maj+r; attendre 15 plus_que 'réunion démarrée (micro' "$n"
-    if plus_que 'réunion démarrée (micro' "$n"; then
-        verifier "réunion : démarrée" oui oui; photo 20-reunion 3
-        "$O" touche echap; read -r bx by bl bh <<<"$(bouton)"
-        "$O" clic-droit $((bx + bl / 2)) $((by + bh / 2)); attendre 5 menu_ouvert; "$O" touche haut; "$O" touche retour; photo 21-question 3
-        verifier "question : l'application attend la réponse" non "$(oui fini "$p")"
+    note "== Réunion, puis fin de session avec une question ouverte"
+    lancer reunion; attendre 10 a_un_bouton; modele_pret réunion 60
+    n=$(compter 'réunion démarrée (micro'); "$O" touche ctrl+alt+maj+r
+    if attendre 15 plus_que 'réunion démarrée (micro' "$n"; then
+        verifier "réunion : démarrée" oui oui; photo 20-reunion 5
+        clic_droit; verifier "réunion : menu ouvert" oui "$(oui attendre 5 menu_ouvert)"; photo 21-menu
+        "$O" touche haut; "$O" touche retour; photo 22-question 3; "$O" fenetres "$p"
+        verifier "question : le menu est refermé, l'application attend" oui "$(sans_menu && kill -0 "$p" && echo oui || echo non)"
+        n=$(compter 'arrêt demandé'); verifier "question : pas d'arrêt sans réponse" non "$(sleep 3; plus_que 'arrêt demandé' "$n" && echo oui || echo non)"
         "$O" quitter "$p"; arretee "fin de session, question ouverte"
         verifier "réunion : enregistrement gardé" oui "$(oui plus_que 'audio gardé' 0)"
     else
@@ -167,7 +168,7 @@ if autorise accessibilite; then
         "$O" quitter "$p"; arretee "quitter, sans réunion"
     fi
 else
-    non_verifie "réunion et question ouverte : l'accessibilité n'est pas accordée à ce terminal"
+    non_verifie "frappe, raccourcis, bouton, AX, réunion : l'accessibilité n'est pas accordée à ce terminal"
     kill -TERM "$p"; arretee "signal d'arrêt"
 fi
 
@@ -175,10 +176,28 @@ note "== llama-server du paquet"
 "$APP/Contents/MacOS/llama/llama-server" --list-devices 2>&1 | tee "$A/llama.txt"
 verifier "llama-server : voit Metal" oui "$(oui grep -qi 'MTL\|Metal' "$A/llama.txt")"
 
+note "== Ouverte par le Finder, avec ses propres autorisations"
+ouvrir finder "$APP"
+verifier "finder : grande fenêtre" oui "$(oui attendre 20 grande)"
+verifier "finder : bouton flottant" oui "$(oui attendre 10 a_un_bouton)"; photo 30-finder 4
+note "une seconde ouverture ramène la fenêtre"
+open "$APP"; sleep 2; verifier "seconde ouverture : une seule application" 1 "$(applications | wc -l | tr -d ' ')"
+"$O" quitter "$p"; arretee "finder : quitter"
+
+note "== Ouverte depuis le .dmg"
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "$M" "$dmg"
+ouvrir "depuis le dmg" "$M/Sooavoice.app"
+verifier "depuis le dmg : grande fenêtre" oui "$(oui attendre 20 grande)"; photo 31-depuis-le-dmg 4
+"$O" quitter "$p"; arretee "depuis le dmg : quitter"
+if ! attendre 10 hdiutil detach -quiet "$M"; then
+    lsof +f -- "$M" | tee "$A/dmg-occupe.txt"; note "dmg retenu par $(awk 'NR > 1 { print $1 }' "$A/dmg-occupe.txt" | sort -u | xargs) (tccd : la demande de micro attend une réponse)"
+fi
+
 note "== Application téléchargée (marque de quarantaine), par la voie normale"
 xattr -w com.apple.quarantine "0181;$(printf %x "$(date +%s)");Safari;" "$APP"
-open "$APP" 2>&1 | tail -2 & sleep 8; photo 30-quarantaine 0
-note "quarantaine : application $([ -n "$(processus)" ] && echo "lancée" || echo "retenue par macOS") ; code qtn : $(xattr -p com.apple.quarantine "$APP") ; $(spctl --status 2>&1)"
+open "$APP" 2>&1 | tail -2 & sleep 8; photo 40-quarantaine 0
+p=$(processus); note "quarantaine : application $([ -n "$p" ] && echo "lancée" || echo "retenue par macOS") ; $(spctl --status 2>&1)"
+[ -z "$p" ] || { "$O" quitter "$p"; arretee "quarantaine : quitter"; }
 
 journal >"$A/journal.txt"; cp "$D/config.toml" "$A/" 2>/dev/null
 verifier "journal : aucune panique" "" "$(journal | grep -i panic)"
