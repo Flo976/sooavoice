@@ -92,7 +92,7 @@ pub fn composer(s: &Sources, moteur: Option<&str>) -> String {
 
 /// `Documents\Sooavoice\Rapports`.
 pub fn dossier() -> PathBuf {
-    crate::meeting::output::documents_dir().join("Sooavoice").join("Rapports")
+    crate::sys::dossiers::documents().join("Sooavoice").join("Rapports")
 }
 
 /// Écrit le .zip dans `dossier` et rend son chemin. Il n'a son nom qu'une fois complet.

@@ -359,15 +359,14 @@ pub fn vram_dans(sortie: &str, nom: &str) -> Option<u64> {
 /// Mémoire libre de la carte NVIDIA `nom`, lue juste avant le lancement par nvidia-smi (livré
 /// avec le pilote), sans fenêtre, 5 s au plus. None : outil absent, muet, ou carte introuvable.
 pub fn vram_libre_nvidia(nom: &str) -> Option<u64> {
-    use std::os::windows::process::CommandExt;
     let systeme = std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join("System32").join("nvidia-smi.exe"));
     let exe = systeme.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("nvidia-smi"));
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["--query-gpu=name,memory.free", "--format=csv,noheader,nounits"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        .stderr(std::process::Stdio::null());
+    crate::sys::processus::sans_fenetre(&mut cmd);
     let out = sonder(cmd, Duration::from_secs(5), |_, _| {})?;
     if !out.status.success() {
         return None;
@@ -861,7 +860,7 @@ fn attendre_libre(occupe: Option<&(dyn Fn() -> bool + Send + Sync)>, fin: Instan
 /// Serveur lancé : le client l'arrête en disparaissant ; le job le tue si Sooavoice meurt.
 pub struct Serveur {
     pub client: Client,
-    _job: Option<crate::pilot::freefall::KillJob>,
+    _job: Option<crate::sys::processus::LienEnfants>,
     /// Tests : processus simulé, « mort » quand le drapeau est levé.
     #[cfg(test)]
     mort: Option<Arc<AtomicBool>>,
@@ -915,7 +914,7 @@ impl Lanceur for LanceurLlama {
                 d
             }
         };
-        let job = crate::pilot::freefall::KillJob::new()
+        let job = crate::sys::processus::LienEnfants::new()
             .map_err(|e| warn!("correcteur : job Windows impossible ({e}) : llama-server survivrait à un arrêt brutal"))
             .ok();
         let mut cfg = ConfigServeur::new(&plan.exe, &plan.modele);
@@ -949,8 +948,8 @@ impl Lanceur for LanceurLlama {
 /// KILL_ON_JOB_CLOSE (elle meurt avec Sooavoice, même tué en plein milieu), arrêtée au-delà de
 /// `delai`. `lancee` voit le job et le processus juste après le lancement (tests). None : non
 /// lancée, ou arrêtée faute de fin à temps.
-fn sonder(mut cmd: std::process::Command, delai: Duration, lancee: impl FnOnce(Option<&crate::pilot::freefall::KillJob>, &std::process::Child)) -> Option<std::process::Output> {
-    let job = crate::pilot::freefall::KillJob::new().map_err(|e| debug!("correcteur : job Windows impossible pour une sonde ({e})")).ok();
+fn sonder(mut cmd: std::process::Command, delai: Duration, lancee: impl FnOnce(Option<&crate::sys::processus::LienEnfants>, &std::process::Child)) -> Option<std::process::Output> {
+    let job = crate::sys::processus::LienEnfants::new().map_err(|e| debug!("correcteur : job Windows impossible pour une sonde ({e})")).ok();
     let mut child = cmd.spawn().ok()?;
     let job = job.filter(|j| j.assign(&child).map_err(|e| debug!("correcteur : sonde hors du job Windows ({e})")).is_ok());
     lancee(job.as_ref(), &child);
@@ -971,13 +970,12 @@ fn sonder(mut cmd: std::process::Command, delai: Duration, lancee: impl FnOnce(O
 
 /// Sortie de `llama-server --list-devices` (sans fenêtre, 20 s au plus).
 fn lister_peripheriques(exe: &Path) -> Option<String> {
-    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--list-devices")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        .stderr(std::process::Stdio::piped());
+    crate::sys::processus::sans_fenetre(&mut cmd);
     let out = sonder(cmd, Duration::from_secs(20), |_, _| {})?;
     Some(format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }

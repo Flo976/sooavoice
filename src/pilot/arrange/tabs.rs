@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationElement3, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
@@ -16,6 +16,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
 };
 use windows::core::Interface;
+
+pub(crate) use crate::sys::win32::Com;
 
 use super::{MenuPick, TabInfo, WinInfo, pick_move_item, pick_new_window_item};
 
@@ -28,26 +30,6 @@ const MENU_WAIT: Duration = Duration::from_millis(1500);
 /// Attente de la nouvelle fenêtre après « Déplacer l'onglet vers une nouvelle fenêtre ».
 const NEW_WINDOW_WAIT: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(100);
-
-/// COM initialisé sur ce fil (défait à la fin si c'est nous qui l'avons fait).
-pub(crate) struct Com(bool);
-
-impl Com {
-    pub(crate) fn init() -> Self {
-        // SAFETY : initialisation COM du fil courant ; S_FALSE (déjà fait) compte aussi un appel.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Com(hr.is_ok())
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY : équilibre l'appel réussi de `init`.
-            unsafe { CoUninitialize() };
-        }
-    }
-}
 
 /// Onglet lu, avec son élément UI Automation (pour agir dessus).
 pub struct LiveTab {

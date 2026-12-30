@@ -284,13 +284,9 @@ fn stop_running_app(from_menu: bool) -> Result<bool> {
 
 /// Relance l'application, détachée de cette console.
 fn relaunch_app() {
-    use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let r = std::env::current_exe().and_then(|exe| {
-        std::process::Command::new(exe)
+        crate::sys::processus::detache(&mut std::process::Command::new(exe))
             .env_remove(crate::supervisor::ENV_SUPERVISED)
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

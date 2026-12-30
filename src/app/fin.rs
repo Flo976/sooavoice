@@ -505,7 +505,7 @@ impl App {
         }
         if let Some((piste, debut, fin)) = suite.ecouter {
             self.jouer(&piste, debut, fin);
-        } else if !garde_le_son && reponse.0 && self.meeting.playing.is_some() {
+        } else if !garde_le_son && reponse.0 && self.meeting.playing {
             // Le mot est traité, ou la liste finie : l'extrait n'a plus lieu d'être.
             self.stop_sound();
         }

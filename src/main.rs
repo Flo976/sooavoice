@@ -28,6 +28,7 @@ mod pilot;
 mod rapport;
 mod reecriture;
 mod supervisor;
+mod sys;
 mod types;
 mod ui;
 mod vad;
@@ -462,26 +463,6 @@ impl BenchArgs {
     }
 }
 
-/// Console des sous-commandes : sortie déjà redirigée (pipe, fichier) → rien à faire ; sinon
-/// console du terminal parent ; à défaut (ou pour le banc interactif) nouvelle fenêtre console.
-/// Renvoie vrai si une console a été créée (il faudra attendre Entrée avant de la fermer).
-fn setup_console(interactive: bool) -> bool {
-    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AllocConsole, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE};
-    // SAFETY : appels sans pointeur ; au pire ils échouent.
-    unsafe {
-        let redirected = GetStdHandle(STD_OUTPUT_HANDLE).is_ok_and(|h| !h.is_invalid() && !h.0.is_null());
-        if redirected {
-            return false;
-        }
-        // Banc interactif : le terminal parent lirait aussi le clavier (il n'attend pas un .exe
-        // fenêtré) → console dédiée.
-        if !interactive && AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
-            return false;
-        }
-        AllocConsole().is_ok()
-    }
-}
-
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Verrou : lancé avant CHAQUE outil de la conversation Claude. Au plus court, sans console ni
@@ -499,10 +480,7 @@ fn main() -> std::process::ExitCode {
     if app_mode {
         // Identité explicite pour la barre des tâches : fenêtres regroupées et épingle stables
         // (icône de l'exe), quel que soit le processus (surveillant ou appli) qui les crée.
-        // SAFETY : chaîne statique terminée par zéro ; appelé avant toute fenêtre.
-        if let Err(e) = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!("Sooatek.Sooavoice")) } {
-            eprintln!("AppUserModelID non défini : {e}");
-        }
+        sys::bureau::identite_application();
     }
     // Mode application : ce processus surveille une copie de lui-même (relance après un abort CUDA).
     // Le surveillant ne crée aucune fenêtre : pas d'entrée séparée dans la barre des tâches.
@@ -517,14 +495,14 @@ fn main() -> std::process::ExitCode {
     if !app_mode {
         let interactive = (args.first().map(String::as_str) == Some("bench") && !args.iter().any(|a| a == "--replay"))
             || args.first().map(String::as_str) == Some("apprendre-commandes");
-        own_console = setup_console(interactive);
+        own_console = sys::bureau::preparer_console(interactive);
     }
     let code = match real_main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Erreur : {e:#}");
             if app_mode {
-                app_fatal(&format!("{e:#}"));
+                sys::bureau::erreur_fatale(&format!("Sooavoice n'a pas pu démarrer :\n\n{e:#}"));
             }
             1
         }
@@ -535,16 +513,6 @@ fn main() -> std::process::ExitCode {
         let _ = std::io::stdin().read_line(&mut s);
     }
     std::process::ExitCode::from(code.clamp(0, 255) as u8)
-}
-
-/// Erreur fatale de l'application : pas de console, on prévient par une boîte de message.
-fn app_fatal(msg: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-    use windows::core::HSTRING;
-    // SAFETY : chaînes valides le temps de l'appel.
-    unsafe {
-        MessageBoxW(None, &HSTRING::from(format!("Sooavoice n'a pas pu démarrer :\n\n{msg}")), &HSTRING::from("Sooavoice"), MB_OK | MB_ICONERROR);
-    }
 }
 
 fn real_main() -> Result<i32> {

@@ -7,6 +7,7 @@
 //!
 //! Rien de personnel n'est écrit dans le dépôt : tout vit dans `%APPDATA%` / `%LOCALAPPDATA%`.
 
+use crate::sys::dossiers;
 use crate::types::*;
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -79,30 +80,6 @@ impl Default for Config {
 
 // ------------------------------------------------------------------ dossiers
 
-/// Dossier « itinérant » de l'utilisateur (`%APPDATA%`), repli sur `%USERPROFILE%\AppData\Roaming`.
-fn roaming_base() -> Result<PathBuf> {
-    base_dir("APPDATA", &["AppData", "Roaming"])
-}
-
-/// Dossier local de l'utilisateur (`%LOCALAPPDATA%`), repli sur `%USERPROFILE%\AppData\Local`.
-fn local_base() -> Result<PathBuf> {
-    base_dir("LOCALAPPDATA", &["AppData", "Local"])
-}
-
-fn base_dir(var: &str, fallback: &[&str]) -> Result<PathBuf> {
-    if let Some(v) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(v));
-    }
-    let home = std::env::var_os("USERPROFILE")
-        .filter(|v| !v.is_empty())
-        .with_context(|| format!("ni %{var}% ni %USERPROFILE% ne sont définis"))?;
-    let mut p = PathBuf::from(home);
-    for part in fallback {
-        p.push(part);
-    }
-    Ok(p)
-}
-
 fn ensure_dir(p: PathBuf) -> Result<PathBuf> {
     std::fs::create_dir_all(&p)
         .with_context(|| format!("impossible de créer le dossier {}", p.display()))?;
@@ -111,13 +88,13 @@ fn ensure_dir(p: PathBuf) -> Result<PathBuf> {
 
 /// %APPDATA%\Sooavoice (créé si absent).
 pub fn data_dir() -> Result<PathBuf> {
-    ensure_dir(roaming_base()?.join(APP_DIR_NAME))
+    ensure_dir(dossiers::itinerant()?.join(APP_DIR_NAME))
 }
 
 /// %LOCALAPPDATA%\Sooavoice (créé si absent) : historique, banc personnel, journaux, modèles.
 /// Données locales au PC, jamais synchronisées avec un profil itinérant.
 pub fn local_data_dir() -> Result<PathBuf> {
-    ensure_dir(local_base()?.join(APP_DIR_NAME))
+    ensure_dir(dossiers::local()?.join(APP_DIR_NAME))
 }
 
 /// Configuration de Freefall (`Path.home()/.config/freefall/config.toml`, comme Freefall) :
@@ -131,7 +108,7 @@ pub fn freefall_config_path() -> Option<PathBuf> {
 /// Un ancien fichier dans %APPDATA%\Sooavoice est déplacé ici au premier appel.
 pub fn perso_bench_path() -> Result<PathBuf> {
     let new = local_data_dir()?.join("banc-perso.txt");
-    let old = roaming_base()?.join(APP_DIR_NAME).join("banc-perso.txt");
+    let old = dossiers::itinerant()?.join(APP_DIR_NAME).join("banc-perso.txt");
     if !new.exists() && old.is_file() {
         std::fs::rename(&old, &new).or_else(|_| std::fs::copy(&old, &new).map(|_| ()).and_then(|_| std::fs::remove_file(&old)))
             .with_context(|| format!("déplacement de {} vers {}", old.display(), new.display()))?;
@@ -139,10 +116,14 @@ pub fn perso_bench_path() -> Result<PathBuf> {
     Ok(new)
 }
 
+/// Windows seulement : ailleurs, aucune version n'a écrit à l'ancien endroit, et sur Mac les deux
+/// dossiers sont le même.
+///
 /// Déplace l'historique de %APPDATA% (ancien emplacement) vers %LOCALAPPDATA%. Renvoie le nombre
 /// de fichiers déplacés.
+#[cfg(windows)]
 pub fn migrate_history_to_local(subdir: &str) -> Result<usize> {
-    let old = roaming_base()?.join(APP_DIR_NAME).join(subdir);
+    let old = dossiers::itinerant()?.join(APP_DIR_NAME).join(subdir);
     if !old.is_dir() {
         return Ok(0);
     }
@@ -167,17 +148,17 @@ pub fn migrate_history_to_local(subdir: &str) -> Result<usize> {
 
 /// %LOCALAPPDATA%\Sooavoice\models (créé si absent).
 pub fn models_dir() -> Result<PathBuf> {
-    ensure_dir(local_base()?.join(APP_DIR_NAME).join("models"))
+    ensure_dir(dossiers::local()?.join(APP_DIR_NAME).join("models"))
 }
 
 /// %LOCALAPPDATA%\Sooavoice\logs (créé si absent).
 pub fn logs_dir() -> Result<PathBuf> {
-    ensure_dir(local_base()?.join(APP_DIR_NAME).join("logs"))
+    ensure_dir(dossiers::local()?.join(APP_DIR_NAME).join("logs"))
 }
 
 /// %LOCALAPPDATA%\Sooavoice\banc (créé si absent).
 pub fn bench_dir() -> Result<PathBuf> {
-    ensure_dir(local_base()?.join(APP_DIR_NAME).join("banc"))
+    ensure_dir(dossiers::local()?.join(APP_DIR_NAME).join("banc"))
 }
 
 /// %APPDATA%\Sooavoice\config.toml

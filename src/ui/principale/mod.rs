@@ -46,34 +46,5 @@ pub enum Evenement {
     Panne(String),
 }
 
-/// Fenêtre de Windows « Sélectionner un dossier ». Bloque son fil, qui ne doit pas être celui de
-/// l'App. None : annulé, ou impossible.
-pub fn choisir_dossier(proprietaire: isize, depart: &std::path::Path) -> Option<std::path::PathBuf> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::*;
-    use windows::Win32::UI::Shell::*;
-    use windows::core::HSTRING;
-    // SAFETY : objets COM créés, utilisés et relâchés sur ce fil.
-    let r = unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let r = (|| -> windows::core::Result<std::path::PathBuf> {
-            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
-            d.SetTitle(&HSTRING::from("Dossier des réunions"))?;
-            if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(depart), None) {
-                let _ = d.SetFolder(&i);
-            }
-            d.Show(Some(HWND(proprietaire as *mut _)))?;
-            let nom = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
-            let chemin = nom.to_string();
-            CoTaskMemFree(Some(nom.0 as *const _));
-            Ok(chemin?.into())
-        })();
-        CoUninitialize();
-        r
-    };
-    r.ok()
-}
-
 #[cfg(test)]
 mod essais;

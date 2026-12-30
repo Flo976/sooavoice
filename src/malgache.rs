@@ -12,7 +12,6 @@
 
 use crate::types::{BackendState, Replacement, SAMPLE_RATE, ToastKind};
 use anyhow::{Context, Result, anyhow, bail};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -75,40 +74,9 @@ pub fn model_dir(models_dir: &Path) -> PathBuf {
 
 // ------------------------------------------------------------------ empreinte
 
-/// SHA-256 d'un fichier (CNG de Windows, pas de dépendance en plus), en hexadécimal minuscule.
+/// SHA-256 d'un fichier, en hexadécimal minuscule.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    use windows::Win32::Security::Cryptography::{
-        BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
-    };
-    let mut f = std::fs::File::open(path).with_context(|| format!("ouverture de {}", path.display()))?;
-    let mut h = BCRYPT_HASH_HANDLE::default();
-    // SAFETY : pseudo-poignée d'algorithme (Windows 10+), objet de hachage alloué par CNG et
-    // détruit avant de sortir ; les tampons vivent pendant chaque appel.
-    let st = unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut h, None, None, 0) };
-    if st.is_err() {
-        bail!("SHA-256 indisponible (BCryptCreateHash : {:#x})", st.0);
-    }
-    let mut buf = vec![0u8; 1 << 20];
-    let r = (|| -> Result<[u8; 32]> {
-        loop {
-            let n = f.read(&mut buf).with_context(|| format!("lecture de {}", path.display()))?;
-            if n == 0 {
-                break;
-            }
-            let st = unsafe { BCryptHashData(h, &buf[..n], 0) };
-            if st.is_err() {
-                bail!("BCryptHashData : {:#x}", st.0);
-            }
-        }
-        let mut out = [0u8; 32];
-        let st = unsafe { BCryptFinishHash(h, &mut out, 0) };
-        if st.is_err() {
-            bail!("BCryptFinishHash : {:#x}", st.0);
-        }
-        Ok(out)
-    })();
-    let _ = unsafe { BCryptDestroyHash(h) };
-    Ok(r?.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(crate::sys::fichiers::sha256(path)?.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Vérifie taille puis SHA-256 d'un fichier attendu (message clair si absent ou abîmé).

@@ -38,9 +38,8 @@ pub fn sherpa_status() -> Result<(), String> {
             format!("{ORT_DLL} et {SHERPA_DLL} introuvables à côté de l'exécutable (relancer scripts\\build.ps1 puis scripts\\install.ps1)")
         })?;
         for name in [ORT_DLL, SHERPA_DLL] {
-            let w = crate::win::wide(&found.join(name).to_string_lossy());
-            // SAFETY : chemin terminé par zéro ; la DLL reste chargée pour la durée du processus.
-            unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(w.as_ptr())) }
+            // La DLL reste chargée pour la durée du processus.
+            crate::sys::processus::charger_bibliotheque(&found.join(name).to_string_lossy())
                 .map_err(|e| format!("chargement de {name} : {e}"))?;
         }
         Ok(())

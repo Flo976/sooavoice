@@ -21,6 +21,7 @@ use sooavoice_proto::net::{self as pnet, ProtoError};
 use sooavoice_proto::{Client, Outcome, PeerInfo, Secret, DEFAULT_PORT};
 use tracing::{debug, info, warn};
 
+use crate::sys::secret::{self, Usage};
 use crate::types::{AppEvent, EventSink, RelayEvent, RelaySettings};
 
 /// Délai total pour joindre le relais et recevoir l'accusé de réception.
@@ -32,61 +33,15 @@ const STALE_AFTER: Duration = Duration::from_secs(20);
 
 /// Chiffre le secret pour config.toml (« dpapi:<hex> »), lié à l'utilisateur Windows courant.
 pub fn protect(secret: &Secret) -> anyhow::Result<String> {
-    Ok(format!("dpapi:{}", sooavoice_proto::code::hex(&dpapi::protect(&secret.0)?)))
+    Ok(format!("dpapi:{}", sooavoice_proto::code::hex(&secret::proteger(Usage::Relais, &secret.0)?)))
 }
 
 pub fn unprotect(key: &str) -> anyhow::Result<Secret> {
     let hex = key.strip_prefix("dpapi:").ok_or_else(|| anyhow::anyhow!("clé non chiffrée par DPAPI"))?;
     let blob = sooavoice_proto::code::unhex(hex).ok_or_else(|| anyhow::anyhow!("clé illisible"))?;
-    let raw = dpapi::unprotect(&blob)?;
+    let raw = secret::ouvrir(Usage::Relais, &blob)?;
     let arr: [u8; 16] = raw.as_slice().try_into().map_err(|_| anyhow::anyhow!("clé de longueur inattendue"))?;
     Ok(Secret(arr))
-}
-
-mod dpapi {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    };
-
-    /// Entropie supplémentaire propre à Sooavoice (un autre programme de l'utilisateur qui
-    /// appellerait CryptUnprotectData sur ce blob sans la connaître échouerait).
-    const ENTROPY: &[u8] = b"Sooavoice/relais/v1";
-
-    fn blob(b: &[u8]) -> CRYPT_INTEGER_BLOB {
-        CRYPT_INTEGER_BLOB { cbData: b.len() as u32, pbData: b.as_ptr() as *mut u8 }
-    }
-
-    fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-        // SAFETY : tampon alloué par DPAPI (LocalAlloc), copié puis libéré.
-        unsafe {
-            let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-            let _ = LocalFree(Some(HLOCAL(out.pbData as *mut core::ffi::c_void)));
-            v
-        }
-    }
-
-    pub fn protect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let input = blob(data);
-        let entropy = blob(ENTROPY);
-        let mut out = CRYPT_INTEGER_BLOB::default();
-        // SAFETY : blobs valides pendant l'appel ; sortie libérée par `take`.
-        unsafe {
-            CryptProtectData(&input, windows::core::w!("Sooavoice relais"), Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
-        }
-        Ok(take(out))
-    }
-
-    pub fn unprotect(data: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let input = blob(data);
-        let entropy = blob(ENTROPY);
-        let mut out = CRYPT_INTEGER_BLOB::default();
-        // SAFETY : idem.
-        unsafe {
-            CryptUnprotectData(&input, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)?;
-        }
-        Ok(take(out))
-    }
 }
 
 // ======================================================================= réseau local

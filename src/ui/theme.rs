@@ -135,15 +135,6 @@ pub const DARK: Palette = Palette {
     focus: Rgb::hex(0x7eaaff),
 };
 
-/// Vrai si Windows est réglé en mode sombre pour les applications.
-pub fn windows_prefers_dark() -> bool {
-    let key = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    key.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
-        .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
-        .map(|v| v == 0)
-        .unwrap_or(false)
-}
-
 thread_local! {
     /// Thème imposé (aperçus) ; None = celui de Windows.
     static FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -165,7 +156,7 @@ pub fn sombre() -> bool {
     FORCED.with(|f| f.get()).unwrap_or_else(|| match APPARENCE.load(std::sync::atomic::Ordering::Relaxed) {
         0 => false,
         1 => true,
-        _ => windows_prefers_dark(),
+        _ => crate::sys::bureau::prefere_sombre(),
     })
 }
 

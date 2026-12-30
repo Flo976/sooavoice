@@ -57,9 +57,7 @@ const CUBLAS_DLL: &str = "cublas64_13.dll";
 
 /// Dossier des modèles : %LOCALAPPDATA%\Sooavoice\models.
 pub fn models_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = crate::sys::dossiers::local_ou_courant();
     base.join("Sooavoice").join("models")
 }
 
@@ -474,9 +472,8 @@ pub fn cublas_available() -> bool {
     }
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
-        let w = crate::win::wide(CUBLAS_DLL);
-        // SAFETY : nom terminé par zéro ; la DLL reste chargée (c'est celle qu'utilisera ggml).
-        unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(w.as_ptr())).is_ok() }
+        // La DLL reste chargée (c'est celle qu'utilisera ggml).
+        crate::sys::processus::bibliotheque_chargeable(CUBLAS_DLL)
     })
 }
 
@@ -740,7 +737,7 @@ impl Core {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let Some(pid) = marker_pid(&name) else { continue };
-            if pid == std::process::id() || process_alive(pid) {
+            if pid == std::process::id() || crate::sys::processus::vivant(pid) {
                 continue;
             }
             let _ = std::fs::remove_file(e.path());
@@ -1044,25 +1041,6 @@ fn marker_pid(file_name: &str) -> Option<u32> {
         return Some(0);
     }
     file_name.strip_prefix(GPU_MARKER)?.strip_prefix('-')?.parse().ok()
-}
-
-/// Vrai si un processus de ce PID existe encore.
-fn process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY : handle fermé avant de sortir.
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
-        let mut code = 0u32;
-        let alive = GetExitCodeProcess(h, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
-        let _ = CloseHandle(h);
-        alive
-    }
 }
 
 /// Post-traitement d'une sortie brute : rejet « pas de parole », nettoyage, remplacements.

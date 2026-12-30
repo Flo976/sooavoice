@@ -746,47 +746,7 @@ fn nature_champ(masquee: bool, uia: Option<bool>) -> NatureChamp {
 /// (navigateurs, applications modernes). Lecture impossible : nature inconnue, pas corrigé non
 /// plus (comme le pilote, `pilot/outils/ui.rs`), mais annoncé comme tel.
 fn champ_mot_de_passe(focus: isize) -> NatureChamp {
-    if edition_masquee(focus) {
-        return NatureChamp::MotDePasse;
-    }
-    nature_champ(false, focus_uia_mot_de_passe())
-}
-
-/// Contrôle d'édition Win32 (Edit, RichEdit, leurs dérivés) au style `ES_PASSWORD` ; ce bit n'a
-/// ce sens que pour ces classes.
-fn edition_masquee(hwnd: isize) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
-    const ES_PASSWORD: isize = 0x20;
-    if hwnd == 0 || foreground::est_focus_de_page(hwnd) || !foreground::class_name(hwnd).to_ascii_lowercase().contains("edit") {
-        return false;
-    }
-    // SAFETY : lecture du style d'une fenêtre (0 si elle n'existe plus).
-    let style = unsafe { GetWindowLongPtrW(HWND(hwnd as *mut core::ffi::c_void), GWL_STYLE) };
-    style & ES_PASSWORD != 0
-}
-
-/// `IsPassword` de l'élément qui a le focus selon UI Automation (lu en direct, délais bornés : une
-/// application qui ne répond pas ne retient pas la dictée). None : lecture impossible.
-fn focus_uia_mot_de_passe() -> Option<bool> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows::Win32::UI::Accessibility::{CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2};
-    use windows::core::Interface;
-    // Déclaré d'abord : libéré après les interfaces COM.
-    let _com = crate::pilot::arrange::tabs::Com::init();
-    // SAFETY : objets COM du système, lectures sur un élément valide.
-    unsafe {
-        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
-            Ok(a) => a,
-            Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?,
-        };
-        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
-            let _ = a2.SetTransactionTimeout(800);
-            let _ = a2.SetConnectionTimeout(800);
-        }
-        let el = auto.GetFocusedElement().ok()?;
-        el.CurrentIsPassword().ok().map(|b| b.as_bool())
-    }
+    nature_champ(false, crate::sys::champ::mot_de_passe(focus))
 }
 
 /// Le clavier réel de la réécriture : la fenêtre relevée au moment d'écrire.
@@ -831,7 +791,7 @@ impl reecriture::Clavier for ClavierReel<'_> {
     }
 
     fn lire_champ(&mut self, n: usize) -> Option<reecriture::Champ> {
-        champ_uia(n)
+        crate::sys::champ::lire(n)
     }
 
     /// L'application traite les frappes à son rythme : relu jusqu'à ce que le champ soit conforme,
@@ -841,13 +801,13 @@ impl reecriture::Clavier for ClavierReel<'_> {
         let n = attendu.chars().count() + 2;
         let debut = Instant::now();
         let avant = reecriture::Clavier::contexte(self);
-        let mut r = reecriture::relecture(champ_uia(n).as_ref(), attendu);
+        let mut r = reecriture::relecture(crate::sys::champ::lire(n).as_ref(), attendu);
         while r != reecriture::Relecture::Conforme
             && debut.elapsed() < Duration::from_millis(1000)
             && reecriture::Clavier::contexte(self) == avant
         {
             std::thread::sleep(Duration::from_millis(80));
-            r = reecriture::relecture(champ_uia(n).as_ref(), attendu);
+            r = reecriture::relecture(crate::sys::champ::lire(n).as_ref(), attendu);
         }
         r
     }
@@ -881,53 +841,7 @@ impl reecriture::Clavier for ClavierDirect<'_> {
         inject::taper_provisoire(texte, self.reel.injection, self.reel.cible.as_ref().map_or(0, |w| w.hwnd))
     }
     fn lire_champ(&mut self, n: usize) -> Option<reecriture::Champ> {
-        if self.terminal { None } else { champ_uia(n) }
-    }
-}
-
-/// Le champ qui a le focus selon UI Automation (délais bornés) : par TextPattern, les `n`
-/// caractères qui précèdent le curseur et s'il y a une sélection ; sinon (ou sans curseur lisible)
-/// la valeur entière par ValuePattern, comme `pilot/chatgpt.rs`. None : illisible.
-fn champ_uia(n: usize) -> Option<reecriture::Champ> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationTextPattern, IUIAutomationValuePattern,
-        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
-    };
-    use windows::core::Interface;
-    // Déclaré d'abord : libéré après les interfaces COM.
-    let _com = crate::pilot::arrange::tabs::Com::init();
-    // SAFETY : objets COM du système, lectures sur un élément valide.
-    unsafe {
-        let auto: IUIAutomation = match CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) {
-            Ok(a) => a,
-            Err(_) => CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?,
-        };
-        if let Ok(a2) = auto.cast::<IUIAutomation2>() {
-            let _ = a2.SetTransactionTimeout(800);
-            let _ = a2.SetConnectionTimeout(800);
-        }
-        let el = auto.GetFocusedElement().ok()?;
-        let avant_curseur = || -> Option<reecriture::Champ> {
-            let tp: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
-            let sel = tp.GetSelection().ok()?;
-            // Aucune ou plusieurs sélections : position du curseur inconnue.
-            if sel.Length().ok()? != 1 {
-                return None;
-            }
-            let r = sel.GetElement(0).ok()?;
-            let selection = r.CompareEndpoints(TextPatternRangeEndpoint_Start, &r, TextPatternRangeEndpoint_End).ok()? != 0;
-            let avant = r.Clone().ok()?;
-            avant.MoveEndpointByRange(TextPatternRangeEndpoint_End, &r, TextPatternRangeEndpoint_Start).ok()?;
-            avant.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -(n.min(i32::MAX as usize) as i32)).ok()?;
-            let texte = avant.GetText(-1).ok()?.to_string();
-            Some(reecriture::Champ::AvantCurseur { texte, selection })
-        };
-        if let Some(c) = avant_curseur() {
-            return Some(c);
-        }
-        let vp: IUIAutomationValuePattern = el.GetCurrentPatternAs(UIA_ValuePatternId).ok()?;
-        vp.CurrentValue().ok().map(|b| reecriture::Champ::Valeur(b.to_string()))
+        if self.terminal { None } else { crate::sys::champ::lire(n) }
     }
 }
 
@@ -2350,11 +2264,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         return Ok(0);
     };
     // WebView2 exige COM en STA sur le fil de sa fenêtre : fait avant tout autre usage de COM ici.
-    // SAFETY : premier appel de ce fil, gardé jusqu'à la fin du processus.
-    let com = unsafe {
-        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-    };
+    let com = crate::sys::bureau::preparer_fil_principal();
 
     // 2. Configuration, journaux, historique.
     let data_dir = config::data_dir()?;
@@ -2368,8 +2278,8 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     for w in &cfg_warnings {
         warn!("configuration : {w}");
     }
-    if com.is_err() {
-        warn!("COM sur le fil principal : {com:?} (la grande fenêtre peut ne pas s'ouvrir)");
+    if let Err(com) = com {
+        warn!("COM sur le fil principal : {com} (la grande fenêtre peut ne pas s'ouvrir)");
     }
     crate::ui::theme::set_apparence(cfg.ui.apparence);
     if cfg.migrated {
@@ -2395,6 +2305,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     }
     whisper_rs::install_logging_hooks();
     // Historique dans %LOCALAPPDATA% (jamais synchronisé avec un profil itinérant).
+    #[cfg(windows)]
     match config::migrate_history_to_local(crate::history::HISTORY_DIR_NAME) {
         Ok(n) if n > 0 => info!("historique : {n} fichier(s) déplacé(s) de %APPDATA% vers %LOCALAPPDATA%"),
         Ok(_) => {}
@@ -3247,7 +3158,7 @@ impl App {
             AppEvent::Form(f) => self.on_form(f),
             AppEvent::TrayClick => {
                 // Un double-clic (geste courant sur une icône) ne doit basculer qu'une fois.
-                let dbl = Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
+                let dbl = crate::sys::bureau::delai_double_clic();
                 if self.last_tray_click.is_some_and(|t| t.elapsed() < dbl) {
                     self.last_tray_click = None;
                     return;
@@ -4254,8 +4165,8 @@ struct MeetingState {
     /// Raccourcis réellement actifs (affichage du menu).
     hotkey_toggle: String,
     hotkey_pause: String,
-    /// Extrait en cours d'écoute (gardé en vie pendant la lecture asynchrone).
-    playing: Option<Vec<u8>>,
+    /// Un extrait a été lancé et pas encore arrêté (son tampon est gardé par `sys::son`).
+    playing: bool,
     /// Intervenants en direct déjà nommés par une voix reconnue (index → nom).
     live_names: std::collections::HashMap<usize, String>,
     /// Interlocuteurs distants annoncés pour la réunion en cours (None = automatique).
@@ -4655,7 +4566,7 @@ impl App {
             }
             MeetingUiAction::OpenFolder => {
                 if let Some(d) = &self.meeting.folder
-                    && let Err(e) = std::process::Command::new("explorer.exe").arg(d).spawn()
+                    && let Err(e) = crate::sys::bureau::ouvrir(d.as_os_str())
                 {
                     toast::show(&format!("Ouverture du dossier impossible : {e}"), ToastKind::Error);
                 }
@@ -4825,7 +4736,6 @@ impl App {
 
     /// Joue un passage d'une piste enregistrée (secondes).
     fn jouer(&mut self, piste: &std::path::Path, debut: f64, fin: f64) {
-        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
         let wav = match mots::lire_extrait(piste, debut, fin) {
             Ok(s) => wav_bytes(&s),
             Err(e) => {
@@ -4833,23 +4743,15 @@ impl App {
                 return;
             }
         };
-        // SAFETY : arrêt de la lecture précédente avant de libérer son tampon ; le nouveau
-        // tampon reste dans `playing` pendant la lecture asynchrone.
-        unsafe {
-            let _ = PlaySoundW(windows::core::PCWSTR::null(), None, windows::Win32::Media::Audio::SND_FLAGS(0));
-            self.meeting.playing = Some(wav);
-            if let Some(buf) = &self.meeting.playing {
-                let _ = PlaySoundW(windows::core::PCWSTR(buf.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-            }
+        match crate::sys::son::jouer_wav(wav) {
+            Ok(()) => self.meeting.playing = true,
+            Err(e) => toast::show(&format!("Écoute impossible : {e:#}"), ToastKind::Error),
         }
     }
 
     fn stop_sound(&mut self) {
-        // SAFETY : arrêt de toute lecture en cours avant de libérer le tampon.
-        unsafe {
-            let _ = windows::Win32::Media::Audio::PlaySoundW(windows::core::PCWSTR::null(), None, windows::Win32::Media::Audio::SND_FLAGS(0));
-        }
-        self.meeting.playing = None;
+        crate::sys::son::arreter();
+        self.meeting.playing = false;
     }
 
     /// Validation du nommage : noms, empreintes des personnes qui ont accepté, réécriture des
@@ -4943,7 +4845,6 @@ impl App {
 
     /// Quitter pendant une réunion : confirmation (le compte rendu attendrait le prochain démarrage).
     fn confirm_quit_meeting(&self) -> bool {
-        use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
         if self.meeting.live.is_none() && !self.meeting.finishing() {
             return true;
         }
@@ -4952,16 +4853,7 @@ impl App {
         } else {
             "Une réunion est en cours, ou son compte rendu est en préparation. Si vous quittez maintenant, la réunion s'arrête là. Son enregistrement est gardé : vous pourrez faire le compte rendu au prochain démarrage.\n\nQuitter quand même ?"
         };
-        // SAFETY : chaînes valides pendant l'appel.
-        let r = unsafe {
-            MessageBoxW(
-                None,
-                &windows::core::HSTRING::from(texte),
-                &windows::core::HSTRING::from("Sooavoice"),
-                MB_YESNO | MB_ICONWARNING,
-            )
-        };
-        r == IDYES
+        crate::sys::bureau::confirmer(texte)
     }
 
     /// Arrêt de l'appli : formulaires fermés, audio temporaire supprimé, sauf celui d'une réunion sans
@@ -5679,9 +5571,9 @@ mod tests {
             eprintln!("création des champs impossible : test ignoré");
             return;
         };
-        assert!(edition_masquee(masque.0 as isize));
-        assert!(!edition_masquee(clair.0 as isize));
-        assert!(!edition_masquee(0));
+        assert!(crate::sys::win32::champ::edition_masquee(masque.0 as isize));
+        assert!(!crate::sys::win32::champ::edition_masquee(clair.0 as isize));
+        assert!(!crate::sys::win32::champ::edition_masquee(0));
         // SAFETY : fenêtres créées ci-dessus par ce fil.
         unsafe {
             let _ = DestroyWindow(masque);

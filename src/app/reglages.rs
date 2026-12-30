@@ -9,7 +9,7 @@ use crate::win::hotkeys::HotkeyError;
 
 /// Ouvre un dossier dans l'explorateur.
 pub(super) fn ouvrir_dossier(d: &std::path::Path) -> Result<(), String> {
-    std::process::Command::new("explorer.exe").arg(d).spawn().map(|_| ()).map_err(|e| format!("Ouverture du dossier impossible : {e}"))
+    crate::sys::bureau::ouvrir(d.as_os_str()).map_err(|e| format!("Ouverture du dossier impossible : {e}"))
 }
 
 /// Pourquoi un raccourci est refusé, en une phrase.

@@ -545,9 +545,7 @@ fn dedup<'a>(it: impl Iterator<Item = &'a String>) -> Vec<String> {
 
 /// Dossier des données utilisateur : `%APPDATA%\Sooavoice`.
 pub fn default_data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::sys::dossiers::itinerant_ou_courant()
         .join("Sooavoice")
 }
 

@@ -136,14 +136,6 @@ pub fn choisir(p: &Place) -> Option<Choix> {
     (p.ram >= RAM_GRAND).then_some(Choix { sur_carte: false, grand: true, contexte })
 }
 
-/// Mémoire vive libre, en Mio.
-fn ram_libre() -> u64 {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    // SAFETY : structure locale, taille renseignée.
-    if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullAvailPhys >> 20 } else { 0 }
-}
-
 /// Où sont llama-server et les modèles.
 #[derive(Debug, Clone)]
 pub struct Lieux {
@@ -237,7 +229,7 @@ impl Reel {
         let carte = m.carte.as_ref().filter(|_| nvidia && self.carte_rendue.is_none_or(|t| t.elapsed() > APRES_CESSION));
         Place {
             carte: carte.and_then(|c| correct::vram_libre_nvidia(&c.nom)),
-            ram: if l.exe(false).is_file() { ram_libre() } else { 0 },
+            ram: if l.exe(false).is_file() { crate::sys::processus::ram_libre() } else { 0 },
         }
     }
 

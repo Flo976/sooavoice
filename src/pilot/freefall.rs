@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_channel::Sender;
 
+use crate::sys::processus::LienEnfants;
 use crate::types::{ConfirmMode, PilotSettings};
 
 /// `CREATE_NO_WINDOW` : pas de console pour le Python de Freefall (Sooavoice est une appli fenêtrée).
@@ -349,78 +350,11 @@ pub enum RunMsg {
     Eof,
 }
 
-/// Objet « job » de Windows propre à une tâche, avec `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` : quand
-/// sa dernière poignée se ferme (fin de la tâche, ou fin brutale de Sooavoice : abort de CUDA,
-/// panique, Gestionnaire des tâches), Windows tue Freefall et tout ce qu'il a lancé. Sans lui, un
-/// Freefall orphelin continuerait de cliquer et taper sans personne pour l'arrêter.
-pub struct KillJob(windows::Win32::Foundation::HANDLE);
-
-// SAFETY : une poignée de job est utilisable depuis n'importe quel thread.
-unsafe impl Send for KillJob {}
-
-impl KillJob {
-    pub fn new() -> std::io::Result<Self> {
-        use windows::Win32::System::JobObjects::{
-            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectExtendedLimitInformation, SetInformationJobObject,
-        };
-        // SAFETY : job anonyme ; structure locale de la taille annoncée.
-        unsafe {
-            let job = Self(CreateJobObjectW(None, windows::core::PCWSTR::null()).map_err(std::io::Error::other)?);
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                job.0,
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .map_err(std::io::Error::other)?;
-            Ok(job)
-        }
-    }
-
-    /// Place le processus dans le job (ses futurs enfants y entrent aussi).
-    pub fn assign(&self, child: &Child) -> std::io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
-        // SAFETY : poignées valides (job ouvert, processus vivant tenu par `child`).
-        unsafe { AssignProcessToJobObject(self.0, windows::Win32::Foundation::HANDLE(child.as_raw_handle())).map_err(std::io::Error::other) }
-    }
-
-    /// Le processus est-il dans ce job ? (tests)
-    #[cfg(test)]
-    pub fn contient(&self, child: &Child) -> bool {
-        use std::os::windows::io::AsRawHandle;
-        let mut dedans = windows::core::BOOL(0);
-        // SAFETY : poignées valides (job ouvert, processus tenu par `child`), sortie locale.
-        let r = unsafe {
-            windows::Win32::System::JobObjects::IsProcessInJob(windows::Win32::Foundation::HANDLE(child.as_raw_handle()), Some(self.0), &mut dedans)
-        };
-        r.is_ok() && dedans.as_bool()
-    }
-
-    /// Termine tous les processus du job (Freefall et ses enfants).
-    pub fn terminate(&self) -> bool {
-        // SAFETY : poignée de job ouverte.
-        unsafe { windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1).is_ok() }
-    }
-}
-
-impl Drop for KillJob {
-    fn drop(&mut self) {
-        // SAFETY : poignée possédée, fermée une seule fois.
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
 /// Processus Freefall en cours.
 pub struct Running {
     pub child: Child,
     /// Job qui tue Freefall (et ses enfants) à sa fermeture ; None si Windows l'a refusé.
-    job: Option<KillJob>,
+    job: Option<LienEnfants>,
     pub stdin: Option<ChildStdin>,
     /// Dernières lignes d'erreur (motif d'un refus, code 2).
     pub stderr: Arc<Mutex<Vec<String>>>,
@@ -433,7 +367,7 @@ impl Running {
     pub fn spawn(program: &Path, args: &[String], cwd: &Path, id: u64, tx: Sender<(u64, RunMsg)>) -> std::io::Result<Self> {
         use std::os::windows::process::CommandExt;
         let _ = std::fs::create_dir_all(cwd);
-        let job = KillJob::new().map_err(|e| tracing::warn!("pilote : job Windows impossible ({e}) : Freefall survivrait à un arrêt brutal")).ok();
+        let job = LienEnfants::new().map_err(|e| tracing::warn!("pilote : job Windows impossible ({e}) : Freefall survivrait à un arrêt brutal")).ok();
         let child = Command::new(program)
             .args(args)
             .current_dir(cwd)
@@ -495,7 +429,7 @@ impl Running {
 
     /// Fin forcée : tout le job (Freefall et ses enfants), sinon le processus seul.
     pub fn kill(&mut self) {
-        if !self.job.as_ref().is_some_and(KillJob::terminate) {
+        if !self.job.as_ref().is_some_and(LienEnfants::terminate) {
             let _ = self.child.kill();
         }
     }
@@ -522,11 +456,11 @@ impl Running {
 /// échoue (`?`), il est tué et attendu au lieu d'agir sans que personne ne le surveille.
 struct Started {
     child: Option<Child>,
-    job: Option<KillJob>,
+    job: Option<LienEnfants>,
 }
 
 impl Started {
-    fn take(&mut self) -> (Child, Option<KillJob>) {
+    fn take(&mut self) -> (Child, Option<LienEnfants>) {
         (self.child.take().expect("processus lancé"), self.job.take())
     }
 }
@@ -535,7 +469,7 @@ impl Drop for Started {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
             tracing::warn!("pilote : Freefall lancé sans lecture possible de sa sortie, fin forcée");
-            if !self.job.as_ref().is_some_and(KillJob::terminate) {
+            if !self.job.as_ref().is_some_and(LienEnfants::terminate) {
                 let _ = c.kill();
             }
             let _ = c.wait();
@@ -779,13 +713,13 @@ mod tests {
                 .spawn()
                 .unwrap()
         };
-        let job = KillJob::new().unwrap();
+        let job = LienEnfants::new().unwrap();
         let mut c = sleeper();
         job.assign(&c).unwrap();
         assert!(c.try_wait().unwrap().is_none());
         drop(job);
         assert!(wait_dead(&mut c), "processus vivant après la fermeture du job");
-        let job = KillJob::new().unwrap();
+        let job = LienEnfants::new().unwrap();
         let mut c = sleeper();
         job.assign(&c).unwrap();
         assert!(job.terminate());

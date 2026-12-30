@@ -170,14 +170,6 @@ pub struct Index {
     attente: Vec<(String, Empreinte)>,
 }
 
-/// Fichier OneDrive qui n'est pas sur ce PC : le lire le téléchargerait.
-fn en_ligne(m: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const HORS_LIGNE: u32 = 0x1000;
-    const RAPPEL_A_LA_LECTURE: u32 = 0x40_0000;
-    m.file_attributes() & (HORS_LIGNE | RAPPEL_A_LA_LECTURE) != 0
-}
-
 impl Index {
     /// Regarde ce qui a changé dans `racine`, sans rien lire. Vrai si la réponse à une question peut avoir
     /// changé, ou va changer après [`Index::lire_un_lot`].
@@ -194,7 +186,7 @@ impl Index {
             if m.is_file() {
                 let date = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 // Une taille impossible marque ce qui ne sera pas lu.
-                vus.insert(nom, (m.len() <= FICHIER_MAX && !en_ligne(&m)).then_some((date, m.len())));
+                vus.insert(nom, (m.len() <= FICHIER_MAX && !crate::sys::fichiers::en_ligne(&m)).then_some((date, m.len())));
             }
         }
         while vus.len() > DOSSIERS_MAX {

@@ -401,7 +401,7 @@ impl App {
         let Some(f) = &self.fenetre else { return Some(refus("")) };
         let (proprietaire, depart, sink) = (f.hwnd().0 as isize, self.dossier_reunions(), self.sink.clone());
         let r = std::thread::Builder::new().name("sv-dossier".into()).spawn(move || {
-            let dossier = principale::choisir_dossier(proprietaire, &depart);
+            let dossier = crate::sys::bureau::choisir_dossier(proprietaire, &depart);
             sink.send(AppEvent::Principale(Evenement::DossierChoisi { id, dossier }));
         });
         if r.is_ok() { None } else { Some(refus("Choix du dossier impossible.")) }

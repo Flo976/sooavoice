@@ -10,28 +10,11 @@ use std::path::{Path, PathBuf};
 pub const MD_FILE: &str = "transcription.md";
 pub const JSON_FILE: &str = "transcription.json";
 
-/// Dossier « Documents » de l'utilisateur (suit la redirection OneDrive), repli %USERPROFILE%\Documents.
-pub fn documents_dir() -> PathBuf {
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Documents, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
-    // SAFETY : la chaîne renvoyée est libérée par CoTaskMemFree.
-    unsafe {
-        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Documents, KNOWN_FOLDER_FLAG(0), None) {
-            let s = p.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(p.0 as *const core::ffi::c_void));
-            if !s.is_empty() {
-                return PathBuf::from(s);
-            }
-        }
-    }
-    std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default().join("Documents")
-}
-
 /// Dossier racine des réunions.
 pub fn meetings_root(custom: Option<&Path>) -> PathBuf {
     match custom {
         Some(p) => p.to_path_buf(),
-        None => documents_dir().join("Sooavoice").join("Réunions"),
+        None => crate::sys::dossiers::documents().join("Sooavoice").join("Réunions"),
     }
 }
 

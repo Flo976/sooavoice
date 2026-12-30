@@ -205,7 +205,7 @@ impl App {
             ActionMaj::Page => {
                 let Some(page) = self.maj.publication().map(|p| p.page()) else { return Some(refus("Aucune nouvelle version.")) };
                 // Par l'explorateur : le navigateur s'ouvre sans les droits d'administrateur.
-                match std::process::Command::new("explorer.exe").arg(page).spawn() {
+                match crate::sys::bureau::ouvrir(page.as_ref()) {
                     Ok(_) => fait(""),
                     Err(e) => refus(&format!("Ouverture du navigateur impossible : {e}")),
                 }

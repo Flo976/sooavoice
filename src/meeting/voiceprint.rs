@@ -8,14 +8,14 @@
 //! - Appariement : similarité cosinus, attribution un-pour-un par score décroissant, au-dessus
 //!   d'un seuil prudent (en dessous : « Intervenant N », score affiché quand même).
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::sys::secret::{self, Usage};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Extension des fichiers d'empreinte (contenu chiffré).
 pub const EXT: &str = "empreinte";
 /// Entropie supplémentaire de DPAPI : un blob d'une autre appli ne se déchiffre pas ici.
-const DPAPI_ENTROPY: &[u8] = b"Sooavoice empreintes vocales v1";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Voiceprint {
@@ -180,42 +180,6 @@ pub fn match_speakers(speakers: &[Vec<f32>], prints: &[Voiceprint], model: &str,
     out
 }
 
-// ======================================================================= DPAPI
-
-/// Chiffre pour l'utilisateur Windows courant (DPAPI, sans interface).
-pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData};
-    let input = CRYPT_INTEGER_BLOB { cbData: plain.len() as u32, pbData: plain.as_ptr() as *mut u8 };
-    let entropy = CRYPT_INTEGER_BLOB { cbData: DPAPI_ENTROPY.len() as u32, pbData: DPAPI_ENTROPY.as_ptr() as *mut u8 };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    // SAFETY : blobs d'entrée valides pendant l'appel ; la sortie est libérée par LocalFree.
-    unsafe {
-        CryptProtectData(&input, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-            .map_err(|e| anyhow!("chiffrement DPAPI : {e}"))?;
-        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut core::ffi::c_void)));
-        Ok(v)
-    }
-}
-
-/// Déchiffre un blob DPAPI de l'utilisateur courant.
-pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
-    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData};
-    let input = CRYPT_INTEGER_BLOB { cbData: blob.len() as u32, pbData: blob.as_ptr() as *mut u8 };
-    let entropy = CRYPT_INTEGER_BLOB { cbData: DPAPI_ENTROPY.len() as u32, pbData: DPAPI_ENTROPY.as_ptr() as *mut u8 };
-    let mut out = CRYPT_INTEGER_BLOB::default();
-    // SAFETY : idem dpapi_protect.
-    unsafe {
-        CryptUnprotectData(&input, None, Some(&entropy), None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
-            .map_err(|e| anyhow!("déchiffrement DPAPI : {e}"))?;
-        let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(out.pbData as *mut core::ffi::c_void)));
-        Ok(v)
-    }
-}
-
 // ======================================================================= stockage
 
 /// Dossier des empreintes (fichiers chiffrés).
@@ -264,7 +228,7 @@ impl VoiceprintStore {
             if p.extension().and_then(|x| x.to_str()) != Some(EXT) {
                 continue;
             }
-            match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| dpapi_unprotect(&b)).and_then(|plain| {
+            match std::fs::read(&p).map_err(anyhow::Error::from).and_then(|b| secret::ouvrir(Usage::Empreintes, &b)).and_then(|plain| {
                 serde_json::from_slice::<Voiceprint>(&plain).map_err(anyhow::Error::from)
             }) {
                 Ok(v) => out.push(v),
@@ -296,7 +260,7 @@ impl VoiceprintStore {
     pub fn save(&self, v: &Voiceprint) -> Result<()> {
         let path = self.path_of(&v.id)?;
         let plain = serde_json::to_vec(v)?;
-        let blob = dpapi_protect(&plain)?;
+        let blob = secret::proteger(Usage::Empreintes, &plain)?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, &blob).with_context(|| format!("écriture de {}", tmp.display()))?;
         std::fs::rename(&tmp, &path).with_context(|| format!("écriture de {}", path.display()))?;
@@ -423,14 +387,14 @@ mod tests {
     #[test]
     fn dpapi_aller_retour() {
         let plain = "empreinte de test : é à ü".as_bytes();
-        let blob = dpapi_protect(plain).unwrap();
+        let blob = secret::proteger(Usage::Empreintes, plain).unwrap();
         assert_ne!(blob, plain);
         assert!(!blob.windows(plain.len()).any(|w| w == plain), "le texte clair ne doit pas apparaître");
-        assert_eq!(dpapi_unprotect(&blob).unwrap(), plain);
+        assert_eq!(secret::ouvrir(Usage::Empreintes, &blob).unwrap(), plain);
         let mut bad = blob.clone();
         let n = bad.len();
         bad[n - 5] ^= 0xFF;
-        assert!(dpapi_unprotect(&bad).is_err());
+        assert!(secret::ouvrir(Usage::Empreintes, &bad).is_err());
     }
 
     #[test]
