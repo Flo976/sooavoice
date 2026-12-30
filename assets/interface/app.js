@@ -2,7 +2,11 @@
 // Page de la grande fenêtre, et de la petite fenêtre de fin de réunion (`FIN`). Elle ne garde aucun réglage : elle dessine l'état et les listes reçus de
 // l'application, et envoie des valeurs voulues. Tout texte passe par `textContent` : jamais de HTML construit.
 
-const FIN = document.documentElement.dataset.vue === "fin";
+const FIN = document.documentElement.dataset.vue !== "principale";
+// Pages de Linux et de macOS qui remplacent des fenêtres de Windows (autres.js), chargées avant celle-ci.
+const AUTRE = window.autreVue;
+// Vrai hors de Windows, où manquent le mode pilote, la voix, le relais et l'exercice des commandes.
+const ailleurs = () => E.systeme !== "windows";
 
 /* ---------- briques ---------- */
 const SVG = "http://www.w3.org/2000/svg";
@@ -74,11 +78,12 @@ const agir = (nom, arg) => envoyer("a:" + nom + ":" + (arg == null ? "" : JSON.s
 const ouvrir = (cible) => () => agir("ouvrir", cible);
 
 function recevoir(m) {
+  if (AUTRE && AUTRE.recevoir(m)) return;
   if (m.type === "etat") {
     E = m.etat;
     dessiner();
   } else if (m.type === "donnees") {
-    if (m.nom === "aller") return aller(m.valeur.page, m.valeur.nom);
+    if (m.nom === "aller") return aller(m.valeur.page, m.valeur.nom, m.valeur.mot);
     if (m.nom === "compte_rendu") {
       if (page !== "reunions") return;
       lecture = m.valeur;
@@ -631,7 +636,7 @@ const VITESSES = [0.7, 0.85, 1, 1.15, 1.3, 1.5].map((n) => [n, n === 1 ? "Normal
 const PAGES = {
   accueil() {
     const [, , t, p, pastille] = situation();
-    const modes = [["coupe", "Micro coupé", "N'écoute plus."], ["dictee", "Dictée", "Écrit ce que vous dites."], ["pilote", "Mode pilote", "Exécute ce que vous demandez."]];
+    const modes = [["coupe", "Micro coupé", "N'écoute plus."], ["dictee", "Dictée", "Écrit ce que vous dites."], ["pilote", "Mode pilote", "Exécute ce que vous demandez."]].slice(0, ailleurs() ? 2 : 3);
     const c = id();
     return [
       el("header", { class: "hero" }, el("span", { class: "fl " + pastille, "aria-hidden": "true" }, logoS()),
@@ -639,7 +644,7 @@ const PAGES = {
       ...bandeau(),
       interrompue(),
       miseAJour(),
-      el("div", { class: "modes", role: "radiogroup", "aria-label": "Que fait Sooavoice de votre voix ?" },
+      el("div", { class: ailleurs() ? "modes a2" : "modes", role: "radiogroup", "aria-label": "Que fait Sooavoice de votre voix ?" },
         modes.map(([v, l, d]) => el("label", {},
           el("input", { type: "radio", name: "mode", value: v, checked: E.mode === v, disabled: enReunion() || (v === "pilote" && !E.pilote.disponible), onchange: () => regler("mode", v) }),
           el("b", {}, l), el("small", {}, v === "pilote" && !E.pilote.disponible ? "Indisponible sur ce PC." : d)))),
@@ -679,10 +684,10 @@ const PAGES = {
           { off: !E.correction_auto, pourquoi: E.correction_auto ? "" : "La correction automatique est coupée.", mots: "délai silence" })),
       titre("Commandes vocales"),
       commandes(),
-      plie("rares-dictee", "Réglages rares", "apprentissage de votre voix, fenêtres de commande, majuscules", carte(
-        ligne("Apprendre les commandes avec ma voix", contenu(bouton("Commencer…", () => demander({ titre: "Apprendre les commandes", texte: "Vous direz chaque mot cinq fois. Sooavoice se ferme pendant l'exercice, puis redémarre seul.", oui: "Commencer", faire: ouvrir("commandes") }), "", { disabled: enReunion() })),
+      plie("rares-dictee", "Réglages rares", ailleurs() ? "fenêtres de commande, majuscules" : "apprentissage de votre voix, fenêtres de commande, majuscules", carte(
+        !ailleurs() && ligne("Apprendre les commandes avec ma voix", contenu(bouton("Commencer…", () => demander({ titre: "Apprendre les commandes", texte: "Vous direz chaque mot cinq fois. Sooavoice se ferme pendant l'exercice, puis redémarre seul.", oui: "Commencer", faire: ouvrir("commandes") }), "", { disabled: enReunion() })),
           { aide: "Cinq essais par mot. Sooavoice se ferme, puis redémarre seul.", pourquoi: enReunion() ? "Impossible pendant une réunion." : "", mots: "entrainement voix apetaho fafao alefa amboary" }),
-        ligne("Dicter aussi dans les fenêtres de commande", interrupteur("terminaux", E.terminaux), { aide: "PowerShell, Terminal… Attention : une phrase dictée pourrait y être exécutée.", mots: "console terminaux terminal" }),
+        ligne("Dicter aussi dans les fenêtres de commande", interrupteur("terminaux", E.terminaux), { aide: ({ linux: "Terminal, Konsole…", mac: "Terminal, iTerm…" }[E.systeme] || "PowerShell, Terminal…") + " Attention : une phrase dictée pourrait y être exécutée.", mots: "console terminaux terminal" }),
         ligne("Continuer la phrase sans majuscule", interrupteur("suite_sans_majuscule", E.suite_sans_majuscule), { aide: "Quand vous reprenez au milieu d'une phrase.", mots: "casse continuation" }))),
     ];
   },
@@ -802,18 +807,18 @@ const PAGES = {
         ligne("Taille du bouton flottant", choix("bouton_taille", E.bouton_taille, tailles, { off: !E.bouton_visible }), {
           off: !E.bouton_visible, aide: taillePerso ? "Taille personnelle : " + E.bouton_taille + " pixels." : "", pourquoi: E.bouton_visible ? "" : "Le bouton flottant est masqué." })),
       titre("Démarrage"),
-      carte(ligne(E.textes.demarrer, interrupteur("demarrage", E.demarrage), { aide: "Sooavoice attend près de l'horloge, micro coupé.", mots: "lancement session" })),
+      carte(ligne(E.textes.demarrer, interrupteur("demarrage", E.demarrage), { aide: ailleurs() ? "Sooavoice attend sans ouvrir de fenêtre, micro coupé." : "Sooavoice attend près de l'horloge, micro coupé.", mots: "lancement session" })),
       titre("Fonctionnement"),
       carte(ligne("Vitesse de transcription", commande, { aide: vitesse, mots: "gpu moteur cpu carte graphique processeur" })),
       plie("raccourcis", "Raccourcis clavier", "ils marchent dans toutes les applications",
         carte(
-          Object.keys(ACTIONS).map(raccourci),
-          ligne("Parler au mode pilote, touche maintenue", contenu(touche(k.touche), bouton("Modifier…", () => aller("pilote", "Touche à maintenir"), "sm", { "aria-label": "Modifier la touche du mode pilote" })), { mots: "clavier raccourci" })),
-        el("p", { class: "apres" }, bouton("Remettre les raccourcis d'origine", () => demander({ titre: "Remettre les raccourcis d'origine ?", texte: "Les cinq raccourcis reprennent leur valeur de départ. La touche du mode pilote ne change pas.", oui: "Remettre", faire: () => agir("raccourcis_origine") }), "li sm"))),
-      plie("rares", "Réglages rares", "processeur, autres ordinateurs, dossier des données",
+          Object.keys(ACTIONS).filter((a) => a !== "pilote" || !ailleurs()).map(raccourci),
+          !ailleurs() && ligne("Parler au mode pilote, touche maintenue", contenu(touche(k.touche), bouton("Modifier…", () => aller("pilote", "Touche à maintenir"), "sm", { "aria-label": "Modifier la touche du mode pilote" })), { mots: "clavier raccourci" })),
+        el("p", { class: "apres" }, bouton("Remettre les raccourcis d'origine", () => demander({ titre: "Remettre les raccourcis d'origine ?", texte: ailleurs() ? "Les quatre raccourcis reprennent leur valeur de départ." : "Les cinq raccourcis reprennent leur valeur de départ. La touche du mode pilote ne change pas.", oui: "Remettre", faire: () => agir("raccourcis_origine") }), "li sm"))),
+      plie("rares", "Réglages rares", ailleurs() ? "processeur, autre ordinateur, dossier des données" : "processeur, autres ordinateurs, dossier des données",
         carte(
           ligne("Transcrire avec", liste("transcrire", E.transcrire, [["auto", "Le meilleur choix (conseillé)"], ["gpu", "La carte graphique, même lente"], ["cpu", "Le processeur"]]), { aide: aideMoteur, mots: "processeur cpu gpu carte graphique priorité qualité vitesse" }),
-          ligne("Écrire sur un ordinateur Linux", contenu(bouton(E.linux.length ? "Associer un autre…" : "Associer…", ouvrir("linux"))), { aide: "Sur le même réseau." + (E.linux.length ? " Associé : " + E.linux.join(", ") + "." : ""), mots: "relais appairer machine" }),
+          !ailleurs() && ligne("Écrire sur un ordinateur Linux", contenu(bouton(E.linux.length ? "Associer un autre…" : "Associer…", ouvrir("linux"))), { aide: "Sur le même réseau." + (E.linux.length ? " Associé : " + E.linux.join(", ") + "." : ""), mots: "relais appairer machine" }),
           ligne("Transcription par un autre ordinateur", tag("", E.distant || "Non utilisée"), { aide: "Se règle à l'installation, pas ici.", mots: "distant serveur" }),
           ligne("Dossier des données", contenu(bouton("Ouvrir", ouvrir("dossier_donnees"))), { aide: "Fermez Sooavoice avant de modifier un fichier de ce dossier.", mots: "config toml journal" }))),
       titre("Mises à jour"),
@@ -867,6 +872,7 @@ const ACTIONS = {
 };
 
 const RUBRIQUES = [["accueil", "Accueil"], ["dictee", "Dictée"], ["reunions", "Réunions"], ["vocabulaire", "Vocabulaire"], ["historique", "Historique"], ["pilote", "Mode pilote"], ["reglages", "Réglages"]];
+const rubriques = () => RUBRIQUES.filter(([cle]) => cle !== "pilote" || !ailleurs());
 
 /* ---------- recherche ---------- */
 const simple = (s) => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
@@ -874,7 +880,7 @@ function resultats(q) {
   const mots = simple(q).split(/\s+/).filter(Boolean);
   const trouves = [];
   enRecherche = true;
-  for (const [cle, nom] of RUBRIQUES) {
+  for (const [cle, nom] of rubriques()) {
     if (cle === "accueil") continue;
     for (const l of el("div", {}, PAGES[cle]()).querySelectorAll("[data-nom]")) {
       const texte = simple([l.dataset.nom, l.dataset.mots, nom].join(" "));
@@ -949,7 +955,7 @@ function dessinerPage() {
 
   const n = E.a_verifier.nombre;
   const nav = document.getElementById("rubriques");
-  const neuve = el("div", {}, RUBRIQUES.map(([cle, nom]) =>
+  const neuve = el("div", {}, rubriques().map(([cle, nom]) =>
     el("button", { type: "button", class: "it", "aria-current": (page === "rapport" ? "reglages" : page) === cle && !q ? "page" : null, onclick: () => aller(cle) },
       icone(cle), el("span", {}, nom), cle === "vocabulaire" && n > 0 && el("span", { class: "n", "aria-label": pluriel(n, "mot", "mots") + " à vérifier" }, String(n)))));
   [...neuve.childNodes].forEach((b, i) => (nav.childNodes[i] ? fondre(nav.childNodes[i], b) : nav.append(b)));
@@ -957,6 +963,10 @@ function dessinerPage() {
   const [point, texte] = situation();
   document.getElementById("pied").replaceChildren(el("i", { class: "dot " + point }), el("span", {}, texte));
   document.getElementById("version").textContent = "Version " + E.version;
+  if (E.systeme === "mac") {
+    champQ.title = "Cmd+F";
+    champQ.setAttribute("aria-label", "Rechercher un réglage (Cmd+F)");
+  }
   dessinerDialogue();
 }
 
@@ -985,7 +995,10 @@ function dessinerFin() {
   if (!E.fin) return;
   const etape = E.fin.etape;
   const i = etape === "fini" ? 2 : 1;
-  const [corps, boutons, note] = BILAN[etape]();
+  dessinerEtape(i, etape, ...BILAN[etape]());
+}
+// Étape `i` : le corps de la page, les boutons du bas, et la phrase devant eux.
+function dessinerEtape(i, etape, corps, boutons, note) {
   const zone = (cle, neuf) => {
     const z = document.getElementById(cle);
     z.hidden = false;
@@ -1016,6 +1029,8 @@ function demander(q) {
   dessiner();
 }
 function fermerDialogue() {
+  // Pages sans état (réunion en direct) : leur dialogue s'annule par autres.js.
+  if (!E) return;
   if (E.saisie) agir("annuler_raccourci");
   question = null;
   // Un choix abandonné revient à l'état réel.
@@ -1044,9 +1059,22 @@ dialogue.addEventListener("cancel", (e) => {
   e.preventDefault();
   fermerDialogue();
 });
+// Le même code que Windows, calculé ailleurs : la lettre écrite sur la touche, sinon sa place. 0 : aucune.
+const TOUCHES = { Space: 32, Enter: 13, Tab: 9, Escape: 27, Backspace: 8, Insert: 45, Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, Pause: 19, ScrollLock: 145 };
+function codeVirtuel(e) {
+  if (/^[a-z]$/i.test(e.key)) return e.key.toUpperCase().charCodeAt(0);
+  // Avec Alt, macOS écrit un autre caractère (« † ») : la place de la touche reste seule sûre.
+  const [, genre, n] = /^(Digit|Numpad|F|Key)([0-9]{1,2}|[A-Z])$/.exec(e.code) || [];
+  if (genre === "Digit") return 48 + Number(n);
+  if (genre === "Numpad") return 96 + Number(n);
+  if (genre === "F") return 111 + Number(n);
+  // Autre alphabet, ou touche morte : la lettre de cette place.
+  if (genre === "Key" && !/^[!-~]$/.test(e.key)) return n.charCodeAt(0);
+  return TOUCHES[e.code] || 0;
+}
 // Saisie d'un raccourci : les touches partent à l'application, qui dit si elles conviennent.
 dialogue.addEventListener("keydown", (e) => {
-  if (!E.saisie) return;
+  if (!E || !E.saisie) return;
   const seule = !(e.ctrlKey || e.altKey || e.metaKey || e.getModifierState("AltGraph"));
   if (seule && ["Escape", "Tab", "Enter", " "].includes(e.key)) return;
   e.preventDefault();
@@ -1055,7 +1083,7 @@ dialogue.addEventListener("keydown", (e) => {
   // `keyCode` est ici le code virtuel de Windows, celui des raccourcis globaux (la lettre écrite sur
   // la touche, en AZERTY aussi) ; `code` ne donne que sa place. AltGr vaut Ctrl+Alt pour Windows.
   const altgr = e.getModifierState("AltGraph");
-  agir("touches", { ctrl: e.ctrlKey || altgr, alt: e.altKey || altgr, maj: e.shiftKey, win: e.metaKey, vk: e.keyCode });
+  agir("touches", { ctrl: e.ctrlKey || altgr, alt: e.altKey || altgr, maj: e.shiftKey, win: e.metaKey, vk: ailleurs() ? codeVirtuel(e) : e.keyCode });
 });
 // Ailleurs qu'ici, les raccourcis de Sooavoice doivent marcher : la saisie s'arrête.
 window.addEventListener("blur", () => { if (!FIN && E && E.saisie) agir("annuler_raccourci"); });
@@ -1069,8 +1097,9 @@ function annoncerPage() {
 }
 
 // Ouvre une page et, si demandé, montre une de ses lignes.
-function aller(cle, nom) {
-  if (!PAGES[cle]) return;
+// `mot` : à ajouter au vocabulaire ; vide, le curseur va seulement dans son champ.
+function aller(cle, nom, mot) {
+  if (!PAGES[cle] || (cle === "pilote" && ailleurs())) return;
   page = cle;
   lecture = null;
   filtre = "";
@@ -1094,6 +1123,12 @@ function aller(cle, nom) {
     if (b) b.focus({ preventScroll: true });
   } else if (nom) {
     (o ? document.getElementById("t-" + o[0]) : document.getElementById("page")).focus({ preventScroll: true });
+  }
+  const c2 = mot != null && document.querySelector("#page [data-mot]");
+  if (c2) {
+    if (mot) c2.value = mot;
+    c2.focus();
+    c2.select();
   }
 }
 
@@ -1138,7 +1173,7 @@ document.addEventListener("keydown", (e) => {
     const [cle] = ONGLETS[(ONGLETS.findIndex(([c]) => c === onglet) + (e.key === "ArrowRight" ? 1 : n - 1)) % n];
     choisirOnglet(cle);
     document.getElementById("t-" + cle).focus();
-  } else if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === "f") {
+  } else if ((E && E.systeme === "mac" ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
     e.preventDefault();
     champQ.focus();
     champQ.select();
@@ -1151,6 +1186,8 @@ document.addEventListener("keydown", (e) => {
     dessiner();
   } else if (e.key === "Enter" && e.target === champQ) {
     const r = autreResultat(champQ, true);
+    // Sinon WebKit donne la même touche au réglage trouvé, et le bascule.
+    if (r && ailleurs()) e.preventDefault();
     if (r) r.click();
   } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && (e.target === champDe() || e.target.closest(".res"))) {
     e.preventDefault();

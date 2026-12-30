@@ -380,6 +380,52 @@ fn reglages(menu: &MenuState) -> Vec<Ligne> {
     l
 }
 
+/// Lignes sans objet hors de Windows : ce qui n'y existe pas encore (mode pilote, voix, exercice des
+/// commandes, relais), et les dialogues que la grande fenêtre remplace.
+#[cfg_attr(windows, allow(dead_code))]
+fn absente(id: &str) -> bool {
+    id.starts_with(ID_VOIX_PREFIX)
+        || [ID_PILOT, ID_PILOT_HANDS_FREE, ID_PILOT_WORDS, ID_VOIX, ID_LEARN_CMDS, ID_PAIR, ID_VOICEPRINTS, ID_REPLACEMENTS, ID_HISTORY, ID_HOTKEYS]
+            .contains(&id)
+}
+
+/// Le même menu pour Linux et macOS : sans ces lignes, et le raccourci entre parenthèses (la tabulation ne
+/// l'aligne que sous Windows).
+#[cfg_attr(windows, allow(dead_code))]
+fn hors_windows(l: Vec<Ligne>) -> Vec<Ligne> {
+    let raccourci = |t: String| match t.split_once('\t') {
+        Some((nom, hk)) => format!("{nom}  ({hk})"),
+        None => t,
+    };
+    let mut v = Vec::new();
+    for l in l {
+        match l {
+            Ligne::Entree { id, .. } if absente(&id) => {}
+            Ligne::Entree { id, texte, actif, coche } => v.push(Ligne::Entree { id, texte: raccourci(texte), actif, coche }),
+            Ligne::Trait if matches!(v.last(), None | Some(Ligne::Trait)) => {}
+            Ligne::Trait => v.push(Ligne::Trait),
+            Ligne::Sous { texte, actif, lignes } => {
+                let lignes = hors_windows(lignes);
+                if !lignes.is_empty() {
+                    v.push(Ligne::Sous { texte, actif, lignes });
+                }
+            }
+        }
+    }
+    if v.last() == Some(&Ligne::Trait) {
+        v.pop();
+    }
+    v
+}
+
+/// Les lignes montrées sur ce système.
+fn lignes_d_ici(menu: &MenuState) -> Vec<Ligne> {
+    #[cfg(windows)]
+    return lignes(menu);
+    #[cfg(not(windows))]
+    hors_windows(lignes(menu))
+}
+
 /// Menu affiché, et les lignes qu'il montre.
 struct Built {
     menu: Menu,
@@ -392,11 +438,18 @@ pub struct Tray {
     /// Menu précédent, gardé vivant une génération (il peut être encore affiché).
     _previous: Option<Menu>,
     status: UiStatus,
+    #[cfg(target_os = "linux")]
+    menu: MenuState,
+    /// Menu ouvert par le bouton flottant, ou le dernier.
+    #[cfg(target_os = "linux")]
+    du_bouton: std::cell::RefCell<Option<Menu>>,
 }
 
 impl Tray {
     /// Installe MenuEvent::set_event_handler et TrayIconEvent::set_event_handler → sink.
     pub fn new(status: &UiStatus, menu: &MenuState, sink: EventSink) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        chercher_appindicator()?;
         let built = build_menu(menu)?;
         let (rgba, w, h) = icons::tray_rgba(status);
         let icon = tray_icon::Icon::from_rgba(rgba, w, h).context("icône de notification")?;
@@ -421,7 +474,16 @@ impl Tray {
             }
         }));
 
-        Ok(Self { icon: tray, built, _previous: None, status: status.clone() })
+        Ok(Self {
+            icon: tray,
+            built,
+            _previous: None,
+            status: status.clone(),
+            #[cfg(target_os = "linux")]
+            menu: menu.clone(),
+            #[cfg(target_os = "linux")]
+            du_bouton: Default::default(),
+        })
     }
 
     pub fn set_status(&mut self, status: &UiStatus) {
@@ -437,7 +499,11 @@ impl Tray {
     }
 
     pub fn set_menu_state(&mut self, menu: &MenuState) {
-        if !meme_structure(&lignes(menu), &self.built.lignes) {
+        #[cfg(target_os = "linux")]
+        {
+            self.menu = menu.clone();
+        }
+        if !meme_structure(&lignes_d_ici(menu), &self.built.lignes) {
             match build_menu(menu) {
                 Ok(new) => {
                     self.icon.set_menu(Some(Box::new(new.menu.clone())));
@@ -449,7 +515,7 @@ impl Tray {
         } else {
             // Toujours réappliquer les coches : muda inverse une case cochée au clic, même si
             // l'App refuse ensuite le changement (ex. échec d'écriture du registre).
-            mettre_a_jour(&self.built.menu.items(), &lignes(menu));
+            mettre_a_jour(&self.built.menu.items(), &lignes_d_ici(menu));
         }
     }
 
@@ -476,9 +542,83 @@ impl Tray {
         }
     }
 
-    #[cfg(not(windows))]
+    /// Affiche le menu à une position de l'écran, en points. Pas celui de l'icône : libdbusmenu le cache dès
+    /// qu'il lui est donné, et il se refermerait à chaque changement d'état.
+    #[cfg(target_os = "linux")]
+    pub fn show_menu_at(&self, _proprietaire: isize, x: i32, y: i32) {
+        use gtk::gdk::{self, Gravity, Rectangle, Screen};
+        use gtk::glib::translate::ToGlibPtr;
+        use gtk::prelude::{GtkMenuExt, SeatExt};
+        use tray_icon::menu::ContextMenu;
+        let Some(racine) = Screen::default().and_then(|e| e.root_window()) else { return };
+        // Un appui daté de maintenant : sans lui, le menu se referme dès que le bouton droit se relève.
+        // `muda` fait de même.
+        let mut appui = gdk::Event::new(gdk::EventType::ButtonPress);
+        appui.set_device(racine.display().default_seat().and_then(|s| s.pointer()).as_ref());
+        let brut: *mut gdk::ffi::GdkEvent = appui.to_glib_none().0;
+        // SAFETY : évènement non nul, créé juste au-dessus avec le type ButtonPress, donc le champ `button`.
+        unsafe { (*brut).button.time = (gtk::glib::monotonic_time() / 1000) as u32 };
+        let menu = match build_menu(&self.menu) {
+            Ok(b) => b.menu,
+            Err(e) => return tracing::warn!("menu du bouton flottant : {e:#}"),
+        };
+        // Gardé tant qu'il peut être ouvert.
+        let precedent = self.du_bouton.replace(Some(menu.clone()));
+        let menu = menu.gtk_context_menu();
+        menu.popup_at_rect(&racine, &Rectangle::new(x, y, 1, 1), Gravity::NorthWest, Gravity::NorthWest, Some(&appui));
+        drop(precedent);
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn show_menu_at(&self, _proprietaire: isize, _x: i32, _y: i32) {
         tracing::warn!("{}", crate::sys::pas_encore("menu du bouton flottant"));
+    }
+}
+
+/// La bibliothèque de l'icône est chargée à l'usage, et `tray-icon` s'arrête net sans elle : on la cherche
+/// avant. Mêmes noms que `libappindicator-sys`.
+#[cfg(target_os = "linux")]
+fn chercher_appindicator() -> Result<()> {
+    const NOMS: [&std::ffi::CStr; 4] = [c"libayatana-appindicator3.so.1", c"libappindicator3.so.1", c"libayatana-appindicator3.so", c"libappindicator3.so"];
+    // SAFETY : noms constants ; la bibliothèque trouvée reste chargée, `tray-icon` s'en sert ensuite.
+    let trouvee = NOMS.iter().any(|n| !unsafe { libc::dlopen(n.as_ptr(), libc::RTLD_LAZY) }.is_null());
+    anyhow::ensure!(trouvee, "libayatana-appindicator3 n'est pas installée");
+    Ok(())
+}
+
+/// Barre des menus de macOS : sans elle, ni Cmd+C ni Cmd+V dans les pages. Son « Quitter » demande
+/// confirmation pendant une réunion, comme celui de l'icône.
+#[cfg(target_os = "macos")]
+pub(super) fn menu_de_l_application() {
+    thread_local! {
+        static BARRE: std::cell::RefCell<Option<Menu>> = const { std::cell::RefCell::new(None) };
+    }
+    let construire = || -> Result<Menu> {
+        use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
+        let quitter = MenuItem::with_id(ID_QUIT, "Quitter Sooavoice", true, Some(Accelerator::new(Some(Modifiers::META), Code::KeyQ)));
+        let app = Submenu::with_items("Sooavoice", true, &[&PredefinedMenuItem::hide(Some("Masquer Sooavoice")), &PredefinedMenuItem::separator(), &quitter])?;
+        let edition = Submenu::with_items(
+            "Édition",
+            true,
+            &[
+                &PredefinedMenuItem::undo(Some("Annuler")),
+                &PredefinedMenuItem::redo(Some("Rétablir")),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::cut(Some("Couper")),
+                &PredefinedMenuItem::copy(Some("Copier")),
+                &PredefinedMenuItem::paste(Some("Coller")),
+                &PredefinedMenuItem::select_all(Some("Tout sélectionner")),
+            ],
+        )?;
+        let fenetre = Submenu::with_items("Fenêtre", true, &[&PredefinedMenuItem::minimize(Some("Réduire")), &PredefinedMenuItem::close_window(Some("Fermer"))])?;
+        Ok(Menu::with_items(&[&app, &edition, &fenetre])?)
+    };
+    match construire() {
+        Ok(m) => {
+            m.init_for_nsapp();
+            BARRE.with(|b| *b.borrow_mut() = Some(m));
+        }
+        Err(e) => tracing::warn!("barre des menus : {e:#}"),
     }
 }
 
@@ -520,7 +660,7 @@ fn construire(l: &Ligne) -> Result<Box<dyn IsMenuItem>> {
 }
 
 fn build_menu(menu: &MenuState) -> Result<Built> {
-    let lignes = lignes(menu);
+    let lignes = lignes_d_ici(menu);
     let m = Menu::new();
     for l in &lignes {
         m.append(&*construire(l)?)?;
@@ -538,11 +678,11 @@ fn build_menu(menu: &MenuState) -> Result<Built> {
 // ------------------------------------------------------------------ tests
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::types::InputDeviceInfo;
 
-    fn state() -> MenuState {
+    pub(in crate::ui) fn state() -> MenuState {
         MenuState {
             mode: Mode::Coupe,
             hotkey_pilot: "Ctrl+Alt+Maj+O".into(),
@@ -742,6 +882,34 @@ mod tests {
         // Sans grande fenêtre : un sous-menu de plus.
         let l = voir(&|s| s.sans_fenetre = true);
         assert_eq!((l.len(), l[6].as_str(), l[7].as_str()), (8, "Réglages >", "Quitter"));
+    }
+
+    /// Linux et macOS : rien de ce qui n'y existe pas, ni trait en trop.
+    #[test]
+    fn lignes_hors_de_windows() {
+        fn traits(l: &[Ligne]) -> bool {
+            l.first() != Some(&Ligne::Trait)
+                && l.last() != Some(&Ligne::Trait)
+                && l.windows(2).all(|p| p[0] != Ligne::Trait || p[1] != Ligne::Trait)
+                && l.iter().all(|l| if let Ligne::Sous { lignes, .. } = l { !lignes.is_empty() && traits(lignes) } else { true })
+        }
+        let mut s = state();
+        s.meeting.hotkey_toggle = "Ctrl+Alt+M".into();
+        assert_eq!(
+            montrees(&hors_windows(lignes(&s))),
+            ["Ouvrir Sooavoice", "Micro coupé [x]", "Dictée  (Ctrl+Alt+Espace)", "Démarrer une réunion  (Ctrl+Alt+M)", "Ajouter un mot…", "Quitter"]
+        );
+        s.sans_fenetre = true;
+        let l = hors_windows(lignes(&s));
+        assert!(traits(&l));
+        let Some(Ligne::Sous { lignes, .. }) = l.iter().find(|l| matches!(l, Ligne::Sous { .. })) else { panic!("réglages absents") };
+        let m = montrees(lignes).join("|");
+        for absent in ["ilote", "Voix", "voix", "Linux", "Apprendre", "Historique", "Raccourcis", "\t"] {
+            assert!(!m.contains(absent), "{absent} : {m}");
+        }
+        for garde in ["Dictée en malgache", "Micro >", "Bouton flottant", "Ouvrir le dossier des données"] {
+            assert!(m.contains(garde), "{garde} : {m}");
+        }
     }
 
     /// Sans grande fenêtre, chaque action du menu reste accessible.

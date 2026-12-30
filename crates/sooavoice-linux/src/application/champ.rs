@@ -45,6 +45,16 @@ struct Lecteur {
 
 static LECTEUR: Mutex<Option<Lecteur>> = Mutex::new(None);
 
+/// Le service d'accessibilité répond. Chaque programme reste libre de ne rien y dire. Peut attendre deux
+/// secondes un bus qui ne répond pas.
+pub fn disponible() -> bool {
+    let mut garde = LECTEUR.lock().unwrap_or_else(|e| e.into_inner());
+    if garde.as_ref().is_none_or(|l| l.bus.is_closed()) {
+        *garde = pollster::block_on(Lecteur::ouvrir());
+    }
+    garde.is_some()
+}
+
 /// None : nature inconnue, donc refus. Faux seulement pour un champ de texte modifiable reconnu.
 pub fn mot_de_passe() -> Option<bool> {
     avec_le_champ(|l, o, fin| Box::pin(l.mot_de_passe(o, fin)))

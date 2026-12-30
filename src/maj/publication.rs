@@ -19,7 +19,7 @@ pub struct Publication {
     v: bool,
     /// Phrases en texte brut, sans mise en forme.
     pub nouveautes: Vec<String>,
-    /// Taille de l'installateur ; None : cette version n'en a pas pour ce PC.
+    /// Taille de l'installateur (Windows), ou du fichier de ce système ; None : cette version n'en a pas pour ce PC.
     pub taille: Option<u64>,
 }
 
@@ -44,21 +44,59 @@ struct Fichier {
     state: Option<String>,
 }
 
+impl Brut {
+    /// Taille de ce fichier, s'il est publié en entier.
+    fn taille(&self, nom: &str) -> Option<u64> {
+        self.assets.iter().find(|f| f.name == nom && f.state.as_deref().is_none_or(|s| s == "uploaded")).map(|f| f.size)
+    }
+}
+
+fn plausible(taille: &u64) -> bool {
+    (1..=TAILLE_MAX).contains(taille)
+}
+
+/// Fichiers d'une version pour ce système (noms de `std::env::consts`) ; un seul suffit. Vide : aucun n'est
+/// fait. Les scripts de `scripts/linux` et `scripts/mac` donnent ces noms-là aux paquets.
+#[cfg(any(not(windows), test))]
+fn fichiers(v: &Version, os: &str, arch: &str) -> Vec<String> {
+    let base = format!("Sooavoice-{v}");
+    match (os, arch) {
+        ("linux", "x86_64") => vec![format!("{base}-linux-x86_64.deb"), format!("{base}-linux-x86_64.tar.gz")],
+        ("macos", "aarch64") => vec![format!("{base}-macos-arm64.dmg")],
+        _ => Vec::new(),
+    }
+}
+
 impl Publication {
     /// None : brouillon, préversion, ou étiquette qui n'est pas une version.
     pub fn lire(json: &[u8]) -> Result<Option<Self>, Echec> {
         let b: Brut = serde_json::from_slice(json).map_err(|_| Echec::Illisible)?;
+        let Some(mut p) = Self::depuis(&b) else { return Ok(None) };
+        let nom = p.nom();
+        p.taille = b.taille(&format!("{nom}.sha256")).and(b.taille(&nom)).filter(plausible);
+        Ok(Some(p))
+    }
+
+    /// Linux et Mac : la plus récente des versions de cette liste qui a un fichier pour ce système. Une version
+    /// sortie seulement pour Windows ne s'annonce pas, et ne cache pas la précédente.
+    #[cfg(any(not(windows), test))]
+    pub fn lire_liste(json: &[u8], os: &str, arch: &str) -> Result<Option<Self>, Echec> {
+        let l: Vec<Brut> = serde_json::from_slice(json).map_err(|_| Echec::Illisible)?;
+        let pour_ce_systeme = |b: &Brut| {
+            let p = Self::depuis(b)?;
+            let taille = fichiers(&p.version, os, arch).iter().find_map(|n| b.taille(n).filter(plausible))?;
+            Some(Self { taille: Some(taille), ..p })
+        };
+        Ok(l.iter().filter_map(pour_ce_systeme).max_by(|a, b| a.version.cmp(&b.version)))
+    }
+
+    fn depuis(b: &Brut) -> Option<Self> {
         if b.draft || b.prerelease {
-            return Ok(None);
+            return None;
         }
         let (v, numero) = b.tag_name.strip_prefix('v').map_or((false, b.tag_name.as_str()), |n| (true, n));
-        let Some(version) = Version::lire(numero).filter(|x| x.est_finale() && x.to_string() == numero) else { return Ok(None) };
-        let mut p = Self { version, v, nouveautes: nouveautes(&b.body.unwrap_or_default()), taille: None };
-        let nom = p.nom();
-        let empreinte = format!("{nom}.sha256");
-        let la = |n: &str| b.assets.iter().find(|f| f.name == n && f.state.as_deref().is_none_or(|s| s == "uploaded"));
-        p.taille = la(&empreinte).and(la(&nom)).map(|f| f.size).filter(|t| (1..=TAILLE_MAX).contains(t));
-        Ok(Some(p))
+        let version = Version::lire(numero).filter(|x| x.est_finale() && x.to_string() == numero)?;
+        Some(Self { version, v, nouveautes: nouveautes(b.body.as_deref().unwrap_or_default()), taille: None })
     }
 
     /// Nom de l'installateur.
@@ -234,6 +272,47 @@ pub(crate) mod tests {
             r["assets"][0]["size"] = json!(t);
             assert_eq!(lire(&r).unwrap().taille, None);
         }
+    }
+
+    /// Linux et Mac : seule compte une version qui a un fichier pour ce système.
+    #[test]
+    fn version_pour_ce_systeme() {
+        let version = |tag: &str, noms: &[&str]| {
+            let f: Vec<_> = noms.iter().map(|n| json!({ "name": n, "size": 5000, "state": "uploaded" })).collect();
+            json!({ "tag_name": tag, "draft": false, "prerelease": false, "body": "- Pour tous", "assets": f })
+        };
+        let trouver = |l: &[serde_json::Value], os, arch| {
+            Publication::lire_liste(serde_json::Value::from(l.to_vec()).to_string().as_bytes(), os, arch).unwrap().map(|p| p.version.to_string())
+        };
+        let l = [
+            version("v9.4.0", &["Sooavoice-Setup-9.4.0.exe", "Sooavoice-Setup-9.4.0.exe.sha256"]),
+            version("v9.3.1", &["Sooavoice-9.3.1-linux-x86_64.tar.gz"]),
+            version("v9.3.0", &["Sooavoice-9.3.0-linux-x86_64.deb", "Sooavoice-9.3.0-macos-arm64.dmg"]),
+            version("v9.10.0-essai", &["Sooavoice-9.10.0-essai-linux-x86_64.deb"]),
+        ];
+        assert_eq!(trouver(&l, "linux", "x86_64").as_deref(), Some("9.3.1"));
+        assert_eq!(trouver(&l, "macos", "aarch64").as_deref(), Some("9.3.0"));
+        for (os, arch) in [("linux", "aarch64"), ("macos", "x86_64"), ("freebsd", "x86_64")] {
+            assert_eq!(trouver(&l, os, arch), None, "{os} {arch}");
+        }
+        assert_eq!(trouver(&l[..1], "linux", "x86_64"), None, "Windows seulement");
+        // Fichier d'une autre version, vide, ou envoi non terminé ; brouillon et préversion.
+        assert_eq!(trouver(&[version("v9.5.0", &["Sooavoice-9.4.0-linux-x86_64.deb"])], "linux", "x86_64"), None);
+        for (champ, valeur) in [("size", json!(0)), ("state", json!("starter"))] {
+            let mut v = version("v9.5.0", &["Sooavoice-9.5.0-linux-x86_64.deb"]);
+            v["assets"][0][champ] = valeur;
+            assert_eq!(trouver(&[v], "linux", "x86_64"), None, "{champ}");
+        }
+        for champ in ["draft", "prerelease"] {
+            let mut v = version("v9.5.0", &["Sooavoice-9.5.0-linux-x86_64.deb"]);
+            v[champ] = json!(true);
+            assert_eq!(trouver(&[v], "linux", "x86_64"), None, "{champ}");
+        }
+        // L'ordre de la liste ne compte pas ; la page est celle de la version choisie.
+        let p = Publication::lire_liste(json!([l[2], l[1]]).to_string().as_bytes(), "linux", "x86_64").unwrap().unwrap();
+        assert_eq!((p.page().as_str(), p.taille), ("https://github.com/Flo976/sooavoice/releases/tag/v9.3.1", Some(5000)));
+        assert_eq!(Publication::lire_liste(b"[]", "linux", "x86_64"), Ok(None));
+        assert_eq!(Publication::lire_liste(b"{}", "linux", "x86_64"), Err(Echec::Illisible));
     }
 
     #[test]

@@ -2550,15 +2550,28 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     }
     if app.autostart {
         match autostart::refresh_if_missing() {
+            #[cfg(windows)]
             Ok(Some(autostart::RunKeyCheck::OtherExisting(p))) => info!(
                 inscrit = %p.display(),
                 "démarrage avec Windows : la clé Run désigne un autre exécutable, laissée telle quelle"
             ),
+            #[cfg(windows)]
             Ok(Some(autostart::RunKeyCheck::Missing(p))) => {
                 warn!(ancien = %p.display(), "démarrage avec Windows : exécutable inscrit introuvable, remplacé par celui-ci")
             }
+            #[cfg(not(windows))]
+            Ok(Some(autostart::RunKeyCheck::OtherExisting(p))) => {
+                info!(inscrit = %p.display(), "démarrage avec la session : un autre exécutable est inscrit, laissé tel quel")
+            }
+            #[cfg(not(windows))]
+            Ok(Some(autostart::RunKeyCheck::Missing(p))) => {
+                warn!(ancien = %p.display(), "démarrage avec la session : exécutable inscrit introuvable, remplacé par celui-ci")
+            }
             Ok(_) => {}
+            #[cfg(windows)]
             Err(e) => warn!("vérification du démarrage avec Windows : {e:#}"),
+            #[cfg(not(windows))]
+            Err(e) => warn!("vérification du démarrage avec la session : {e:#}"),
         }
     }
 
@@ -2577,9 +2590,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     }
     if let Some(code) = after_crash {
         let sink = app.sink.clone();
+        // Hors de Windows, le code est celui d'un signal, qui ne dit rien de la carte graphique.
+        let cause = if cfg!(windows) { format!(" (code 0x{code:08X}, erreur probable de la carte graphique)") } else { String::new() };
         toast::show_action(
             &format!(
-                "Sooavoice s'est arrêté brutalement (code 0x{code:08X}, erreur probable de la carte graphique) et a été \
+                "Sooavoice s'est arrêté brutalement{cause} et a été \
                  relancé, sur le processeur si la carte transcrivait à ce moment-là. Écoute coupée."
             ),
             ToastKind::Warning,
@@ -2612,6 +2627,7 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         match session::SessionWindow::create(Box::new(move |locked| s.send(AppEvent::SessionLocked(locked)))) {
             Ok(w) => {
                 let a = app.clone();
+                #[cfg(windows)]
                 w.on_end_session(Box::new(move || {
                     // Windows termine le processus au retour de WM_ENDSESSION : arrêt rapide ici.
                     info!("fermeture de la session Windows : arrêt rapide");
@@ -2619,6 +2635,29 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
                         a.shutdown_now();
                     }
                 }));
+                // L'arrêt du poste attend que ce rappel rende vrai : tout est alors enregistré.
+                #[cfg(target_os = "linux")]
+                w.on_end_session(Box::new(move || {
+                    let Ok(mut a) = a.try_borrow_mut() else { return false };
+                    info!("fermeture de la session : arrêt rapide");
+                    a.shutdown_now();
+                    msgloop::quit();
+                    true
+                }));
+                #[cfg(target_os = "macos")]
+                {
+                    let s = sink.clone();
+                    w.on_end_session(Box::new(move || match a.try_borrow_mut() {
+                        Ok(mut a) => {
+                            info!("fermeture de la session : arrêt rapide");
+                            a.shutdown_now();
+                        }
+                        Err(_) => {
+                            warn!("fermeture de la session : l'application est occupée, arrêt demandé de nouveau");
+                            s.send(AppEvent::FinDeSession);
+                        }
+                    }));
+                }
                 Some(w)
             }
             Err(e) => {
@@ -2631,7 +2670,13 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     #[cfg(unix)]
     {
         let s = sink.clone();
-        if let Err(e) = crate::supervisor::sur_arret(move |_| s.send(AppEvent::FinDeSession)) {
+        let sur_arret = move |_| {
+            // Une question ouverte occupe ce fil-là : elle vaut un refus.
+            #[cfg(target_os = "linux")]
+            crate::sys::bureau::refuser_les_questions();
+            s.send(AppEvent::FinDeSession);
+        };
+        if let Err(e) = crate::supervisor::sur_arret(sur_arret) {
             warn!("signaux d'arrêt non suivis : {e}");
         }
     }
@@ -2841,10 +2886,25 @@ impl App {
                     }
                 }
                 self.apply_meeting_hotkeys(&mut hk);
-                self.apply_pilot_hotkey(&mut hk);
+                // Le mode pilote n'existe que sous Windows : ailleurs, la combinaison reste aux autres.
+                if cfg!(windows) {
+                    self.apply_pilot_hotkey(&mut hk);
+                }
                 self.hotkeys = Some(hk);
             }
-            Err(e) => warn!("raccourcis globaux indisponibles : {e:#}"),
+            Err(e) => {
+                warn!("raccourcis globaux indisponibles : {e:#}");
+                #[cfg(not(windows))]
+                toast::show(
+                    &format!("Raccourcis clavier indisponibles : {e:#}. Pour dicter, cliquez sur le bouton flottant ou passez par la fenêtre de Sooavoice."),
+                    ToastKind::Warning,
+                );
+            }
+        }
+        // Sans cette demande, macOS livre du silence au lieu du micro.
+        #[cfg(target_os = "macos")]
+        if !sooavoice_mac::accordee(sooavoice_mac::Autorisation::Micro) {
+            sooavoice_mac::demander(sooavoice_mac::Autorisation::Micro);
         }
         self.apply_pilot_key();
         self.apply_voix();
@@ -3028,7 +3088,10 @@ impl App {
     fn regler_demarrage(&mut self, on: bool) -> Result<(), String> {
         autostart::set_enabled(on).map_err(|e| format!("{} : {e:#}", textes::DEMARRAGE))?;
         self.autostart = autostart::is_enabled().unwrap_or(on);
+        #[cfg(windows)]
         info!(actif = self.autostart, "démarrage avec Windows");
+        #[cfg(not(windows))]
+        info!(actif = self.autostart, "démarrage avec la session");
         Ok(())
     }
 
@@ -4120,7 +4183,9 @@ impl App {
 
 use crate::meeting::mots::{self, ActionMots};
 use crate::meeting::{self, session::LiveSession};
-use crate::ui::forms::{self, FormResult, NamingData, NamingSpeaker, VoiceprintRow};
+use crate::ui::forms::{self, FormResult, NamingData, NamingSpeaker};
+#[cfg(windows)]
+use crate::ui::forms::VoiceprintRow;
 use crate::ui::meeting_window::{LiveSpeaker, MeetingUiAction, MeetingWindow, Phase as MeetingPhase};
 
 /// État du mode réunion dans l'App (thread principal).
@@ -4308,10 +4373,7 @@ impl App {
         if self.mode.listening() {
             self.set_mode(Mode::Coupe);
         }
-        let prints = meeting::voiceprint::default_dir()
-            .and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d))
-            .map(|s| s.list().0)
-            .unwrap_or_default();
+        let prints = self.voix_memorisees();
         let ctx = meeting::session::StartCtx {
             vad_model: self.vad_path.clone(),
             vad: self.cfg.vad.clone(),
@@ -4363,6 +4425,38 @@ impl App {
                 self.restore_dictation();
             }
         }
+    }
+
+    /// Voix mémorisées, pour reconnaître les personnes.
+    #[cfg(windows)]
+    fn voix_memorisees(&self) -> meeting::session::Voix {
+        let voix = meeting::voiceprint::default_dir()
+            .and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d))
+            .map(|s| s.list().0)
+            .unwrap_or_default();
+        Box::new(move || voix)
+    }
+
+    /// Lues par le fil qui s'en sert : le trousseau peut attendre son mot de passe. S'il ne s'ouvre pas, les
+    /// personnes ne seront pas reconnues, et l'utilisateur le sait.
+    #[cfg(not(windows))]
+    fn voix_memorisees(&self) -> meeting::session::Voix {
+        let sink = self.sink.clone();
+        Box::new(move || {
+            let lues = meeting::voiceprint::default_dir().and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d)).map(|s| s.list());
+            let (voix, illisibles) = lues.unwrap_or_else(|e| {
+                warn!("voix mémorisées : {e:#}");
+                (Vec::new(), 1)
+            });
+            if illisibles > 0 {
+                let text = format!(
+                    "Des voix mémorisées sont illisibles ({}). Ces personnes ne seront pas reconnues dans cette réunion : vous pourrez les nommer à la fin.",
+                    textes::AUTRE_COMPTE
+                );
+                sink.send(AppEvent::Notify { text, kind: ToastKind::Warning });
+            }
+            voix
+        })
     }
 
     /// Le moteur peut-il faire un compte rendu maintenant ?
@@ -4464,10 +4558,7 @@ impl App {
         let models_dir = config::models_dir().unwrap_or_default();
         let mut settings = meeting::final_settings(&self.cfg.meeting, &models_dir, self.vad_path.clone());
         settings.remote_speakers = self.meeting.remote;
-        let prints = meeting::voiceprint::default_dir()
-            .and_then(|d| meeting::voiceprint::VoiceprintStore::open(&d))
-            .map(|s| s.list().0)
-            .unwrap_or_default();
+        let prints = self.voix_memorisees();
         let beam = self.cfg.meeting.final_beam_size.filter(|b| *b > 0).map(|b| b as i32);
         let asr = meeting::session::EngineAsr::new(engine.job_sender(), beam);
         self.meeting.running_final = true;
@@ -4824,6 +4915,13 @@ impl App {
         }
     }
 
+    /// La grande fenêtre lit elle-même les voix, sans bloquer celle-ci.
+    #[cfg(not(windows))]
+    fn open_voiceprints(&self) {
+        forms::open_voiceprints(&[], "", self.sink.clone());
+    }
+
+    #[cfg(windows)]
     fn open_voiceprints(&self) {
         let dir = match meeting::voiceprint::default_dir() {
             Ok(d) => d,

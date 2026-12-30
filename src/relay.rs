@@ -168,7 +168,10 @@ impl RelayHub {
             let secret = match unprotect(&r.key) {
                 Ok(s) => Some(s),
                 Err(e) => {
+                    #[cfg(windows)]
                     warn!(ecran = %r.screen, "clé du relais illisible (autre session Windows ?) : {e:#}");
+                    #[cfg(not(windows))]
+                    warn!(ecran = %r.screen, "clé du relais illisible (trousseau changé ?) : {e:#}");
                     None
                 }
             };

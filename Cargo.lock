@@ -3605,15 +3605,11 @@ dependencies = [
 name = "sooavoice-relais"
 version = "0.1.0"
 dependencies = [
- "ashpd",
  "libc",
- "pollster",
  "serde",
  "serde_json",
  "sooavoice-linux",
  "sooavoice-proto",
- "x11rb",
- "zbus",
 ]
 
 [[package]]

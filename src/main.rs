@@ -268,7 +268,8 @@ enum Cmd {
         #[arg(long)]
         detail: bool,
     },
-    /// Liste les périphériques de calcul vus par ggml (CPU, GPU CUDA, VRAM libre)
+    #[cfg_attr(windows, doc = "Liste les périphériques de calcul vus par ggml (CPU, GPU CUDA, VRAM libre)")]
+    #[cfg_attr(not(windows), doc = "Liste les périphériques de calcul vus par ggml (processeur, carte graphique, mémoire libre)")]
     Devices,
     /// Mode réunion sur fichiers : passe finale complète (VAD, diarisation, transcription,
     /// empreintes, fusion), écriture md/json, durées ; mesures si --reference

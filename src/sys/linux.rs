@@ -234,7 +234,7 @@ pub mod son {
     }
 
     fn ouvrir(sons: std::sync::Arc<[f32]>, frequence: u32, fini: &Sender<()>) -> Result<cpal::Stream> {
-        let sortie = cpal::default_host().default_output_device().context("aucune sortie audio")?;
+        let sortie = crate::audio::hote().default_output_device().context("aucune sortie audio")?;
         let defaut = sortie.default_output_config().context("réglages de la sortie audio")?.config();
         // Au format de l'extrait si la sortie l'accepte (PulseAudio et PipeWire convertissent eux-mêmes),
         // sinon au sien.
@@ -308,6 +308,15 @@ pub mod bureau {
         }
     }
 
+    /// L'application s'arrête de toute façon : plus personne ne répondra.
+    static ARRET: AtomicBool = AtomicBool::new(false);
+
+    /// Répond « Non » à la question affichée et à toutes les suivantes. De n'importe quel fil. Une question
+    /// occupe le fil de l'interface : sans cela, la fin de session attendrait une réponse.
+    pub fn refuser_les_questions() {
+        ARRET.store(true, Ordering::SeqCst);
+    }
+
     /// Question oui ou non. Impossible à afficher, ou fermée sans répondre : refus.
     pub fn confirmer(texte: &str) -> bool {
         let t = texte.to_string();
@@ -322,8 +331,17 @@ pub mod bureau {
 
     /// None : annulé, ou impossible. À appeler hors du fil de l'interface, qui doit tourner.
     pub fn choisir_dossier(_proprietaire: isize, depart: &Path) -> Option<PathBuf> {
+        thread_local! {
+            static OUVERT: glib::WeakRef<gtk::FileChooserDialog> = glib::WeakRef::new();
+        }
         let depart = depart.to_path_buf();
-        a_l_ecran(move || {
+        let (tx, rx) = mpsc::channel();
+        // Montré sans l'attendre là-bas : une boucle imbriquée (`run`) arrêterait celle de tao, donc les
+        // raccourcis, la réunion en cours et « quitter », jusqu'à la réponse.
+        let montre = a_l_ecran(move || {
+            if let Some(d) = OUVERT.with(|o| o.upgrade()) {
+                return d.present();
+            }
             let d = gtk::FileChooserDialog::with_buttons(
                 Some("Dossier des réunions"),
                 None::<&gtk::Window>,
@@ -334,12 +352,23 @@ pub mod bureau {
             d.set_local_only(true);
             d.set_create_folders(true);
             d.set_current_folder(&depart);
-            (montrer(&d) == gtk::ResponseType::Accept).then(|| d.filename()).flatten()
-        })
-        .unwrap_or_else(|e| {
-            tracing::warn!("choix d'un dossier : {e}");
-            None
-        })
+            d.connect_response(move |d, r| {
+                let _ = tx.send((r == gtk::ResponseType::Accept).then(|| d.filename()).flatten());
+                // SAFETY : plus rien n'emploie ce dialogue ; sans cela, GTK le garderait, caché.
+                unsafe { d.destroy() };
+            });
+            OUVERT.with(|o| o.set(Some(&d)));
+            devant(&d);
+            d.present();
+        });
+        match montre {
+            // Dialogue déjà ouvert, ou disparu sans réponse : rien n'est choisi ici.
+            Ok(()) => rx.recv().ok().flatten(),
+            Err(e) => {
+                tracing::warn!("choix d'un dossier : {e}");
+                None
+            }
+        }
     }
 
     fn message_gtk(genre: gtk::MessageType, boutons: gtk::ButtonsType, texte: &str) -> gtk::ResponseType {
@@ -349,8 +378,23 @@ pub mod bureau {
             // « Non » par défaut : fermer ou valider sans lire ne confirme rien.
             d.add_buttons(&[("Non", gtk::ResponseType::No), ("Oui", gtk::ResponseType::Yes)]);
             d.set_default_response(gtk::ResponseType::No);
+            let q = d.clone();
+            let veille = glib::timeout_add_local(Duration::from_millis(100), move || {
+                if ARRET.load(Ordering::SeqCst) {
+                    q.response(gtk::ResponseType::No);
+                }
+                glib::ControlFlow::Continue
+            });
+            let r = montrer(&d);
+            veille.remove();
+            return r;
         }
         montrer(&d)
+    }
+
+    fn devant(d: &impl IsA<gtk::Window>) {
+        d.set_keep_above(true);
+        d.set_position(gtk::WindowPosition::Center);
     }
 
     fn montrer(d: &impl IsA<gtk::Dialog>) -> gtk::ResponseType {
@@ -361,8 +405,7 @@ pub mod bureau {
             }
         }
         let d = d.upcast_ref::<gtk::Dialog>();
-        d.set_keep_above(true);
-        d.set_position(gtk::WindowPosition::Center);
+        devant(d);
         let _fermer = Fermer(d);
         d.run()
     }

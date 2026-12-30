@@ -129,7 +129,10 @@ impl App {
         }
         self.sans_webview2 = principale::version_installee().is_none();
         if self.sans_webview2 {
+            #[cfg(windows)]
             warn!("WebView2 absent : grande fenêtre indisponible");
+            #[cfg(not(windows))]
+            warn!("navigateur absent : grande fenêtre indisponible");
             toast::show(
                 textes::SANS_NAVIGATEUR,
                 ToastKind::Warning,

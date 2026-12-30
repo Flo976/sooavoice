@@ -16,6 +16,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Lit les voix mémorisées, sur le fil qui s'en sert : un trousseau fermé peut attendre son mot de passe.
+pub type Voix = Box<dyn FnOnce() -> Vec<Voiceprint> + Send>;
+
 /// Ce qu'il faut pour lancer une réunion.
 pub struct StartCtx {
     pub vad_model: PathBuf,
@@ -26,7 +29,7 @@ pub struct StartCtx {
     pub sink: EventSink,
     pub settings: MeetingSettings,
     pub models_dir: PathBuf,
-    pub prints: Vec<Voiceprint>,
+    pub prints: Voix,
     /// Sources (micro, système) imposées : rejeu de fichiers pour les essais. None = micro et
     /// sortie audio par défaut.
     pub sources: Option<(CaptureSource, CaptureSource)>,
@@ -69,7 +72,7 @@ impl LiveSession {
             let out = ctx.segments.clone();
             let ms = ctx.settings.clone();
             let models_dir = ctx.models_dir.clone();
-            let prints = ctx.prints.clone();
+            let prints = ctx.prints;
             std::thread::Builder::new()
                 .name("sv-reunion-etiq".into())
                 .spawn(move || {
@@ -81,7 +84,7 @@ impl LiveSession {
                             None
                         }
                     };
-                    let mut labeler = LiveLabeler::new(embedder, ms.live_threshold, prints, ms.voiceprint_threshold);
+                    let mut labeler = LiveLabeler::new(embedder, ms.live_threshold, prints(), ms.voiceprint_threshold);
                     for seg in sys_rx {
                         let l = labeler.label(&seg.samples);
                         if let Ok(mut m) = labels.lock() {
@@ -277,7 +280,7 @@ pub fn spawn_final_pass(
     start: chrono::DateTime<chrono::Local>,
     end: chrono::DateTime<chrono::Local>,
     settings: final_pass::FinalSettings,
-    prints: Vec<Voiceprint>,
+    prints: Voix,
     mut asr: EngineAsr,
     sink: EventSink,
 ) {
@@ -294,7 +297,7 @@ pub fn spawn_final_pass(
                 end: end.fixed_offset(),
             };
             let s2 = sink.clone();
-            final_pass::run(&input, &settings, &prints, &mut asr, &mut |p: Progress| s2.send(AppEvent::MeetingProgress(p.label())))
+            final_pass::run(&input, &settings, &prints(), &mut asr, &mut |p: Progress| s2.send(AppEvent::MeetingProgress(p.label())))
         })();
         let ev = match res {
             Ok(out) => Ok(Opaque(Arc::new(Mutex::new(Some(Finished { out, recorded }))))),
@@ -355,7 +358,7 @@ mod tests {
             sink: sink.clone(),
             settings: cfg.meeting.clone(),
             models_dir: models.clone(),
-            prints: Vec::new(),
+            prints: Box::new(Vec::new),
             sources: Some((
                 CaptureSource::WavFile { path: dir.join("micro.wav"), realtime: true },
                 CaptureSource::WavFile { path: dir.join("systeme.wav"), realtime: true },
@@ -398,7 +401,7 @@ mod tests {
         // Passe finale par une tâche du thread moteur (comme dans l'appli).
         let settings = crate::meeting::final_settings(&cfg.meeting, &models, vad_model);
         let rec_dir = rec.dir.clone();
-        spawn_final_pass(rec, "Essai".into(), start, end, settings, Vec::new(), EngineAsr::new(engine.job_sender(), None), sink.clone());
+        spawn_final_pass(rec, "Essai".into(), start, end, settings, Box::new(Vec::new), EngineAsr::new(engine.job_sender(), None), sink.clone());
         let fin = loop {
             match rx.recv_timeout(std::time::Duration::from_secs(120)).expect("passe finale trop longue") {
                 AppEvent::MeetingFinal(Ok(o)) => break take_finished(&o).unwrap(),
@@ -470,7 +473,7 @@ mod tests {
         let settings = crate::meeting::final_settings(&cfg.meeting, &models, vad);
         let reference: crate::meeting::eval::Reference = serde_json::from_str(&std::fs::read_to_string(source.join("reference.json")).unwrap()).unwrap();
         let noter = |nom: &str, rec: Recorded| {
-            spawn_final_pass(rec, i.fiche.titre.clone(), i.fiche.debut, i.fin(), settings.clone(), Vec::new(), EngineAsr::new(engine.job_sender(), None), sink.clone());
+            spawn_final_pass(rec, i.fiche.titre.clone(), i.fiche.debut, i.fin(), settings.clone(), Box::new(Vec::new), EngineAsr::new(engine.job_sender(), None), sink.clone());
             let fin = loop {
                 match rx.recv_timeout(Duration::from_secs(120)).expect("passe finale trop longue") {
                     AppEvent::MeetingFinal(Ok(o)) => break take_finished(&o).unwrap(),

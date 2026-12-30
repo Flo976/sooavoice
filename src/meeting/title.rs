@@ -235,8 +235,70 @@ pub fn detect_meeting_title() -> String {
     found.unwrap_or_else(|| DEFAULT_TITLE.to_string())
 }
 
-/// Lecture des fenêtres ouvertes pas encore portée : titre par défaut.
-#[cfg(not(windows))]
+// ========================================================================= Linux
+
+/// Programmes de Linux (classe de la fenêtre ou nom du processus, en minuscules) et leur nom sous Windows :
+/// les règles ci-dessus sont les mêmes partout.
+#[cfg(target_os = "linux")]
+const PROGRAMMES: &[(&str, &str)] = &[
+    ("chrome", "chrome.exe"),
+    ("google-chrome", "chrome.exe"),
+    ("google-chrome-beta", "chrome.exe"),
+    ("google-chrome-unstable", "chrome.exe"),
+    ("chromium", "chrome.exe"),
+    ("chromium-browser", "chrome.exe"),
+    ("chromium-browse", "chrome.exe"), // coupé par le noyau
+    ("org.chromium.chromium", "chrome.exe"),
+    ("msedge", "msedge.exe"),
+    ("microsoft-edge", "msedge.exe"),
+    ("firefox", "firefox.exe"),
+    ("firefox-bin", "firefox.exe"),
+    ("firefox-esr", "firefox.exe"),
+    ("firefox_firefox", "firefox.exe"), // paquet snap
+    ("org.mozilla.firefox", "firefox.exe"),
+    ("librewolf", "firefox.exe"),
+    ("brave", "brave.exe"),
+    ("brave-browser", "brave.exe"),
+    ("opera", "opera.exe"),
+    ("vivaldi-bin", "vivaldi.exe"),
+    ("vivaldi-stable", "vivaldi.exe"),
+    ("teams", "teams.exe"),
+    ("teams-for-linux", "teams.exe"),
+    ("microsoft teams - preview", "teams.exe"),
+    ("zoom", "zoom.exe"),
+    ("zoom.real", "zoom.exe"),
+    ("ciscocollabhost", "ciscocollabhost.exe"),
+    ("webex", "ciscocollabhost.exe"),
+    ("skype", "skype.exe"),
+    ("skypeforlinux", "skype.exe"),
+    ("discord", "discord.exe"),
+    ("slack", "slack.exe"),
+    ("zapzap", "whatsapp.exe"),
+    ("whatsapp-for-linux", "whatsapp.exe"),
+    ("whatsapp-desktop", "whatsapp.exe"),
+];
+
+/// Comme [`title_from_window`], pour une fenêtre de Linux.
+#[cfg(target_os = "linux")]
+fn titre_linux(titre: &str, classe: &str, processus: &str) -> Option<String> {
+    let exe = [classe, processus].iter().find_map(|n| PROGRAMMES.iter().find(|(p, _)| n.eq_ignore_ascii_case(p))).map(|p| p.1)?;
+    // Accueil de Zoom, « Zoom - Free account » : le compte n'est pas un sujet.
+    let compte = exe == "zoom.exe" && titre.to_lowercase().starts_with("zoom") && titre.to_lowercase().trim_end().ends_with("account");
+    title_from_window(if compte { "Zoom" } else { titre }, exe)
+}
+
+/// Titre de la réunion à partir des fenêtres ouvertes (premier plan d'abord), ou `DEFAULT_TITLE`. Hors de
+/// X11, les titres ne sont pas lisibles.
+#[cfg(target_os = "linux")]
+pub fn detect_meeting_title() -> String {
+    let fenetres = sooavoice_linux::fenetres::titres();
+    let autres = fenetres.iter().filter(|f| f.pid != std::process::id());
+    let mut titres = autres.filter_map(|f| titre_linux(&f.titre, &f.classe, &crate::win::foreground::process_name_of(f.pid)));
+    titres.next().unwrap_or_else(|| DEFAULT_TITLE.to_string())
+}
+
+/// Titres des autres applications illisibles sans autorisation : titre par défaut.
+#[cfg(target_os = "macos")]
 pub fn detect_meeting_title() -> String {
     DEFAULT_TITLE.to_string()
 }
@@ -297,6 +359,29 @@ mod tests {
         assert_eq!(title_from_window("Atelier client - Zoom", "zoom.exe").as_deref(), Some("Atelier client"));
         assert_eq!(title_from_window("Document1 - Word", "WINWORD.EXE"), None);
         assert_eq!(title_from_window("WhatsApp - Google Chrome", "chrome.exe").as_deref(), Some("Appel WhatsApp"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fenetres_de_linux() {
+        let t = |titre, classe, processus| titre_linux(titre, classe, processus);
+        for (titre, classe, processus, voulu) in [
+            ("Meet – Point hebdo produit - Google Chrome", "Google-chrome", "chrome", "Point hebdo produit"),
+            ("Meet - abc-defg-hij - Chromium", "Chromium", "chromium", "Meet abc-defg-hij"),
+            ("Google Meet — Mozilla Firefox", "firefox", "firefox-bin", "Google Meet"),
+            ("Meet – Revue — Mozilla Firefox", "Navigator", "firefox-esr", "Revue"),
+            ("Comité technique | Microsoft Teams - Personnel - Microsoft\u{200b} Edge", "Microsoft-edge", "msedge", "Comité technique"),
+            ("Point budget | Microsoft Teams", "teams-for-linux", "teams-for-linux", "Point budget"),
+            ("Zoom Meeting", "zoom", "zoom", "Réunion Zoom"),
+            ("Zoom - Free account", "zoom", "zoom", "Réunion Zoom"),
+            ("Atelier client - Zoom", "zoom", "", "Atelier client"),
+            ("Slack", "Slack", "slack", "Appel Slack"),
+        ] {
+            assert_eq!(t(titre, classe, processus).as_deref(), Some(voulu), "{titre}");
+        }
+        assert_eq!(t("Boîte de réception - Gmail - Google Chrome", "Google-chrome", "chrome"), None);
+        assert_eq!(t("Zoom Meeting", "Gedit", "gedit"), None);
+        assert_eq!(t("Meet – Sujet", "", ""), None);
     }
 
     #[test]

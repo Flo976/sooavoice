@@ -37,12 +37,16 @@ pub struct Sources {
 impl Sources {
     pub fn de_ce_pc() -> Self {
         use crate::config;
-        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+        // Ailleurs, aucun fichier de plantage n'est lu.
+        #[cfg(windows)]
+        let plantages = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("CrashDumps");
+        #[cfg(not(windows))]
+        let plantages = PathBuf::new();
         Self {
             config: config::config_path().unwrap_or_default(),
             journaux: config::logs_dir().unwrap_or_default(),
             modeles: config::models_dir().unwrap_or_default(),
-            plantages: local.join("CrashDumps"),
+            plantages,
         }
     }
 }
@@ -57,6 +61,11 @@ fn variante() -> &'static str {
     } else {
         "processeur seul"
     }
+}
+
+/// Nom de matériel ou numéro de version : court, sans rien qui ressemble à un chemin ou à une adresse.
+fn propre(s: &str) -> bool {
+    !s.is_empty() && s.chars().count() <= 80 && s.chars().all(|c| c.is_ascii_alphanumeric() || " .,-_()+®™/".contains(c) || (c == '@' && s.contains("GHz")))
 }
 
 /// État du moteur, sans nom de matériel ni d'ordinateur.
@@ -173,7 +182,7 @@ impl Travail {
     }
 }
 
-/// `sooavoice.exe rapport` : pour le cas où l'application ne démarre plus.
+/// `sooavoice rapport` : pour le cas où l'application ne démarre plus.
 pub fn commande(sortie: Option<PathBuf>) -> Result<i32> {
     let f = creer(&sortie.unwrap_or_else(dossier), &composer(&Sources::de_ce_pc(), None), "")?;
     println!("Rapport créé : {}", f.display());
@@ -245,7 +254,7 @@ pub mod tests {
         for s in ["zyxsecret", "secret", "10.11.12.13", "0612345678", "dpapi", "\\users", "c:\\", "phrase dictée"] {
             assert!(!bas.contains(s), "« {s} » dans {ou} : {:?}", bas.lines().find(|l| l.contains(s)));
         }
-        for v in ["USERNAME", "COMPUTERNAME"] {
+        for v in ["USERNAME", "COMPUTERNAME", "USER", "HOSTNAME"] {
             let nom = std::env::var(v).unwrap_or_default().to_lowercase();
             assert!(nom.len() < 5 || !bas.contains(&nom), "{v} dans {ou}");
         }

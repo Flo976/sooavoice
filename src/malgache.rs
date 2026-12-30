@@ -113,7 +113,14 @@ pub const SHERPA_VERSION: &str = "2.0.4";
 /// Refuse une DLL sherpa-onnx d'une autre version (erreur propre : la dictée reste en français).
 fn check_sherpa_version(found: &str) -> Result<()> {
     if found.trim() != SHERPA_VERSION {
-        bail!("sherpa-onnx-c-api.dll en version {found} au lieu de {SHERPA_VERSION} (installation incomplète : réinstallez Sooavoice)");
+        const BIBLIOTHEQUE: &str = if cfg!(windows) {
+            "sherpa-onnx-c-api.dll"
+        } else if cfg!(target_os = "macos") {
+            "libsherpa-onnx-c-api.dylib"
+        } else {
+            "libsherpa-onnx-c-api.so"
+        };
+        bail!("{BIBLIOTHEQUE} en version {found} au lieu de {SHERPA_VERSION} (installation incomplète : réinstallez Sooavoice)");
     }
     Ok(())
 }

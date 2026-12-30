@@ -363,6 +363,7 @@ impl NotTypedReason {
             NotTypedReason::ModifiersHeld => textes::TOUCHE_ENFONCEE.into(),
             NotTypedReason::NoWindow => "aucune fenêtre active".into(),
             NotTypedReason::OwnWindow => "la fenêtre active est celle de Sooavoice (menu ou icône)".into(),
+            NotTypedReason::Shell if cfg!(target_os = "macos") => "la fenêtre active est le Dock ou le bureau".into(),
             NotTypedReason::Shell => "la fenêtre active est la barre des tâches ou le bureau".into(),
             NotTypedReason::MenuOpen => "un menu est ouvert".into(),
             NotTypedReason::SecureDesktop => textes::ECRAN_VERROUILLE.into(),
