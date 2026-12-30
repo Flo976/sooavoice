@@ -4,7 +4,7 @@
 //! Sous Wayland, un programme ne peut pas envoyer de frappes aux fenêtres des autres (xdotool /
 //! XTEST n'atteint que les fenêtres XWayland). Le portail RemoteDesktop est la voie officielle :
 //! GNOME demande une fois l'autorisation (« Autoriser le contrôle à distance ? »), puis un jeton
-//! (`portail.token`, 0600, dans le dossier de configuration) la rappelle aux sessions suivantes
+//! (`portail.token`, 0600, dans le dossier donné par l'appelant, [`Jeton`]) la rappelle aux sessions suivantes
 //! sans nouvelle question. Pendant qu'une session est ouverte, GNOME affiche un témoin dans la
 //! barre du haut ; l'arrêter depuis ce témoin ferme la session : le relais en rouvre une (sans
 //! question, grâce au jeton) à la phrase suivante.
@@ -15,13 +15,12 @@
 
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::{PersistMode, Session};
-
-use crate::store;
 
 pub const XK_CONTROL_L: u32 = 0xffe3;
 pub const XK_SHIFT_L: u32 = 0xffe1;
@@ -31,6 +30,13 @@ pub const XK_BACKSPACE: u32 = 0xff08;
 /// Après un refus dans le dialogue de GNOME, pas de nouvelle question pendant ce délai (sinon
 /// chaque phrase dictée rouvrirait le dialogue) : les phrases vont au presse-papiers.
 const REFUSAL_PAUSE: Duration = Duration::from_secs(300);
+
+/// Ce que chaque programme fixe lui-même : où garder le jeton d'autorisation, et où écrire.
+pub struct Jeton {
+    /// Erreur : dossier inconnu, l'autorisation n'est alors pas gardée.
+    pub dossier: Result<PathBuf, String>,
+    pub journal: fn(&str),
+}
 
 struct Live {
     proxy: RemoteDesktop,
@@ -80,21 +86,17 @@ pub fn taps(keysyms: &[u32]) -> Vec<KeyEvent> {
     keysyms.iter().flat_map(|&k| [(k, true), (k, false)]).collect()
 }
 
-fn token_path() -> Result<std::path::PathBuf, String> {
-    Ok(store::config_dir()?.join("portail.token"))
-}
-
-fn load_token() -> Option<String> {
-    let t = std::fs::read_to_string(token_path().ok()?).ok()?;
+fn load_token(jeton: &Jeton) -> Option<String> {
+    let t = std::fs::read_to_string(jeton.dossier.as_ref().ok()?.join("portail.token")).ok()?;
     let t = t.trim().to_string();
     (!t.is_empty()).then_some(t)
 }
 
 /// Jeton écrit atomiquement, fichier créé en 0600 (il vaut autorisation de taper sans question).
-fn save_token(token: &str) -> Result<(), String> {
-    let dir = store::config_dir()?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
-    let p = token_path()?;
+fn save_token(jeton: &Jeton, token: &str) -> Result<(), String> {
+    let dir = jeton.dossier.as_ref().map_err(Clone::clone)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    let p = dir.join("portail.token");
     let tmp = dir.join("portail.token.tmp");
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
@@ -140,24 +142,24 @@ fn describe(e: &ashpd::Error) -> String {
 
 /// Ouvre la session si besoin (dialogue de GNOME la première fois ; le verrou reste pris pendant
 /// le dialogue : une phrase arrivée entre-temps attend la réponse).
-fn ensure(st: &mut State) -> Result<(), String> {
+fn ensure(st: &mut State, jeton: &Jeton) -> Result<(), String> {
     if st.live.is_some() {
         return Ok(());
     }
     if st.refused_at.is_some_and(|t| t.elapsed() < REFUSAL_PAUSE) {
         return Err(st.last_error.clone().unwrap_or_else(|| "autorisation refusée".into()));
     }
-    match pollster::block_on(open_async(load_token())) {
+    match pollster::block_on(open_async(load_token(jeton))) {
         Ok((live, token)) => {
             if let Some(t) = token {
-                if let Err(e) = save_token(&t) {
-                    crate::log!("jeton du portail non enregistré ({e}) : GNOME redemandera l'autorisation");
+                if let Err(e) = save_token(jeton, &t) {
+                    (jeton.journal)(&format!("jeton du portail non enregistré ({e}) : GNOME redemandera l'autorisation"));
                 }
             }
             st.live = Some(live);
             st.refused_at = None;
             st.last_error = None;
-            crate::log!("portail RemoteDesktop : session ouverte (frappe Wayland)");
+            (jeton.journal)("portail RemoteDesktop : session ouverte (frappe Wayland)");
             Ok(())
         }
         Err(e) => {
@@ -173,21 +175,21 @@ fn ensure(st: &mut State) -> Result<(), String> {
 
 /// Ouvre la session à l'avance (au démarrage du service) : le dialogue d'autorisation de GNOME,
 /// s'il doit apparaître, apparaît à l'ouverture de session plutôt qu'au milieu d'une dictée.
-pub fn prepare() -> Result<(), String> {
-    ensure(&mut state())
+pub fn prepare(jeton: &Jeton) -> Result<(), String> {
+    ensure(&mut state(), jeton)
 }
 
 /// Envoie `events` (symbole, appui ?) avec `delay` entre deux caractères. Le premier événement
 /// sert d'essai : s'il échoue (session fermée depuis le témoin de GNOME, portail relancé), une
 /// nouvelle session est ouverte et tout repart du début, rien n'ayant encore été tapé. Un échec
 /// plus loin est rendu tel quel (phrase partiellement tapée).
-pub fn send(events: &[KeyEvent], delay: Duration) -> Result<(), String> {
+pub fn send(jeton: &Jeton, events: &[KeyEvent], delay: Duration) -> Result<(), String> {
     let mut st = state();
-    ensure(&mut st)?;
+    ensure(&mut st, jeton)?;
     let Some((first, rest)) = events.split_first() else { return Ok(()) };
     if notify(st.live.as_ref().unwrap(), *first).is_err() {
         st.live = None;
-        ensure(&mut st)?;
+        ensure(&mut st, jeton)?;
         notify(st.live.as_ref().unwrap(), *first).map_err(|e| describe(&e))?;
     }
     let live = st.live.as_ref().unwrap();
@@ -211,13 +213,13 @@ fn notify(live: &Live, (ks, down): KeyEvent) -> Result<(), ashpd::Error> {
 }
 
 /// État pour `sooavoice-relais etat` et le journal.
-pub fn summary() -> String {
+pub fn summary(jeton: &Jeton) -> String {
     let st = state();
     if st.live.is_some() {
         "session RemoteDesktop ouverte".into()
     } else if let Some(e) = &st.last_error {
         format!("pas de session RemoteDesktop ({e})")
-    } else if load_token().is_some() {
+    } else if load_token(jeton).is_some() {
         "autorisation GNOME enregistrée (session ouverte à la première phrase)".into()
     } else {
         "autorisation GNOME pas encore donnée (dialogue à la première phrase)".into()

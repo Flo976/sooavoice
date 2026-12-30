@@ -22,6 +22,36 @@ pub struct ActiveWin {
     pub comm: String,
 }
 
+/// Classes (WM_CLASS, instance ou classe, en minuscules) des terminaux.
+pub const TERMINALS: &[&str] = &[
+    "gnome-terminal-server", "gnome-terminal", "kgx", "org.gnome.console", "konsole", "xterm", "uxterm",
+    "alacritty", "kitty", "wezterm", "org.wezfurlong.wezterm", "wezterm-gui", "tilix", "com.gexperts.tilix",
+    "terminator", "xfce4-terminal", "urxvt", "rxvt", "st", "st-256color", "mate-terminal", "lxterminal",
+    "qterminal", "terminology", "guake", "tilda", "yakuake", "foot", "footclient", "ptyxis", "org.gnome.ptyxis",
+    "blackbox", "com.raggesilver.blackbox", "hyper", "tabby", "warp", "dev.warp.warp", "cool-retro-term",
+    "sakura", "deepin-terminal", "io.elementary.terminal", "eterm", "aterm", "termite", "ghostty",
+    "com.mitchellh.ghostty", "contour", "rio",
+];
+
+/// Fenêtres de bureau à distance (classe ou nom de processus).
+pub const REMOTE_DESKTOPS: &[&str] = &[
+    "nxplayer.bin", "nxrunner.bin", "nxplayer", "nxrunner", "nomachine", "remmina", "org.remmina.remmina",
+    "vncviewer", "tigervnc", "xtightvncviewer", "xfreerdp", "wlfreerdp", "rdesktop", "anydesk", "teamviewer",
+    "rustdesk", "vinagre", "krdc", "virt-viewer", "remote-viewer", "org.gnome.connections", "gnome-connections",
+];
+
+fn matches_any(list: &[&str], names: &[&str]) -> bool {
+    names.iter().any(|n| !n.is_empty() && list.iter().any(|l| n.eq_ignore_ascii_case(l)))
+}
+
+pub fn is_terminal(w: &ActiveWin) -> bool {
+    matches_any(TERMINALS, &[&w.instance, &w.class])
+}
+
+pub fn is_remote_desktop(w: &ActiveWin) -> bool {
+    matches_any(REMOTE_DESKTOPS, &[&w.instance, &w.class, &w.comm])
+}
+
 struct Conn {
     c: RustConnection,
     root: Window,
