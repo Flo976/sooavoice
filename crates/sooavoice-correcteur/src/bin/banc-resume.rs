@@ -1,7 +1,7 @@
 //! Mesure du résumé de réunion (`testdata/resume`), voir `resume::banc`. Le serveur est lancé sur un
 //! port libre de 127.0.0.1 et arrêté à la fin.
 //!
-//! banc-resume <llama-server.exe> <modele.gguf> <dossier> [--ngl N] [--device D] [--cas a,b] [--detail] [--simple] [--contexte N] [--morceau N] [--bout-a-bout N] [--journal F] [--priorite-normale]
+//! banc-resume <llama-server> <modele.gguf> <dossier> [--ngl N] [--device D] [--cas a,b] [--detail] [--simple] [--contexte N] [--morceau N] [--bout-a-bout N] [--journal F] [--priorite-normale]
 
 use sooavoice_correcteur::resume::{banc, redaction};
 use sooavoice_correcteur::{Client, ConfigServeur};
@@ -18,7 +18,7 @@ fn main() {
 fn lancer() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let option = |n: &str| args.iter().position(|a| a == n).and_then(|i| args.get(i + 1)).cloned();
-    let [exe, modele, dossier] = &args.get(..3).ok_or("il faut llama-server.exe, le modèle et le dossier")? else { unreachable!() };
+    let [exe, modele, dossier] = &args.get(..3).ok_or("il faut llama-server, le modèle et le dossier")? else { unreachable!() };
     let mut cas = banc::lire(Path::new(dossier))?;
     if let Some(l) = option("--cas") {
         cas.retain(|c| l.split(',').any(|n| c.nom.starts_with(n)));

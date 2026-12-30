@@ -28,6 +28,9 @@ pub const DELAI_PHRASE: Duration = Duration::from_secs(4);
 pub const CONTEXTE: u32 = 4096;
 /// Entre deux regards sur la demande d'arrêt d'une requête arrêtable.
 const PAS_ARRET: Duration = Duration::from_millis(50);
+/// Priorité (`nice`) du serveur discret sous Linux et macOS : 0 est la normale, 19 la plus basse.
+#[cfg(unix)]
+const PRIORITE_REDUITE: libc::c_int = 10;
 /// Au-delà de ce nombre d'expressions, seules les plus proches de la phrase sont listées.
 const VOCAB_MAX_PROMPT: usize = 40;
 
@@ -140,7 +143,7 @@ impl Client {
     }
 
     /// Comme [`Client::lancer`], avec `apres_lancement` appelé sur le processus dès sa création,
-    /// avant l'attente du chargement (l'appli le place dans un job Windows : il ne survit pas à
+    /// avant l'attente du chargement (l'appli le lie à elle, sous Windows par un job : il ne survit pas à
     /// une fin brutale, même pendant le chargement du modèle).
     pub fn lancer_avec(cfg: &ConfigServeur, apres_lancement: impl FnOnce(&Child)) -> Result<Client> {
         let port = port_libre()?;
@@ -176,6 +179,18 @@ impl Client {
             // CREATE_NO_WINDOW : aucune console ne s'ouvre ni ne prend le premier plan.
             // BELOW_NORMAL_PRIORITY_CLASS : serveur discret.
             cmd.creation_flags(0x0800_0000 | if cfg.discret { 0x4000 } else { 0 });
+        }
+        #[cfg(unix)]
+        if cfg.discret {
+            use std::os::unix::process::CommandExt;
+            // SAFETY : entre fork et exec, un seul appel système, sans mémoire ni verrou. Un refus
+            // laisse la priorité normale.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, PRIORITE_REDUITE);
+                    Ok(())
+                });
+            }
         }
         let debut = Instant::now();
         let enfant = cmd
@@ -683,6 +698,22 @@ pub fn corriger_une(source: &str, vocab: &Vocab, client: Option<&Client>) -> Det
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serveur discret : priorité réduite dès son lancement. Serveur ordinaire : celle de l'appelant.
+    #[cfg(unix)]
+    #[test]
+    fn priorite_du_serveur_discret() {
+        // SAFETY : lecture seule, d'un processus de ce test.
+        let priorite = |pid| unsafe { libc::getpriority(libc::PRIO_PROCESS, pid) };
+        let ici = priorite(0);
+        for (discret, attendue) in [(true, PRIORITE_REDUITE.max(ici)), (false, ici)] {
+            let mut vue = None;
+            // N'est pas un serveur : il s'arrête aussitôt et le lancement échoue.
+            let cfg = ConfigServeur { discret, ..ConfigServeur::new("/bin/cat", "absent.gguf") };
+            assert!(Client::lancer_avec(&cfg, |e| vue = Some(priorite(e.id()))).is_err());
+            assert_eq!(vue, Some(attendue));
+        }
+    }
 
     #[test]
     fn reponse_longueur_et_morceaux() {
