@@ -41,7 +41,7 @@ Une grande fenêtre où chaque réglage a une seule place, avec une recherche (<
 </td>
 <td width="50%" valign="top">
 <img src="assets/readme/compte-rendu.png" alt="Compte rendu d'une réunion, les mots douteux soulignés en pointillés">
-<br><b>Réunions.</b> Les comptes rendus se lisent dans la fenêtre. Les noms douteux sont soulignés : un clic pour les corriger.
+<br><b>Réunions.</b> Les comptes rendus se lisent dans la fenêtre, et une recherche retrouve qui a dit quoi dans toutes vos réunions. Les noms douteux sont soulignés : un clic pour les corriger.
 </td>
 </tr>
 <tr>
@@ -111,8 +111,8 @@ Dites à Claude Code :
 
 | Votre carte graphique | Installateur | Taille |
 |:--|:--|--:|
-| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-1.1.2.exe` | ~580 Mo |
-| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-1.1.2-vulkan.exe` | ~40 Mo |
+| 🟢 **NVIDIA** (RTX 20, 30, 40, 50), ou aucune | `Sooavoice-Setup-1.2.0.exe` | ~580 Mo |
+| 🔴 **AMD Radeon** ou 🔵 **Intel Arc**, y compris les circuits intégrés (Radeon 780M, 880M…) | `Sooavoice-Setup-1.2.0-vulkan.exe` | ~40 Mo |
 
 La ligne PowerShell choisit toute seule. L'installation télécharge ensuite les **modèles de reconnaissance (1,9 Go)** et vérifie leur intégrité. Comptez quelques minutes et **3 Go** d'espace disque. Les deux installateurs contiennent aussi le **correcteur** (« Amboary », correction auto ; ~25 Mo de llama.cpp) ; son modèle n'est téléchargé que si vous cochez **Correcteur automatique** : **2,7 Go** avec une carte NVIDIA, **1,3 Go** sinon (4,5 à 6 Go de disque au total).
 
@@ -169,6 +169,8 @@ Maintenez **Ctrl droit** et demandez : « ouvre Gmail », « mets Chrome et le t
 ### 👥 Mode réunion
 Enregistre deux pistes (micro + son du PC), transcrit en direct, puis sépare les voix et nomme les intervenants. Le compte rendu est écrit en **Markdown + JSON**. Une liste **facultative** des noms douteux permet de les corriger, et Sooavoice les retient.
 
+Ensuite, un **résumé** rédigé sur le PC (l'essentiel, les décisions, qui fait quoi ; à relire, avec le grand modèle du correcteur) et une **recherche** dans toutes les réunions. Une réunion interrompue par un plantage se récupère au redémarrage.
+
 </td>
 </tr>
 <tr>
@@ -195,7 +197,7 @@ Un PC puissant peut transcrire pour un autre, de machine à machine : voir [Dict
 <td colspan="2" valign="top">
 
 ### 🛡️ Garde-fous
-Les terminaux sont protégés par défaut. Rien n'est tapé pendant qu'un menu est ouvert. Win+L coupe l'écoute et jette ce qui était en cours. Un surveillant relance l'appli si elle plante.
+Les terminaux sont protégés par défaut. Rien n'est tapé pendant qu'un menu est ouvert. Win+L coupe l'écoute et jette ce qui était en cours. Un surveillant relance l'appli si elle plante. **Signaler un problème** prépare un fichier à envoyer vous-même, sans texte dicté ni réunion.
 
 </td>
 </tr>
