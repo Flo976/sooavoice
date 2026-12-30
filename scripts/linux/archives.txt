@@ -1,0 +1,8 @@
+# Archives officielles de la construction Linux, prises par telecharger.sh : nom, octets, SHA-256, adresse.
+shaderc_2025.2-jammy_amd64.deb 6541474 53a024e2939e13e86caa49930450f38fdfbc528e129d8ecffc142d7e5ff27d5c https://packages.lunarg.com/vulkan/pool/main/s/shaderc/shaderc_2025.2~rc1-1lunarg22.04-1_amd64.deb
+vulkan-headers_1.4.313-jammy_all.deb 1512346 587b2d8e79416b394170ab61557c98765570cd153730f819a917866d78f45e1a https://packages.lunarg.com/vulkan/pool/main/v/vulkan-headers/vulkan-headers_1.4.313.0~rc1-1lunarg22.04-1_all.deb
+rust-1.89.0-x86_64-unknown-linux-gnu.tar.xz 201436760 c4f2796b10ee886001f0799bc40caea38746403a33c379d77878c4f4683f9b51 https://static.rust-lang.org/dist/rust-1.89.0-x86_64-unknown-linux-gnu.tar.xz
+sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2 10803890 aa6c181dc00285bb56ad0c9d7dcce77e536d44e265f96cb87da29cc8761ab242 https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2
+llama-b13559-bin-ubuntu-x64.tar.gz 24812690 d631ae492143ce7c059d2625c33a729a91aa22a75b2c14392dee2ccea6b79ecb https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-ubuntu-x64.tar.gz
+llama-b13559-bin-ubuntu-vulkan-x64.tar.gz 29481739 54c47b58beee834979eab8ea12c7aa6a79c899b93dce2e9dc19c5991dd9c5a6f https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-ubuntu-vulkan-x64.tar.gz
+onnxruntime-1.28.2-ThirdPartyNotices.txt 325054 0e07b95f3a8d6230037707c5c4a2b554d12c4cb67369669ac255635528ffcee2 https://raw.githubusercontent.com/microsoft/onnxruntime/v1.28.2/ThirdPartyNotices.txt
