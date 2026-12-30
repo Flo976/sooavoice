@@ -208,7 +208,8 @@ pub fn run(on_wake: &mut dyn FnMut(), on_tick: &mut dyn FnMut()) -> i32 {
         for f in echues() {
             f();
         }
-        let tick = Instant::now() >= prochain;
+        // Une seconde de marge : la minuterie peut passer juste avant l'heure, et la suivante est dans une minute.
+        let tick = Instant::now() + Duration::from_secs(1) >= prochain;
         if reveil {
             // Remis à zéro avant de vider le canal : un événement arrivé pendant `on_wake` réveille encore.
             POSTE.with(|p| p.store(false, Ordering::Release));
