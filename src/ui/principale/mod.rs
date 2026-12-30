@@ -18,6 +18,10 @@ mod fenetre;
 #[cfg(not(windows))]
 #[path = "../portable/fenetre.rs"]
 mod fenetre;
+/// Navigateur de Linux et de macOS, pour toutes les pages.
+#[cfg(not(windows))]
+#[path = "../portable/navigateur.rs"]
+pub(in crate::ui) mod navigateur;
 pub mod pont;
 pub mod resume;
 #[cfg(windows)]
@@ -27,7 +31,10 @@ mod webview;
 pub use cadre::CLASSE;
 pub use cadre::{Genre, Place};
 #[cfg(not(windows))]
-pub use fenetre::version_installee;
+pub use navigateur::version_installee;
+/// Montre un endroit de la grande fenêtre.
+#[cfg(not(windows))]
+pub(in crate::ui) use fenetre::aller_a;
 pub use fenetre::{Fenetre, prevenir_du_theme};
 #[cfg(windows)]
 pub use webview::version_installee;
