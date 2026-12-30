@@ -146,10 +146,7 @@ impl MsgWindow {
                 Demande::Basculer => Reveil::Basculer,
                 Demande::Quitter => {
                     // Une question ouverte occupe la boucle : elle vaut un refus.
-                    #[cfg(target_os = "linux")]
                     crate::sys::bureau::refuser_les_questions();
-                    #[cfg(target_os = "macos")]
-                    sooavoice_mac::bureau::refuser_les_questions();
                     Reveil::Quitter
                 }
             };
@@ -284,7 +281,7 @@ fn demandes_du_mac() {
     let Some(mtm) = sooavoice_mac::MainThreadMarker::new() else { return };
     let quitter = || {
         tracing::info!("fermeture demandée par macOS ou le Dock");
-        sooavoice_mac::bureau::refuser_les_questions();
+        crate::sys::bureau::refuser_les_questions();
         envoyer(Reveil::Quitter);
     };
     sooavoice_mac::session::recevoir_les_demandes(Box::new(quitter), Box::new(|| envoyer(Reveil::Fenetre)), mtm);

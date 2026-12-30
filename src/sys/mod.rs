@@ -65,7 +65,7 @@ pub mod bureau {
         choisir_dossier, confirmer, delai_double_clic, erreur_fatale, identite_application, nom_machine, ouvrir, prefere_sombre,
         preparer_console, preparer_fil_principal,
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(not(windows))]
     pub use super::systeme::bureau::refuser_les_questions;
 }
 

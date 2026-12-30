@@ -59,6 +59,7 @@ pub mod bureau {
     use super::super::unix::bureau as commun;
     pub use commun::{identite_application, nom_machine, ouvrir, preparer_console, preparer_fil_principal};
     use sooavoice_mac::bureau as natif;
+    pub use natif::refuser_les_questions;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 

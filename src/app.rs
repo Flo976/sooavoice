@@ -2684,7 +2684,6 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         let s = sink.clone();
         let sur_arret = move |_| {
             // Une question ouverte occupe ce fil-là : elle vaut un refus.
-            #[cfg(target_os = "linux")]
             crate::sys::bureau::refuser_les_questions();
             s.send(AppEvent::FinDeSession);
         };
@@ -3234,8 +3233,8 @@ impl App {
                 self.refresh_devices();
                 self.refresh_ui();
                 if let (Some(t), Some(f)) = (self.tray.as_ref(), self.float.as_ref()) {
-                    // Bloquant jusqu'à la fermeture du menu ; le menu a mis le bouton au premier
-                    // plan : on rend la main à la fenêtre où l'utilisateur travaillait.
+                    // Sous Windows et Linux, bloquant jusqu'à la fermeture du menu, qui a mis le bouton au
+                    // premier plan : on rend la main à la fenêtre où l'utilisateur travaillait.
                     t.show_menu_at(f.hwnd(), x, y);
                     userinput::restore_foreground_after_menu();
                 }
