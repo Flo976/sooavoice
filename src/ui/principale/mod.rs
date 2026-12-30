@@ -1,22 +1,34 @@
 //! Grande fenêtre « Sooavoice » : une page embarquée dans l'exécutable, affichée par WebView2.
 //!
-//! - `fenetre` : la fenêtre Win32 (classe `SooavoiceMain`) ; `webview` : le navigateur, la page
-//!   servie en mémoire, ses verrous ; `pont` : les messages, validés ; `etat` : ce qui est affiché ;
-//!   `donnees` : les listes, envoyées à part.
+//! - `cadre` : taille, place et couleurs ; `fenetre` : la fenêtre Win32 (classe `SooavoiceMain`) ;
+//!   `webview` : le navigateur, la page servie en mémoire, ses verrous ; `pont` : les messages, validés ;
+//!   `etat` : ce qui est affiché ; `donnees` : les listes, envoyées à part.
 //! - La page demande une valeur, l'App l'applique et répond par l'état réel. Les rappels du
 //!   navigateur ne touchent jamais l'App : ils envoient un [`Evenement`].
 //! - La même page sert à la petite fenêtre de fin de réunion ([`Genre::Fin`]).
 //! - Fermer détruit la fenêtre et le navigateur (rien ne reste en mémoire).
 //! - Sans WebView2, l'App le dit et ses dialogues habituels sont sous « Réglages » dans le menu de l'icône.
 
+mod cadre;
 pub mod donnees;
 pub mod etat;
+#[cfg(windows)]
+mod fenetre;
+#[cfg(not(windows))]
+#[path = "../portable/fenetre.rs"]
 mod fenetre;
 pub mod pont;
 pub mod resume;
+#[cfg(windows)]
 mod webview;
 
-pub use fenetre::{CLASSE, Fenetre, Genre, Place, prevenir_du_theme};
+#[cfg(windows)]
+pub use cadre::CLASSE;
+pub use cadre::{Genre, Place};
+#[cfg(not(windows))]
+pub use fenetre::version_installee;
+pub use fenetre::{Fenetre, prevenir_du_theme};
+#[cfg(windows)]
 pub use webview::version_installee;
 
 /// Ce que la fenêtre envoie à l'App.
@@ -46,5 +58,5 @@ pub enum Evenement {
     Panne(String),
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod essais;

@@ -7,13 +7,18 @@
 // Jetons complets de la charte : certains ne servent pas encore.
 #![allow(dead_code)]
 
+#[cfg(windows)]
 use std::cell::RefCell;
+#[cfg(windows)]
 use std::collections::HashMap;
+#[cfg(windows)]
 use windows::Win32::Foundation::COLORREF;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     AddFontMemResourceEx, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, FF_DONTCARE, FONT_CHARSET,
     FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_TT_PRECIS,
 };
+#[cfg(windows)]
 use windows::core::PCWSTR;
 
 // ======================================================================= couleurs
@@ -27,6 +32,7 @@ impl Rgb {
         Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
     }
     /// COLORREF GDI (0x00BBGGRR).
+    #[cfg(windows)]
     pub fn colorref(self) -> COLORREF {
         COLORREF(self.0 as u32 | (self.1 as u32) << 8 | (self.2 as u32) << 16)
     }
@@ -147,6 +153,7 @@ static APPARENCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new
 /// redessinent : à appeler depuis le thread principal.
 pub fn set_apparence(a: crate::types::Apparence) {
     if APPARENCE.swap(a as u8, std::sync::atomic::Ordering::Relaxed) != a as u8 {
+        #[cfg(windows)]
         crate::ui::paint::prevenir_du_theme();
     }
 }
@@ -271,12 +278,14 @@ pub enum FontKind {
     Mono,
 }
 
+#[cfg(windows)]
 thread_local! {
     static FONTS: RefCell<Option<bool>> = const { RefCell::new(None) };
     static CACHE: RefCell<HashMap<(FontKind, i32), isize>> = RefCell::new(HashMap::new());
 }
 
 /// Charge les polices embarquées pour ce processus (une fois). Faux si GDI les refuse.
+#[cfg(windows)]
 pub fn load_fonts() -> bool {
     FONTS.with(|f| {
         if let Some(ok) = *f.borrow() {
@@ -301,6 +310,7 @@ pub fn load_fonts() -> bool {
 
 /// Police GDI (créée une fois par genre et taille physique, gardée pour la durée du processus).
 /// `size_px` = hauteur du caractère en pixels physiques.
+#[cfg(windows)]
 pub fn font(kind: FontKind, size_px: i32) -> HFONT {
     let embedded = load_fonts();
     CACHE.with(|c| {
@@ -391,6 +401,7 @@ mod tests {
     #[test]
     fn valeurs_de_la_charte() {
         assert_eq!(brand::BRAND, Rgb(0x3b, 0x82, 0xf6));
+        #[cfg(windows)]
         assert_eq!(LIGHT.btn.colorref().0, 0x00cc5f2a);
         assert_eq!(radius::MD, 12);
         assert_eq!(space::S5, 24);

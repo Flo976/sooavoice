@@ -65,6 +65,6 @@ pub mod bureau {
 }
 
 #[cfg(unix)]
-fn pas_encore(quoi: &str) -> String {
+pub(crate) fn pas_encore(quoi: &str) -> String {
     format!("{quoi} : pas encore porté sur ce système")
 }

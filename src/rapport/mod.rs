@@ -10,6 +10,10 @@ mod journal;
 mod modeles;
 mod plantages;
 mod reglages;
+#[cfg(windows)]
+mod systeme;
+#[cfg(not(windows))]
+#[path = "systeme_portable.rs"]
 mod systeme;
 mod zip;
 
@@ -115,10 +119,17 @@ pub fn creer(dossier: &Path, texte: &str, commentaire: &str) -> Result<PathBuf> 
 }
 
 /// Montre le fichier dans l'Explorateur.
+#[cfg(windows)]
 pub fn montrer(fichier: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     // L'Explorateur ne lit « /select » qu'avec des guillemets autour du seul chemin.
     std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", fichier.display())).spawn().map(|_| ())
+}
+
+/// Ouvre le dossier du fichier.
+#[cfg(not(windows))]
+pub fn montrer(fichier: &Path) -> std::io::Result<()> {
+    crate::sys::bureau::ouvrir(fichier.parent().unwrap_or(fichier).as_os_str())
 }
 
 /// Entre la page et les fils qui lisent ou écrivent : le fichier contient le texte qui a été montré.

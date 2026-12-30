@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 
+use super::commun::normalize_selection;
 use super::{clipboard, foreground, inject};
 
 /// Délai max d'attente du relâchement des touches du raccourci.
@@ -73,23 +74,9 @@ pub fn capture_selection(timeout: Duration) -> Result<Option<String>> {
     Ok(text.and_then(normalize_selection))
 }
 
-/// Retire les espaces et sauts de ligne autour ; `None` si rien ne reste.
-pub(crate) fn normalize_selection(s: String) -> Option<String> {
-    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-    if t.is_empty() { None } else { Some(t.to_string()) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalisation() {
-        assert_eq!(normalize_selection("  Sooatek\r\n".into()).as_deref(), Some("Sooatek"));
-        assert_eq!(normalize_selection("\u{feff} Antananarivo ".into()).as_deref(), Some("Antananarivo"));
-        assert_eq!(normalize_selection(" \r\n\t".into()), None);
-        assert_eq!(normalize_selection("Jean-Marc Dupré".into()).as_deref(), Some("Jean-Marc Dupré"));
-    }
 
     /// Capture réelle d'une sélection dans une zone de texte créée par le test (session de
     /// l'utilisateur : scripts/test-interactive.ps1 -Filter capture_reelle -IncludeIgnored).

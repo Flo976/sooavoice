@@ -1512,7 +1512,7 @@ impl Boucle {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests_sonde {
     use super::*;
 

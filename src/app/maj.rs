@@ -16,12 +16,19 @@ pub(super) fn suivi() -> Suivi {
 }
 
 /// Dossier noté par l'installateur (`AppId` de installer\sooavoice.iss).
+#[cfg(windows)]
 fn inscrit() -> Option<PathBuf> {
     winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F0C3B0E-52C7-4B58-9E0B-6B1F6C1D8A41}_is1")
         .and_then(|k| k.get_value::<String, _>("InstallLocation"))
         .ok()
         .map(PathBuf::from)
+}
+
+/// Pas d'installateur : cette copie ne se remplace pas elle-même.
+#[cfg(not(windows))]
+fn inscrit() -> Option<PathBuf> {
+    None
 }
 
 /// L'installateur remplacerait-il bien cette copie ? Oui si elle est dans le dossier qu'il a noté, ou

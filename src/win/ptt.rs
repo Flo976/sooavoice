@@ -11,10 +11,9 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
+pub use super::commun::{DEFAULT_KEY, noms, parse_key};
 use crate::types::{AppEvent, EventSink};
 use crate::vad::{PttState, set_ptt};
-
-pub const DEFAULT_KEY: &str = "Ctrl droit";
 
 const POLL: Duration = Duration::from_millis(10);
 /// Appui plus court : touche effleurée, rien n'est envoyé.
@@ -22,32 +21,6 @@ const MIN_HOLD: Duration = Duration::from_millis(250);
 /// Le relâchement est signalé à l'App après ce délai : le micro, s'il n'a été ouvert que pour cette
 /// phrase, reste ouvert le temps de capter la fin du dernier mot (`vad::PTT_TAIL_MS`).
 const UP_DELAY: Duration = Duration::from_millis(400);
-
-/// Touches admises : (nom, code virtuel). Aucune ne tape de caractère.
-const KEYS: &[(&str, u16)] = &[
-    ("Ctrl droit", 0xA3),
-    ("Maj droite", 0xA1),
-    ("Windows droite", 0x5C),
-    ("Menu", 0x5D),
-    ("Pause", 0x13),
-    ("Arrêt défil", 0x91),
-    ("Inser", 0x2D),
-];
-
-/// Noms de toutes les touches admises, dans l'ordre proposé.
-pub fn noms() -> Vec<String> {
-    KEYS.iter().map(|(n, _)| n.to_string()).chain((13..=24).map(|f| format!("F{f}"))).collect()
-}
-
-/// Touche de ce nom (sans casse ni accents) : nom affiché et code virtuel. F13 à F24 aussi.
-pub fn parse_key(name: &str) -> Option<(String, u16)> {
-    let n = crate::voicecmd::normalize(name);
-    if let Some((label, vk)) = KEYS.iter().find(|(k, _)| crate::voicecmd::normalize(k) == n) {
-        return Some((label.to_string(), *vk));
-    }
-    let f: u16 = n.strip_prefix('f')?.parse().ok()?;
-    (13..=24).contains(&f).then(|| (format!("F{f}"), 0x70 + f - 1))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -157,18 +130,6 @@ impl Drop for PttKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn noms_de_touches() {
-        assert_eq!(parse_key(DEFAULT_KEY), Some(("Ctrl droit".into(), 0xA3)));
-        assert_eq!(parse_key("CTRL DROIT").map(|k| k.1), Some(0xA3));
-        assert_eq!(parse_key("arret defil").map(|k| k.1), Some(0x91));
-        assert_eq!(parse_key("f13"), Some(("F13".into(), 0x7C)));
-        assert_eq!(parse_key("F24").map(|k| k.1), Some(0x87));
-        for n in ["", "a", "F5", "Ctrl", "Espace"] {
-            assert_eq!(parse_key(n), None, "{n}");
-        }
-    }
 
     #[test]
     fn suivi_de_la_touche() {

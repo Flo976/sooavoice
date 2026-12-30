@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
+pub use super::commun::{Detection, Source, UNKNOWN_REMOTE};
 use crate::types::ActiveScreen;
 
 /// Exécutables du serveur Synergy (et de ses forks, même mécanique de fenêtre).
@@ -54,42 +55,6 @@ const SYNERGY_LOCAL_JSON: &str = r"C:\ProgramData\Synergy\config\local.json";
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
 /// Tolérance autour du centre de l'écran principal (arrondis DPI).
 const CENTER_TOLERANCE: i32 = 3;
-/// Nom affiché quand la machine distante n'a pas pu être identifiée.
-pub const UNKNOWN_REMOTE: &str = "autre machine";
-
-/// D'où vient la décision (journal, historique de mise au point).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Source {
-    /// Aucun serveur Synergy en cours : écran local.
-    NoSynergy,
-    /// Journal de Synergy à jour.
-    Log,
-    /// Fenêtre de Synergy visible au centre de l'écran.
-    DeskWindow,
-    /// Curseur caché, au centre de l'écran.
-    HiddenCursor,
-    /// Aucun signe de départ du curseur : écran local.
-    Default,
-}
-
-impl Source {
-    pub fn label(self) -> &'static str {
-        match self {
-            Source::NoSynergy => "Synergy absent",
-            Source::Log => "journal Synergy",
-            Source::DeskWindow => "fenêtre SynergyDesk",
-            Source::HiddenCursor => "curseur caché au centre",
-            Source::Default => "curseur sur Windows",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Detection {
-    pub screen: ActiveScreen,
-    pub source: Source,
-}
-
 /// Écran qui reçoit le clavier maintenant (quelques millisecondes : à appeler au besoin).
 pub fn active_screen() -> Detection {
     let servers = server_processes();

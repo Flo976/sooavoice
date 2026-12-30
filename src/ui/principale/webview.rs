@@ -379,7 +379,7 @@ impl Navigateur {
 
     /// Couleur du navigateur avant le premier dessin de la page.
     fn fond(&self, c: &ICoreWebView2Controller) {
-        let f = super::fenetre::fond(self.sombre.get());
+        let f = super::cadre::fond(self.sombre.get());
         // SAFETY : objet COM vivant sur son fil.
         if let Ok(c) = c.cast::<ICoreWebView2Controller2>() {
             let _ = unsafe { c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: f.0, G: f.1, B: f.2 }) };

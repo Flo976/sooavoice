@@ -10,13 +10,20 @@
 //!
 //! Rien n'est envoyé à part la requête : ni identifiant, ni version, ni réglage.
 
+#[cfg(not(windows))]
+mod absent;
+#[cfg(windows)]
 pub mod paquet;
 pub mod publication;
+#[cfg(windows)]
 pub mod relais;
+#[cfg(windows)]
 pub mod reseau;
 pub mod suivi;
 pub mod version;
 
+#[cfg(not(windows))]
+pub use absent::{paquet, relais, reseau};
 use publication::Publication;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

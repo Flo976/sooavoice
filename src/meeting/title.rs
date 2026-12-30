@@ -185,6 +185,7 @@ fn strip_suffix_words(raw: &str, words: &[&str]) -> String {
 // ======================================================================= Windows
 
 /// Titre de la réunion à partir des fenêtres ouvertes (premier plan d'abord), ou `DEFAULT_TITLE`.
+#[cfg(windows)]
 pub fn detect_meeting_title() -> String {
     use windows::Win32::Foundation::{HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible};
@@ -234,6 +235,13 @@ pub fn detect_meeting_title() -> String {
     found.unwrap_or_else(|| DEFAULT_TITLE.to_string())
 }
 
+/// Lecture des fenêtres ouvertes pas encore portée : titre par défaut.
+#[cfg(not(windows))]
+pub fn detect_meeting_title() -> String {
+    DEFAULT_TITLE.to_string()
+}
+
+#[cfg(windows)]
 fn window_text(hwnd: windows::Win32::Foundation::HWND) -> String {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
     // SAFETY : tampon local de la taille demandée.

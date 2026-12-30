@@ -5,6 +5,8 @@
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 
+pub use super::commun::demande_la_fenetre;
+
 pub const TACHE: &str = "Sooavoice (administrateur)";
 
 /// Ce lancement est-il à confier à la tâche ? La tâche lance `sooavoice.exe run`, jamais relayé
@@ -47,13 +49,6 @@ pub fn relayer(args: &[String]) -> bool {
     lancee
 }
 
-/// Ce lancement vient-il de l'utilisateur (menu Démarrer, bureau) ? Il ouvre alors la grande
-/// fenêtre. Pas le démarrage de Windows (`--autostart`), ni la tâche administrateur (`run`), ni la
-/// relance après un plantage.
-pub fn demande_la_fenetre(args: &[String]) -> bool {
-    args.is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,14 +64,5 @@ mod tests {
         assert!(!a_relayer(&a(&["quitter"]), i, i, false));
         assert!(!a_relayer(&a(&[]), i, i, true), "déjà administrateur");
         assert!(!a_relayer(&a(&[]), autre, i, false), "version de développement");
-    }
-
-    #[test]
-    fn seul_un_lancement_par_l_utilisateur_ouvre_la_fenetre() {
-        let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert!(demande_la_fenetre(&a(&[])));
-        assert!(!demande_la_fenetre(&a(&["--autostart"])));
-        assert!(!demande_la_fenetre(&a(&["run"])), "lancé par la tâche, peut-être au démarrage de Windows");
-        assert!(!demande_la_fenetre(&a(&["--apres-plantage=3221226505"])));
     }
 }

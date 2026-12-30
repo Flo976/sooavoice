@@ -1,7 +1,6 @@
 //! Fenêtre au premier plan, processus cible, élévation (UIPI) et état des touches de modification.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -22,6 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::Foundation::HWND;
 use windows::core::PWSTR;
 
+use super::commun::focus_de_page;
+pub use super::commun::{CHAMP_DE_PAGE, CURSEUR_DE_PAGE, TargetDetails, est_focus_de_page, wait_modifiers_released};
 use crate::types::{NotTypedReason, WindowInfo};
 
 /// Vrai pour les fenêtres du shell où il ne faut jamais taper.
@@ -44,24 +45,6 @@ const SHELL_CLASSES: &[&str] = &[
 /// (bouton flottant, fenêtre cachée de l'icône et de ses menus…) sont refusées.
 const OWN_EDITABLE_CLASSES: &[&str] = &["SooavoiceDialog", "Edit"];
 
-/// Fenêtre à page web (la grande, ou la fin de réunion) dont un champ de texte a le curseur, dit par
-/// sa page : on peut y dicter. 0 : aucune.
-pub static CHAMP_DE_PAGE: AtomicIsize = AtomicIsize::new(0);
-/// Change chaque fois que le curseur va dans un autre champ d'une page, ou ailleurs dans le même.
-pub static CURSEUR_DE_PAGE: AtomicIsize = AtomicIsize::new(0);
-
-/// Pour Windows, une page n'est qu'un contrôle, le même pour tous ses champs. Ce faux contrôle, un par
-/// place du curseur, fait voir ses changements comme dans un dialogue. Aucune fenêtre n'a une
-/// valeur aussi basse.
-fn focus_de_page() -> isize {
-    isize::MIN + CURSEUR_DE_PAGE.load(Ordering::Relaxed)
-}
-
-/// Vrai pour un [`TargetDetails::focus`] qui n'est pas une fenêtre, mais un champ d'une page.
-pub fn est_focus_de_page(focus: isize) -> bool {
-    focus < isize::MIN / 2
-}
-
 /// Exécutables de terminaux : une phrase dictée qui y arrive peut être exécutée (une fin de ligne,
 /// un collage multiligne). Comparaison sans tenir compte de la casse.
 const TERMINAL_EXES: &[&str] = &[
@@ -82,20 +65,6 @@ const TERMINAL_CLASSES: &[&str] =
 pub fn is_terminal(process_name: &str, class: &str) -> bool {
     TERMINAL_EXES.iter().any(|e| process_name.eq_ignore_ascii_case(e))
         || TERMINAL_CLASSES.iter().any(|c| class.eq_ignore_ascii_case(c))
-}
-
-/// État de la cible au moment de taper, au-delà de `WindowInfo`.
-#[derive(Debug, Clone, Default)]
-pub struct TargetDetails {
-    /// Classe de la fenêtre au premier plan.
-    pub class: String,
-    /// Contrôle qui a le focus clavier dans le thread de la cible (0 = inconnu), ou place du curseur
-    /// dans une page de Sooavoice ([`est_focus_de_page`]).
-    pub focus: isize,
-    /// Un menu (contextuel, barre de menus, menu système) est ouvert dans ce thread.
-    pub in_menu: bool,
-    /// Grande fenêtre de Sooavoice, avec le curseur dans un champ de sa page.
-    pub champ_de_page: bool,
 }
 
 /// Classe Win32 d'une fenêtre.
@@ -197,20 +166,6 @@ pub fn foreground_window() -> Option<WindowInfo> {
 pub fn current_process_elevated() -> bool {
     // SAFETY : pseudo-handle du processus courant, jamais fermé.
     unsafe { token_elevated(GetCurrentProcess()) }.unwrap_or(Some(false)).unwrap_or(false)
-}
-
-/// Attend le relâchement de Ctrl, Alt, Maj, Win ; false si toujours enfoncés après `timeout`.
-pub fn wait_modifiers_released(timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if !modifiers_down() {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// Vrai si l'une des touches Ctrl, Alt, Maj ou Win est enfoncée (état physique asynchrone).

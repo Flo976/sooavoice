@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+pub use super::commun::RunKeyCheck;
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 
@@ -47,17 +48,6 @@ pub(crate) fn command_exe(cmd: &str) -> Option<std::path::PathBuf> {
         c.split_whitespace().next()?
     };
     (!exe.is_empty()).then(|| std::path::PathBuf::from(exe))
-}
-
-/// Que faire de la clé Run au lancement, l'option étant active.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunKeyCheck {
-    /// Elle désigne l'exe en cours : rien à faire.
-    Current,
-    /// Elle désigne un autre exe qui existe (installation de référence) : on n'y touche pas.
-    OtherExisting(std::path::PathBuf),
-    /// Elle désigne un exe disparu (déplacé, `cargo clean`) : on la réécrit avec l'exe en cours.
-    Missing(std::path::PathBuf),
 }
 
 /// Décision pure (testée) à partir de la commande inscrite et de l'exe courant.

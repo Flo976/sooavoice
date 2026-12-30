@@ -7,6 +7,7 @@
 //! défilement compris). La molette fait défiler la fenêtre survolée (réglage Windows par défaut).
 //! Redimensionnable ; fermer pendant la réunion la réduit (la réunion continue).
 
+pub use super::commun::{LiveSpeaker, MeetingUiAction, Phase};
 use crate::types::{AppEvent, EventSink};
 use crate::ui::paint::{self, ButtonStyle, Canvas, Icon, LINE, LINE_CENTER};
 use crate::ui::theme::{self, FontKind, Rgb, size, space};
@@ -40,13 +41,6 @@ const REMOTE_CHOICES: [u8; 6] = [0, 1, 2, 3, 4, 5];
 /// Deux phrases du même intervenant à moins de 20 s : même paragraphe.
 const SAME_TURN_S: i64 = 20;
 
-/// Intervenant affiché : 0 = moi, 1… = autres.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveSpeaker {
-    pub index: usize,
-    pub label: String,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 enum Line {
     /// `at` : début du paragraphe (affiché) ; `last` : dernière phrase ajoutée.
@@ -66,37 +60,6 @@ impl From<Line> for Block {
     fn from(line: Line) -> Self {
         Block { line, height: Cell::new(None) }
     }
-}
-
-/// Étape de la réunion vue par la fenêtre.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Phase {
-    Recording,
-    Paused,
-    /// Passe finale en cours (texte d'avancement).
-    Finalizing(String),
-    /// Écran de nommage ouvert.
-    Naming,
-    /// Transcription enregistrée dans ce dossier.
-    Done(std::path::PathBuf),
-    Failed(String),
-}
-
-/// Actions de la fenêtre, envoyées à l'App.
-#[derive(Debug, Clone, PartialEq)]
-pub enum MeetingUiAction {
-    Pause,
-    Resume,
-    Stop,
-    EditTitle,
-    TogglePin,
-    OpenFolder,
-    /// Fenêtre fermée après la réunion.
-    Closed,
-    /// Position et taille (pixels écran) à retenir.
-    Placed(i32, i32, i32, i32),
-    /// Nombre d'interlocuteurs distants annoncé (None = automatique).
-    Remote(Option<usize>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

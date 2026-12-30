@@ -1187,6 +1187,7 @@ mod tests {
     /// continue (silence injecté) quand rien ne joue. Rien n'est écrit.
     /// À lancer dans la session de l'utilisateur :
     /// scripts\test-interactive.ps1 -Filter audio::tests::loopback -IncludeIgnored -NoCapture
+    #[cfg(windows)]
     #[test]
     #[ignore = "joue un son discret sur la sortie par défaut"]
     fn loopback_capte_un_son_joue() {

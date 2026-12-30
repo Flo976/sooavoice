@@ -13,12 +13,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_INSERT, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 
+use super::commun::use_clipboard;
+pub use super::commun::{INPUT_LOCK, leave_in_clipboard, terminal_refusal, terminal_safe};
 use super::{clipboard, foreground};
 use crate::types::{ActiveScreen, InjectMode, InjectOutcome, InjectionSettings, NotTyped, NotTypedReason, WindowInfo};
-
-/// Une seule frappe simulée à la fois (sortie de la dictée, Ctrl+C de la capture de sélection,
-/// ordres simples du mode pilote).
-pub static INPUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Délai maximal d'attente de la lecture du presse-papiers par la cible après Ctrl+V.
 const PASTE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -78,21 +76,6 @@ pub fn inject_into(
     } else {
         type_unicode(&text, settings, target.hwnd)
     }
-}
-
-/// Texte pour un terminal : retours à la ligne et tabulations remplacés par une espace (« \r\n »
-/// compte pour une). Aucune touche Entrée n'est donc jamais envoyée à un terminal.
-pub fn terminal_safe(text: &str) -> Cow<'_, str> {
-    if !text.contains(['\n', '\r', '\t']) {
-        return Cow::Borrowed(text);
-    }
-    Cow::Owned(text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " "))
-}
-
-/// Refus « terminal » (`allow_terminals = false`, défaut).
-pub fn terminal_refusal(settings: &InjectionSettings, target: &WindowInfo, details: &foreground::TargetDetails) -> Option<NotTypedReason> {
-    (!settings.allow_terminals && foreground::is_terminal(&target.process_name, &details.class))
-        .then(|| NotTypedReason::Terminal(target.process_name.clone()))
 }
 
 /// Commande vocale « Sooa colle » : envoie Ctrl+V pour coller le contenu ACTUEL du presse-papiers,
@@ -259,15 +242,6 @@ pub fn send_backspaces(
         }
     }
     Ok(())
-}
-
-/// Vrai si ce texte doit passer par le presse-papiers selon le mode.
-pub(crate) fn use_clipboard(text: &str, settings: &InjectionSettings) -> bool {
-    match settings.mode {
-        InjectMode::Unicode => false,
-        InjectMode::Clipboard => true,
-        InjectMode::Auto => text.chars().count() > settings.paste_threshold_chars as usize,
-    }
 }
 
 /// Conversion pure texte → séquence INPUT (testable sans envoyer).
@@ -513,14 +487,6 @@ fn paste(text: &str, settings: &InjectionSettings, terminal: bool) -> InjectOutc
     InjectOutcome::Pasted
 }
 
-/// Laisse `text` (la phrase, ou ce qui n'a pas été tapé) dans le presse-papiers, sans
-/// restauration : le contenu précédent est remplacé, ce que dit le message de la bulle.
-pub fn leave_in_clipboard(text: &str, reason: NotTypedReason, typed_chars: usize, total_chars: usize) -> InjectOutcome {
-    let in_clipboard = clipboard::set_text_private(text).is_ok();
-    let total_chars = if total_chars == 0 { text.chars().count() } else { total_chars };
-    InjectOutcome::NotTyped(NotTyped { reason, typed_chars, total_chars, in_clipboard })
-}
-
 fn ms(v: u32) -> Duration {
     Duration::from_millis(v as u64)
 }
@@ -588,19 +554,6 @@ mod tests {
         assert_eq!(decode(&flat), units(t));
         // Taille 0 traitée comme 1.
         assert_eq!(plan_chunks("abc", 0).len(), 3);
-    }
-
-    #[test]
-    fn choix_du_mode() {
-        let mut s = InjectionSettings::default();
-        s.paste_threshold_chars = 5;
-        s.mode = InjectMode::Unicode;
-        assert!(!use_clipboard("phrase très longue", &s));
-        s.mode = InjectMode::Clipboard;
-        assert!(use_clipboard("a", &s));
-        s.mode = InjectMode::Auto;
-        assert!(!use_clipboard("ééééé", &s)); // 5 caractères (pas 10 octets)
-        assert!(use_clipboard("éééééé", &s));
     }
 
     #[test]

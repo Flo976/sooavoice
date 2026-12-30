@@ -461,7 +461,14 @@ fn supertonic(tts: &OfflineTts, sid: i32, vitesse: f32, phrase: &str) -> Result<
     Ok(Audio { echantillons: a.samples().to_vec(), frequence: a.sample_rate().max(1) as u32 })
 }
 
+/// Pas de voix du système hors de Windows : le message que donnerait un poste sans voix.
+#[cfg(not(windows))]
+fn windows_sapi(_vitesse: f32, _phrase: &str) -> Result<Audio> {
+    Err(anyhow!(crate::sys::pas_encore("voix du système")))
+}
+
 /// Voix française de Windows, rendue en mémoire : même lecture et même coupure que l'autre.
+#[cfg(windows)]
 fn windows_sapi(vitesse: f32, phrase: &str) -> Result<Audio> {
     use windows::Win32::Media::Audio::{WAVE_FORMAT_PCM, WAVEFORMATEX};
     use windows::Win32::Media::Speech::{

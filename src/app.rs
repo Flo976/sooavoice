@@ -203,6 +203,8 @@ pub struct CleanCtx {
     pub words: Arc<AtomicU32>,
     /// Contexte perdu : Ctrl+Retour arrière × N (désactivé par défaut).
     pub fallback_ctrl_backspace: bool,
+    /// Décide si l'on peut effacer (`win::effacement_permis`).
+    pub capacites: win::Capacites,
     /// Numéro d'activation de l'écoute (l'App l'incrémente à chaque mise en route).
     pub epoch: Arc<AtomicU64>,
     /// Gestes injectés des sous-commandes du pilote (voir [`Gestes`]), sur le même epoch.
@@ -230,6 +232,7 @@ impl CleanCtx {
             all_enabled,
             words,
             fallback_ctrl_backspace: settings.clean_fallback_ctrl_backspace,
+            capacites: win::capacites(),
             gestes: Arc::new(Gestes::new(epoch.clone())),
             epoch,
             typed: Mutex::new(TypedBuffer::default()),
@@ -567,7 +570,7 @@ fn lancer_correction(ctx: &OutputCtx, segment: u64, backend: BackendKind, auto: 
         return None;
     }
     // Sans suivi des frappes, impossible de savoir si le curseur a bougé : rien.
-    let capture = if userinput::active() {
+    let capture = if win::effacement_permis(cc.capacites).is_ok() && userinput::active() {
         let b = cc.buffer();
         b.a_corriger(&tctx).map(|(debut, reste)| {
             (b.text_in(&tctx).unwrap_or_default().to_string(), debut, reste.to_string(), b.segments_depuis(debut))
@@ -772,6 +775,7 @@ impl reecriture::Clavier for ClavierReel<'_> {
     }
 
     fn effacer(&mut self, n: usize) -> Result<(), (usize, NotTypedReason)> {
+        win::effacement_permis(self.cc.capacites).map_err(|r| (0, r))?;
         let hwnd = self.cible.as_ref().map_or(0, |w| w.hwnd);
         inject::send_backspaces(n, false, hwnd, self.injection)
     }
@@ -1291,6 +1295,10 @@ pub fn taper_en_direct(
     en_cours: &dyn Fn() -> bool,
 ) {
     let Some(cc) = ctx.clean.as_ref() else { return };
+    // Ce texte se reprend en effaçant.
+    if win::effacement_permis(cc.capacites).is_err() {
+        return;
+    }
     // Saisie en cours ailleurs (correction, pilote) : ce texte est sauté, le suivant le remplacera.
     let Ok(_guard) = INPUT_LOCK.try_lock() else { return };
     if !en_cours() || !userinput::active() {
@@ -2006,6 +2014,8 @@ fn run_clean_command(t: &Transcript, ctx: &OutputCtx, cc: &CleanCtx, cmd: Comman
                 SendResult::NoRelay => Err(NotTypedReason::RemoteNoRelay(name.clone())),
             };
         }
+        // Avant tout le reste, repli par Ctrl+Retour arrière compris.
+        win::effacement_permis(cc.capacites)?;
         if let Some(h) = ctx.only_into
             && h != hwnd
         {
@@ -5609,6 +5619,57 @@ mod tests {
         assert!(history.recent(10).unwrap().is_empty(), "rien dans l'historique");
         assert!(last.is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Règle d'effacement : « Fafao », réglage de repli activé et fenêtre inconnue (ou frappes non
+    /// suivies), donc aucun Retour arrière. Le refus vient avant tout le reste : sans lui, la réponse serait
+    /// celle du garde-fou de cet essai (aucune fenêtre ne correspond), et rien ne partirait non plus.
+    #[test]
+    fn fafao_sans_fenetre_connue_n_efface_rien() {
+        if synergy::active_screen().screen != ActiveScreen::Local {
+            eprintln!("curseur sur une autre machine : test non exécuté");
+            return;
+        }
+        let reglages = CommandSettings { clean_fallback_ctrl_backspace: true, ..CommandSettings::default() };
+        let essai = |c: win::Capacites, cmd| {
+            let cc = Arc::new(CleanCtx { capacites: c, ..CleanCtx::for_tests(&reglages) });
+            assert!(cc.fallback_ctrl_backspace);
+            let (tx, rx) = unbounded();
+            let ctx = OutputCtx {
+                pilot: None,
+                injection: InjectionSettings::default(),
+                history: None,
+                vocab: SharedVocab::default(),
+                log_text: false,
+                events: EventSink::detached(tx),
+                only_into: Some(-1),
+                paste: None,
+                relays: None,
+                remote_copy: Mutex::new(None),
+                clean: Some(cc.clone()),
+                correct: None,
+            };
+            run_clean_command(&transcript("Fafao.", false), &ctx, &cc, cmd, &mut None);
+            // La correction et la frappe en direct passent par ce clavier.
+            let mut k = ClavierReel { cc: &cc, injection: &ctx.injection, cible: None, details: Default::default(), presse_papiers: false };
+            let clavier = if win::effacement_permis(c).is_err() { reecriture::Clavier::effacer(&mut k, 3) } else { Ok(()) };
+            match rx.try_recv() {
+                Ok(AppEvent::Notify { text, .. }) => (text, clavier),
+                e => panic!("{e:?}"),
+            }
+        };
+        let tout = win::Capacites { fenetre_lisible: true, saisies_suivies: true, raccourcis_globaux: true, champ_lisible: true, icone_notification: true };
+        for c in [win::Capacites { fenetre_lisible: false, ..tout }, win::Capacites { saisies_suivies: false, ..tout }] {
+            for cmd in [Command::Clean { words: 5 }, Command::CleanAll] {
+                let (bulle, clavier) = essai(c, cmd);
+                assert!(bulle.contains(&NotTypedReason::InputTrackingOff.describe()), "{bulle}");
+                assert_eq!(clavier, Err((0, NotTypedReason::InputTrackingOff)));
+            }
+        }
+        // Tout est connu, comme sous Windows : la règle ne change rien, c'est la suite qui décide.
+        assert!(essai(tout, Command::Clean { words: 5 }).0.contains(&NotTypedReason::TestWindowLost.describe()));
+        #[cfg(windows)]
+        assert!(win::effacement_permis(win::capacites()).is_ok());
     }
 
     /// « Alefa » (et « Alpha ») : garde-fous complets de la touche Entrée.

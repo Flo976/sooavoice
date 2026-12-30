@@ -14,7 +14,7 @@
 //! La latence jusqu'au texte TAPÉ (le critère du MVP) est mesurée par `essai-saisie`, qui passe par
 //! `app::deliver` ; la frappe y ajoute quelques millisecondes.
 
-use crate::app::{self, OutputCtx, SharedVocab};
+use crate::app;
 use crate::audio::{self, AudioHandle};
 use crate::config::{self, Config};
 use crate::engine::{self, EngineHandle};
@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, unbounded};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Textes de test par défaut (sans nom de client), embarqués dans l'exe.
@@ -963,7 +963,10 @@ fn finish(p: &mut Pipeline, mode: &str, realtime: bool, source: &str, details: V
 /// zone de texte créée pour l'occasion (fermée ensuite). Vérifie que le texte reçu par la fenêtre
 /// est exactement celui envoyé (accents compris) et mesure pause → texte tapé.
 /// À lancer dans la session de l'utilisateur (pas en session 0).
+#[cfg(windows)]
 pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, collage: bool) -> Result<bool> {
+    use crate::app::{OutputCtx, SharedVocab};
+    use std::sync::Mutex;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1134,6 +1137,12 @@ pub fn essai_saisie(wav: &Path, reference: Option<&str>, opts: &BenchOpts, colla
         println!("WER contre la référence : {} ({e} / {} mots)", pct(e as f64 / rw.len().max(1) as f64), rw.len());
     }
     Ok(exact)
+}
+
+/// La zone de texte de l'essai est une fenêtre Win32.
+#[cfg(not(windows))]
+pub fn essai_saisie(_wav: &Path, _reference: Option<&str>, _opts: &BenchOpts, _collage: bool) -> Result<bool> {
+    bail!(crate::sys::pas_encore("essai de saisie"))
 }
 
 // ------------------------------------------------------------------ banc du moteur malgache

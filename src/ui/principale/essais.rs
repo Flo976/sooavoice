@@ -870,7 +870,7 @@ fn page_aller_retour() {
     f.montrer(&e);
     assert_eq!(f.js("document.activeElement.value"), "Kergu");
     // Le curseur a une place par champ et par clic : une commande vocale n'efface jamais ailleurs.
-    let ici = crate::types::WindowInfo { hwnd: f.fenetre().hwnd().0 as isize, pid: std::process::id(), process_name: String::new(), elevated: None };
+    let ici = crate::types::WindowInfo { hwnd: f.fenetre().id(), pid: std::process::id(), process_name: String::new(), elevated: None };
     let place = || {
         pump(150);
         let d = crate::win::foreground::target_details(&ici);

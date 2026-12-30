@@ -12,7 +12,9 @@ use crate::types::{AppEvent, BackendState, DeviceId, EventSink, MenuAction, Menu
 use crate::ui::icons;
 use crate::voix::VOIX;
 use anyhow::{Context, Result};
-use tray_icon::menu::{CheckMenuItem, ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
+#[cfg(windows)]
+use tray_icon::menu::ContextMenu;
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // Identifiants fixes des entrées (MenuId = chaîne).
@@ -452,6 +454,7 @@ impl Tray {
 
     /// Affiche le menu à une position écran (clic droit sur le bouton flottant).
     /// Limite connue : le menu Win32 met `owner_hwnd` au premier plan (focus de l'appli cible perdu).
+    #[cfg(windows)]
     pub fn show_menu_at(&self, owner_hwnd: isize, x: i32, y: i32) {
         use windows::Win32::Foundation::{HWND, RECT};
         use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -470,6 +473,11 @@ impl Tray {
         unsafe {
             self.built.menu.show_context_menu_for_hwnd(owner_hwnd, pos);
         }
+    }
+
+    #[cfg(not(windows))]
+    pub fn show_menu_at(&self, _proprietaire: isize, _x: i32, _y: i32) {
+        tracing::warn!("{}", crate::sys::pas_encore("menu du bouton flottant"));
     }
 }
 
@@ -511,14 +519,15 @@ fn construire(l: &Ligne) -> Result<Box<dyn IsMenuItem>> {
 }
 
 fn build_menu(menu: &MenuState) -> Result<Built> {
-    use windows::Win32::UI::WindowsAndMessaging::{HMENU, SetMenuDefaultItem};
     let lignes = lignes(menu);
     let m = Menu::new();
     for l in &lignes {
         m.append(&*construire(l)?)?;
     }
     // « Ouvrir Sooavoice » en gras, comme l'entrée principale des menus de Windows.
+    #[cfg(windows)]
     if let Some(i) = lignes.iter().position(|l| matches!(l, Ligne::Entree { id, .. } if id == ID_OUVRIR)) {
+        use windows::Win32::UI::WindowsAndMessaging::{HMENU, SetMenuDefaultItem};
         // SAFETY : menu vivant, position existante.
         let _ = unsafe { SetMenuDefaultItem(HMENU(m.hpopupmenu() as *mut core::ffi::c_void), i as u32, 1) };
     }
@@ -785,6 +794,7 @@ mod tests {
     }
 
     /// Le vrai menu Win32 suit la description, cases et textes compris (rien n'est affiché).
+    #[cfg(windows)]
     #[test]
     fn vrai_menu_mis_a_jour() {
         let etat = |b: &Built| -> Vec<(String, bool, bool)> {

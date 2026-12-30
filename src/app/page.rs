@@ -399,7 +399,7 @@ impl App {
     /// Choix d'un dossier par la fenêtre de Windows, sur son propre fil : elle bloque.
     fn choisir_dossier(&self, id: u64) -> Option<Reponse> {
         let Some(f) = &self.fenetre else { return Some(refus("")) };
-        let (proprietaire, depart, sink) = (f.hwnd().0 as isize, self.dossier_reunions(), self.sink.clone());
+        let (proprietaire, depart, sink) = (f.id(), self.dossier_reunions(), self.sink.clone());
         let r = std::thread::Builder::new().name("sv-dossier".into()).spawn(move || {
             let dossier = crate::sys::bureau::choisir_dossier(proprietaire, &depart);
             sink.send(AppEvent::Principale(Evenement::DossierChoisi { id, dossier }));

@@ -9,6 +9,7 @@
 //! cases à cocher = boutons `BS_OWNERDRAW` dessinés par `paint` (focusables au clavier : Tab,
 //! Espace, Entrée). Les formulaires s'affichent SANS prendre le focus : un clic dedans les active.
 
+pub use super::commun::{FormResult, NamingData, NamingResult, NamingSpeaker, REGROUP_CHOICES, VoiceprintRow};
 use crate::types::{AppEvent, EventSink};
 use crate::ui::paint::{self, ButtonStyle, Canvas, FOCUS_MARGIN, Icon, LINE, LINE_CENTER};
 use crate::ui::theme::{self, FontKind, Rgb, size, space};
@@ -38,76 +39,6 @@ const NAMING_H: i32 = 700;
 const ID_OK: i32 = 1; // IDOK
 const ID_CANCEL: i32 = 2; // IDCANCEL
 const ID_BASE: i32 = 100;
-
-// ======================================================================= données
-
-/// Un intervenant à nommer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct NamingSpeaker {
-    pub id: String,
-    /// « Intervenant 2 ».
-    pub label: String,
-    /// Couleur de l'intervenant (1, 2, 3…).
-    pub color_index: usize,
-    /// Nom proposé (voix reconnue) ou vide.
-    pub name: String,
-    /// Voix reconnue (nom, score).
-    pub matched: Option<(String, f32)>,
-    /// Meilleur score obtenu (même sous le seuil).
-    pub best_score: Option<f32>,
-    /// Empreinte calculée (sinon la case de mémorisation est désactivée).
-    pub has_embedding: bool,
-    pub excerpt: String,
-    /// Extrait audio disponible (avant suppression de l'audio temporaire).
-    pub can_listen: bool,
-    /// Temps de parole attribué (secondes).
-    pub speech_seconds: f64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct NamingData {
-    pub title: String,
-    /// « 52 min · 3 intervenants ».
-    pub summary: String,
-    pub speakers: Vec<NamingSpeaker>,
-    /// Nombre d'interlocuteurs distants imposé pour le regroupement affiché (None = automatique).
-    pub remote: Option<usize>,
-    /// Le regroupement peut être refait (« Ils étaient N »).
-    pub can_regroup: bool,
-}
-
-/// Nombres de personnes à distance proposés à l'écran de nommage (en plus d'« Auto »).
-pub const REGROUP_CHOICES: [usize; 4] = [1, 2, 3, 4];
-
-/// Résultat du nommage : (id, nom saisi, consentement à la mémorisation).
-#[derive(Debug, Clone, PartialEq)]
-pub struct NamingResult {
-    pub title: String,
-    pub entries: Vec<(String, String, bool)>,
-    /// Place de l'écran validé par son bouton : la suite s'ouvre là. None : écran fermé (croix, Échap),
-    /// l'utilisateur a voulu en rester là.
-    pub suite: Option<(i32, i32, i32, i32)>,
-}
-
-/// Ligne de la liste des empreintes.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VoiceprintRow {
-    pub id: String,
-    pub name: String,
-    pub detail: String,
-}
-
-/// Résultats des formulaires, envoyés à l'App.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FormResult {
-    Named(NamingResult),
-    Title(String),
-    /// Écouter l'extrait de cet intervenant.
-    Listen(String),
-    DeleteVoiceprint { id: String, name: String },
-    /// « Personnes à distance » (None = revenir au regroupement automatique), avec le titre déjà saisi.
-    Regroup { remote: Option<usize>, title: String },
-}
 
 // ======================================================================= description du formulaire
 

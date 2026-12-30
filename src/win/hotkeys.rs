@@ -7,10 +7,12 @@ use std::sync::{Mutex, Once};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, HKL, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW, ToUnicodeEx, VK_CONTROL,
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RMENU, VK_SHIFT,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use crate::types::{AppEvent, EventSink, HotkeyAction, HotkeySettings};
@@ -300,6 +302,7 @@ pub(crate) fn is_stolen_char(s: &str) -> bool {
 // ------------------------------------------------------------------ AltGr (Windows)
 
 /// Disposition de clavier de la fenêtre au premier plan (celle où l'utilisateur tape).
+#[cfg(windows)]
 fn active_layout() -> HKL {
     // SAFETY : lectures sans effet de bord.
     unsafe {
@@ -310,6 +313,7 @@ fn active_layout() -> HKL {
 }
 
 /// Caractère produit par la combinaison sur la disposition `hkl`, s'il y en a un.
+#[cfg(windows)]
 fn altgr_char(p: &ParsedHotkey, hkl: HKL) -> Option<String> {
     if !(p.ctrl && p.alt) || p.win {
         return None;
@@ -338,11 +342,18 @@ fn altgr_char(p: &ParsedHotkey, hkl: HKL) -> Option<String> {
     is_stolen_char(&s).then_some(s)
 }
 
+#[cfg(windows)]
 fn check_altgr(p: &ParsedHotkey) -> Result<(), HotkeyError> {
     match altgr_char(p, active_layout()) {
         Some(c) => Err(HotkeyError::AltGrConflict(format!("{} donne « {c} »", p.display()))),
         None => Ok(()),
     }
+}
+
+/// Ctrl+Alt n'y vaut pas AltGr : aucun caractère n'est volé.
+#[cfg(not(windows))]
+fn check_altgr(_: &ParsedHotkey) -> Result<(), HotkeyError> {
+    Ok(())
 }
 
 // ------------------------------------------------------------------ enregistrement
@@ -632,6 +643,7 @@ mod tests {
         assert!(!is_stolen_char(""));
     }
 
+    #[cfg(windows)]
     #[test]
     fn altgr_ignore_sans_ctrl_alt() {
         let p = parse_hotkey("Ctrl+Shift+E").unwrap();
@@ -641,6 +653,7 @@ mod tests {
     }
 
     /// Dépend de la disposition active : vérifié seulement sur un clavier français (0x040C).
+    #[cfg(windows)]
     #[test]
     fn altgr_azerty() {
         let hkl = active_layout();

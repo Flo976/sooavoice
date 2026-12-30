@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Sender, bounded, unbounded};
 use tracing::{info, warn};
 
+pub use super::commun::Absent;
+
 /// Délai d'une vérification (le dictionnaire est chargé à l'ouverture, par un premier mot).
 const DELAI_MOT: Duration = Duration::from_millis(300);
 /// Une réponse plus lente que ceci compte dans le budget des réponses lentes.
@@ -146,15 +148,6 @@ impl sooavoice_correcteur::Dictionnaire for Patient {
         let r = self.dictionnaire.demander(mot, DELAI_PATIENT);
         self.muet.store(r.is_none(), Relaxed);
         r.flatten()
-    }
-}
-
-/// Pas de dictionnaire fr-FR sur ce poste : ne sait rien, donc rien n'est appris.
-pub struct Absent;
-
-impl sooavoice_correcteur::Dictionnaire for Absent {
-    fn est_francais(&self, _: &str) -> Option<bool> {
-        None
     }
 }
 

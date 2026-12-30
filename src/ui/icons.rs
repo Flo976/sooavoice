@@ -157,10 +157,17 @@ fn base_fill(status: &UiStatus) -> Fill {
 
 /// Taille des petites icônes de Windows (zone de notification) au DPI système : 16 à 100 %,
 /// 20 à 125 %, 24 à 150 %, 32 à 200 %. L'icône est dessinée à cette taille exacte (net).
+#[cfg(windows)]
 pub fn tray_size() -> u32 {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
     let s = unsafe { GetSystemMetrics(SM_CXSMICON) };
     if s <= 0 { 16 } else { (s as u32).clamp(16, 64) }
+}
+
+/// Ailleurs, le système met l'icône à sa taille : on la lui donne assez grande pour un écran dense.
+#[cfg(not(windows))]
+pub fn tray_size() -> u32 {
+    64
 }
 
 /// RGBA pour tray_icon::Icon::from_rgba, à la taille des petites icônes de Windows.
@@ -798,6 +805,7 @@ mod tests {
     /// Planche d'aperçu : chaque état aux tailles natives 16/20/24/32 puis agrandi (×6, ×4), sur
     /// barre des tâches claire et sombre ; bouton flottant (48 et 72 px, normal et enfoncé).
     /// target\\apercus\\icones.png et bouton-flottant.png. Aucune fenêtre.
+    #[cfg(windows)]
     #[test]
     #[ignore = "écrit des PNG d'aperçu dans target\\apercus"]
     fn apercu_icones() {
