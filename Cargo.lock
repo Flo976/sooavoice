@@ -3557,6 +3557,7 @@ dependencies = [
 name = "sooavoice-correcteur"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
 ]
@@ -3609,6 +3610,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "sooavoice-linux",
  "sooavoice-proto",
  "x11rb",
  "zbus",
