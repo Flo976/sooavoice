@@ -488,9 +488,18 @@ impl Hotkeys {
     /// sinon celles de Sooavoice agiraient au lieu d'arriver dans la page.
     pub fn suspendre(&mut self) {
         if !std::mem::replace(&mut self.suspendus, true) {
-            for h in self.active.values() {
-                let _ = self.manager.unregister(*h);
-            }
+            self.rendre(self.active.values().copied());
+        }
+    }
+
+    /// Rend ces combinaisons au système, tout de suite.
+    fn rendre(&self, raccourcis: impl Iterator<Item = HotKey>) {
+        for h in raccourcis {
+            let _ = self.manager.unregister(h);
+            // global-hotkey laisse sa demande dans le tampon de la connexion X11 : elle ne part qu'avec
+            // la suivante. Une seconde, sans effet par elle-même, l'emporte.
+            #[cfg(target_os = "linux")]
+            let _ = self.manager.unregister(h);
         }
     }
 
@@ -544,9 +553,8 @@ impl Hotkeys {
             return self.set_all(&[(action, spec)]);
         }
         self.reprendre();
-        if let Some(old) = self.active.remove(&action) {
-            let _ = self.manager.unregister(old);
-        }
+        let ancien = self.active.remove(&action);
+        self.rendre(ancien.into_iter());
         self.publish();
         Ok(())
     }
@@ -671,6 +679,15 @@ mod tests {
         }
     }
 
+    /// F13 à F24 n'ont pas de touche dans un clavier X11 ordinaire : ailleurs que sous Windows, F1 à F10.
+    fn rare(s: &str) -> String {
+        if cfg!(windows) {
+            return s.into();
+        }
+        let ici = [("F17", "F7"), ("F18", "F8"), ("F19", "F9"), ("F20", "F10"), ("F21", "F1"), ("F22", "F2"), ("F23", "F3"), ("F24", "F4")];
+        ici.iter().fold(s.to_string(), |s, (a, b)| s.replace(a, b))
+    }
+
     /// Enregistre de vrais raccourcis système (combinaisons rares, retirées à la fin).
     #[test]
     fn enregistrement_et_retour_arriere() {
@@ -681,15 +698,15 @@ mod tests {
         }
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut a = Hotkeys::new(EventSink::detached(tx.clone())).unwrap();
-        let s1 = HotkeySettings { toggle: "Ctrl+Alt+Shift+F21".into(), add_selection: "Ctrl+Alt+Shift+F22".into() };
+        let s1 = HotkeySettings { toggle: rare("Ctrl+Alt+Shift+F21"), add_selection: rare("Ctrl+Alt+Shift+F22") };
         a.apply(&s1).unwrap();
         assert_eq!(a.active.len(), 2);
 
         // Une 2e instance ne peut pas prendre F21 : erreur, et elle garde son état précédent.
         let mut b = Hotkeys::new(EventSink::detached(tx)).unwrap();
-        let s_ok = HotkeySettings { toggle: "Ctrl+Alt+Shift+F23".into(), add_selection: "Ctrl+Alt+Shift+F24".into() };
+        let s_ok = HotkeySettings { toggle: rare("Ctrl+Alt+Shift+F23"), add_selection: rare("Ctrl+Alt+Shift+F24") };
         b.apply(&s_ok).unwrap();
-        let s_clash = HotkeySettings { toggle: "Ctrl+Alt+Shift+F20".into(), add_selection: "Ctrl+Alt+Shift+F21".into() };
+        let s_clash = HotkeySettings { toggle: rare("Ctrl+Alt+Shift+F20"), add_selection: rare("Ctrl+Alt+Shift+F21") };
         let err = b.apply(&s_clash).unwrap_err();
         assert!(matches!(err, HotkeyError::AlreadyRegistered(_)), "{err}");
         let kept: Vec<String> = {
@@ -698,10 +715,10 @@ mod tests {
             v
         };
         assert_eq!(kept.len(), 2, "anciens raccourcis non rétablis : {kept:?}");
-        assert!(kept.iter().any(|k| k.contains("F23")) && kept.iter().any(|k| k.contains("F24")));
+        assert!(kept.iter().any(|k| k.contains(&rare("F23"))) && kept.iter().any(|k| k.contains(&rare("F24"))));
 
         // Deux raccourcis identiques : refusés avant tout enregistrement.
-        let same = HotkeySettings { toggle: "Ctrl+Alt+Shift+F20".into(), add_selection: "ctrl+shift+alt+f20".into() };
+        let same = HotkeySettings { toggle: rare("Ctrl+Alt+Shift+F20"), add_selection: rare("Ctrl+Shift+Alt+F20").to_lowercase() };
         assert!(matches!(b.apply(&same), Err(HotkeyError::Parse(_))));
         drop(b);
         drop(a);
@@ -718,7 +735,8 @@ mod tests {
         let mut a = Hotkeys::new(EventSink::detached(tx)).unwrap();
         let autre = GlobalHotKeyManager::new().unwrap();
         let hk = |s: &str| parse_hotkey(s).unwrap().hotkey();
-        let (x, y, z) = ("Ctrl+Shift+Win+F17", "Ctrl+Shift+Win+F18", "Ctrl+Shift+Win+F19");
+        let [x, y, z, libre] = ["F17", "F18", "F19", "F20"].map(|f| rare(&format!("Ctrl+Shift+Win+{f}")));
+        let (x, y, z) = (x.as_str(), y.as_str(), z.as_str());
         a.set_extra(HotkeyAction::MeetingToggle, x).unwrap();
         a.set_extra(HotkeyAction::MeetingPause, y).unwrap();
         autre.register(hk(z)).unwrap();
@@ -727,7 +745,7 @@ mod tests {
             assert!(autre.register(hk(x)).is_err(), "ancien raccourci perdu : {quoi}");
         }
         // Tous ou aucun.
-        assert!(a.set_all(&[(HotkeyAction::MeetingToggle, "Ctrl+Shift+Win+F20"), (HotkeyAction::MeetingPause, z)]).is_err());
+        assert!(a.set_all(&[(HotkeyAction::MeetingToggle, &libre), (HotkeyAction::MeetingPause, z)]).is_err());
         assert_eq!(a.active[&HotkeyAction::MeetingToggle], hk(x));
         // Un échange entre deux actions n'est pas un conflit.
         a.set_all(&[(HotkeyAction::MeetingToggle, y), (HotkeyAction::MeetingPause, x)]).unwrap();
