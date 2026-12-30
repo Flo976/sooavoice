@@ -4,7 +4,7 @@
 #   scripts/linux/bac.sh --son --lire DOSSIER_DU_PROGRAMME --lire VOIX --ecrire CAPTURES -- \
 #       crates/sooavoice-linux/essais/wayland.sh mutter \
 #       crates/sooavoice-linux/essais/application-wayland.sh PROGRAMME VOIX CAPTURES
-# Demande la commande « basculer » (main.rs et app.rs). Avec kwin ou sway à la place de mutter : lancement, bouton, bulles et arrêt seulement, le faux portail ne
+# Avec kwin ou sway à la place de mutter : lancement, bouton, bulles et arrêt seulement, le faux portail ne
 # sachant pas y taper.
 # VOIX : voir scripts/linux/essai-complet.sh. Code de sortie : 0 si tout est réussi, 1 sinon.
 set -u
