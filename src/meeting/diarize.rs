@@ -5,14 +5,38 @@
 //! - Empreinte d'un intervenant : moyenne des empreintes de ses tours de parole
 //!   (`SpeakerEmbeddingExtractor`, même modèle), pour l'appariement aux voix mémorisées.
 //!
-//! La DLL `sherpa-onnx-c-api.dll` est chargée en différé : [`sherpa_status`] doit réussir
-//! avant tout appel (sinon le premier appel ferait planter le processus).
+//! Windows : la DLL `sherpa-onnx-c-api.dll` est chargée en différé, [`sherpa_status`] doit réussir
+//! avant tout appel (sinon le premier appel ferait planter le processus). Linux et macOS : elle est
+//! chargée au démarrage du programme, qui ne s'ouvre pas sans elle.
 
 use anyhow::{Result, anyhow, bail};
 use std::path::{Path, PathBuf};
 
-pub const SHERPA_DLL: &str = "sherpa-onnx-c-api.dll";
-pub const ORT_DLL: &str = "onnxruntime.dll";
+/// Bibliothèques livrées, dans l'ordre de chargement. Hors de Windows, celle de sherpa trouve elle-même
+/// son onnxruntime, dont le nom de fichier porte parfois une version.
+const BIBLIOTHEQUES: &[&str] = if cfg!(windows) {
+    &["onnxruntime.dll", "sherpa-onnx-c-api.dll"]
+} else if cfg!(target_os = "macos") {
+    &["libsherpa-onnx-c-api.dylib"]
+} else {
+    &["libsherpa-onnx-c-api.so"]
+};
+
+/// Dossiers où les chercher, pour un programme rangé dans `dir`.
+fn dossiers_livres(dir: &Path, mac: bool) -> Vec<PathBuf> {
+    let mut dirs = vec![dir.to_path_buf()];
+    if mac && let Some(contents) = dir.parent() {
+        // Contents/MacOS/sooavoice → Contents/Frameworks, comme le chemin posé par build.rs.
+        dirs.push(contents.join("Frameworks"));
+    }
+    // Programmes d'essai (target/release/deps) : dans le dossier parent.
+    if dir.file_name().is_some_and(|n| n == "deps")
+        && let Some(p) = dir.parent()
+    {
+        dirs.push(p.to_path_buf());
+    }
+    dirs
+}
 
 /// Charge sherpa-onnx et SON onnxruntime depuis le dossier de l'exécutable (sinon : raison).
 ///
@@ -26,25 +50,23 @@ pub fn sherpa_status() -> Result<(), String> {
     static OK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     OK.get_or_init(|| {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let dir = exe.parent().ok_or("dossier de l'exécutable inconnu")?.to_path_buf();
-        // Binaires de test (target\release\deps) : DLL dans le dossier parent.
-        let mut dirs = vec![dir.clone()];
-        if dir.file_name().is_some_and(|n| n == "deps")
-            && let Some(p) = dir.parent()
-        {
-            dirs.push(p.to_path_buf());
-        }
-        let found = dirs.into_iter().find(|d| d.join(ORT_DLL).is_file() && d.join(SHERPA_DLL).is_file()).ok_or_else(|| {
-            format!("{ORT_DLL} et {SHERPA_DLL} introuvables à côté de l'exécutable (relancer scripts\\build.ps1 puis scripts\\install.ps1)")
-        })?;
-        for name in [ORT_DLL, SHERPA_DLL] {
-            // La DLL reste chargée pour la durée du processus.
-            crate::sys::processus::charger_bibliotheque(&found.join(name).to_string_lossy())
-                .map_err(|e| format!("chargement de {name} : {e}"))?;
-        }
-        Ok(())
+        let dir = exe.parent().ok_or("dossier de l'exécutable inconnu")?;
+        charger_depuis(&dossiers_livres(dir, cfg!(target_os = "macos")))
     })
     .clone()
+}
+
+fn charger_depuis(dirs: &[PathBuf]) -> Result<(), String> {
+    let found = dirs.iter().find(|d| BIBLIOTHEQUES.iter().all(|n| d.join(n).is_file())).ok_or_else(|| {
+        let refaire = if cfg!(windows) { "relancer scripts\\build.ps1 puis scripts\\install.ps1" } else { "réinstallez Sooavoice" };
+        format!("{} introuvables à côté de l'exécutable ({refaire})", BIBLIOTHEQUES.join(" et "))
+    })?;
+    for name in BIBLIOTHEQUES {
+        // La bibliothèque reste chargée pour la durée du processus.
+        crate::sys::processus::charger_bibliotheque(&found.join(name).to_string_lossy())
+            .map_err(|e| format!("chargement de {name} : {e}"))?;
+    }
+    Ok(())
 }
 
 /// Tour de parole d'un intervenant (secondes de piste).
@@ -72,7 +94,7 @@ pub struct DiarSettings {
 
 fn model_str(p: &Path) -> Result<String> {
     if !p.is_file() {
-        bail!("modèle introuvable : {} (lancer scripts\\fetch-models.ps1)", p.display());
+        bail!("modèle introuvable : {} ({})", p.display(), crate::engine::OBTENIR_LES_MODELES);
     }
     // sherpa-onnx ouvre les fichiers avec la page de code ANSI : nom court 8.3 si accents.
     crate::win::ansi_safe_path(p)
@@ -168,6 +190,34 @@ pub fn renumber(mut turns: Vec<Turn>) -> Vec<Turn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Les bibliothèques de sherpa-onnx, copiées à côté du programme par la compilation, se chargent.
+    #[test]
+    fn bibliotheques_livrees_chargees() {
+        assert_eq!(sherpa_status(), Ok(()));
+        let d = std::env::temp_dir().join(format!("sooavoice-test-sherpa-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let e = charger_depuis(std::slice::from_ref(&d)).unwrap_err();
+        assert!(e.contains(BIBLIOTHEQUES[0]) && e.contains("introuvables"), "{e}");
+        // Présentes, mais pas de vraies bibliothèques. Pas sous Windows, qui pourrait ouvrir une fenêtre.
+        #[cfg(unix)]
+        {
+            for n in BIBLIOTHEQUES {
+                std::fs::write(d.join(n), "texte").unwrap();
+            }
+            assert!(charger_depuis(std::slice::from_ref(&d)).unwrap_err().starts_with("chargement de"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dossiers_des_bibliotheques() {
+        let app = Path::new("Sooavoice.app").join("Contents");
+        assert_eq!(dossiers_livres(&app.join("MacOS"), true), [app.join("MacOS"), app.join("Frameworks")]);
+        assert_eq!(dossiers_livres(Path::new("app"), false), [PathBuf::from("app")]);
+        let cible = Path::new("target").join("release");
+        assert_eq!(dossiers_livres(&cible.join("deps"), false), [cible.join("deps"), cible]);
+    }
 
     #[test]
     fn renumerotation_ordre_de_parole() {
