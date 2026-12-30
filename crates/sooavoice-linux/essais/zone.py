@@ -70,6 +70,9 @@ def commande(nom, arg):
         tampon.select_range(tampon.get_iter_at_offset(int(b)), tampon.get_iter_at_offset(int(a)))
     elif nom == "copier":
         presse.set_text(arg, -1)
+    elif nom == "lire-dans":
+        # Un gestionnaire de presse-papiers qui lit après un délai, sans rien coller.
+        GLib.timeout_add(int(arg), lambda: presse.request_text(lambda *_: None))
     elif nom == "copier-image":
         image = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, False, 8, 40, 30)
         image.fill(0x12345600)

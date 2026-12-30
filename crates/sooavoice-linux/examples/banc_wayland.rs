@@ -273,6 +273,13 @@ mod linux {
         let o = presse_papiers::offrir("perdu").unwrap();
         b().touche(inconnue(), Touche::Coller, 1).unwrap();
         assert!(!o.attendre_lecture(Instant::now() + Duration::from_secs(1)));
+        // Un gestionnaire lit un peu après la copie, et la fenêtre ne colle rien : toujours pas de preuve.
+        pause(400);
+        let o = presse_papiers::offrir("perdu aussi").unwrap();
+        z.zone("lire-dans", "200");
+        b().touche(inconnue(), Touche::Coller, 1).unwrap();
+        assert!(!o.attendre_lecture(Instant::now() + Duration::from_secs(1)), "lecteur tardif pris pour l'application");
+        assert_eq!(presse_papiers::lire().unwrap().as_deref(), Some("perdu aussi"));
         z.zone("focus", "texte");
     }
 

@@ -6,7 +6,7 @@
 # Avec le programme d'essai de l'application (application.sh), un essai par lancement :
 #   … wayland.sh mutter PROGRAMME --include-ignored --nocapture --exact win::inject::essais::wayland::dictee_sous_wayland
 #   … wayland.sh kwin   PROGRAMME --include-ignored --nocapture --exact win::inject::essais::wayland::sans_portail
-# mutter, kwin_wayland, sway et Xwayland viennent de BAC_OUTILS.
+# mutter, kwin_wayland, sway et Xwayland viennent de BAC_OUTILS : outils-wayland.sh prépare ce dossier.
 set -eu
 [ "${BAC:-}" = 1 ] || { echo "wayland.sh : à lancer par scripts/linux/bac.sh" >&2; exit 2; }
 SOOAVOICE_ESSAIS=$(dirname "$(realpath "$0")")

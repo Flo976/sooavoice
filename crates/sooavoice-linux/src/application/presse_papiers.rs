@@ -6,8 +6,8 @@
 //! lisent tout dès la copie, ne comptent pas.
 //!
 //! Sous Wayland, par le protocole « data control » si le bureau l'a (KDE), sinon par XWayland, que GNOME
-//! relie au reste. On n'y voit pas qui lit : la preuve est une lecture après la demande de collage, une fois
-//! les gestionnaires servis.
+//! relie au reste. On n'y voit pas qui lit : l'indice est une lecture après la demande de collage, une fois
+//! les gestionnaires servis. Un gestionnaire qui lirait plus tard, sans que l'application colle, le fausserait.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,8 +32,8 @@ pub(super) const LIMITE: usize = 64 * 1024 * 1024;
 /// Réponse attendue d'un programme qui tient le presse-papiers.
 const REPONSE: Duration = Duration::from_millis(1000);
 /// Sans aucune lecture pendant ce temps, les gestionnaires de presse-papiers ont fini.
-const CALME: Duration = Duration::from_millis(100);
-const CALME_MAX: Duration = Duration::from_millis(600);
+const CALME: Duration = Duration::from_millis(300);
+const CALME_MAX: Duration = Duration::from_millis(900);
 
 /// Un contenu dans une de ses formes.
 #[derive(Clone)]
@@ -576,8 +576,9 @@ mod tests {
         let il_y_a = |ms| t.checked_sub(Duration::from_millis(ms));
         assert_eq!(a_attendre(None, t), None);
         assert!(a_attendre(il_y_a(0), t).is_some_and(|d| d <= CALME && d > CALME / 2));
-        assert_eq!(a_attendre(il_y_a(150), t), None);
-        assert_eq!(a_attendre(il_y_a(0), il_y_a(700).unwrap()), None, "lectures sans fin : on n'attend plus");
+        assert!(a_attendre(il_y_a(150), t).is_some(), "un gestionnaire peut lire un peu après la copie");
+        assert_eq!(a_attendre(il_y_a(400), t), None);
+        assert_eq!(a_attendre(il_y_a(0), il_y_a(1000).unwrap()), None, "lectures sans fin : on n'attend plus");
     }
 
     #[test]

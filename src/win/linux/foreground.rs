@@ -44,7 +44,7 @@ pub(super) fn inconnue(process_name: &str, class: &str) -> bool {
     process_name.is_empty() && (class.is_empty() || class == FENETRE_INCONNUE)
 }
 
-pub(super) fn sous_wayland() -> bool {
+pub(crate) fn sous_wayland() -> bool {
     *session() == Session::Portail
 }
 

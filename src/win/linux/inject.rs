@@ -17,6 +17,9 @@ use crate::types::{ActiveScreen, InjectMode, InjectOutcome, InjectionSettings, N
 
 /// Délai maximal d'attente de la lecture du presse-papiers par la cible après Ctrl+V.
 const LECTURE: Duration = Duration::from_secs(3);
+/// Sous Wayland, le lecteur est inconnu : plus l'attente est longue, plus un gestionnaire de presse-papiers
+/// risque d'être pris pour l'application. Dépassée, la phrase reste au presse-papiers.
+const LECTURE_WAYLAND: Duration = Duration::from_millis(1500);
 
 fn ms(v: u32) -> Duration {
     Duration::from_millis(v as u64)
@@ -130,7 +133,7 @@ fn coller(text: &str, settings: &InjectionSettings, cible: isize, maj: bool) -> 
     if let Err(r) = presser(cible, touche_coller(maj)) {
         return echec(r);
     }
-    if !offre.attendre_lecture(Instant::now() + LECTURE) {
+    if !offre.attendre_lecture(Instant::now() + if foreground::sous_wayland() { LECTURE_WAYLAND } else { LECTURE }) {
         return echec(NotTypedReason::PasteUnconfirmed);
     }
     // Des applications lisent plusieurs fois.

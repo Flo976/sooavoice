@@ -23,7 +23,7 @@ d'office avec ces bureaux. XWayland est nécessaire aussi (le bouton et les bull
 
 | | Sous Wayland |
 |---|---|
-| Dictée | oui, au clavier ; collée par Ctrl+V si un caractère manque à votre clavier (€, œ…) |
+| Dictée | oui, au clavier. Collée par Ctrl+V si la phrase dépasse 400 caractères, si Verr. Maj est allumé, ou si un caractère manque à votre clavier (€, œ…) ou à l'une de vos dispositions (les accents, si « us » en fait partie) |
 | Dictée dans un terminal | une phrase tapée y arrive, sans jamais être validée ; une phrase à coller n'y arrive pas, elle reste au presse-papiers |
 | Fin de ligne, tabulation dictées | remplacées par une espace |
 | « Apetaho » (coller) | oui |
@@ -33,6 +33,14 @@ d'office avec ces bureaux. XWayland est nécessaire aussi (le bouton et les bull
 | Ajouter la sélection au vocabulaire | non : passez par la page Vocabulaire |
 | Autres raccourcis (réunion, pause) | non : passez par la fenêtre de Sooavoice |
 | Titre d'une réunion | titre par défaut |
+
+**Pendant que la phrase s'écrit, ne changez pas de fenêtre et ne tenez ni Ctrl, ni Alt, ni Super.** Sooavoice ne
+voit ni l'un ni l'autre : la suite du texte irait dans la nouvelle fenêtre, ou y déclencherait des raccourcis.
+Une phrase de cent caractères s'écrit en deux secondes environ.
+
+**Une phrase collée est supposée lue par votre application**, sans certitude. Si celle-ci n'accepte pas Ctrl+V et
+qu'un gestionnaire de presse-papiers lit au même moment, Sooavoice croit la phrase collée et remet l'ancien
+contenu. La phrase reste dans l'historique.
 
 L'espace entre deux phrases n'est mise que si vous n'avez touché ni au clavier ni à la souris depuis la
 première.
