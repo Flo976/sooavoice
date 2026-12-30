@@ -100,17 +100,6 @@ pub mod processus {
     }
 }
 
-pub mod champ {
-    // Nature inconnue et contenu illisible : l'application ne corrige rien.
-    pub fn mot_de_passe(_: isize) -> Option<bool> {
-        None
-    }
-
-    pub fn lire(_: usize) -> Option<crate::reecriture::Champ> {
-        None
-    }
-}
-
 pub mod son {
     use super::super::pas_encore;
 

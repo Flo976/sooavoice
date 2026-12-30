@@ -1,6 +1,19 @@
 //! Services propres à Linux.
 
-pub use super::unix::{bureau, champ, fichiers, secret, son};
+pub use super::unix::{bureau, fichiers, secret, son};
+
+pub mod champ {
+    use crate::reecriture::Champ;
+
+    /// `focus` ne sert qu'à Windows : ici, le système donne lui-même le champ qui a le focus.
+    pub fn mot_de_passe(_focus: isize) -> Option<bool> {
+        sooavoice_linux::champ::mot_de_passe()
+    }
+
+    pub fn lire(n: usize) -> Option<Champ> {
+        sooavoice_linux::champ::avant_curseur(n).map(|(texte, selection)| Champ::AvantCurseur { texte, selection })
+    }
+}
 
 pub mod dossiers {
     use anyhow::{Context, Result};
