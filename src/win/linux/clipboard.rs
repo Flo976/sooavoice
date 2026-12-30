@@ -1,4 +1,4 @@
-//! Presse-papiers X11 (sélection CLIPBOARD). Le numéro d'une écriture est le nôtre : X11 n'en a pas.
+//! Presse-papiers (sélection CLIPBOARD de X11, ou protocole du bureau sous Wayland). Le numéro d'une écriture est le nôtre : X11 n'en a pas.
 
 use anyhow::{Error, Result};
 use std::sync::Mutex;

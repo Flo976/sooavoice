@@ -1,5 +1,7 @@
 //! Ce que cette session permet vraiment. Les deux réponses qui passent par D-Bus peuvent se faire attendre :
 //! elles sont lues sur un fil à part, et relues quand elles ont vieilli.
+//!
+//! Sous Wayland, tout est faux, sauf l'icône si le bureau a une zone de notification.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

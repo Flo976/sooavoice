@@ -16,6 +16,9 @@ use crate::app::{CleanCtx, OutputCtx, PasteCtx, SharedVocab, deliver, taper_en_d
 use crate::types::{AppEvent, AudioOrigin, BackendKind, CommandSettings, EventSink, HotkeyAction, LastInjection, OutputEvent, Transcript};
 use crate::win::{Capacites, capacites, clipboard, hotkeys, selection, session, userinput};
 
+#[path = "essais_wayland.rs"]
+mod wayland;
+
 // ------------------------------------------------------------------ outils
 
 fn essais() -> String {
@@ -61,8 +64,7 @@ impl Script {
         let mut enfant = Command::new("python3")
             .arg(format!("{}/{nom}", essais()))
             .args(args)
-            // Seul l'essai voit une session Wayland, pas les fenêtres.
-            .env_remove("WAYLAND_DISPLAY")
+            .env("GDK_BACKEND", if foreground::sous_wayland() { "wayland" } else { "x11" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -615,12 +617,14 @@ fn tout_refuser(raison: &str) -> Dictee {
         assert!(b.contains("rien effacé"), "{commande} : {b}");
     }
     let e = send_backspaces(3, true, 1, &reglages()).unwrap_err();
+    // Sous Wayland, effacer est refusé avant toute autre raison.
+    let raison = if foreground::sous_wayland() { "impossible de savoir où est le curseur" } else { raison };
     assert!(e.0 == 0 && e.1.describe().contains(raison), "{e:?}");
     assert_eq!(taper_provisoire("x", &reglages(), 1).unwrap_err().0, 0);
     d
 }
 
-/// Lancé avec WAYLAND_DISPLAY, ou sans DISPLAY.
+/// Lancé sans DISPLAY. Pour Wayland, voir `essais_wayland.rs`.
 #[test]
 #[ignore = "bac : essais/application.sh"]
 fn sans_x11() {
