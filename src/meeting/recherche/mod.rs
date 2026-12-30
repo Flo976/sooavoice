@@ -14,7 +14,7 @@ mod question;
 #[cfg(test)]
 mod essais;
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(crate) use essais::tests_page;
 pub use fil::{Demande, Fil};
 pub use index::Index;

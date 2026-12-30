@@ -461,6 +461,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn installation() {
         let mut b = Banc::disponible();
@@ -480,6 +481,7 @@ mod tests {
     }
 
     /// Réglage éteint pendant une installation qui échoue ensuite : « Réessayer » ferait des requêtes.
+    #[cfg(windows)]
     #[test]
     fn eteint_pendant_l_installation_rien_a_reessayer() {
         let mut b = Banc::disponible();
@@ -505,6 +507,7 @@ mod tests {
         assert_eq!(b.etat().erreur, "");
     }
 
+    #[cfg(windows)]
     #[test]
     fn reunion_commencee_pendant_le_telechargement() {
         let mut b = Banc::disponible();
@@ -516,6 +519,7 @@ mod tests {
         assert!(b.s.mettre_a_jour("").unwrap().is_none() && b.s.a_installer());
     }
 
+    #[cfg(windows)]
     #[test]
     fn relais_abandonne_ou_disparu() {
         // Annulé pendant la préparation : le relais est lâché (son tube se ferme) sans recevoir l'ordre.

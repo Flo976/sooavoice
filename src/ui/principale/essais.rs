@@ -3,7 +3,8 @@
 use super::etat::tests::exemple;
 use super::etat::{Etat, Reunion, Saisie};
 use super::pont::{Action, Commande, Demande, Reglage, Vue, donnees};
-use super::webview::{Navigateur, ORIGINE, fichier, version};
+use super::fichiers::fichier;
+use super::webview::{Navigateur, ORIGINE, version};
 use super::{Evenement, Fenetre, Genre};
 use crate::types::{AppEvent, EventSink};
 use crate::ui::meeting_window::tests::{apercu_dir, pump};

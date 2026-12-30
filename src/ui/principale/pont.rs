@@ -621,7 +621,7 @@ mod tests {
         }
         assert!(refuse(agir("rapport_creer", json!("a".repeat(max + 1)))));
         assert!(refuse(agir("rapport_creer", Value::Null)));
-        let html = String::from_utf8_lossy(&super::super::webview::fichier("app.js", super::super::Genre::Principale, false).unwrap().0).into_owned();
+        let html = String::from_utf8_lossy(&super::super::fichiers::fichier("app.js", super::super::Genre::Principale, false).unwrap().0).into_owned();
         assert!(html.contains(&format!("maxlength: \"{max}\"")), "la page et l'application ont la même limite");
     }
 

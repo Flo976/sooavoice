@@ -1,7 +1,7 @@
 //! Grande fenêtre « Sooavoice » : une page embarquée dans l'exécutable, affichée par WebView2.
 //!
 //! - `cadre` : taille, place et couleurs ; `fenetre` : la fenêtre Win32 (classe `SooavoiceMain`) ;
-//!   `webview` : le navigateur, la page servie en mémoire, ses verrous ; `pont` : les messages, validés ;
+//!   `webview` : le navigateur, ses verrous ; `fichiers` : la page, servie en mémoire ; `pont` : les messages, validés ;
 //!   `etat` : ce qui est affiché ; `donnees` : les listes, envoyées à part.
 //! - La page demande une valeur, l'App l'applique et répond par l'état réel. Les rappels du
 //!   navigateur ne touchent jamais l'App : ils envoient un [`Evenement`].
@@ -12,6 +12,7 @@
 mod cadre;
 pub mod donnees;
 pub mod etat;
+mod fichiers;
 #[cfg(windows)]
 mod fenetre;
 #[cfg(not(windows))]

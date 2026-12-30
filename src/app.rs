@@ -5157,6 +5157,7 @@ mod tests {
         assert_eq!(i16::from_le_bytes([w[48], w[49]]), -32767);
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn bouton_flottant_visible_au_demarrage() {
@@ -5509,6 +5510,7 @@ mod tests {
 
     /// Champ de mot de passe Win32 (style `ES_PASSWORD`) reconnu ; un champ ordinaire, non. Fenêtres
     /// cachées créées par le test, jamais affichées.
+    #[cfg(windows)]
     #[test]
     fn champ_mot_de_passe_win32() {
         use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WINDOW_STYLE};
@@ -5671,7 +5673,7 @@ mod tests {
         assert_eq!(route(&ActiveScreen::Remote("ubuntu-2823a28e".into()), Some(&hub)), Route::Relay("ubuntu-2823a28e".into()));
         // Autre écran (portable Windows non appairé), ou écran non identifié : jamais le relais d'Ubuntu.
         assert_eq!(route(&ActiveScreen::Remote("laptop1-42e20686".into()), Some(&hub)), Route::CopyOnly("laptop1-42e20686".into()));
-        assert_eq!(route(&ActiveScreen::Remote(synergy::UNKNOWN_REMOTE.into()), Some(&hub)), Route::CopyOnly(synergy::UNKNOWN_REMOTE.into()));
+        assert_eq!(route(&ActiveScreen::Remote(win::commun::UNKNOWN_REMOTE.into()), Some(&hub)), Route::CopyOnly(win::commun::UNKNOWN_REMOTE.into()));
         assert_eq!(route(&ActiveScreen::Local, Some(&hub)), Route::Local);
     }
 
@@ -5957,6 +5959,7 @@ mod tests {
     /// arrive ; le test ne fait RIEN si la sauvegarde est incomplète (image, format exotique), si le
     /// curseur Synergy est sur une autre machine (le Ctrl+V partirait là-bas) ou si Windows refuse
     /// le premier plan. scripts/test-interactive.ps1 -Filter app::tests::sooa_colle -IncludeIgnored
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn sooa_colle_reel() {
@@ -6097,6 +6100,7 @@ mod tests {
     /// texte multiligne créée par le test (< 1 s à l'écran). Rien n'est envoyé si le curseur
     /// Synergy est sur une autre machine ou si Windows refuse le premier plan.
     /// scripts/test-interactive.ps1 -Filter app::tests::sooa_valide_reel -IncludeIgnored
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn sooa_valide_reel() {
@@ -6255,6 +6259,7 @@ mod tests {
     /// le premier plan. Un clic ou une frappe de l'utilisateur pendant le test le fait échouer
     /// (c'est voulu : le contexte est perdu).
     /// scripts/test-interactive.ps1 -Filter app::tests::sooaclean_reel -IncludeIgnored
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn sooaclean_reel() {
@@ -6434,6 +6439,7 @@ mod tests {
 
     /// Frappe en direct dans une vraie zone de texte : mots tapés pendant la parole, fin corrigée,
     /// commande jamais laissée, texte de l'utilisateur intact.
+    #[cfg(windows)]
     #[test]
     #[ignore = "ouvre une zone de texte au premier plan (~3 s) et y tape"]
     fn frappe_en_direct_reelle() {
