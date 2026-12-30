@@ -1,13 +1,17 @@
 //! Verrouillage de l'écran et fin de session, par logind (D-Bus du système) et par l'économiseur
 //! d'écran du bureau (D-Bus de la session), que certains bureaux sont seuls à renseigner.
 
-use std::future::poll_fn;
+use std::collections::HashSet;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use zbus::export::futures_core::Stream;
 use zbus::{Connection, MatchRule, Message, MessageStream, OwnedFd, OwnedObjectPath, OwnedVariant};
+
+const BUS: &str = "org.freedesktop.DBus";
 
 const LOGIND: &str = "org.freedesktop.login1";
 const GESTIONNAIRE: &str = "org.freedesktop.login1.Manager";
@@ -55,7 +59,8 @@ impl Suivi {
 /// `verrou` n'est appelé qu'aux changements ; s'il ne l'a pas été au retour de cette fonction, l'écran est
 /// ouvert. `fin` est appelé une fois ; l'arrêt du poste attend son retour (cinq secondes d'ordinaire).
 /// Tous deux tournent sur des fils à part. Erreur : l'état de l'écran est inconnu, à dire à
-/// l'utilisateur et à ne pas prendre pour un écran ouvert.
+/// l'utilisateur et à ne pas prendre pour un écran ouvert. Ensuite, un logind muet ou disparu vaut un écran
+/// verrouillé, jusqu'à ce qu'il réponde de nouveau.
 pub fn suivre(verrou: Box<dyn Fn(bool) + Send>, fin: Box<dyn Fn() + Send>) -> Result<(), String> {
     let suivi = Arc::new(Suivi { etat: Mutex::default(), verrou: Mutex::new(verrou) });
     let (pret, attente) = mpsc::channel();
@@ -67,14 +72,24 @@ pub fn suivre(verrou: Box<dyn Fn(bool) + Send>, fin: Box<dyn Fn() + Send>) -> Re
         "sv-session",
         Box::new(move || {
             pollster::block_on(async {
-                let l = match Logind::ouvrir(&s).await {
+                let mut l = match Logind::ouvrir(&s).await {
                     Ok(l) => l,
                     Err(e) => return drop(pret.send(Err(e))),
                 };
                 let _ = pret.send(Ok(()));
-                l.suivre(&s, fin).await;
-                // logind ne répond plus : l'état de l'écran n'est plus connu.
-                s.changer(|e| e.logind = true);
+                let mut fin = Some(fin);
+                loop {
+                    l.suivre(&s, &mut fin).await;
+                    // Bus perdu : l'état de l'écran n'est plus connu.
+                    s.changer(|e| e.logind = true);
+                    let mut essais = Essais::default();
+                    l = loop {
+                        pause(essais.suivant()).await;
+                        if let Ok(l) = Logind::ouvrir(&s).await {
+                            break l;
+                        }
+                    };
+                }
             });
         }),
     )?;
@@ -84,6 +99,36 @@ pub fn suivre(verrou: Box<dyn Fn(bool) + Send>, fin: Box<dyn Fn() + Send>) -> Re
     lancer("sv-economiseur", Box::new(move || pollster::block_on(economiseur(&suivi, pret))))?;
     let _ = attente.recv_timeout(Duration::from_secs(5));
     Ok(())
+}
+
+/// Une seconde, puis deux, quatre… jusqu'à trente.
+#[derive(Default)]
+struct Essais(u32);
+
+impl Essais {
+    fn suivant(&mut self) -> Duration {
+        self.0 += 1;
+        Duration::from_secs(1 << (self.0 - 1).min(5)).min(Duration::from_secs(30))
+    }
+}
+
+/// Attente sans bloquer le fil : un message la devance.
+fn pause(d: Duration) -> impl Future<Output = ()> + Send {
+    let fin = Instant::now() + d;
+    let mut lance = false;
+    poll_fn(move |cx| {
+        if Instant::now() >= fin {
+            return Poll::Ready(());
+        }
+        if !std::mem::replace(&mut lance, true) {
+            let reveil = cx.waker().clone();
+            let _ = std::thread::Builder::new().name("sv-pause".into()).spawn(move || {
+                std::thread::sleep(fin.saturating_duration_since(Instant::now()));
+                reveil.wake();
+            });
+        }
+        Poll::Pending
+    })
 }
 
 struct Logind {
@@ -111,18 +156,50 @@ fn signal(expediteur: Option<&'static str>, interface: &'static str, membre: &'s
 }
 
 /// Prochain message de l'un des flux ; None quand l'un d'eux est fini (bus perdu).
-async fn prochain(flux: &mut [MessageStream]) -> Option<Message> {
-    poll_fn(|cx| {
-        for f in flux.iter_mut() {
-            match Pin::new(f).poll_next(cx) {
-                std::task::Poll::Ready(Some(Ok(m))) => return std::task::Poll::Ready(Some(m)),
-                std::task::Poll::Ready(_) => return std::task::Poll::Ready(None),
-                std::task::Poll::Pending => {}
-            }
+fn message(flux: &mut [MessageStream], cx: &mut std::task::Context) -> Poll<Option<Message>> {
+    for f in flux.iter_mut() {
+        match Pin::new(f).poll_next(cx) {
+            Poll::Ready(Some(Ok(m))) => return Poll::Ready(Some(m)),
+            Poll::Ready(_) => return Poll::Ready(None),
+            Poll::Pending => {}
         }
-        std::task::Poll::Pending
+    }
+    Poll::Pending
+}
+
+/// Un nom du bus change de main : ce nom, et s'il est encore à quelqu'un.
+fn main_changee(m: &Message) -> Option<(String, bool)> {
+    m.body().deserialize::<(String, String, String)>().ok().map(|(nom, _, nouveau)| (nom, !nouveau.is_empty()))
+}
+
+fn nom_suivi(nom: &'static str) -> Result<zbus::OwnedMatchRule, String> {
+    let r = MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(BUS).interface(BUS).member("NameOwnerChanged").arg(0, nom);
+    Ok(r.build().map_err(texte)?.into())
+}
+
+/// (verrouillée, à l'écran).
+type Lu = Result<(bool, bool), String>;
+
+/// Lecture de l'état, après une attente : elle n'arrête pas la réception des messages.
+fn lecture(bus: &Connection, chemin: &OwnedObjectPath, apres: Duration) -> Pin<Box<dyn Future<Output = Lu> + Send>> {
+    let (bus, chemin) = (bus.clone(), chemin.clone());
+    Box::pin(async move {
+        if !apres.is_zero() {
+            pause(apres).await;
+        }
+        Ok((propriete(&bus, &chemin, "LockedHint").await?, propriete(&bus, &chemin, "Active").await?))
     })
-    .await
+}
+
+async fn propriete(bus: &Connection, chemin: &OwnedObjectPath, nom: &str) -> Result<bool, String> {
+    let r = bus.call_method(Some(LOGIND), chemin.as_ref(), Some(PROPRIETES), "Get", &(SESSION, nom)).await.map_err(texte)?;
+    let v: OwnedVariant = r.body().deserialize().map_err(texte)?;
+    bool::try_from(v).map_err(|_| format!("{nom} illisible"))
+}
+
+enum Arrive {
+    Message(Option<Message>),
+    Lu(Lu),
 }
 
 impl Logind {
@@ -134,51 +211,85 @@ impl Logind {
             signal(Some(LOGIND), PROPRIETES, "PropertiesChanged", Some(chemin.as_str()))?,
             signal(Some(LOGIND), GESTIONNAIRE, "PrepareForShutdown", None)?,
             signal(Some(LOGIND), GESTIONNAIRE, "SessionRemoved", None)?,
+            nom_suivi(LOGIND)?,
         ] {
             messages.push(MessageStream::for_match_rule(r, &bus, None).await.map_err(texte)?);
         }
         // L'écoute d'abord, la lecture ensuite : aucun changement n'est manqué entre les deux.
         let mut l = Self { bus, id, chemin, delai: None, messages };
-        let (verrouille, active) = l.etat().await?;
+        let (verrouille, active) = lecture(&l.bus, &l.chemin, Duration::ZERO).await?;
         s.changer(|e| (e.logind, e.ailleurs) = (verrouille, !active));
-        // Refusé : la fin de session est annoncée quand même, sans attente.
-        let demande = ("shutdown", "Sooavoice", "Enregistrement en cours", "delay");
-        if let Ok(r) = l.bus.call_method(Some(LOGIND), "/org/freedesktop/login1", Some(GESTIONNAIRE), "Inhibit", &demande).await {
-            l.delai = r.body().deserialize::<OwnedFd>().ok();
-        }
+        l.retenir().await;
         Ok(l)
     }
 
-    async fn propriete(&self, nom: &str) -> Result<bool, String> {
-        let r = self.bus.call_method(Some(LOGIND), self.chemin.as_ref(), Some(PROPRIETES), "Get", &(SESSION, nom)).await.map_err(texte)?;
-        let v: OwnedVariant = r.body().deserialize().map_err(texte)?;
-        bool::try_from(v).map_err(|_| format!("{nom} illisible"))
+    /// Refusé : la fin de session est annoncée quand même, sans attente.
+    async fn retenir(&mut self) {
+        let demande = ("shutdown", "Sooavoice", "Enregistrement en cours", "delay");
+        if let Ok(r) = self.bus.call_method(Some(LOGIND), "/org/freedesktop/login1", Some(GESTIONNAIRE), "Inhibit", &demande).await {
+            self.delai = r.body().deserialize::<OwnedFd>().ok();
+        }
     }
 
-    /// (verrouillée, à l'écran).
-    async fn etat(&self) -> Result<(bool, bool), String> {
-        Ok((self.propriete("LockedHint").await?, self.propriete("Active").await?))
-    }
-
-    async fn suivre(mut self, s: &Suivi, fin: Box<dyn Fn() + Send>) {
-        let mut finie = false;
-        while let Some(m) = prochain(&mut self.messages).await {
+    /// Jusqu'à la perte du bus. `fin` est vidé quand il a servi.
+    async fn suivre(&mut self, s: &Suivi, fin: &mut Option<Box<dyn Fn() + Send>>) {
+        let mut en_cours: Option<Pin<Box<dyn Future<Output = Lu> + Send>>> = None;
+        let mut essais = Essais::default();
+        loop {
+            // Les messages d'abord : une fin de session n'attend pas une lecture lente.
+            let arrive = poll_fn(|cx| {
+                if let Poll::Ready(m) = message(&mut self.messages, cx) {
+                    return Poll::Ready(Arrive::Message(m));
+                }
+                match en_cours.as_mut().map(|l| l.as_mut().poll(cx)) {
+                    Some(Poll::Ready(r)) => Poll::Ready(Arrive::Lu(r)),
+                    _ => Poll::Pending,
+                }
+            })
+            .await;
+            let m = match arrive {
+                Arrive::Message(Some(m)) => m,
+                Arrive::Message(None) => return,
+                Arrive::Lu(Ok((verrouille, active))) => {
+                    (en_cours, essais) = (None, Essais::default());
+                    s.changer(|e| (e.logind, e.ailleurs) = (verrouille, !active));
+                    // logind relancé : sa demande de délai est à refaire.
+                    if self.delai.is_none() && fin.is_some() {
+                        self.retenir().await;
+                    }
+                    continue;
+                }
+                Arrive::Lu(Err(_)) => {
+                    // État inconnu : verrouillé, jusqu'à la prochaine réponse.
+                    s.changer(|e| e.logind = true);
+                    en_cours = Some(lecture(&self.bus, &self.chemin, essais.suivant()));
+                    continue;
+                }
+            };
             let h = m.header();
             let notre_fin = match h.member().map(|n| n.as_str()) {
                 Some("PropertiesChanged") => {
                     // Relu plutôt que tiré du message, où la valeur peut manquer.
-                    let Ok((verrouille, active)) = self.etat().await else { break };
-                    s.changer(|e| (e.logind, e.ailleurs) = (verrouille, !active));
+                    en_cours = Some(lecture(&self.bus, &self.chemin, Duration::ZERO));
+                    false
+                }
+                Some("NameOwnerChanged") => {
+                    self.delai = None;
+                    en_cours = main_changee(&m).filter(|(_, present)| *present).map(|_| lecture(&self.bus, &self.chemin, Duration::ZERO));
+                    if en_cours.is_none() {
+                        s.changer(|e| e.logind = true);
+                    }
                     false
                 }
                 Some("PrepareForShutdown") => m.body().deserialize::<bool>().unwrap_or(false),
                 Some("SessionRemoved") => m.body().deserialize::<(String, OwnedObjectPath)>().is_ok_and(|(id, _)| id == self.id),
                 _ => false,
             };
-            if notre_fin && !finie {
-                finie = true;
-                fin();
-                self.delai = None;
+            if notre_fin {
+                if let Some(f) = fin.take() {
+                    f();
+                    self.delai = None;
+                }
             }
         }
     }
@@ -212,26 +323,52 @@ async fn trouver_session(bus: &Connection) -> Result<(String, OwnedObjectPath), 
 
 /// Bureaux qui n'informent pas logind : leur économiseur d'écran annonce qu'il couvre l'écran.
 async fn economiseur(s: &Suivi, pret: mpsc::Sender<()>) {
-    let interfaces = [
-        "org.freedesktop.ScreenSaver",
-        "org.gnome.ScreenSaver",
-        "org.cinnamon.ScreenSaver",
-        "org.mate.ScreenSaver",
-        "org.xfce.ScreenSaver",
+    // Nom sur le bus, qui est aussi celui de l'interface, et objet.
+    let economiseurs = [
+        ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver"),
+        ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+        ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
+        ("org.mate.ScreenSaver", "/org/mate/ScreenSaver"),
+        ("org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"),
     ];
     let Ok(bus) = zbus::connection::Builder::session().method_timeout(Duration::from_secs(2)).build().await else { return };
     let mut flux = Vec::new();
-    for i in interfaces {
-        let Ok(r) = signal(None, i, "ActiveChanged", None) else { continue };
-        if let Ok(f) = MessageStream::for_match_rule(r, &bus, None).await {
-            flux.push(f);
+    for (nom, _) in economiseurs {
+        for r in [signal(None, nom, "ActiveChanged", None), nom_suivi(nom)].into_iter().flatten() {
+            if let Ok(f) = MessageStream::for_match_rule(r, &bus, None).await {
+                flux.push(f);
+            }
         }
     }
-    let _ = pret.send(());
-    while let Some(m) = prochain(&mut flux).await {
-        if let Ok(actif) = m.body().deserialize::<bool>() {
-            s.changer(|e| e.economiseur = actif);
+    // Noms des économiseurs qui couvrent l'écran.
+    let mut actifs: HashSet<String> = HashSet::new();
+    // Déjà actif ? Demandé aux seuls économiseurs présents, sans en démarrer.
+    for (nom, objet) in economiseurs {
+        let Ok(r) = bus.call_method(Some(BUS), "/org/freedesktop/DBus", Some(BUS), "GetNameOwner", &(nom,)).await else { continue };
+        let Ok(qui) = r.body().deserialize::<String>() else { continue };
+        if let Ok(r) = bus.call_method(Some(qui.as_str()), objet, Some(nom), "GetActive", &()).await {
+            if r.body().deserialize::<bool>().unwrap_or(false) {
+                actifs.insert(nom.into());
+            }
         }
+    }
+    s.changer(|e| e.economiseur = !actifs.is_empty());
+    let _ = pret.send(());
+    while let Some(m) = poll_fn(|cx| message(&mut flux, cx)).await {
+        let h = m.header();
+        if h.member().is_some_and(|n| n.as_str() == "NameOwnerChanged") {
+            // Économiseur arrêté : il ne couvre plus rien.
+            if let Some((nom, _)) = main_changee(&m) {
+                actifs.remove(&nom);
+            }
+        } else if let (Some(nom), Ok(actif)) = (h.interface(), m.body().deserialize::<bool>()) {
+            if actif {
+                actifs.insert(nom.to_string());
+            } else {
+                actifs.remove(nom.as_str());
+            }
+        }
+        s.changer(|e| e.economiseur = !actifs.is_empty());
     }
 }
 

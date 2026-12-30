@@ -113,7 +113,8 @@ impl Serveur {
         Ok(None)
     }
 
-    fn active_maintenant(&self) -> Rep<Option<(Window, Window)>> {
+    /// Sans attendre : le seul permis pendant que le serveur nous est réservé.
+    pub fn active_maintenant(&self) -> Rep<Option<(Window, Window)>> {
         let p = self.c.get_property(false, self.racine, self.a._NET_ACTIVE_WINDOW, AtomEnum::WINDOW, 0, 1)?;
         let f = self.c.get_input_focus()?;
         let active = p.reply()?.value32().and_then(|mut v| v.next()).unwrap_or(0);
@@ -209,6 +210,24 @@ impl Serveur {
                 && g.value32().is_some_and(|mut v| v.any(|t: Atom| menus.contains(&t)));
         }
         Ok(ouvert)
+    }
+}
+
+/// Le serveur ne sert que nous tant que cette valeur vit : ni le bureau ni une application ne change la
+/// fenêtre active entre un contrôle et l'appui qui le suit. Très court, sans rien attendre d'un autre programme.
+pub struct Exclusif<'a>(&'a Serveur);
+
+impl<'a> Exclusif<'a> {
+    pub fn prendre(s: &'a Serveur) -> Rep<Self> {
+        s.c.grab_server()?;
+        Ok(Self(s))
+    }
+}
+
+impl Drop for Exclusif<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.c.ungrab_server();
+        let _ = self.0.c.flush();
     }
 }
 

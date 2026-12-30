@@ -149,6 +149,25 @@ mod linux {
         bureau().expect("session X11")
     }
 
+    /// Fenêtre au premier plan ; un numéro qui n'est à personne s'il n'y en a pas.
+    fn devant() -> u64 {
+        b().fenetre().map_or(u64::MAX, |f| f.id)
+    }
+
+    fn frapper(t: &str) -> Result<(), (usize, String)> {
+        b().frapper(devant(), t)
+    }
+
+    fn touche(t: Touche, n: usize) -> Result<(), (usize, String)> {
+        b().touche(devant(), t, n)
+    }
+
+    /// Décidé à l'instant.
+    fn effacer(mots: bool, n: usize) -> Result<(), (usize, String)> {
+        assert!(saisies::demarrer());
+        b().effacer(devant(), mots, n, saisies::total())
+    }
+
     fn frappe() {
         let avant = disposition();
         let mut z = Zone::ouvrir("Editeur", "Frappe");
@@ -162,7 +181,7 @@ mod linux {
             z.vider();
             let debut = Instant::now();
             assert!(tapable(t));
-            b().frapper(t).unwrap();
+            frapper(t).unwrap();
             println!("    {} caractères en {} ms", t.chars().count(), debut.elapsed().as_millis());
             z.attend(t);
         }
@@ -172,14 +191,14 @@ mod linux {
         z.vider();
         z.dire("dormir", "1.2");
         pause(100);
-        b().frapper("bientôt ✓ fêté").unwrap();
+        frapper("bientôt ✓ fêté").unwrap();
         z.attend("bientôt ✓ fêté");
         assert_eq!(disposition(), avant);
 
         // Verr. Maj mis : la casse est gardée, et la touche reste mise.
         z.vider();
         xdotool(&["key", "Caps_Lock"]);
-        b().frapper("Été à Nosy Be ✓").unwrap();
+        frapper("Été à Nosy Be ✓").unwrap();
         z.attend("Été à Nosy Be ✓");
         assert_eq!(b().modificateurs(), Some(false), "Verr. Maj n'est pas une touche tenue");
         z.vider();
@@ -188,13 +207,29 @@ mod linux {
         xdotool(&["key", "Caps_Lock"]);
         z.vider();
 
+        // Verr. Maj pressé pendant la frappe : la casse est gardée, et le choix de l'utilisateur aussi.
+        z.vider();
+        let long = "abcdEFGHij ".repeat(12);
+        let fil = std::thread::spawn(|| {
+            pause(300);
+            xdotool(&["key", "Caps_Lock"]);
+        });
+        frapper(&long).unwrap();
+        fil.join().unwrap();
+        z.attend(&long);
+        z.vider();
+        xdotool(&["key", "a"]);
+        z.attend("A");
+        xdotool(&["key", "Caps_Lock"]);
+        z.vider();
+
         // Effacement.
-        b().frapper("un deux ✓ trois").unwrap();
-        b().touche(Touche::RetourArriere, 7).unwrap();
+        frapper("un deux ✓ trois").unwrap();
+        effacer(false, 7).unwrap();
         z.attend("un deux ");
-        b().touche(Touche::MotArriere, 1).unwrap();
+        effacer(true, 1).unwrap();
         z.attend("un ");
-        b().touche(Touche::Entree, 2).unwrap();
+        touche(Touche::Entree, 2).unwrap();
         z.attend("un \n\n");
     }
 
@@ -214,20 +249,20 @@ mod linux {
             z.vider();
             let t = "Déjà l’été à Nosy Be : 12 % @ {€} ✓ zyqwam;!";
             if tapable(t) {
-                b().frapper(t).unwrap_or_else(|e| panic!("{d} : {e:?}"));
+                frapper(t).unwrap_or_else(|e| panic!("{d} : {e:?}"));
                 z.attend(t);
             } else {
                 // Trop de lettres latines pour les touches libres : rien n'est tapé, à coller.
                 assert!(d == "ru,fr", "{d}");
-                assert_eq!(b().frapper(t).unwrap_err().0, 0);
-                b().frapper("да ✓ é").unwrap();
+                assert_eq!(frapper(t).unwrap_err().0, 0);
+                frapper("да ✓ é").unwrap();
                 z.attend("да ✓ é");
             }
             assert_eq!(disposition(), avant, "{d}");
             // Le collage garde sa touche, même dans une disposition non latine.
             let o = presse_papiers::offrir("collé").unwrap();
             z.vider();
-            b().touche(Touche::Coller, 1).unwrap();
+            touche(Touche::Coller, 1).unwrap();
             assert!(o.attendre_lecture(Instant::now() + Duration::from_secs(2)), "{d}");
             z.attend("collé");
             println!("    {d}, groupe {}", rang + 1);
@@ -248,9 +283,9 @@ mod linux {
         let mut z = Zone::ouvrir("Editeur", "Arrêts");
         xdotool(&["keydown", "ctrl"]);
         assert_eq!(b().modificateurs(), Some(true));
-        let e = b().frapper("rien").unwrap_err();
+        let e = frapper("rien").unwrap_err();
         assert_eq!(e.0, 0, "{e:?}");
-        assert_eq!(b().touche(Touche::RetourArriere, 1).unwrap_err().0, 0);
+        assert_eq!(effacer(false, 1).unwrap_err().0, 0);
         xdotool(&["keyup", "ctrl"]);
         assert_eq!(b().modificateurs(), Some(false));
         z.attend("");
@@ -258,7 +293,7 @@ mod linux {
             pause(700);
             xdotool(&["keydown", "ctrl"]);
         });
-        let (n, pourquoi) = b().frapper(&long).unwrap_err();
+        let (n, pourquoi) = frapper(&long).unwrap_err();
         fil.join().unwrap();
         xdotool(&["keyup", "ctrl"]);
         println!("    Ctrl : arrêt après {n} caractères sur {total} ({pourquoi})");
@@ -272,7 +307,7 @@ mod linux {
             pause(300);
             Zone::ouvrir("Editeur", "Autre")
         });
-        let (n, pourquoi) = b().frapper(&long.repeat(4)).unwrap_err();
+        let (n, pourquoi) = frapper(&long.repeat(4)).unwrap_err();
         let mut autre = fil.join().unwrap();
         println!("    fenêtre : arrêt après {n} caractères ({pourquoi})");
         assert!(n > 5 && pourquoi.contains("fenêtre"), "{pourquoi}");
@@ -283,13 +318,50 @@ mod linux {
         z.dire("avant", "");
         z.devant();
 
+        // Deux frappes à la fois : la seconde attend la première, la fenêtre change entre-temps. Elle n'écrit
+        // pas dans la nouvelle, pas plus que l'effacement ni Entrée.
+        z.vider();
+        let cible = devant();
+        let vues = saisies::total();
+        let ouvrir = std::thread::spawn(|| {
+            pause(300);
+            Zone::ouvrir("Editeur", "Entre deux")
+        });
+        let seconde = std::thread::spawn(move || {
+            pause(100);
+            b().frapper(cible, "pour la cible")
+        });
+        assert!(b().frapper(cible, &long.repeat(4)).unwrap_err().0 > 5);
+        let e = seconde.join().unwrap().unwrap_err();
+        assert!(e.0 == 0 && e.1.contains("fenêtre active a changé"), "{e:?}");
+        let mut autre = ouvrir.join().unwrap();
+        autre.dire("mettre", "à garder");
+        for r in [b().touche(cible, Touche::Entree, 1), b().touche(cible, Touche::Coller, 1), b().effacer(cible, false, 3, vues), b().effacer(cible, true, 1, vues)] {
+            assert_eq!(r.unwrap_err().0, 0);
+        }
+        autre.attend("à garder");
+        drop(autre);
+        z.dire("avant", "");
+        z.devant();
+
+        // Une frappe de l'utilisateur entre deux paquets d'un même effacement.
+        z.dire("mettre", &"x".repeat(60));
+        z.dire("curseur", "60");
+        let (cible, vues) = (devant(), saisies::total());
+        b().effacer(cible, false, 20, vues).unwrap();
+        xdotool(&["key", "a"]);
+        jusqua("frappe vue", || saisies::total() != vues);
+        let e = b().effacer(cible, false, 20, vues).unwrap_err();
+        assert!(e.0 == 0 && e.1.contains("frappe"), "{e:?}");
+        z.attend(&format!("{}a", "x".repeat(40)));
+
         // Effacement interrompu par une frappe de l'utilisateur.
         z.dire("mettre", &"x".repeat(400));
         let fil = std::thread::spawn(|| {
             pause(300);
             xdotool(&["key", "a"]);
         });
-        let (n, pourquoi) = b().touche(Touche::RetourArriere, 400).unwrap_err();
+        let (n, pourquoi) = effacer(false, 400).unwrap_err();
         fil.join().unwrap();
         println!("    effacement : arrêt après {n} ({pourquoi})");
         assert!(n > 5 && n < 400 && pourquoi.contains("frappe"), "{pourquoi}");
@@ -299,8 +371,8 @@ mod linux {
         assert_eq!(menu_ouvert(), Some(false));
         z.dire("menu", "");
         jusqua("menu ouvert", || menu_ouvert() == Some(true));
-        assert!(b().frapper("u").unwrap_err().1.contains("menu"));
-        assert!(b().touche(Touche::Entree, 1).unwrap_err().1.contains("menu"));
+        assert!(frapper("u").unwrap_err().1.contains("menu"));
+        assert!(touche(Touche::Entree, 1).unwrap_err().1.contains("menu"));
         z.dire("fermer-menu", "");
         jusqua("menu fermé", || menu_ouvert() == Some(false));
 
@@ -312,16 +384,16 @@ mod linux {
         println!("    {} touches libres occupées", args.len() / 2);
         lancer("xmodmap", &args.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(tapable("déjà") && !tapable("être"));
-        let e = b().frapper("être").unwrap_err();
+        let e = frapper("être").unwrap_err();
         assert!(e.0 == 0 && e.1.contains("touche libre"), "{e:?}");
-        b().frapper("déjà").unwrap();
+        frapper("déjà").unwrap();
         z.attend("déjà");
         lancer("setxkbmap", &["fr"]);
 
         // Aucune fenêtre : rien n'est tapé, rien n'est effacé.
         drop(z);
         jusqua("aucune fenêtre", || b().fenetre().is_none());
-        for r in [b().frapper("perdu"), b().touche(Touche::RetourArriere, 3), b().touche(Touche::MotArriere, 1), b().touche(Touche::Coller, 1)] {
+        for r in [frapper("perdu"), effacer(false, 3), effacer(true, 1), touche(Touche::Coller, 1)] {
             let e = r.unwrap_err();
             assert!(e.0 == 0 && e.1.contains("aucune fenêtre"), "{e:?}");
         }
@@ -350,9 +422,9 @@ mod linux {
         let vues = || (saisies::touches(), saisies::touches_simples(), saisies::clics());
         let mut z = Zone::ouvrir("Editeur", "Saisies");
         let depart = vues();
-        b().frapper("Déjà ✓ € tapé par Sooavoice").unwrap();
-        b().touche(Touche::RetourArriere, 5).unwrap();
-        b().touche(Touche::Coller, 1).unwrap();
+        frapper("Déjà ✓ € tapé par Sooavoice").unwrap();
+        effacer(false, 5).unwrap();
+        touche(Touche::Coller, 1).unwrap();
         pause(200);
         assert_eq!(vues(), depart, "nos frappes ne comptent pas");
         let verifier = |quoi: &str, args: &[&str], voulu: (u64, u64, u64)| {
@@ -383,8 +455,8 @@ mod linux {
         // Les touches vont à une autre fenêtre que celle qu'annonce le bureau : cible inconnue.
         nous.prendre_le_clavier();
         assert_eq!(b().fenetre(), None);
-        assert_eq!(b().frapper("perdu").unwrap_err().0, 0);
-        assert_eq!(b().touche(Touche::RetourArriere, 1).unwrap_err().0, 0);
+        assert_eq!(frapper("perdu").unwrap_err().0, 0);
+        assert_eq!(effacer(false, 1).unwrap_err().0, 0);
         assert_eq!((champ::mot_de_passe(), champ::avant_curseur(1)), (None, None));
         drop(nous);
         xdotool(&["windowfocus", "--sync", &id]);
@@ -400,7 +472,7 @@ mod linux {
             pause(200);
             xdotool(&["key", "e"]);
         });
-        b().frapper(&"e".repeat(100)).unwrap();
+        frapper(&"e".repeat(100)).unwrap();
         fil.join().unwrap();
         pause(100);
         assert_eq!(vues().0 - a.0, 1, "la touche de l'utilisateur au milieu des nôtres");
@@ -424,7 +496,7 @@ mod linux {
         assert_eq!(decoder(&z.dire("coller", "")), "phrase « collée » ✓");
         assert!(!o.attendre_lecture(dans(200)));
         let debut = Instant::now();
-        b().touche(Touche::Coller, 1).unwrap();
+        touche(Touche::Coller, 1).unwrap();
         assert!(o.attendre_lecture(dans(3000)), "collage lu");
         println!("    lecture prouvée en {} ms", debut.elapsed().as_millis());
         z.attend("phrase « collée » ✓");
@@ -435,7 +507,7 @@ mod linux {
         // Collage dans une fenêtre où rien ne lit : pas de preuve, le texte reste.
         z.dire("focus", "bouton");
         let o = presse_papiers::offrir("personne").unwrap();
-        b().touche(Touche::Coller, 1).unwrap();
+        touche(Touche::Coller, 1).unwrap();
         autre_programme(&["lire"]);
         assert!(!o.attendre_lecture(dans(400)), "lu par un autre programme seulement");
         assert_eq!(autre_programme(&["lire"]), "personne");
@@ -459,12 +531,22 @@ mod linux {
         assert_eq!(z.dire("image", ""), image);
         println!("    image rendue : {image}");
 
+        // Dessin d'un logiciel : sa propre forme est rendue avec l'image, les conversions sont écartées.
+        z.dire("copier-dessin", "");
+        let sauve = presse_papiers::sauver().unwrap();
+        let o = presse_papiers::offrir("texte").unwrap();
+        assert_eq!(z.dire("forme", "image/x-inkscape-svg"), "null");
+        assert!(sauve.rendre(&o).unwrap());
+        for (forme, voulu) in [("image/x-inkscape-svg", "\"<svg/>\""), ("image/png", "\"image/png\""), ("image/bmp", "null")] {
+            assert_eq!(z.dire("forme", forme), voulu, "{forme}");
+        }
+
         // Gros texte, par morceaux, dans les deux sens.
         let gros = "Un gros texte, été compris ✓.\n".repeat(40_000);
         z.vider();
         let o = presse_papiers::offrir(&gros).unwrap();
         assert!(autre_programme(&["lire"]) == gros, "gros texte lu par un autre programme");
-        b().touche(Touche::Coller, 1).unwrap();
+        touche(Touche::Coller, 1).unwrap();
         assert!(o.attendre_lecture(dans(5000)), "gros texte");
         jusqua("gros texte collé", || z.texte().len() == gros.len());
         z.dire("copier", &gros);
@@ -505,7 +587,7 @@ mod linux {
         assert_eq!(champ::avant_curseur(500), Some(("Déjà ".into(), true)));
         z.dire("focus", "mdp");
         jusqua("focus sur le mot de passe", || champ::mot_de_passe() == Some(true));
-        b().frapper("secret").unwrap();
+        frapper("secret").unwrap();
         assert_eq!(z.dire("mdp", ""), "\"secret\"");
         assert_eq!(champ::avant_curseur(500), None, "un mot de passe n'est jamais lu");
         z.dire("focus", "bouton");
@@ -535,7 +617,7 @@ mod linux {
         let vus: Vec<(&str, &str)> = l.iter().map(|f| (f.classe.as_str(), f.titre.as_str())).collect();
         assert_eq!(vus, [("XTerm", "Faux terminal"), ("firefox", "Réunion d’équipe – Meet — Mozilla Firefox")]);
         // Jamais de fin de ligne ni de tabulation dans un terminal.
-        b().frapper("rm -rf /\nun\r\ndeux\ttrois ✓\r").unwrap();
+        frapper("rm -rf /\nun\r\ndeux\ttrois ✓\r").unwrap();
         t.attend("rm -rf / un deux trois ✓ ");
     }
 
@@ -549,13 +631,7 @@ mod linux {
         let mut demon = Command::new("dbus-daemon").args(["--session", "--nofork", "--nopidfile", &format!("--address={bus}")]).spawn().unwrap();
         pause(300);
         for verrouille in [false, true] {
-            let script = format!("{}/faux_logind.py", essais());
-            let mut args = vec![script.as_str()];
-            args.extend(verrouille.then_some("verrouillé"));
-            let mut logind = Command::new("python3").args(args).env("DBUS_SYSTEM_BUS_ADDRESS", &bus).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-            let mut ordres = logind.stdin.take().unwrap();
-            let mut reponses = BufReader::new(logind.stdout.take().unwrap()).lines().map(Result::unwrap);
-            assert_eq!(reponses.next().as_deref(), Some("prêt"));
+            let (mut logind, mut ordres, mut reponses) = faux_logind(&bus, verrouille);
             let mut suivi = Command::new(std::env::current_exe().unwrap())
                 .arg("session")
                 .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
@@ -563,38 +639,113 @@ mod linux {
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut vu = BufReader::new(suivi.stdout.take().unwrap()).lines().map(Result::unwrap);
+            let vu = Annonces::de(suivi.stdout.take().unwrap());
             if verrouille {
-                assert_eq!(vu.next().as_deref(), Some("verrou true"), "déjà verrouillé au départ");
+                vu.dit("verrou true");
             }
-            assert_eq!(vu.next().as_deref(), Some("suivi"));
+            vu.dit("suivi");
             if !verrouille {
                 writeln!(ordres, "verrou 1").unwrap();
-                assert_eq!(vu.next().as_deref(), Some("verrou true"));
+                vu.dit("verrou true");
             }
             writeln!(ordres, "verrou 0").unwrap();
-            assert_eq!(vu.next().as_deref(), Some("verrou false"));
+            vu.dit("verrou false");
             writeln!(ordres, "active 0").unwrap();
-            assert_eq!(vu.next().as_deref(), Some("verrou true"));
+            vu.dit("verrou true");
             writeln!(ordres, "active 1").unwrap();
-            assert_eq!(vu.next().as_deref(), Some("verrou false"));
+            vu.dit("verrou false");
             // Bureau qui n'informe pas logind.
             for actif in ["true", "false"] {
                 lancer("dbus-send", &["--session", "--type=signal", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver.ActiveChanged", &format!("boolean:{actif}")]);
-                assert_eq!(vu.next(), Some(format!("verrou {actif}")));
+                vu.dit(&format!("verrou {actif}"));
+            }
+            if !verrouille {
+                // logind lent une fois : état inconnu, donc verrouillé, puis tout reprend.
+                writeln!(ordres, "muet 4").unwrap();
+                assert_eq!(reponses.next().unwrap().unwrap(), "muet");
+                writeln!(ordres, "active 1").unwrap();
+                vu.dit("verrou true");
+                vu.dit("verrou false");
+                // logind seul disparu, le bus toujours là : verrouillé, jusqu'à son retour.
+                demon_sans(&mut logind);
+                vu.dit("verrou true");
+                (logind, ordres, reponses) = faux_logind(&bus, false);
+                vu.dit("verrou false");
+                // La demande de délai est refaite après la lecture de l'état.
+                pause(300);
             }
             writeln!(ordres, "arret").unwrap();
-            assert_eq!(vu.next().as_deref(), Some("fin"));
-            assert_eq!(reponses.next().as_deref(), Some("levé"), "l'arrêt n'est plus retenu une fois le travail fini");
-            // logind disparu : l'état n'est plus connu, donc traité comme verrouillé.
-            demon_sans(&mut logind);
+            vu.dit("fin");
+            assert_eq!(reponses.next().unwrap().unwrap(), "levé", "l'arrêt n'est plus retenu une fois le travail fini");
             if verrouille {
+                // Le bus entier perdu.
                 demon.kill().unwrap();
                 demon.wait().unwrap();
-                assert_eq!(vu.next().as_deref(), Some("verrou true"));
+                vu.dit("verrou true");
             }
+            demon_sans(&mut logind);
             suivi.kill().unwrap();
             suivi.wait().unwrap();
+        }
+    }
+
+    /// Lignes écrites par un autre processus, attendues dix secondes au plus.
+    struct Annonces(std::sync::mpsc::Receiver<String>);
+
+    impl Annonces {
+        fn de(sortie: ChildStdout) -> Self {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || BufReader::new(sortie).lines().map_while(Result::ok).try_for_each(|l| tx.send(l)));
+            Self(rx)
+        }
+
+        #[track_caller]
+        fn dit(&self, voulu: &str) {
+            assert_eq!(self.0.recv_timeout(Duration::from_secs(10)).as_deref(), Ok(voulu));
+        }
+    }
+
+    type Reponses = std::io::Lines<BufReader<ChildStdout>>;
+
+    fn python(script: &str, args: &[&str], bus: &str) -> (Child, ChildStdin, Reponses) {
+        let mut p = Command::new("python3")
+            .arg(format!("{}/{script}", essais()))
+            .args(args)
+            .env("DBUS_SYSTEM_BUS_ADDRESS", bus)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (ordres, mut reponses) = (p.stdin.take().unwrap(), BufReader::new(p.stdout.take().unwrap()).lines());
+        assert_eq!(reponses.next().unwrap().unwrap(), "prêt");
+        (p, ordres, reponses)
+    }
+
+    fn faux_logind(bus: &str, verrouille: bool) -> (Child, ChildStdin, Reponses) {
+        python("faux_logind.py", if verrouille { &["verrouillé"] } else { &[] }, bus)
+    }
+
+    /// Application lancée, ou relancée, pendant qu'un économiseur couvre déjà l'écran.
+    fn economiseur_deja_actif() {
+        let bus = format!("unix:path={}/faux-systeme-2", std::env::var("XDG_RUNTIME_DIR").unwrap());
+        let mut demon = Command::new("dbus-daemon").args(["--session", "--nofork", "--nopidfile", &format!("--address={bus}")]).spawn().unwrap();
+        pause(300);
+        let (mut logind, _ordres, _reponses) = faux_logind(&bus, false);
+        let (mut ecran, mut ordres, _r) = python("faux_economiseur.py", &[], &bus);
+        let mut suivi =
+            Command::new(std::env::current_exe().unwrap()).arg("session").env("DBUS_SYSTEM_BUS_ADDRESS", &bus).stdout(Stdio::piped()).spawn().unwrap();
+        let vu = Annonces::de(suivi.stdout.take().unwrap());
+        vu.dit("verrou true");
+        vu.dit("suivi");
+        for actif in ["false", "true"] {
+            writeln!(ordres, "{actif}").unwrap();
+            vu.dit(&format!("verrou {actif}"));
+        }
+        // Arrêté alors qu'il était actif : il ne couvre plus rien.
+        demon_sans(&mut ecran);
+        vu.dit("verrou false");
+        for p in [&mut suivi, &mut logind, &mut demon] {
+            demon_sans(p);
         }
     }
 
@@ -656,7 +807,7 @@ mod linux {
         ];
         let mut rates = 0;
         let session: (&str, fn()) = ("session", session_du_bureau);
-        for (nom, f) in parties.into_iter().chain([session]).filter(|p| args.is_empty() || args.iter().any(|a| a == p.0 || a.strip_prefix('+') == Some(p.0))) {
+        for (nom, f) in parties.into_iter().chain([session, ("economiseur", economiseur_deja_actif)]).filter(|p| args.is_empty() || args.iter().any(|a| a == p.0 || a.strip_prefix('+') == Some(p.0))) {
             println!("{nom}");
             lancer("setxkbmap", &["-layout", "fr", "-variant", ""]);
             match std::panic::catch_unwind(f) {

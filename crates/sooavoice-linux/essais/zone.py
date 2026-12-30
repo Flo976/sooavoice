@@ -38,6 +38,11 @@ menu.show_all()
 tampon = texte.get_buffer()
 
 
+# Un logiciel de dessin : sa forme propre, et des conversions.
+dessin = Gtk.Invisible()
+dessin.connect("selection-get", lambda _w, d, _info, _t: d.set(d.get_target(), 8, b"<svg/>" if "svg" in d.get_target().name() else d.get_target().name().encode()))
+
+
 def contenu():
     return tampon.get_text(tampon.get_start_iter(), tampon.get_end_iter(), True)
 
@@ -68,6 +73,13 @@ def commande(nom, arg):
     elif nom == "image":
         image = presse.wait_for_image()
         return None if image is None else [image.get_width(), image.get_height(), image.get_pixels()[:3].hex()]
+    elif nom == "copier-dessin":
+        for forme in ("image/bmp", "image/x-inkscape-svg", "image/png"):
+            Gtk.selection_add_target(dessin, Gdk.SELECTION_CLIPBOARD, Gdk.Atom.intern(forme, False), 0)
+        assert Gtk.selection_owner_set(dessin, Gdk.SELECTION_CLIPBOARD, Gdk.CURRENT_TIME)
+    elif nom == "forme":
+        lu = presse.wait_for_contents(Gdk.Atom.intern(arg, False))
+        return None if lu is None or lu.get_length() < 0 else lu.get_data().decode()
     elif nom == "coller":
         return presse.wait_for_text()
     elif nom == "menu":

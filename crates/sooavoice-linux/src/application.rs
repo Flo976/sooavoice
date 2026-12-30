@@ -16,8 +16,6 @@ pub mod session_bureau;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Touche {
     Entree,
-    RetourArriere,
-    MotArriere,
     Coller,
     CollerTerminal,
     Copier,
@@ -33,15 +31,22 @@ pub struct Fenetre {
 }
 
 /// Le bureau de la session en cours, par X11 ou par le portail.
+///
+/// `cible` est toujours le numéro de la fenêtre que l'appelant a contrôlée ([`Fenetre::id`]) : rien ne part
+/// si une autre est au premier plan, même quand l'appel a dû attendre la fin d'une autre frappe.
 pub trait Bureau: Send + Sync {
     /// Fenêtre au premier plan. None : inconnue.
     fn fenetre(&self) -> Option<Fenetre>;
     /// Une touche Ctrl, Alt, Maj ou Super est tenue. None : illisible.
     fn modificateurs(&self) -> Option<bool>;
     /// Erreur : nombre de caractères déjà tapés, et raison.
-    fn frapper(&self, texte: &str) -> Result<(), (usize, String)>;
+    fn frapper(&self, cible: u64, texte: &str) -> Result<(), (usize, String)>;
     /// `n` appuis. Erreur : nombre d'appuis déjà faits, et raison.
-    fn touche(&self, t: Touche, n: usize) -> Result<(), (usize, String)>;
+    fn touche(&self, cible: u64, t: Touche, n: usize) -> Result<(), (usize, String)>;
+    /// `n` Retour arrière ; `mots` : Ctrl+Retour arrière. `vues` : [`saisies::total`] relevé au moment où
+    /// l'effacement est décidé, le même pour tous ses paquets. Une frappe ou un clic de l'utilisateur
+    /// depuis : plus rien n'est effacé. Erreur : nombre d'appuis déjà faits, et raison.
+    fn effacer(&self, cible: u64, mots: bool, n: usize, vues: u64) -> Result<(), (usize, String)>;
     /// Temps écoulé depuis la dernière frappe ou le dernier geste. None : illisible.
     fn inactif_depuis(&self) -> Option<Duration>;
 }

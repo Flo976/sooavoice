@@ -343,6 +343,26 @@ impl Service {
     }
 }
 
+/// Forme calculée d'après l'image elle-même par GTK, Qt ou un navigateur, et par ceux qui la collent. Les
+/// autres (dessin vectoriel, forme propre à un logiciel) peuvent dire plus, et sont toujours gardées.
+fn conversion_d_image(nom: &str) -> bool {
+    const FORMATS: [&str; 38] = [
+        "png", "bmp", "x-bmp", "x-ms-bmp", "x-win-bitmap", "jpeg", "jpg", "pjpeg", "tiff", "tif", "ico", "icon", "x-ico", "x-icon", "vnd.microsoft.icon",
+        "cur", "icns", "webp", "avif", "heic", "heif", "jxl", "jp2", "jpeg2000", "gif", "pcx", "tga", "sgi", "wbmp", "bw", "rgb", "rgba", "xbm", "xpm",
+        "x-xpixmap", "x-qt-image", "x-tga", "x-pcx",
+    ];
+    let n = nom.to_ascii_lowercase();
+    n.strip_prefix("image/").is_some_and(|f| FORMATS.contains(&f) || ["pbm", "pgm", "ppm", "pnm"].iter().any(|p| f.ends_with(p)))
+        || n == "application/ico"
+        || n == "text/ico"
+}
+
+/// Une image est proposée dans une dizaine de formats, tous calculés à la demande : un seul suffit. Le PNG,
+/// qui ne perd rien ; sinon le premier annoncé, d'ordinaire l'original.
+fn image_gardee(noms: &[String]) -> Option<usize> {
+    noms.iter().position(|n| n == "image/png").or_else(|| noms.iter().position(|n| conversion_d_image(n)))
+}
+
 /// Lecture d'une sélection tenue par un autre programme, sur une connexion à part.
 struct Lecture {
     s: Serveur,
@@ -399,13 +419,12 @@ impl Lecture {
             noms.push(self.s.c.get_atom_name(*c)?);
         }
         let noms: Vec<String> = noms.into_iter().map(|n| n.reply().map(|n| latin1(&n.name)).unwrap_or_default()).collect();
-        // Une image est proposée dans une dizaine de formats, tous calculés à la demande : un seul suffit.
-        let image = noms.iter().position(|n| n == "image/png").or_else(|| noms.iter().position(|n| n.starts_with("image/")));
+        let image = image_gardee(&noms);
         let services = [a.TARGETS, a.MULTIPLE, a.TIMESTAMP, a.SAVE_TARGETS, a.DELETE, a.INSERT_SELECTION, a.INSERT_PROPERTY, a.INCR];
         let mut formes: Vec<Forme> = Vec::new();
         let mut taille = 0;
         for (i, cible) in cibles.iter().enumerate() {
-            let autre_image = noms[i].starts_with("image/") && image != Some(i);
+            let autre_image = conversion_d_image(&noms[i]) && image != Some(i);
             if services.contains(cible) || autre_image || formes.iter().any(|f| f.cible == *cible) {
                 continue;
             }
@@ -470,5 +489,24 @@ impl Lecture {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seules_les_conversions_d_image_sont_ecartees() {
+        for n in ["image/png", "image/bmp", "image/x-MS-bmp", "image/jpeg", "image/ppm", "text/ico"] {
+            assert!(conversion_d_image(n), "{n}");
+        }
+        for n in ["image/svg+xml", "image/x-inkscape-svg", "image/x-xcf", "image/vnd.adobe.photoshop", "text/html", "UTF8_STRING", ""] {
+            assert!(!conversion_d_image(n), "{n}");
+        }
+        let g = |l: &[&str]| image_gardee(&l.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(g(&["image/bmp", "image/x-inkscape-svg", "image/png"]), Some(2));
+        assert_eq!(g(&["TARGETS", "image/svg+xml", "image/webp", "image/bmp"]), Some(2));
+        assert_eq!(g(&["image/svg+xml", "text/html"]), None);
     }
 }

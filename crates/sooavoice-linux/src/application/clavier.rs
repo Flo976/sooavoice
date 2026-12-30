@@ -2,9 +2,10 @@
 //!
 //! Un caractère présent sur le clavier est tapé par sa vraie touche, avec Maj ou AltGr s'il le faut. Un
 //! caractère absent (ê, œ, ✓…) est posé le temps de la phrase sur une touche libre, que [`Pret`] rend
-//! ensuite, même après une erreur. Avant chaque caractère : même fenêtre, même disposition, aucune
-//! touche de modification tenue.
+//! ensuite, même après une erreur. Avant chaque caractère, d'un seul tenant avec lui : même fenêtre, même
+//! disposition, aucune touche de modification tenue.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::serveur::{Panne, Rep, Serveur};
+use super::serveur::{Exclusif, Panne, Rep, Serveur};
 use super::{presse_papiers, saisies, Bureau, Fenetre, Touche};
 use crate::keymap::{keysym_to_char, XK_RETURN, XK_TAB};
 use crate::portal::{XK_BACKSPACE, XK_CONTROL_L, XK_SHIFT_L};
@@ -32,6 +33,8 @@ const VERR_MAJ: u16 = 2;
 const CTRL: u16 = 4;
 
 const TENUE: &str = "une touche Ctrl, Alt, Maj ou Super est tenue";
+const AUTRE_FENETRE: &str = "la fenêtre active a changé";
+const SANS_FENETRE: &str = "aucune fenêtre connue au premier plan";
 
 /// Entre deux touches : en dessous, des applications perdent ou inversent des caractères (relais).
 const DELAI: Duration = Duration::from_millis(8);
@@ -39,6 +42,11 @@ const DELAI: Duration = Duration::from_millis(8);
 const ATTENTE: Duration = Duration::from_secs(2);
 /// La même attente, quand l'application ne sait pas répondre.
 const ATTENTE_MUETTE: Duration = Duration::from_millis(300);
+
+/// Un menu qui se ferme ou un changement de fenêtre laissent un instant sans fenêtre connue.
+const SANS_FENETRE_MAX: Duration = Duration::from_millis(50);
+/// Verr. Maj enfoncée pendant la frappe : le temps que l'utilisateur la relâche.
+const VERR_MAJ_MAX: Duration = Duration::from_secs(1);
 
 /// Une touche, et les modificateurs à tenir pour ce caractère.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,8 +280,9 @@ impl Drop for Pret {
     }
 }
 
-/// Verr. Maj, levé le temps de la frappe : il changerait la casse.
-struct SansVerrMaj<'a>(&'a Serveur, bool);
+/// Verr. Maj, levé le temps de la frappe : il changerait la casse. À la fin, il est remis comme
+/// l'utilisateur l'a laissé, y compris s'il a pressé la touche entre-temps.
+struct SansVerrMaj<'a>(&'a Serveur, Cell<bool>);
 
 impl<'a> SansVerrMaj<'a> {
     fn lever(s: &'a Serveur, mods_verrouilles: ModMask) -> Rep<Self> {
@@ -281,13 +290,20 @@ impl<'a> SansVerrMaj<'a> {
         if mis {
             verrouiller(s, false)?;
         }
-        Ok(Self(s, mis))
+        Ok(Self(s, Cell::new(mis)))
+    }
+
+    /// L'utilisateur vient de presser Verr. Maj, que nous avions levé : son choix s'inverse.
+    fn relever(&self) -> Rep<()> {
+        verrouiller(self.0, false)?;
+        self.1.set(!self.1.get());
+        Ok(())
     }
 }
 
 impl Drop for SansVerrMaj<'_> {
     fn drop(&mut self) {
-        if self.1 {
+        if self.1.get() {
             let _ = verrouiller(self.0, true);
         }
     }
@@ -313,10 +329,18 @@ pub fn x11() -> &'static Result<X11, String> {
 }
 
 /// Raisons d'arrêt, vérifiées avant chaque touche.
-struct Garde {
+struct Garde<'a> {
     cible: Window,
     groupe: u8,
     speciaux: u16,
+    /// Présent quand la casse compte.
+    verr: Option<&'a SansVerrMaj<'a>>,
+}
+
+/// Ce qui passe tout seul en un instant.
+enum Attente {
+    SansFenetre,
+    VerrMaj,
 }
 
 impl X11 {
@@ -363,25 +387,47 @@ impl X11 {
         Ok(0xff & !VERR_MAJ & !num)
     }
 
-    fn garde(&self, cible: Window, clavier: &Clavier) -> Rep<Garde> {
-        Ok(Garde { cible, groupe: clavier.groupe, speciaux: self.speciaux()? })
+    fn garde(&self, cible: Window, clavier: &Clavier) -> Rep<Garde<'static>> {
+        Ok(Garde { cible, groupe: clavier.groupe, speciaux: self.speciaux()?, verr: None })
     }
 
-    /// Rend la fenêtre X qui a le clavier.
-    fn verifier(&self, g: &Garde) -> Result<Window, String> {
+    /// La fenêtre contrôlée par l'appelant est toujours au premier plan.
+    fn cible(&self, voulue: u64) -> Result<Window, String> {
+        match self.s.active().map_err(|p| p.0)? {
+            None => Err(SANS_FENETRE.into()),
+            Some(f) if u64::from(f) != voulue => Err(AUTRE_FENETRE.into()),
+            Some(f) => Ok(f),
+        }
+    }
+
+    /// None : la touche peut partir.
+    fn verifier(&self, g: &Garde) -> Result<Option<Attente>, String> {
         let etat = self.s.c.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).map_err(|e| Panne::from(e).0)?;
-        let active = self.s.active_et_focus().map_err(|p| p.0)?;
+        let active = self.s.active_maintenant().map_err(|p| p.0)?;
         let etat = etat.reply().map_err(|e| Panne::from(e).0)?;
-        let Some((_, focus)) = active.filter(|a| a.0 == g.cible) else {
-            return Err("la fenêtre active a changé".into());
-        };
-        if u16::from(etat.mods) & g.speciaux != 0 {
+        let mods = u16::from(etat.mods);
+        if active.is_some_and(|a| a.0 != g.cible) {
+            return Err(AUTRE_FENETRE.into());
+        }
+        if mods & g.speciaux != 0 {
             return Err(TENUE.into());
         }
         if u8::from(etat.group) != g.groupe {
             return Err("la disposition du clavier a changé".into());
         }
-        Ok(focus)
+        if active.is_none() {
+            return Ok(Some(Attente::SansFenetre));
+        }
+        if let Some(v) = g.verr.filter(|_| mods & VERR_MAJ != 0) {
+            if u16::from(etat.locked_mods) & VERR_MAJ != 0 {
+                v.relever().map_err(|p| p.0)?;
+            }
+            // Tant qu'elle est enfoncée, la touche agit encore.
+            if u16::from(etat.base_mods) & VERR_MAJ != 0 {
+                return Ok(Some(Attente::VerrMaj));
+            }
+        }
+        Ok(None)
     }
 
     fn refuser_menu(&self) -> Result<(), String> {
@@ -393,40 +439,48 @@ impl X11 {
         Ok(())
     }
 
-    /// Vérifie, appuie, puis contrôle l'état du moment même de l'appui. Erreur : la touche n'est pas
-    /// partie, ou elle est partie ailleurs, ou un Ctrl pris à l'instant en a fait un raccourci.
+    /// Vérifie et appuie sans que rien ne bouge entre les deux, puis contrôle l'état du moment même de
+    /// l'appui. Erreur : la touche n'est pas partie, ou un Ctrl pris à l'instant en a fait un raccourci.
     fn appuyer(&self, k: &Clavier, g: &Garde, a: Appui) -> Result<(), String> {
-        let avant = self.verifier(g)?;
-        let (mods, focus) = self.envoyer(k, a).map_err(|p| p.0)?;
-        if mods & g.speciaux & !a.mods != 0 {
-            return Err(TENUE.into());
+        let debut = Instant::now();
+        loop {
+            let seul = Exclusif::prendre(&self.s).map_err(|p| p.0)?;
+            let (delai, raison) = match self.verifier(g)? {
+                None => {
+                    let mods = self.envoyer(k, a).map_err(|p| p.0)?;
+                    return if mods & g.speciaux & !a.mods != 0 { Err(TENUE.into()) } else { Ok(()) };
+                }
+                Some(Attente::SansFenetre) => (SANS_FENETRE_MAX, AUTRE_FENETRE),
+                Some(Attente::VerrMaj) => (VERR_MAJ_MAX, "la touche Verr. Maj est tenue"),
+            };
+            drop(seul);
+            if debut.elapsed() > delai {
+                return Err(raison.into());
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        // L'application peut déplacer le clavier entre ses propres sous-fenêtres.
-        if focus != avant { self.verifier(g).map(drop) } else { Ok(()) }
     }
 
-    /// Modificateurs, touche, puis tout relâché, d'un seul envoi. Rend les modificateurs et la fenêtre qui
-    /// avait le clavier pendant l'appui.
-    fn envoyer(&self, k: &Clavier, a: Appui) -> Rep<(u16, Window)> {
+    /// Modificateurs, touche, puis tout relâché, d'un seul envoi. Rend les modificateurs tenus pendant l'appui.
+    fn envoyer(&self, k: &Clavier, a: Appui) -> Rep<u16> {
         let mut codes = k.codes(a.mods);
         codes.push(a.code);
         saisies::annoncer(&codes);
         // Chaque appui a son relâchement, même si l'un des envois échoue.
         let appuis = codes.iter().try_for_each(|c| self.evenement(KEY_PRESS_EVENT, *c));
         let etat = self.s.c.xkb_get_state(xkb::ID::USE_CORE_KBD.into());
-        let focus = self.s.c.get_input_focus();
         let relaches = codes.iter().rev().map(|c| self.evenement(KEY_RELEASE_EVENT, *c)).fold(Ok(()), Rep::and);
         self.s.c.sync()?;
         appuis.and(relaches)?;
-        Ok((etat?.reply()?.mods.into(), focus?.reply()?.focus))
+        Ok(etat?.reply()?.mods.into())
     }
 
-    fn taper(&self, texte: &str, tapes: &mut usize) -> Result<(), String> {
+    fn taper(&self, voulue: u64, texte: &str, tapes: &mut usize) -> Result<(), String> {
         let en_texte = |p: Panne| p.0;
         self.s.vider();
-        let cible = self.s.active().map_err(en_texte)?.ok_or("aucune fenêtre connue au premier plan")?;
+        let cible = self.cible(voulue)?;
         let k = Clavier::lire(&self.s).map_err(en_texte)?;
-        let garde = self.garde(cible, &k).map_err(en_texte)?;
+        let mut garde = self.garde(cible, &k).map_err(en_texte)?;
         self.verifier(&garde)?;
         self.refuser_menu()?;
         // Dernière protection : jamais de fin de ligne ni de tabulation dans un terminal.
@@ -441,7 +495,8 @@ impl X11 {
             return Err(format!("« {} » n'est pas sur le clavier et il n'y a plus de touche libre", absents[k.libres.len()]));
         }
         let verrouilles = self.s.c.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).map_err(|e| Panne::from(e).0)?.reply().map_err(|e| Panne::from(e).0)?;
-        let _verr = SansVerrMaj::lever(&self.s, verrouilles.locked_mods).map_err(en_texte)?;
+        let verr = SansVerrMaj::lever(&self.s, verrouilles.locked_mods).map_err(en_texte)?;
+        garde.verr = Some(&verr);
         let pret = if absents.is_empty() { None } else { Some(Pret::poser(cible, &absents, &k.libres).map_err(en_texte)?) };
         let prete = |c: char| pret.as_ref().and_then(|p| p.touches.iter().find(|t| t.1 == symbole(c))).map(|t| t.0);
 
@@ -477,20 +532,19 @@ impl X11 {
         Ok(())
     }
 
-    fn presser(&self, t: Touche, n: usize, faits: &mut usize) -> Result<(), String> {
+    fn presser(&self, voulue: u64, t: Geste, n: usize, faits: &mut usize) -> Result<(), String> {
         let en_texte = |p: Panne| p.0;
         self.s.vider();
-        let cible = self.s.active().map_err(en_texte)?.ok_or("aucune fenêtre connue au premier plan")?;
+        let cible = self.cible(voulue)?;
         let k = Clavier::lire(&self.s).map_err(en_texte)?;
         let fixe = |sym, mods| k.fixes.get(&sym).map(|code| Appui { code: *code, mods }).ok_or("touche absente du clavier");
         let lettre = |c, mods| k.lettres.get(&c).map(|code| Appui { code: *code, mods }).ok_or("touche absente du clavier");
         let appui = match t {
-            Touche::Entree => fixe(XK_RETURN, 0)?,
-            Touche::RetourArriere => fixe(XK_BACKSPACE, 0)?,
-            Touche::MotArriere => fixe(XK_BACKSPACE, CTRL)?,
-            Touche::Coller => lettre('v', CTRL)?,
-            Touche::CollerTerminal => lettre('v', CTRL | MAJ)?,
-            Touche::Copier => lettre('c', CTRL)?,
+            Geste::Touche(Touche::Entree) => fixe(XK_RETURN, 0)?,
+            Geste::Touche(Touche::Coller) => lettre('v', CTRL)?,
+            Geste::Touche(Touche::CollerTerminal) => lettre('v', CTRL | MAJ)?,
+            Geste::Touche(Touche::Copier) => lettre('c', CTRL)?,
+            Geste::Effacer { mots, .. } => fixe(XK_BACKSPACE, if mots { CTRL } else { 0 })?,
         };
         if k.codes(appui.mods).len() != appui.mods.count_ones() as usize {
             return Err("touche Ctrl ou Maj absente du clavier".into());
@@ -498,29 +552,38 @@ impl X11 {
         let garde = self.garde(cible, &k).map_err(en_texte)?;
         self.verifier(&garde)?;
         self.refuser_menu()?;
-        let effacement = matches!(t, Touche::RetourArriere | Touche::MotArriere);
-        if effacement && !saisies::demarrer() {
+        if matches!(t, Geste::Effacer { .. }) && !saisies::demarrer() {
             return Err("frappes de l'utilisateur non suivies : rien n'est effacé".into());
         }
-        let vues = saisies::touches() + saisies::clics();
         for i in 0..n {
             if i > 0 {
                 std::thread::sleep(DELAI);
                 if i % 16 == 0 {
                     self.refuser_menu()?;
                 }
-                if effacement && saisies::touches() + saisies::clics() != vues {
-                    return Err("frappe ou clic pendant l'effacement".into());
-                }
             }
-            if matches!(t, Touche::Coller | Touche::CollerTerminal) {
-                presse_papiers::armer(cible);
+            match t {
+                Geste::Effacer { vues, .. } if saisies::total() != vues => return Err("frappe ou clic depuis la décision d'effacer".into()),
+                Geste::Touche(Touche::Coller | Touche::CollerTerminal) => presse_papiers::armer(cible),
+                _ => {}
             }
             self.appuyer(&k, &garde, appui)?;
             *faits += 1;
         }
         Ok(())
     }
+
+    fn gestes(&self, cible: u64, t: Geste, n: usize) -> Result<(), (usize, String)> {
+        let _seul = self.seul();
+        let mut faits = 0;
+        self.presser(cible, t, n, &mut faits).map_err(|e| (faits, e))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Geste {
+    Touche(Touche),
+    Effacer { mots: bool, vues: u64 },
 }
 
 impl Bureau for X11 {
@@ -536,16 +599,18 @@ impl Bureau for X11 {
         Some(u16::from(etat.mods) & speciaux != 0)
     }
 
-    fn frapper(&self, texte: &str) -> Result<(), (usize, String)> {
+    fn frapper(&self, cible: u64, texte: &str) -> Result<(), (usize, String)> {
         let _seul = self.seul();
         let mut tapes = 0;
-        self.taper(texte, &mut tapes).map_err(|e| (tapes, e))
+        self.taper(cible, texte, &mut tapes).map_err(|e| (tapes, e))
     }
 
-    fn touche(&self, t: Touche, n: usize) -> Result<(), (usize, String)> {
-        let _seul = self.seul();
-        let mut faits = 0;
-        self.presser(t, n, &mut faits).map_err(|e| (faits, e))
+    fn touche(&self, cible: u64, t: Touche, n: usize) -> Result<(), (usize, String)> {
+        self.gestes(cible, Geste::Touche(t), n)
+    }
+
+    fn effacer(&self, cible: u64, mots: bool, n: usize, vues: u64) -> Result<(), (usize, String)> {
+        self.gestes(cible, Geste::Effacer { mots, vues }, n)
     }
 
     fn inactif_depuis(&self) -> Option<Duration> {

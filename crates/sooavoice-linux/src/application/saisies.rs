@@ -70,6 +70,11 @@ pub fn clics() -> u64 {
     CLICS.load(Ordering::Acquire)
 }
 
+/// Frappes et clics : ce que [`super::Bureau::effacer`] compare.
+pub fn total() -> u64 {
+    touches() + clics()
+}
+
 /// À appeler juste avant d'envoyer ces appuis.
 pub(super) fn annoncer(codes: &[Keycode]) {
     if ACTIF.load(Ordering::Acquire) {
