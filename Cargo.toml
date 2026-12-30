@@ -8,8 +8,9 @@ publish = false
 
 [workspace]
 # Le relais Linux (crates/sooavoice-relais) et le protocole commun (crates/sooavoice-proto).
-# `cargo build` à la racine ne compile que l'appli Windows.
-members = [".", "crates/sooavoice-proto", "crates/sooavoice-relais", "crates/sooavoice-correcteur"]
+# Code natif de l'application hors Windows : crates/sooavoice-linux et crates/sooavoice-mac.
+# `cargo build` à la racine ne compile que l'application.
+members = [".", "crates/sooavoice-proto", "crates/sooavoice-relais", "crates/sooavoice-correcteur", "crates/sooavoice-linux", "crates/sooavoice-mac"]
 default-members = ["."]
 
 [features]
@@ -18,6 +19,8 @@ default = ["cuda"]
 cuda = ["whisper-rs/cuda"]
 # Backend GPU Vulkan (Radeon, Arc ; scripts\package.ps1 -Vulkan). À la place de cuda, pas avec.
 vulkan = ["whisper-rs/vulkan"]
+# Backend GPU Metal (macOS).
+metal = ["whisper-rs/metal"]
 
 [dependencies]
 sooavoice-proto = { path = "crates/sooavoice-proto" }
@@ -32,10 +35,8 @@ cpal = "0.18.2"
 crossbeam-channel = "0.5"
 serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
-# Module win (agent windows)
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Globalization", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_StationsAndDesktops", "Win32_Storage_FileSystem", "Win32_UI_Accessibility", "Win32_Graphics_Dwm", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_Media_Speech", "Win32_UI_Controls", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_Xps", "Win32_System_Pipes", "Win32_System_IO", "Win32_Security_Authorization"] }
+# Raccourcis globaux (Windows, X11, macOS)
 global-hotkey = "0.9.0"
-winreg = "0.56.0"
 thiserror = "2"
 # Module ui/config/history (agent 4)
 toml = "1.1.8"
@@ -48,9 +49,6 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 # Mode pilote : PNG des captures de `pilote-ecran` (zlib et CRC ; crates déjà dans Cargo.lock).
 flate2 = "1"
 crc32fast = "1"
-tray-icon = "0.24.2"
-# Grande fenêtre (page locale embarquée, aucune connexion) : moteur WebView2 de Windows.
-webview2-com = "0.39.1"
 # Mode réunion : diarisation et empreintes vocales (sherpa-onnx, crate officiel k2-fsa).
 # Variante DLL (« shared ») : l'archive statique est compilée en /MT, incompatible avec
 # whisper.cpp (/MD). La DLL est chargée en différé (build.rs) : sans elle, la dictée marche.
@@ -59,6 +57,44 @@ sherpa-onnx = { version = "=2.0.4", default-features = false, features = ["share
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "chrono"] }
 tracing-appender = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Module win (agent windows)
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Globalization", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_TextServices", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation", "Win32_System_StationsAndDesktops", "Win32_Storage_FileSystem", "Win32_UI_Accessibility", "Win32_Graphics_Dwm", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_Media_Speech", "Win32_UI_Controls", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_Storage_Xps", "Win32_System_Pipes", "Win32_System_IO", "Win32_Security_Authorization"] }
+winreg = "0.56.0"
+tray-icon = "0.24.2"
+# Grande fenêtre (page locale embarquée, aucune connexion) : moteur WebView2 de Windows.
+webview2-com = "0.39.1"
+
+[target.'cfg(not(windows))'.dependencies]
+libc = "0.2"
+# Grande fenêtre et boucle d'événements. Versions figées ensemble : wry 0.58 et tao 0.38 exigent
+# gtk 0.19, incompatible avec tray-icon 0.24.2.
+wry = "=0.57.4"
+tao = "=0.37.3"
+# Sans libxdo, qui serait une bibliothèque de plus à installer.
+tray-icon = { version = "0.24.2", default-features = false, features = ["gtk"] }
+# Secrets : contenu chiffré ici, clé gardée par le trousseau du système.
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+# Dictionnaire français du correcteur (fichiers Hunspell).
+spellbook = "0.4"
+# Téléchargement des modèles et annonce des versions.
+ureq = "2.12"
+tar = "0.4"
+bzip2 = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sooavoice-linux = { path = "crates/sooavoice-linux", features = ["application"] }
+# Son du PC par la source « .monitor » de la sortie.
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
+# Bouton flottant et bulles (même version que wry, tao et tray-icon).
+gtk = "0.18"
+secret-service = { version = "6", features = ["crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sooavoice-mac = { path = "crates/sooavoice-mac" }
+security-framework = "3"
 
 [profile.release]
 debug = false

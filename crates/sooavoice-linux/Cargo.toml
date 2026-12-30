@@ -1,0 +1,21 @@
+[package]
+name = "sooavoice-linux"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Code natif Linux de Sooavoice : frappe, presse-papiers, fenêtres et session (X11, portail, D-Bus)"
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+
+[features]
+# Ce que seule l'application emploie (XTEST, XInput2, XFixes, AT-SPI) : le relais, compilé sur la
+# machine cible, ne l'active pas.
+application = ["x11rb/xtest", "x11rb/xinput", "x11rb/xfixes"]
+
+# Mêmes versions que crates/sooavoice-relais.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = { version = "0.13", default-features = false, features = ["screensaver", "xkb"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+zbus = { version = "6", default-features = false } # runtime async-io activé par ashpd
+pollster = "0.4"

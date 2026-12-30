@@ -1,0 +1,19 @@
+[package]
+name = "sooavoice-mac"
+version = "0.1.0"
+edition = "2021"
+description = "Code natif macOS de Sooavoice : frappe, autorisations, presse-papiers, fenêtres et session"
+license = "PolyForm-Noncommercial-1.0.0"
+publish = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+# Lecture du champ (API AX) et démarrage avec la session (SMAppService).
+objc2-application-services = "0.3"
+objc2-service-management = "0.3"
