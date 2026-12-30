@@ -12,6 +12,10 @@ const BLOC_MS: u64 = 40;
 /// Retard du serveur, ou de cette application, supporté sans rien perdre.
 const FILE_MS: u64 = 4_000;
 
+/// Retard à prendre, une fois, en lisant le prochain bloc.
+#[cfg(test)]
+pub(super) static RETARD_MS: AtomicU64 = AtomicU64::new(0);
+
 pub(super) struct Enregistrement(pulseaudio::RecordStream);
 
 /// Le fil de la connexion lâche ses flux quand le serveur disparaît : c'est le seul signe donné.
@@ -65,6 +69,8 @@ impl Enregistrement {
         let fin = Fin(err_tx);
         let ecrire = move |octets: &[u8]| {
             let _ = &fin;
+            #[cfg(test)]
+            std::thread::sleep(Duration::from_millis(RETARD_MS.swap(0, Ordering::Relaxed)));
             let at = Instant::now();
             let mono = octets
                 .chunks_exact(trame as usize)

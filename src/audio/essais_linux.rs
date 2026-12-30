@@ -395,28 +395,8 @@ fn ressemblance(a: &[f32], b: &[f32]) -> f32 {
     p(a, b) / (p(a, a) * p(b, b)).sqrt().max(1e-9)
 }
 
-/// Serveur de son arrêté par moments, comme sur un PC chargé : le son arrive en retard, mais entier et à
-/// sa place. Avec une file de la taille d'un bloc, une réunion perdait la moitié du son du PC.
-fn enregistre_entier_malgre_un_retard(source: CaptureSource) {
-    let joue = bruit(48_000 * 40);
-    let attendu = StreamResampler::new(48_000).unwrap().process(&joue).unwrap();
-    let pid = String::from_utf8(Command::new("pidof").args(["pulseaudio", "pipewire-pulse"]).output().unwrap().stdout).unwrap();
-    let pid = pid.split_whitespace().next().expect("serveur de son").to_string();
-    let signal_au_serveur = |s: &str| assert!(Command::new("kill").args([s, &pid]).status().unwrap().success());
-    let mut e = Ecoute::new(source);
-    e.ouverte();
-    let _son = Son::en_boucle("bac", 2_000, &joue);
-    e.capter(Duration::from_secs(1));
-    for ms in [60, 120, 200, 400, 900, 60, 120, 200] {
-        signal_au_serveur("-STOP");
-        std::thread::sleep(Duration::from_millis(ms));
-        signal_au_serveur("-CONT");
-        std::thread::sleep(Duration::from_millis(1_000));
-    }
-    std::thread::sleep(Duration::from_secs(1));
-    let x = signal(&e.blocs.try_iter().collect::<Vec<_>>());
-    let vus = e.fermer();
-    // Place du premier morceau dans ce qui a été joué, puis chaque morceau au même écart.
+/// Situe l'enregistrement dans ce qui a été joué : chaque morceau doit y être intact, à la suite du premier.
+fn verifier_entier(x: &[f32], attendu: &[f32], duree_min_s: usize, vus: &[AudioEvent]) {
     let n = 800;
     let (ecart, r) = (0..attendu.len() - n)
         .map(|d| (d, ressemblance(&x[..n], &attendu[d..d + n])))
@@ -426,7 +406,58 @@ fn enregistre_entier_malgre_un_retard(source: CaptureSource) {
     let intacts = morceaux.iter().filter(|r| **r > 0.95).count();
     println!("{:.1} s, début reconnu à {r:.3}, {intacts} morceaux intacts sur {}", x.len() as f32 / 16_000.0, morceaux.len());
     assert!(r > 0.95, "début introuvable");
-    assert!(x.len() > 16_000 * 11 && intacts == morceaux.len(), "son perdu : {morceaux:.2?} {vus:?}");
+    assert!(x.len() > 16_000 * duree_min_s && intacts == morceaux.len(), "son perdu : {morceaux:.2?} {vus:?}");
+}
+
+const RETARDS_MS: [u64; 8] = [60, 120, 200, 400, 900, 60, 120, 200];
+
+/// Serveur de son arrêté par moments, comme sur un PC chargé : le son arrive en retard, mais entier et à
+/// sa place. Avec une file de la taille d'un bloc, une réunion perdait la moitié du son du PC.
+/// PulseAudio seulement : le son s'arrête avec lui. PipeWire continue sans son serveur « pulse », et ce qui
+/// sonne alors n'est gardé nulle part.
+fn enregistre_entier_malgre_un_retard(source: CaptureSource) {
+    let joue = bruit(48_000 * 40);
+    let attendu = StreamResampler::new(48_000).unwrap().process(&joue).unwrap();
+    let pid = String::from_utf8(Command::new("pidof").args(["pulseaudio", "pipewire-pulse"]).output().unwrap().stdout).unwrap();
+    let pid = pid.split_whitespace().next().expect("serveur de son").to_string();
+    let mut e = Ecoute::new(source);
+    e.ouverte();
+    let _son = Son::en_boucle("bac", 2_000, &joue);
+    e.capter(Duration::from_secs(1));
+    let signal_au_serveur = |s: &str| assert!(Command::new("kill").args([s, &pid]).status().unwrap().success());
+    for ms in RETARDS_MS {
+        signal_au_serveur("-STOP");
+        std::thread::sleep(Duration::from_millis(ms));
+        signal_au_serveur("-CONT");
+        std::thread::sleep(Duration::from_millis(1_000));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let x = signal(&e.blocs.try_iter().collect::<Vec<_>>());
+    let vus = e.fermer();
+    verifier_entier(&x, &attendu, 11, &vus);
+}
+
+/// Sooavoice lit en retard : ce qui a sonné pendant ce temps l'attend au serveur. Vaut pour PulseAudio et
+/// PipeWire. Un signal d'arrêt ne conviendrait pas : la reprise coupe la connexion de la crate `pulseaudio`.
+#[test]
+#[ignore = "demande scripts/linux/bac.sh --son"]
+fn son_du_pc_entier_malgre_une_application_en_retard() {
+    dans_le_bac();
+    let joue = bruit(48_000 * 40);
+    let attendu = StreamResampler::new(48_000).unwrap().process(&joue).unwrap();
+    let mut e = Ecoute::new(CaptureSource::Loopback(None));
+    e.ouverte();
+    let _son = Son::en_boucle("bac", 2_000, &joue);
+    e.capter(Duration::from_secs(1));
+    for ms in RETARDS_MS {
+        pulse::RETARD_MS.store(ms, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(ms + 1_000));
+        assert_eq!(pulse::RETARD_MS.load(Ordering::Relaxed), 0, "retard pas encore pris");
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let x = signal(&e.blocs.try_iter().collect::<Vec<_>>());
+    let vus = e.fermer();
+    verifier_entier(&x, &attendu, 11, &vus);
 }
 
 #[test]
