@@ -76,6 +76,16 @@ pub mod processus {
         charger_bibliotheque(nom).is_ok()
     }
 
+    /// Premier argument d'une copie de ce programme lancée en gardien : elle arrête les processus enfants
+    /// quand l'application disparaît.
+    pub const GARDIEN: &str = "gardien";
+
+    /// Tout le travail du gardien. Rend son code de sortie.
+    pub fn gardien(_args: &[String]) -> i32 {
+        eprintln!("{}", pas_encore("arrêt des processus enfants"));
+        1
+    }
+
     /// Processus arrêtés avec l'application.
     pub struct LienEnfants(());
 

@@ -27,6 +27,8 @@ mod maj;
 mod malgache;
 mod relay;
 mod meeting;
+#[cfg(not(windows))]
+mod modeles;
 #[cfg(windows)]
 mod pilot;
 #[cfg(not(windows))]
@@ -100,6 +102,9 @@ enum Cmd {
     #[cfg_attr(windows, doc = "Liste les micros vus par Windows")]
     #[cfg_attr(not(windows), doc = "Liste les micros vus par le système")]
     Micros,
+    /// Télécharge et vérifie les modèles
+    #[cfg(not(windows))]
+    Modeles(modeles::Arguments),
     /// Mode pilote sans micro : la phrase est injectée dans le pilote de l'application en cours
     /// et suit la voie réelle (voix, historique, journal, conversation Claude) ; les événements et
     /// les durées sont affichés. Codes : 0 traité ou répondu, 1 refus ou échec, 3 délai sans
@@ -498,6 +503,11 @@ fn main() -> std::process::ExitCode {
     if args.len() == 1 && args[0] == "claude-verrou" {
         return std::process::ExitCode::from(pilot::verrou_hook::executer() as u8);
     }
+    // Gardien des processus enfants : une copie de l'exe, sans fenêtre ni modèle.
+    #[cfg(unix)]
+    if args.first().map(String::as_str) == Some(sys::processus::GARDIEN) {
+        return std::process::ExitCode::from(sys::processus::gardien(&args[1..]) as u8);
+    }
     // Relais d'une mise à jour : une copie de l'exe, sans ses bibliothèques ; rien d'autre n'est chargé.
     if args.first().map(String::as_str) == Some(maj::relais::COMMANDE) {
         return std::process::ExitCode::from(maj::relais::executer(&args[1..]) as u8);
@@ -573,6 +583,8 @@ fn real_main() -> Result<i32> {
                 println!("{}{}\t{}", if d.is_default { "* " } else { "  " }, d.name, d.id.0);
             }
         }
+        #[cfg(not(windows))]
+        Some(Cmd::Modeles(a)) => return modeles::commande(a),
         Some(Cmd::Bench(b)) => bench::run(b.opts())?,
         #[cfg(windows)]
         Some(Cmd::PiloteEssai { phrase, faux, sans_action, touche, attendre, local }) => {

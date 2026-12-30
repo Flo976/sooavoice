@@ -44,6 +44,8 @@ pub mod processus {
     pub use super::systeme::processus::{
         LienEnfants, bibliotheque_chargeable, charger_bibliotheque, detache, nom_exe, ram_libre, sans_fenetre, vivant,
     };
+    #[cfg(unix)]
+    pub use super::systeme::processus::{GARDIEN, gardien};
 }
 
 pub mod champ {
