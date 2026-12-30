@@ -1395,6 +1395,58 @@ pub struct PilotSettings {
     pub consigne_connexion: String,    // DEFAULT_CONSIGNE_CONNEXION
 }
 
+/// Seuil par défaut de la correspondance floue (`[pilot] seuil_correspondance`).
+pub const DEFAULT_THRESHOLD: f64 = 0.8;
+
+/// Motifs par défaut de la liste noire (`[pilot] sites_liste_noire`) : un hôte qui CONTIENT l'un
+/// d'eux n'est jamais gardé.
+pub const DEFAULT_SITES_LISTE_NOIRE: &[&str] = &[
+    // Banques, paiement, impôts.
+    "banque",
+    "bank",
+    "credit",
+    "caisse-epargne",
+    "boursorama",
+    "societegenerale",
+    "bnpparibas",
+    "lcl.fr",
+    "creditmutuel",
+    "cic.fr",
+    "fortuneo",
+    "monabanq",
+    "revolut",
+    "paypal",
+    "qonto",
+    "n26.com",
+    "wise.com",
+    "bred.fr",
+    "axa",
+    "impots.gouv",
+    // Santé.
+    "ameli",
+    "doctolib",
+    "sante",
+    "health",
+    "mutuelle",
+    "hopital",
+    "clinique",
+    "medecin",
+    "pharma",
+    "mgen",
+    // Sites pour adultes.
+    "porn",
+    "xxx",
+    "xvideos",
+    "xhamster",
+    "redtube",
+    "youporn",
+    "onlyfans",
+    "chaturbate",
+    "hentai",
+    "nsfw",
+    "sex",
+];
+
 impl Default for PilotSettings {
     fn default() -> Self {
         Self {
@@ -1429,9 +1481,9 @@ impl Default for PilotSettings {
             eny_variants: Vec::new(),
             tsia_variants: Vec::new(),
             connaissance: true,
-            seuil_correspondance: crate::pilot::kb::DEFAULT_THRESHOLD,
+            seuil_correspondance: DEFAULT_THRESHOLD,
             repli_menu_demarrer: false,
-            sites_liste_noire: crate::pilot::kb::privacy::DEFAULT_SITES_LISTE_NOIRE.iter().map(|a| a.to_string()).collect(),
+            sites_liste_noire: DEFAULT_SITES_LISTE_NOIRE.iter().map(|a| a.to_string()).collect(),
             sites_visites_min: 5,
             sites_jours: 90,
             rescan_minutes: 30,

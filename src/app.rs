@@ -10,7 +10,7 @@ use crate::audio::{self, AudioHandle};
 use crate::config::{self, Config};
 use crate::engine::EngineHandle;
 use crate::history::History;
-use crate::pilot::{Origine, PilotEnv, PilotHandle, RealDesktop, Recorder, Utterance};
+use crate::pilot::{Origine, PilotHandle, Utterance};
 use crate::relay::{self, RelayHub, SendResult};
 use crate::types::*;
 use crate::ui::{dialogs, float::FloatButton, msgloop, toast, tray::Tray};
@@ -2416,82 +2416,20 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     if !cfg.relays.is_empty() {
         info!(relais = %cfg.relays.iter().map(|r| format!("{} ({}:{})", r.screen, r.host, r.port)).collect::<Vec<_>>().join(", "), "relais appairés");
     }
-    // Mode pilote : thread `sv-pilote` (ordres simples, tâches Freefall).
-    let pilot_dir = config::local_data_dir()?.join("pilote");
-    // Traces des tâches de Freefall (texte des ordres, écran) : même rétention que l'historique.
-    let purged = crate::pilot::purge_runs(&pilot_dir.join("runs"), cfg.history.retention_days);
-    if purged > 0 {
-        info!(traces = purged, "pilote : traces de Freefall de plus de {} jours supprimées", cfg.history.retention_days);
-    }
-    let record: Option<Recorder> = Some({
-        let h = history.clone();
-        Box::new(move |e: HistoryEntry| {
-            if let Err(err) = h.append(&e) {
-                warn!("historique : {err:#}");
-            }
-        }) as Recorder
-    });
-    // Base de connaissance du PC : fil `sv-connaissance` (scan au démarrage puis périodique).
-    let kb = if cfg.pilot.connaissance {
-        let kb_dir = config::local_data_dir()?.join("connaissance");
-        match crate::pilot::kb::KbHandle::spawn(crate::pilot::kb::KbConfig::from_settings(&cfg.pilot, &kb_dir), kb_dir) {
-            Ok(k) => {
-                if let Some(md) = k.pc_md_path() {
-                    info!("base de connaissance : {}", md.display());
-                }
-                Some(k)
-            }
-            Err(e) => {
-                error!("base de connaissance indisponible : {e:#}");
-                None
-            }
-        }
-    } else {
-        // Base désactivée : aucune copie d'historique (laissée par un arrêt brutal pendant un scan)
-        // ne reste sur le disque.
-        if let Ok(d) = config::local_data_dir() {
-            crate::pilot::kb::scan::remove_copies(&d.join("connaissance").join("tmp"), std::time::Duration::ZERO);
-        }
-        None
-    };
-    let pilot_env = PilotEnv {
-        desktop: Box::new(RealDesktop),
-        record,
-        status_file: Some(pilot_dir.join("status.json")),
-        freefall_config: config::freefall_config_path(),
-        work_dir: pilot_dir,
-        log_text: cfg.log.log_text,
-        kb,
-    };
-    // Identifiant de la conversation Claude du pilote : une réponse venue d'une autre conversation
-    // n'est pas prise pour la sienne.
-    let session_claude = crate::pilot::claude_paths(&pilot_env).0.join("session.id");
-    if cfg.pilot.cerveau == PilotBrain::Claude {
-        let (dir, pc_md) = crate::pilot::claude_paths(&pilot_env);
-        crate::pilot::claude::start(crate::pilot::claude::Session::new(dir, pc_md), sink.clone());
-    }
-    let pilot = match PilotHandle::spawn(cfg.pilot.clone(), pilot_env, sink.clone()) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            error!("mode pilote indisponible : {e:#}");
-            None
-        }
-    };
+    // Mode pilote : thread `sv-pilote` (ordres simples, tâches Freefall). Windows seulement.
+    let local = config::local_data_dir()?;
     let clean = Arc::new(CleanCtx::new(&cfg.commands, clean_enabled.clone(), clean_all_enabled.clone(), clean_words.clone(), listen_epoch.clone()));
-    // Canal local du pilote (essais par la voie réelle, accords vocaux, hooks de Claude).
-    if let Some(p) = pilot.as_ref() {
-        // Geste injecté par `pilote-souris` ou `pilote-ui` (processus à part) : ce qui a été dicté
-        // avant, et pendant, n'est plus effaçable ni corrigeable (voir [`Gestes`]).
-        let gestes = clean.gestes();
-        crate::pilot::canal::demarrer(p.clone(), Some(session_claude), sink.clone(), move |fin, ordre| {
-            if fin {
-                gestes.finir();
-                Ok(())
-            } else {
-                gestes.annoncer(&INPUT_LOCK, ATTENTE_GESTE, ordre)
-            }
-        });
-    }
+    // Geste injecté par `pilote-souris` ou `pilote-ui` (processus à part) : ce qui a été dicté
+    // avant, et pendant, n'est plus effaçable ni corrigeable (voir [`Gestes`]).
+    let gestes = clean.gestes();
+    let pilot = crate::pilot::demarrer_pilote(&cfg, &local, &history, &sink, move |fin, ordre| {
+        if fin {
+            gestes.finir();
+            Ok(())
+        } else {
+            gestes.annoncer(&INPUT_LOCK, ATTENTE_GESTE, ordre)
+        }
+    });
     let ctx = OutputCtx {
         pilot: pilot.clone(),
         injection: cfg.injection.clone(),
@@ -5012,6 +4950,7 @@ mod tests_geste {
     /// envoie deux) ; le renouvellement d'un ordre en cours est compté sans attendre le
     /// verrou des saisies (une longue phrase ne fait pas tomber l'échéance d'un ordre) ; le geste
     /// expiré, un préavis attend de nouveau le verrou.
+    #[cfg(windows)]
     #[test]
     fn compte_du_client_et_gestes_d_accord() {
         use crate::pilot::outils::souris::capture;
@@ -5157,6 +5096,7 @@ mod tests {
     /// Accord vocal hors pilote : le début de la parole est sa fin moins sa durée. Un mot commencé
     /// avant l'ouverture de l'accord n'est pas détourné vers le pilote (il est tapé) ; un mot
     /// commencé après l'est.
+    #[cfg(windows)]
     #[test]
     fn debut_de_parole_et_ouverture_de_l_accord() {
         let base = Instant::now();
@@ -5446,6 +5386,7 @@ mod tests {
 
     /// Un oui ou un non dit hors du mode pilote pendant un accord vocal va au pilote ET abandonne
     /// la correction en cours (contrat §1 bis : le pilote va agir sur le champ).
+    #[cfg(windows)]
     #[test]
     fn reponse_a_l_accord_abandonne_la_correction() {
         use crate::pilot::{Desktop, PilotEnv, PilotHandle, fake_command};
@@ -5794,6 +5735,7 @@ mod tests {
 
     /// Mode pilote : une phrase marquée pilote n'est JAMAIS tapée (même sans pilote) ; pendant une
     /// tâche du pilote, une phrase de dictée n'est pas tapée non plus (historique « non tapée »).
+    #[cfg(windows)]
     #[test]
     fn phrase_pilote_jamais_tapee() {
         use crate::pilot::{Desktop, PilotEnv, PilotHandle, fake_command};

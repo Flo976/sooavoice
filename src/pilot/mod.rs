@@ -729,6 +729,79 @@ impl PilotHandle {
     }
 }
 
+/// Démarre tout ce qui fait le mode pilote : purge des traces, base de connaissance du PC, thread `sv-pilote`,
+/// conversation Claude et canal local. `local` : `config::local_data_dir`. None : mode pilote indisponible (journal). `geste(fin, ordre)` :
+/// une sous-commande va injecter un geste (`fin` faux), ou a fini les siens.
+pub fn demarrer_pilote(
+    cfg: &crate::config::Config,
+    local: &std::path::Path,
+    history: &Arc<crate::history::History>,
+    sink: &EventSink,
+    geste: impl Fn(bool, Option<&str>) -> Result<(), String> + Send + Sync + 'static,
+) -> Option<PilotHandle> {
+    let pilot_dir = local.join("pilote");
+    // Traces des tâches de Freefall (texte des ordres, écran) : même rétention que l'historique.
+    let purged = purge_runs(&pilot_dir.join("runs"), cfg.history.retention_days);
+    if purged > 0 {
+        info!(traces = purged, "pilote : traces de Freefall de plus de {} jours supprimées", cfg.history.retention_days);
+    }
+    let record: Option<Recorder> = Some({
+        let h = history.clone();
+        Box::new(move |e: HistoryEntry| {
+            if let Err(err) = h.append(&e) {
+                warn!("historique : {err:#}");
+            }
+        }) as Recorder
+    });
+    // Base de connaissance du PC : fil `sv-connaissance` (scan au démarrage puis périodique).
+    let kb = if cfg.pilot.connaissance {
+        let kb_dir = local.join("connaissance");
+        match kb::KbHandle::spawn(kb::KbConfig::from_settings(&cfg.pilot, &kb_dir), kb_dir) {
+            Ok(k) => {
+                if let Some(md) = k.pc_md_path() {
+                    info!("base de connaissance : {}", md.display());
+                }
+                Some(k)
+            }
+            Err(e) => {
+                error!("base de connaissance indisponible : {e:#}");
+                None
+            }
+        }
+    } else {
+        // Base désactivée : aucune copie d'historique (laissée par un arrêt brutal pendant un scan)
+        // ne reste sur le disque.
+        kb::scan::remove_copies(&local.join("connaissance").join("tmp"), Duration::ZERO);
+        None
+    };
+    let pilot_env = PilotEnv {
+        desktop: Box::new(RealDesktop),
+        record,
+        status_file: Some(pilot_dir.join("status.json")),
+        freefall_config: crate::config::freefall_config_path(),
+        work_dir: pilot_dir,
+        log_text: cfg.log.log_text,
+        kb,
+    };
+    // Identifiant de la conversation Claude du pilote : une réponse venue d'une autre conversation
+    // n'est pas prise pour la sienne.
+    let session_claude = claude_paths(&pilot_env).0.join("session.id");
+    if cfg.pilot.cerveau == PilotBrain::Claude {
+        let (dir, pc_md) = claude_paths(&pilot_env);
+        claude::start(claude::Session::new(dir, pc_md), sink.clone());
+    }
+    let pilot = match PilotHandle::spawn(cfg.pilot.clone(), pilot_env, sink.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            error!("mode pilote indisponible : {e:#}");
+            return None;
+        }
+    };
+    // Canal local du pilote (essais par la voie réelle, accords vocaux, hooks de Claude).
+    canal::demarrer(pilot.clone(), Some(session_claude), sink.clone(), geste);
+    Some(pilot)
+}
+
 /// Tâche Freefall en cours.
 struct Task {
     id: u64,

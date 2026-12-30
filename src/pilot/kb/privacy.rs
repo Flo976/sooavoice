@@ -5,54 +5,7 @@
 
 use std::collections::HashMap;
 
-/// Motifs par défaut de la liste noire (`[pilot] sites_liste_noire`) : un hôte qui CONTIENT l'un
-/// d'eux n'est jamais gardé.
-pub const DEFAULT_SITES_LISTE_NOIRE: &[&str] = &[
-    // Banques, paiement, impôts.
-    "banque",
-    "bank",
-    "credit",
-    "caisse-epargne",
-    "boursorama",
-    "societegenerale",
-    "bnpparibas",
-    "lcl.fr",
-    "creditmutuel",
-    "cic.fr",
-    "fortuneo",
-    "monabanq",
-    "revolut",
-    "paypal",
-    "qonto",
-    "n26.com",
-    "wise.com",
-    "bred.fr",
-    "axa",
-    "impots.gouv",
-    // Santé.
-    "ameli",
-    "doctolib",
-    "sante",
-    "health",
-    "mutuelle",
-    "hopital",
-    "clinique",
-    "medecin",
-    "pharma",
-    "mgen",
-    // Sites pour adultes.
-    "porn",
-    "xxx",
-    "xvideos",
-    "xhamster",
-    "redtube",
-    "youporn",
-    "onlyfans",
-    "chaturbate",
-    "hentai",
-    "nsfw",
-    "sex",
-];
+pub use crate::types::DEFAULT_SITES_LISTE_NOIRE;
 
 /// Navigateur d'une visite : Chrome (profil connu, ouvrable avec `--profile-directory`) ou Edge
 /// (ouvert dans le navigateur par défaut).

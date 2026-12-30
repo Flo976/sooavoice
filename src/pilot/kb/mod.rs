@@ -174,8 +174,7 @@ pub struct Index {
     pub chrome_exe: Option<String>,
 }
 
-/// Seuil par défaut de la correspondance floue (`[pilot] seuil_correspondance`).
-pub const DEFAULT_THRESHOLD: f64 = 0.8;
+pub use crate::types::DEFAULT_THRESHOLD;
 
 /// Score d'un nom dérivé identique (sans version, hôte sans « www »…) : décisif, mais sous le nom
 /// complet identique.
