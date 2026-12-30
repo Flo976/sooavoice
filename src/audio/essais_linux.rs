@@ -259,6 +259,67 @@ fn son_du_pc_ne_passe_pas_au_micro() {
     assert!(!vus.iter().any(|e| matches!(e, AudioEvent::OutputChanged(_))), "la sortie n'a pas changé : {vus:?}");
 }
 
+/// Un micro débranché ne doit pas être remplacé par le son du PC : au plus une demi-seconde passe, le temps
+/// de s'en apercevoir, et l'écoute est annoncée perdue.
+fn micro_debranche(choisi: bool) {
+    dans_le_bac();
+    pactl(&["set-default-sink", "bac"]);
+    let _s = Module::new(&["module-null-sink", "sink_name=fil"]);
+    let m = Module::new(&["module-remap-source", "master=fil.monitor", "source_name=micro"]);
+    pactl(&["set-default-sink", "bac"]);
+    pactl(&["set-default-source", if choisi { "bac.monitor" } else { "micro" }]);
+    let _son = Son::jouer("bac", 0.1);
+    let mut e = Ecoute::new(CaptureSource::Microphone(choisi.then(|| DeviceId("pulseaudio:micro".into()))));
+    assert_eq!(e.ouverte().id.0, "pulseaudio:micro");
+    assert!(amplitude(&signal(&e.capter(Duration::from_secs(1)))) < 0.001);
+    drop(m);
+    let a: Vec<f32> = signal(&e.capter(Duration::from_secs(6))).chunks_exact(8_000).map(amplitude).collect();
+    let vus = e.fermer();
+    pactl(&["set-default-source", "bac.monitor"]);
+    println!("choisi {choisi}, son du PC pris pour le micro, par demi-seconde : {a:.3?}\n{vus:?}");
+    assert!(a.iter().skip(2).all(|v| *v < 0.001) && a.iter().filter(|v| **v > 0.001).count() <= 2, "{a:?}");
+    assert!(vus.iter().any(|e| matches!(e, AudioEvent::DeviceLost { .. })), "{vus:?}");
+    assert_eq!(vus.iter().filter(|e| matches!(e, AudioEvent::Started(_))).count(), 1, "{vus:?}");
+}
+
+#[test]
+#[ignore = "demande scripts/linux/bac.sh --son"]
+fn micro_choisi_debranche() {
+    micro_debranche(true);
+}
+
+#[test]
+#[ignore = "demande scripts/linux/bac.sh --son"]
+fn micro_par_defaut_debranche() {
+    micro_debranche(false);
+}
+
+/// Le micro choisi, qui était aussi l'entrée par défaut, reste écouté quand le bureau en prend une autre.
+#[test]
+#[ignore = "demande scripts/linux/bac.sh --son"]
+fn micro_choisi_garde_quand_le_defaut_change() {
+    dans_le_bac();
+    let _s = Module::new(&["module-null-sink", "sink_name=fil"]);
+    let _m = Module::new(&["module-remap-source", "master=fil.monitor", "source_name=micro"]);
+    let _s2 = Module::new(&["module-null-sink", "sink_name=fil2"]);
+    let _m2 = Module::new(&["module-remap-source", "master=fil2.monitor", "source_name=autre"]);
+    pactl(&["set-default-sink", "bac"]);
+    pactl(&["set-default-source", "micro"]);
+    let _autre = Son::jouer("fil2", 0.1);
+    let mut e = Ecoute::new(CaptureSource::Microphone(Some(DeviceId("pulseaudio:micro".into()))));
+    e.ouverte();
+    e.capter(Duration::from_secs(1));
+    pactl(&["set-default-source", "autre"]);
+    let a: Vec<f32> = signal(&e.capter(Duration::from_secs(5))).chunks_exact(8_000).map(amplitude).collect();
+    let _voulu = Son::jouer("fil", 0.05);
+    let bon = signal(&e.capter(Duration::from_secs(2)));
+    let vus = e.fermer();
+    pactl(&["set-default-source", "bac.monitor"]);
+    println!("autre micro entendu, par demi-seconde : {a:.3?}\n{vus:?}");
+    assert!(a.iter().skip(2).all(|v| *v < 0.001), "{a:?}");
+    verifier_amplitude(&bon, 0.05);
+}
+
 /// Source qui livre par blocs de 25 ms, comme une carte son dans une machine virtuelle : plus longs que
 /// le tampon demandé à PulseAudio, ils seraient jetés entiers.
 struct Lente(#[allow(dead_code)] Module, Arc<std::sync::atomic::AtomicBool>);
@@ -320,6 +381,10 @@ fn source_suspendue_sans_blocage() {
     let mut e = Ecoute::new(CaptureSource::Microphone(Some(DeviceId("pulseaudio:dormeur".into()))));
     let r = e.attendre(Duration::from_secs(6), "refus", |e| matches!(e, AudioEvent::DeviceLost { .. }));
     println!("{r:?}");
+    // Rouverte en vain toutes les deux secondes, elle ne laisse pas un fil de plus à chaque fois.
+    let avant = fils();
+    std::thread::sleep(Duration::from_secs(14));
+    assert!(fils() <= avant, "{avant} fils, puis {}", fils());
     pactl(&["suspend-source", "dormeur", "0"]);
     e.attendre(Duration::from_secs(8), "reprise", |e| matches!(e, AudioEvent::Started(_)));
     assert!(!e.capter(Duration::from_secs(1)).is_empty());

@@ -36,8 +36,8 @@ const WATCHDOG: Duration = Duration::from_secs(2);
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 /// Vérification du périphérique par défaut du système (mode « par défaut »).
 const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
-/// Le même contrôle pour le son de l'ordinateur sous Linux (voir `MicStream::entree`).
-const MONITOR_CHECK_EVERY: Duration = Duration::from_millis(500);
+/// Le même contrôle sous Linux, où il protège aussi un appareil choisi (voir `MicStream::entree`).
+const LINUX_CHECK_EVERY: Duration = Duration::from_millis(500);
 /// Tampon demandé sous Linux. Sans taille fixée, PulseAudio livre avec jusqu'à 2 s de retard. Trop court,
 /// il perd du son : cpal en fait aussi la limite de la file du serveur, qui jette tout bloc plus long
 /// (25 ms pour une carte sans minuterie, cas des machines virtuelles).
@@ -448,19 +448,28 @@ struct MicStream {
     /// Son de l'ordinateur : silence injecté jusqu'à cet instant (le prochain bloc réel qui le
     /// chevauche est élagué d'autant).
     injected_until: Option<Instant>,
-    /// Son de l'ordinateur sous Linux : l'entrée par défaut à l'ouverture. Quand elle change (micro
-    /// branché, casque retiré), PulseAudio peut déplacer un enregistrement du moniteur vers le micro,
-    /// sans que cpal le dise : la piste du PC contiendrait la voix de l'utilisateur. On rouvre donc.
+    /// Linux : l'entrée par défaut à l'ouverture. Quand elle change (micro branché, casque retiré), le
+    /// serveur de son peut déplacer un enregistrement en cours vers une autre source, sans que cpal le
+    /// dise : la piste du PC contiendrait la voix de l'utilisateur, ou le micro le son du PC. On rouvre donc.
     entree: Option<String>,
 }
 
-fn controle(loopback: bool) -> Duration {
-    if cfg!(target_os = "linux") && loopback { MONITOR_CHECK_EVERY } else { DEFAULT_CHECK_EVERY }
+const CONTROLE: Duration = if cfg!(target_os = "linux") { LINUX_CHECK_EVERY } else { DEFAULT_CHECK_EVERY };
+
+/// Entrée par défaut, seulement là où le serveur de son déplace les enregistrements.
+fn entree_a_suivre(host: &cpal::Host) -> Option<String> {
+    if cfg!(target_os = "linux") { host.default_input_device().and_then(|d| cpal_id_string(&d)) } else { None }
 }
 
-/// Entrée par défaut, seulement là où elle peut prendre la place du son de l'ordinateur.
-fn entree_a_suivre(host: &cpal::Host, loopback: bool) -> Option<String> {
-    if cfg!(target_os = "linux") && loopback { host.default_input_device().and_then(|d| cpal_id_string(&d)) } else { None }
+/// Linux : l'appareil choisi n'est plus là. Son enregistrement continue pourtant, sur une autre source.
+#[cfg(target_os = "linux")]
+fn disparu(host: &cpal::Host, choisi: &DeviceId) -> bool {
+    host.id() == cpal::HostId::PulseAudio && choisi.0.parse().is_ok_and(|id| host.device_by_id(&id).is_none())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn disparu(_host: &cpal::Host, _choisi: &DeviceId) -> bool {
+    false
 }
 
 struct MicState {
@@ -678,7 +687,7 @@ impl Worker {
                     loopback,
                     stream: None,
                     retry_at: None,
-                    next_default_check: Instant::now() + controle(loopback),
+                    next_default_check: Instant::now() + CONTROLE,
                     zeros: cfg!(target_os = "macos").then(|| Zeros::new(Instant::now())),
                 };
                 match open_mic(req.as_ref(), loopback) {
@@ -736,6 +745,13 @@ impl Worker {
         if let Some(a) = &self.apercu {
             a.phrase_close();
         }
+    }
+
+    /// La phrase en cours contient peut-être le son d'une autre source : elle n'est pas gardée.
+    fn jeter_la_phrase(&mut self) {
+        self.segmenter.reset();
+        self.phrase_close();
+        self.update_speaking();
     }
 
     fn flush_segmenter(&mut self) {
@@ -886,6 +902,8 @@ impl Worker {
         };
         let mut lost: Option<String> = None;
         let mut reopen_silently = false;
+        // Linux : le son de l'ordinateur a pu être pris pour le micro depuis le dernier contrôle.
+        let mut douteuse = false;
 
         if let Some(s) = m.stream.as_ref() {
             for e in s.err_rx.try_iter() {
@@ -904,14 +922,25 @@ impl Worker {
             if d > 0 {
                 self.dropped_total += d;
             }
-            // Mode « par défaut » : suivre le périphérique par défaut du système.
-            if lost.is_none() && !reopen_silently && m.requested.is_none() && now >= m.next_default_check {
-                m.next_default_check = now + controle(m.loopback);
+            // Mode « par défaut » : suivre le périphérique par défaut du système. Sous Linux, un appareil
+            // choisi est contrôlé aussi : le serveur de son peut l'avoir remplacé.
+            if lost.is_none() && !reopen_silently && (m.requested.is_none() || cfg!(target_os = "linux")) && now >= m.next_default_check {
+                m.next_default_check = now + CONTROLE;
                 let host = hote();
-                let cur = if m.loopback { host.default_output_device() } else { host.default_input_device() }
-                    .and_then(|d| cpal_id_string(&d));
-                if cur.as_deref().is_some_and(|c| c != s.info.id.0) || entree_a_suivre(&host, m.loopback) != s.entree {
+                let entree = entree_a_suivre(&host);
+                if let Some(choisi) = &m.requested {
+                    if disparu(&host, choisi) {
+                        lost = Some("Le micro choisi est débranché ou introuvable".into());
+                        douteuse = !m.loopback;
+                    }
+                } else {
+                    let cur = if m.loopback { host.default_output_device() } else { host.default_input_device() }
+                        .and_then(|d| cpal_id_string(&d));
+                    reopen_silently = cur.as_deref().is_some_and(|c| c != s.info.id.0);
+                }
+                if lost.is_none() && entree != s.entree {
                     reopen_silently = true;
+                    douteuse = !m.loopback && entree.as_deref().is_none_or(rend_le_son_du_pc);
                 }
             }
         }
@@ -950,7 +979,11 @@ impl Worker {
             let avant = m.stream.take().map(|s| s.info.id);
             let req = m.requested.clone();
             let loopback = m.loopback;
-            self.flush_segmenter();
+            if douteuse {
+                self.jeter_la_phrase();
+            } else {
+                self.flush_segmenter();
+            }
             match open_mic(req.as_ref(), loopback) {
                 Ok(s) => {
                     // Hors de Windows, le flux peut aussi se rouvrir sur la même sortie.
@@ -960,7 +993,7 @@ impl Worker {
                     self.emit(AudioEvent::Started(s.info.clone()));
                     if let Some((_, Active::Mic(m))) = self.active.as_mut() {
                         m.stream = Some(s);
-                        m.next_default_check = now + controle(m.loopback);
+                        m.next_default_check = now + CONTROLE;
                         m.zeros.iter_mut().for_each(|z| z.depuis = now);
                     }
                 }
@@ -973,7 +1006,11 @@ impl Worker {
                 m.stream = None;
                 m.retry_at = Some(now + RETRY_EVERY);
             }
-            self.flush_segmenter();
+            if douteuse {
+                self.jeter_la_phrase();
+            } else {
+                self.flush_segmenter();
+            }
             self.emit(AudioEvent::DeviceLost { reason });
             return;
         }
@@ -986,7 +1023,7 @@ impl Worker {
             match open_mic(m.requested.as_ref(), m.loopback) {
                 Ok(s) => {
                     m.retry_at = None;
-                    m.next_default_check = now + controle(m.loopback);
+                    m.next_default_check = now + CONTROLE;
                     m.zeros.iter_mut().for_each(|z| z.depuis = now);
                     let info = s.info.clone();
                     m.stream = Some(s);
@@ -1078,19 +1115,43 @@ fn moniteur(host: &cpal::Host, sortie: &DeviceId) -> std::result::Result<cpal::D
         .ok_or_else(|| OpenError::Unavailable("La sortie audio n'a pas de moniteur : son de l'ordinateur indisponible".into()))
 }
 
+/// Démarrages sans réponse : la source, et la connexion au serveur de son. Tant que l'un d'eux attend, la
+/// même source n'est pas rouverte, sinon chaque tentative laisserait un fil et un enregistrement de plus.
+#[cfg(target_os = "linux")]
+static MUETTES: std::sync::Mutex<Vec<(String, std::sync::Weak<cpal::Host>)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+const MUETTE: &str = "Le périphérique audio ne donne aucun son";
+
 /// Démarre le flux. Avec PulseAudio, cpal attend le premier son sans limite de temps.
 #[cfg(target_os = "linux")]
-fn demarrer(stream: cpal::Stream) -> std::result::Result<cpal::Stream, OpenError> {
+fn demarrer(stream: cpal::Stream, host: &Arc<cpal::Host>, source: &str) -> std::result::Result<cpal::Stream, OpenError> {
+    let muettes = || MUETTES.lock().unwrap_or_else(|e| e.into_inner());
+    let moi = (source.to_string(), Arc::downgrade(host));
+    muettes().push(moi.clone());
     let (tx, rx) = bounded(1);
     // Resté seul, ce fil lâche le flux dès que le démarrage aboutit ou échoue.
     std::thread::spawn(move || {
         let r = stream.play().map(|()| stream);
+        let mut m = muettes();
+        if let Some(i) = m.iter().position(|(s, h)| *s == moi.0 && h.ptr_eq(&moi.1)) {
+            m.swap_remove(i);
+        }
+        drop(m);
         let _ = tx.send(r);
     });
     match rx.recv_timeout(OPEN_TIMEOUT) {
         Ok(r) => r.map_err(|e| classify(&e, "démarrage du micro")),
-        Err(_) => Err(OpenError::Unavailable("Le périphérique audio ne donne aucun son".into())),
+        Err(_) => Err(OpenError::Unavailable(MUETTE.into())),
     }
+}
+
+/// Cette source n'a toujours pas répondu à une ouverture précédente. Une connexion remplacée ne compte plus.
+#[cfg(target_os = "linux")]
+fn encore_muette(host: &Arc<cpal::Host>, source: &str) -> bool {
+    let mut m = MUETTES.lock().unwrap_or_else(|e| e.into_inner());
+    m.retain(|(_, h)| h.strong_count() > 0);
+    m.iter().any(|(s, h)| s == source && h.ptr_eq(&Arc::downgrade(host)))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1137,7 +1198,13 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
         .map_err(|e| classify(&e, if loopback { "configuration de la sortie audio" } else { "configuration du micro" }))?;
     #[cfg(target_os = "linux")]
     let device = if loopback { moniteur(&host, &info.id)? } else { device };
-    let entree = entree_a_suivre(&host, loopback);
+    #[cfg(target_os = "linux")]
+    let source = format!("{}{}", info.id.0, if loopback { ".monitor" } else { "" });
+    #[cfg(target_os = "linux")]
+    if encore_muette(&host, &source) {
+        return Err(OpenError::Unavailable(MUETTE.into()));
+    }
+    let entree = entree_a_suivre(&host);
     // PulseAudio convertit lui-même, et beaucoup de micros USB sont en 24 bits, que `build` ne lit pas.
     let format = if info.id.0.starts_with("pulseaudio:") { cpal::SampleFormat::F32 } else { supported.sample_format() };
     let config: cpal::StreamConfig = supported.config();
@@ -1176,7 +1243,11 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
             essai = ouvrir(*t)?;
         }
     }
-    let stream = demarrer(essai.map_err(|e| classify(&e, "ouverture du micro"))?)?;
+    let flux = essai.map_err(|e| classify(&e, "ouverture du micro"))?;
+    #[cfg(target_os = "linux")]
+    let stream = demarrer(flux, &host, &source)?;
+    #[cfg(not(target_os = "linux"))]
+    let stream = demarrer(flux)?;
 
     Ok(MicStream {
         _stream: stream,
