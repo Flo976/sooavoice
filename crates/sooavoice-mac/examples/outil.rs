@@ -1,7 +1,7 @@
 //! Outil de `scripts/mac/essai-complet.sh` : regarde l'écran, clique et tape comme un utilisateur, et appelle le
 //! code natif de Sooavoice dans une vraie application. Il emploie les autorisations du terminal qui le lance.
 //!
-//!   outil etat | fenetres PID | devant | presse-papiers | quitter PID
+//!   outil etat | fenetres PID | messages | devant | presse-papiers | quitter PID
 //!   outil clic X Y | clic-droit X Y | glisser X Y X2 Y2 | touche ctrl+alt+espace
 //!   outil taper TEXTE | coller TEXTE | effacer N | copier
 //!
@@ -38,6 +38,7 @@ mod mac {
     use objc2_app_kit::{NSRunningApplication, NSWorkspace};
     use objc2_application_services::AXUIElement;
     use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect};
+    use objc2_foundation::NSString;
     use objc2_core_graphics::{
         CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, CGRectMakeWithDictionaryRepresentation,
         CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
@@ -53,6 +54,14 @@ mod mac {
             ["etat"] => etat(),
             ["fenetres", pid] => fenetres(n(pid)? as i64),
             ["devant"] => devant(),
+            // Les messages du système, dont les questions de Sooavoice, sont montrés par ce programme de macOS.
+            ["messages"] => {
+                let l = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str("com.apple.UserNotificationCenter"));
+                for a in l.iter() {
+                    fenetres(a.processIdentifier().into())?;
+                }
+                Ok(true)
+            }
             ["presse-papiers"] => aller_retour(),
             ["quitter", pid] => {
                 let a = NSRunningApplication::runningApplicationWithProcessIdentifier(n(pid)? as i32).ok_or("processus absent")?;
@@ -233,6 +242,7 @@ mod mac {
                 "haut" => code = Some(0x7e),
                 "bas" => code = Some(0x7d),
                 "a" => code = Some(0x00),
+                "q" => code = Some(0x0c),
                 "r" => code = Some(0x0f),
                 "z" => code = Some(0x06),
                 _ => return Ok(false),

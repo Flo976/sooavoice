@@ -55,6 +55,7 @@ ouvrir() { # ouvrir NOM APPLICATION : comme le Finder
 }
 arretee() { # arretee NOM : attend la fin, sans reste. Sinon, garde l'état des fils et libère la suite de l'essai.
     local t=$SECONDS
+    attendre 5 fini "$p" || sample "$p" 1 -file "$A/lente-$p.txt" >/dev/null 2>&1
     if attendre 40 fini "$p"; then verifier "$1 : l'application s'arrête" oui oui; note "$1 : arrêtée en $((SECONDS - t)) s"
     else
         verifier "$1 : l'application s'arrête" oui non; photo "bloquee-$p" 0; journal | tail -3
@@ -69,6 +70,7 @@ lancer() { # lancer NOM : depuis ce terminal
 }
 PRET='modèle chargé\|mode CPU de secours'
 modele_pret() { verifier "$1 : modèle prêt" oui "$(oui attendre "$2" plus_que "$PRET" "$lances")"; }
+un_message_de_plus() { [ "$("$O" messages | wc -l)" -gt "$1" ]; }
 a_un_bouton() { [ -n "$(bouton)" ]; }
 clic_droit() { local x y l h; read -r x y l h <<<"$(bouton)"; [ -n "${h:-}" ] && "$O" clic-droit $((x + l / 2)) $((y + h / 2)); }
 autorise() { [[ $("$O" etat) == *"$1 oui"* ]]; }
@@ -158,10 +160,13 @@ if autorise accessibilite; then
     if attendre 15 plus_que 'réunion démarrée (micro' "$n"; then
         verifier "réunion : démarrée" oui oui; photo 20-reunion 5
         clic_droit; verifier "réunion : menu ouvert" oui "$(oui attendre 5 menu_ouvert)"; photo 21-menu
-        "$O" touche haut; "$O" touche retour; photo 22-question 3; "$O" fenetres "$p"
-        verifier "question : le menu est refermé, l'application attend" oui "$(sans_menu && kill -0 "$p" && echo oui || echo non)"
-        n=$(compter 'arrêt demandé'); photo 23-question 0; verifier "question : pas d'arrêt sans réponse" non "$(sleep 3; plus_que 'arrêt demandé' "$n" && echo oui || echo non)"
+        # « q » choisit Quitter dans le menu. Entrée seulement si le menu est là : sinon elle répondrait à macOS.
+        m=$("$O" messages | wc -l); n=$(compter 'arrêt demandé'); "$O" touche q; photo 22-menu 0
+        ! menu_ouvert || "$O" touche retour
+        verifier "question : affichée" oui "$(oui attendre 8 un_message_de_plus "$m")"; photo 23-question 0; "$O" messages
+        sleep 3; verifier "question : pas d'arrêt sans réponse" non "$(oui plus_que 'arrêt demandé' "$n")"
         "$O" quitter "$p"; arretee "fin de session, question ouverte"
+        verifier "question : retirée de l'écran" "$m" "$("$O" messages | wc -l)"
         verifier "réunion : enregistrement gardé" oui "$(oui plus_que 'audio gardé' 0)"
     else
         photo 20-refusee; non_verifie "réunion et question ouverte : la réunion ne démarre pas sur cette machine"; journal | tail -5
