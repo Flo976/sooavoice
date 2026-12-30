@@ -4,6 +4,10 @@
 //! lecture. Un fil le fait ici, tant que Sooavoice tourne et que personne d'autre n'a copié. C'est aussi la
 //! preuve de collage : on voit la lecture par l'application visée. Les gestionnaires de presse-papiers, qui
 //! lisent tout dès la copie, ne comptent pas.
+//!
+//! Sous Wayland, par le protocole « data control » si le bureau l'a (KDE), sinon par XWayland, que GNOME
+//! relie au reste. On n'y voit pas qui lit : la preuve est une lecture après la demande de collage, une fois
+//! les gestionnaires servis.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -18,14 +22,18 @@ use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::serveur::{latin1, Panne, Rep, Serveur};
+use super::wayland::{self, Client};
 use super::{session, Session};
 
 /// Au-delà, le contenu est donné ou reçu par morceaux.
 const MORCEAU: usize = 256 * 1024;
 /// Contenu le plus gros que l'on accepte de garder.
-const LIMITE: usize = 64 * 1024 * 1024;
+pub(super) const LIMITE: usize = 64 * 1024 * 1024;
 /// Réponse attendue d'un programme qui tient le presse-papiers.
 const REPONSE: Duration = Duration::from_millis(1000);
+/// Sans aucune lecture pendant ce temps, les gestionnaires de presse-papiers ont fini.
+const CALME: Duration = Duration::from_millis(100);
+const CALME_MAX: Duration = Duration::from_millis(600);
 
 /// Un contenu dans une de ses formes.
 #[derive(Clone)]
@@ -48,6 +56,14 @@ struct Envoi {
     debut: Instant,
 }
 
+/// Dont la lecture prouve le collage.
+#[derive(Clone, Copy)]
+enum Visee {
+    Fenetre(Window),
+    /// Fenêtre inconnue (Wayland) : c'est le bureau qui lit pour elle.
+    Quiconque,
+}
+
 #[derive(Default)]
 struct Etat {
     /// None : le presse-papiers est à un autre programme.
@@ -55,9 +71,11 @@ struct Etat {
     /// Numéro de la dernière offre.
     offre: u64,
     /// Fenêtre où un collage de cette offre vient d'être demandé.
-    visee: Option<Window>,
+    visee: Option<Visee>,
     /// Dernière offre lue par l'application visée.
     lue: u64,
+    /// Offre, ou dernière lecture.
+    remuee: Option<Instant>,
 }
 
 struct Service {
@@ -70,17 +88,23 @@ struct Service {
 /// Le texte offert reste au presse-papiers après la disparition de cette valeur.
 pub struct Offre(u64);
 
-fn x11_seul() -> Result<(), String> {
-    match session() {
-        Session::X11 => Ok(()),
-        Session::Portail => Err("presse-papiers : pas encore porté sous Wayland".into()),
-        Session::Aucune(e) => Err(format!("presse-papiers : {e}")),
-    }
+/// Le bureau Wayland, quand il donne lui-même le presse-papiers.
+fn direct() -> Option<&'static Client> {
+    matches!(session(), Session::Portail).then(wayland::client).flatten().filter(|c| c.presse_papiers())
+}
+
+/// Ce qu'il reste à attendre avant d'armer un collage que n'importe qui peut prouver.
+pub(super) fn a_attendre(remuee: Option<Instant>, debut: Instant) -> Option<Duration> {
+    let calme = CALME.saturating_sub(remuee?.elapsed());
+    let reste = calme.min(CALME_MAX.saturating_sub(debut.elapsed()));
+    (!reste.is_zero()).then_some(reste)
 }
 
 fn service() -> Result<&'static Service, String> {
     static SERVICE: OnceLock<Result<Service, String>> = OnceLock::new();
-    x11_seul()?;
+    if let Session::Aucune(e) = session() {
+        return Err(format!("presse-papiers : {e}"));
+    }
     let s = SERVICE.get_or_init(|| Service::ouvrir().map_err(|p| p.0)).as_ref().map_err(Clone::clone)?;
     static FIL: OnceLock<Result<(), String>> = OnceLock::new();
     FIL.get_or_init(|| {
@@ -99,6 +123,13 @@ fn service() -> Result<&'static Service, String> {
 /// Remplace le contenu du presse-papiers. Le texte est marqué confidentiel : les gestionnaires de
 /// presse-papiers qui respectent cette marque ne le gardent pas.
 pub fn offrir(texte: &str) -> Result<Offre, String> {
+    if let Some(c) = direct() {
+        let octets: Arc<[u8]> = texte.as_bytes().into();
+        let noms = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT", "STRING"];
+        let mut formes: Vec<wayland::Forme> = noms.iter().map(|n| (n.to_string(), octets.clone())).collect();
+        formes.push(("x-kde-passwordManagerHint".into(), b"secret".as_slice().into()));
+        return c.offrir(formes).map(Offre);
+    }
     let s = service()?;
     let a = &s.s.a;
     let forme = |cible, genre, octets: &[u8]| Forme { cible, genre, format: 8, octets: octets.into() };
@@ -116,6 +147,9 @@ impl Offre {
     /// Vrai dès que l'application où `touche(Coller)` a été envoyée a lu le texte ; faux si `fin` passe
     /// avant, ou si un autre contenu a remplacé celui-ci.
     pub fn attendre_lecture(&self, fin: Instant) -> bool {
+        if let Some(c) = direct() {
+            return c.attendre_lecture(self.0, fin);
+        }
         let Ok(s) = service() else { return false };
         let mut e = s.etat();
         loop {
@@ -136,13 +170,31 @@ pub(super) fn armer(cible: Window) {
     if let Ok(s) = service() {
         let mut e = s.etat();
         if e.contenu.is_some() {
-            e.visee = Some(cible);
+            e.visee = Some(Visee::Fenetre(cible));
         }
+    }
+}
+
+/// Un collage part vers une fenêtre inconnue. Attend un instant que les gestionnaires aient lu.
+pub(super) fn armer_pour_quiconque() {
+    if let Some(c) = direct() {
+        return c.armer();
+    }
+    let Ok(s) = service() else { return };
+    let (mut e, debut) = (s.etat(), Instant::now());
+    while let Some(reste) = a_attendre(e.remuee, debut).filter(|_| e.contenu.is_some()) {
+        e = s.change.wait_timeout(e, reste).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    if e.contenu.is_some() {
+        e.visee = Some(Visee::Quiconque);
     }
 }
 
 /// Ok(None) : pas de texte.
 pub fn lire() -> Result<Option<String>, String> {
+    if let Some(c) = direct() {
+        return c.texte();
+    }
     let s = service()?;
     if let Some(formes) = s.a_nous(&s.etat()).map_err(|p| p.0)? {
         return Ok(texte_de(&s.s, formes));
@@ -154,34 +206,50 @@ pub fn lire() -> Result<Option<String>, String> {
 /// Texte surligné (PRIMARY) dans la fenêtre au premier plan. Ok(None) : rien, ou surligné ailleurs :
 /// PRIMARY garde la dernière sélection, même d'une fenêtre que l'on ne regarde plus.
 pub fn selection_primaire() -> Result<Option<String>, String> {
-    x11_seul()?;
+    match session() {
+        Session::X11 => {}
+        Session::Portail => return Err("texte surligné illisible sous Wayland".into()),
+        Session::Aucune(e) => return Err(e.clone()),
+    }
     let l = Lecture::ouvrir(AtomEnum::PRIMARY.into()).map_err(|p| p.0)?;
     l.texte_du_premier_plan().map_err(|p| p.0)
 }
 
 /// Contenu mis de côté avant un collage, dans toutes ses formes utiles (texte, image, fichiers).
-pub struct Sauvegarde(Vec<Forme>);
+pub struct Sauvegarde(Formes);
+
+enum Formes {
+    X11(Vec<Forme>),
+    Wayland(Vec<wayland::Forme>),
+}
 
 /// Erreur : le contenu ne pourrait pas être rendu (illisible, trop gros). Un collage le perdrait.
 pub fn sauver() -> Result<Sauvegarde, String> {
+    if let Some(c) = direct() {
+        return c.tout().map(|f| Sauvegarde(Formes::Wayland(f)));
+    }
     let s = service()?;
     if let Some(formes) = s.a_nous(&s.etat()).map_err(|p| p.0)? {
-        return Ok(Sauvegarde(formes.to_vec()));
+        return Ok(Sauvegarde(Formes::X11(formes.to_vec())));
     }
     let l = Lecture::ouvrir(s.s.a.CLIPBOARD).map_err(|p| p.0)?;
-    l.tout().map(Sauvegarde).map_err(|p| p.0)
+    l.tout().map(|f| Sauvegarde(Formes::X11(f))).map_err(|p| p.0)
 }
 
 impl Sauvegarde {
     /// Remet ce contenu à la place de `offre`. Faux, sans rien toucher : le presse-papiers a changé
     /// depuis, et ce nouveau contenu est à l'utilisateur.
     pub fn rendre(self, offre: &Offre) -> Result<bool, String> {
+        let formes = match self.0 {
+            Formes::X11(f) => f,
+            Formes::Wayland(f) => return direct().ok_or("bureau Wayland perdu")?.remplacer(offre.0, f),
+        };
         let s = service()?;
         let mut e = s.etat();
         if e.offre != offre.0 || s.a_nous(&e).map_err(|p| p.0)?.is_none() {
             return Ok(false);
         }
-        let r = if self.0.is_empty() { s.lacher(&mut e) } else { s.prendre(&mut e, self.0).map(drop) };
+        let r = if formes.is_empty() { s.lacher(&mut e) } else { s.prendre(&mut e, formes).map(drop) };
         r.map(|_| true).map_err(|p| p.0)
     }
 }
@@ -224,7 +292,7 @@ impl Service {
             return Err(Panne("le presse-papiers a été refusé par le serveur X".into()));
         }
         e.offre += 1;
-        e.visee = None;
+        (e.visee, e.remuee) = (None, Some(Instant::now()));
         e.contenu = Some(formes);
         self.change.notify_all();
         Ok(Offre(e.offre))
@@ -284,7 +352,13 @@ impl Service {
             self.s.c.change_property32(PropMode::REPLACE, r.requestor, propriete, AtomEnum::ATOM, &cibles)?;
         } else if let Some(f) = formes.iter().find(|f| f.cible == r.target).cloned() {
             let texte = [a.UTF8_STRING, a.TEXTE_UTF8, a.TEXT, AtomEnum::STRING.into()].contains(&f.cible);
-            let prouve = texte && e.visee.is_some_and(|v| self.meme_programme(r.requestor, v));
+            let prouve = texte
+                && match e.visee {
+                    Some(Visee::Fenetre(v)) => self.meme_programme(r.requestor, v),
+                    Some(Visee::Quiconque) => true,
+                    None => false,
+                };
+            e.remuee = Some(Instant::now());
             let offre = e.offre;
             if f.octets.len() <= MORCEAU {
                 self.ecrire(r.requestor, propriete, PropMode::REPLACE, &f, &f.octets)?;
@@ -345,7 +419,7 @@ impl Service {
 
 /// Forme calculée d'après l'image elle-même par GTK, Qt ou un navigateur, et par ceux qui la collent. Les
 /// autres (dessin vectoriel, forme propre à un logiciel) peuvent dire plus, et sont toujours gardées.
-fn conversion_d_image(nom: &str) -> bool {
+pub(super) fn conversion_d_image(nom: &str) -> bool {
     const FORMATS: [&str; 38] = [
         "png", "bmp", "x-bmp", "x-ms-bmp", "x-win-bitmap", "jpeg", "jpg", "pjpeg", "tiff", "tif", "ico", "icon", "x-ico", "x-icon", "vnd.microsoft.icon",
         "cur", "icns", "webp", "avif", "heic", "heif", "jxl", "jp2", "jpeg2000", "gif", "pcx", "tga", "sgi", "wbmp", "bw", "rgb", "rgba", "xbm", "xpm",
@@ -359,7 +433,7 @@ fn conversion_d_image(nom: &str) -> bool {
 
 /// Une image est proposée dans une dizaine de formats, tous calculés à la demande : un seul suffit. Le PNG,
 /// qui ne perd rien ; sinon le premier annoncé, d'ordinaire l'original.
-fn image_gardee(noms: &[String]) -> Option<usize> {
+pub(super) fn image_gardee(noms: &[String]) -> Option<usize> {
     noms.iter().position(|n| n == "image/png").or_else(|| noms.iter().position(|n| conversion_d_image(n)))
 }
 
@@ -495,6 +569,16 @@ impl Lecture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attente_des_gestionnaires() {
+        let t = Instant::now();
+        let il_y_a = |ms| t.checked_sub(Duration::from_millis(ms));
+        assert_eq!(a_attendre(None, t), None);
+        assert!(a_attendre(il_y_a(0), t).is_some_and(|d| d <= CALME && d > CALME / 2));
+        assert_eq!(a_attendre(il_y_a(150), t), None);
+        assert_eq!(a_attendre(il_y_a(0), il_y_a(700).unwrap()), None, "lectures sans fin : on n'attend plus");
+    }
 
     #[test]
     fn seules_les_conversions_d_image_sont_ecartees() {

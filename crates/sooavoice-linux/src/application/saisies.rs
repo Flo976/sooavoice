@@ -4,6 +4,9 @@
 //! Ne comptent pas : les touches de modification seules, la molette, les clics sur les fenêtres de
 //! Sooavoice, et ce que Sooavoice tape lui-même. Le reste compte même s'il est simulé : sur un poste
 //! commandé par Synergy ou par un bureau à distance, c'est ainsi qu'arrivent les vraies frappes.
+//!
+//! Sous Wayland, rien de tout cela n'est visible : seul le temps d'inactivité dit, pour l'espace entre deux
+//! phrases, si l'utilisateur a fait quelque chose.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,7 +36,7 @@ const PEREMPTION: Duration = Duration::from_secs(2);
 pub fn demarrer() -> bool {
     static LANCE: OnceLock<()> = OnceLock::new();
     LANCE.get_or_init(|| {
-        if super::bureau().is_none() {
+        if super::x11_entier().is_none() {
             return;
         }
         let (pret, attente) = mpsc::channel();
@@ -73,6 +76,46 @@ pub fn clics() -> u64 {
 /// Frappes et clics : ce que [`super::Bureau::effacer`] compare.
 pub fn total() -> u64 {
     touches() + clics()
+}
+
+/// Tant que ce nombre ne change pas, la phrase suivante peut se joindre à la précédente. Sous Wayland, tout
+/// geste compte, même un mouvement de la souris ; inactivité illisible : il change à chaque lecture.
+pub fn jonction() -> u64 {
+    if *super::session() != super::Session::Portail {
+        return touches_simples() + clics();
+    }
+    let geste = super::bureau().and_then(|b| b.inactif_depuis()).and_then(|d| Instant::now().checked_sub(d));
+    GESTES.lock().unwrap_or_else(|e| e.into_inner()).relever(geste)
+}
+
+/// Le bureau compte nos propres touches comme des gestes.
+pub(super) fn fin_de_frappe() {
+    GESTES.lock().unwrap_or_else(|e| e.into_inner()).ignore = Some(Instant::now());
+}
+
+static GESTES: Mutex<Gestes> = Mutex::new(Gestes { nombre: 0, ignore: None });
+
+struct Gestes {
+    nombre: u64,
+    /// Rien de nouveau avant cet instant : fin de notre frappe, ou dernier geste compté.
+    ignore: Option<Instant>,
+}
+
+impl Gestes {
+    /// Le bureau reçoit nos touches un peu après leur envoi.
+    const MARGE: Duration = Duration::from_millis(400);
+
+    fn relever(&mut self, dernier: Option<Instant>) -> u64 {
+        let nouveau = match (dernier, self.ignore) {
+            (Some(g), Some(t)) => g > t + Self::MARGE,
+            _ => true,
+        };
+        if nouveau {
+            self.nombre += 1;
+            self.ignore = dernier;
+        }
+        self.nombre
+    }
 }
 
 /// À appeler juste avant d'envoyer ces appuis.
@@ -249,6 +292,19 @@ mod tests {
         l.push_back((22, t));
         assert!(!est_de_nous(&mut l, 22, t + PEREMPTION * 2), "annonce périmée");
         assert!(l.is_empty());
+    }
+
+    #[test]
+    fn gestes_d_apres_l_inactivite() {
+        let t = Instant::now();
+        let a = |ms| Some(t + Duration::from_millis(ms));
+        let mut g = Gestes { nombre: 0, ignore: a(0) };
+        assert_eq!(g.relever(a(50)), 0, "nos touches");
+        assert_eq!(g.relever(a(3000)), 1);
+        assert_eq!(g.relever(a(3000)), 1, "le même geste, relu");
+        g.ignore = a(5000);
+        assert_eq!(g.relever(a(5010)), 1);
+        assert_eq!((g.relever(None), g.relever(None)), (2, 3), "illisible : jamais de jonction");
     }
 
     #[test]

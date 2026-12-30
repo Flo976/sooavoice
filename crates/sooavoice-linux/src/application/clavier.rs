@@ -11,6 +11,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xkb::{self, ConnectionExt as _, KeySymMap, KeyType};
 use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, Keycode, ModMask, Window, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
@@ -185,6 +186,43 @@ impl Clavier {
         v.extend(self.altgr.filter(|a| mods & a.0 != 0).map(|a| a.1));
         v
     }
+}
+
+/// Symboles tapables quel que soit le groupe actif (« fr » et « us », par exemple), sans modificateur ou avec
+/// Maj. Sous Wayland, le groupe actif n'est pas connu : XWayland ne l'apprend que si sa fenêtre est devant.
+pub(super) fn symboles_de_tous_les_groupes(s: &Serveur) -> Rep<Vec<u32>> {
+    s.c.xkb_use_extension(1, 0)?.reply()?;
+    // XWayland ne recopie la disposition du bureau sur le clavier principal qu'à sa première touche : avant,
+    // celui-ci est encore « us ». Celle de son propre appareil est toujours la bonne ; il n'existe pas tant
+    // que le bureau n'a aucun clavier.
+    s.c.xinput_xi_query_version(2, 2)?.reply()?;
+    let appareils = s.c.xinput_xi_query_device(xinput::Device::ALL)?.reply()?.infos;
+    let clavier = appareils.iter().find(|d| d.type_ == xinput::DeviceType::SLAVE_KEYBOARD && d.name.starts_with(b"xwayland-keyboard"));
+    let clavier = clavier.ok_or_else(|| Panne("aucun clavier".into()))?.deviceid;
+    let voulu = xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS;
+    let carte = s.c.xkb_get_map(clavier, voulu, 0u16.into(), 0, 0, 0, 0, 0, 0, 0, 0, 0u16.into(), 0, 0, 0, 0, 0, 0)?.reply()?;
+    let illisible = || Panne("disposition du clavier illisible".into());
+    let types = carte.map.types_rtrn.ok_or_else(illisible)?;
+    Ok(communs(&carte.map.syms_rtrn.ok_or_else(illisible)?, carte.first_type, &types))
+}
+
+fn communs(touches: &[KeySymMap], premier_type: u8, types: &[KeyType]) -> Vec<u32> {
+    let groupes = touches.iter().map(|t| t.group_info & 0x0f).max().unwrap_or(0);
+    let du_groupe = |actif| {
+        let mut v = std::collections::BTreeSet::new();
+        for t in touches {
+            let Some(g) = groupe_de(t.group_info, actif) else { continue };
+            let Some(genre) = types.get(usize::from(t.kt_index[g]).wrapping_sub(premier_type.into())) else { continue };
+            let largeur = usize::from(t.width);
+            for niveau in 0..largeur {
+                if mods_du_niveau(genre, niveau as u8, 0).is_some() {
+                    v.extend(t.syms.get(g * largeur + niveau).filter(|s| **s != 0));
+                }
+            }
+        }
+        v
+    };
+    (0..groupes).map(du_groupe).reduce(|a, b| &a & &b).unwrap_or_default().into_iter().collect()
 }
 
 fn symbole(c: char) -> u32 {
@@ -702,6 +740,19 @@ mod tests {
         assert_eq!(k.absents("av"), ['a']);
         assert_eq!(k.lettres.get(&'a'), Some(&13));
         assert_eq!(k.lettres.get(&'v'), Some(&11), "une touche à un seul groupe vaut pour tous");
+    }
+
+    #[test]
+    fn symboles_communs_aux_groupes() {
+        let c = |c: char| c as u32;
+        let e = touche(2, 1, 4, &[c('e'), c('E'), 0x20ac, 0xa2]);
+        let v = communs(std::slice::from_ref(&e), 0, &types());
+        assert_eq!(v, [c('E'), c('e')], "sans les niveaux d'AltGr");
+        // « q » et « a » échangent leur place entre les deux groupes ; « é » n'est que dans le premier.
+        let deux = |s: [char; 4]| touche(1, 2, 2, &s.map(|x| x as u32));
+        let v = communs(&[e, deux(['a', 'A', 'q', 'Q']), deux(['q', 'Q', 'a', 'A']), deux(['é', '2', '2', '@'])], 0, &types());
+        assert_eq!(v, ['2', 'A', 'E', 'Q', 'a', 'e', 'q'].map(c));
+        assert!(communs(&[], 0, &types()).is_empty());
     }
 
     #[test]
