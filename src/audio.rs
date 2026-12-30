@@ -38,9 +38,7 @@ const RETRY_EVERY: Duration = Duration::from_secs(2);
 const DEFAULT_CHECK_EVERY: Duration = Duration::from_secs(3);
 /// Le même contrôle sous Linux, où il protège aussi un appareil choisi (voir `MicStream::entree`).
 const LINUX_CHECK_EVERY: Duration = Duration::from_millis(500);
-/// Tampon demandé sous Linux. Sans taille fixée, PulseAudio livre avec jusqu'à 2 s de retard. Trop court,
-/// il perd du son : cpal en fait aussi la limite de la file du serveur, qui jette tout bloc plus long
-/// (25 ms pour une carte sans minuterie, cas des machines virtuelles).
+/// Tampon demandé à ALSA, seul service de son de Linux ouvert par cpal (PulseAudio : voir `pulse`).
 const TAMPON_LINUX_MS: u32 = 40;
 /// Au plus un avertissement (bulle) toutes les 30 s pour les erreurs passagères.
 const WARNING_EVERY: Duration = Duration::from_secs(30);
@@ -53,7 +51,9 @@ const REPLAY_TAIL_SILENCE: usize = SAMPLE_RATE as usize;
 
 /// Capture du son de l'ordinateur : WASAPI, entre autres, ne livre rien quand rien ne joue. Au-delà
 /// de ce délai sans données, du silence est injecté (le découpage en phrases et l'enregistrement avancent).
-const LOOPBACK_SILENCE_AFTER: Duration = Duration::from_millis(300);
+/// Sous Linux, le moniteur livre aussi le silence : seule une source arrêtée ne donne rien. Un serveur en
+/// retard, lui, rendra tout : du silence mis trop tôt prendrait la place du vrai son.
+const LOOPBACK_SILENCE_AFTER: Duration = Duration::from_millis(if cfg!(target_os = "linux") { 2_000 } else { 300 });
 /// Marge laissée avant « maintenant » quand on injecte du silence (données réelles en route).
 const LOOPBACK_SILENCE_MARGIN: Duration = Duration::from_millis(100);
 
@@ -477,6 +477,17 @@ impl Drop for AudioHandle {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+type Flux = cpal::Stream;
+
+/// Un enregistrement ouvert, gardé tant qu'il sert.
+#[cfg(target_os = "linux")]
+enum Flux {
+    Pulse(pulse::Enregistrement),
+    #[allow(dead_code)] // gardé ouvert, jamais lu
+    Cpal(cpal::Stream),
+}
+
 /// Bloc audio reçu du callback cpal : mono, fréquence native, instant de réception.
 struct Chunk {
     mono: Vec<f32>,
@@ -485,7 +496,7 @@ struct Chunk {
 
 /// Flux micro ouvert.
 struct MicStream {
-    _stream: cpal::Stream,
+    _stream: Flux,
     rx: Receiver<Chunk>,
     err_rx: Receiver<cpal::Error>,
     conv: StreamResampler,
@@ -975,6 +986,12 @@ impl Worker {
             // choisi est contrôlé aussi : le serveur de son peut l'avoir remplacé.
             if lost.is_none() && !reopen_silently && (m.requested.is_none() || cfg!(target_os = "linux")) && now >= m.next_default_check {
                 m.next_default_check = now + CONTROLE;
+                #[cfg(target_os = "linux")]
+                if let Flux::Pulse(f) = &s._stream
+                    && f.ferme()
+                {
+                    lost = Some("Le serveur de son a coupé l'enregistrement".into());
+                }
                 let host = hote();
                 let entree = entree_a_suivre(&host);
                 if let Some(choisi) = &m.requested {
@@ -1172,16 +1189,20 @@ static MUETTES: std::sync::Mutex<Vec<(String, std::sync::Weak<cpal::Host>)>> = s
 #[cfg(target_os = "linux")]
 const MUETTE: &str = "Le périphérique audio ne donne aucun son";
 
-/// Démarre le flux. Avec PulseAudio, cpal attend le premier son sans limite de temps.
+/// Démarre le flux. Avec PulseAudio, le premier son est attendu sans limite de temps.
 #[cfg(target_os = "linux")]
-fn demarrer(stream: cpal::Stream, host: &Arc<cpal::Host>, source: &str) -> std::result::Result<cpal::Stream, OpenError> {
+fn demarrer(
+    ouvrir: impl FnOnce() -> std::result::Result<Flux, cpal::Error> + Send + 'static,
+    host: &Arc<cpal::Host>,
+    source: &str,
+) -> std::result::Result<Flux, OpenError> {
     let muettes = || MUETTES.lock().unwrap_or_else(|e| e.into_inner());
     let moi = (source.to_string(), Arc::downgrade(host));
     muettes().push(moi.clone());
     let (tx, rx) = bounded(1);
     // Resté seul, ce fil lâche le flux dès que le démarrage aboutit ou échoue.
     std::thread::spawn(move || {
-        let r = stream.play().map(|()| stream);
+        let r = ouvrir();
         let mut m = muettes();
         if let Some(i) = m.iter().position(|(s, h)| *s == moi.0 && h.ptr_eq(&moi.1)) {
             m.swap_remove(i);
@@ -1254,17 +1275,24 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
         return Err(OpenError::Unavailable(MUETTE.into()));
     }
     let entree = entree_a_suivre(&host);
-    // PulseAudio convertit lui-même, et beaucoup de micros USB sont en 24 bits, que `build` ne lit pas.
-    let format = if info.id.0.starts_with("pulseaudio:") { cpal::SampleFormat::F32 } else { supported.sample_format() };
+    let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.config();
     let channels = config.channels as usize;
     let conv = StreamResampler::new(config.sample_rate)
         .map_err(|e| OpenError::Fatal(format!("rééchantillonneur : {e:#}")))?;
 
     // ~640 ms de marge à 10 ms par bloc ; au-delà, on compte les pertes au lieu de bloquer le callback.
-    let (tx, rx) = bounded::<Chunk>(64);
+    // Sous Linux, le serveur peut livrer d'un coup plusieurs secondes de retard.
+    let (tx, rx) = bounded::<Chunk>(if cfg!(target_os = "linux") { 1024 } else { 64 });
     let (err_tx, err_rx) = unbounded::<cpal::Error>();
     let dropped = Arc::new(AtomicU64::new(0));
+
+    #[cfg(target_os = "linux")]
+    if let Some(nom) = source.strip_prefix("pulseaudio:") {
+        let (nom, hz, d) = (nom.to_string(), config.sample_rate, dropped.clone());
+        let stream = demarrer(move || pulse::Enregistrement::ouvrir(&nom, hz, tx, err_tx, d).map(Flux::Pulse), &host, &source)?;
+        return Ok(MicStream { _stream: stream, rx, err_rx, conv, info, last_data: Instant::now(), dropped, fed_until: None, injected_until: None, entree });
+    }
 
     let tampons = if cfg!(target_os = "linux") {
         vec![cpal::BufferSize::Fixed(config.sample_rate / 1000 * TAMPON_LINUX_MS), config.buffer_size]
@@ -1294,7 +1322,7 @@ fn open_mic(requested: Option<&DeviceId>, loopback: bool) -> std::result::Result
     }
     let flux = essai.map_err(|e| classify(&e, "ouverture du micro"))?;
     #[cfg(target_os = "linux")]
-    let stream = demarrer(flux, &host, &source)?;
+    let stream = demarrer(move || flux.play().map(|()| Flux::Cpal(flux)), &host, &source)?;
     #[cfg(not(target_os = "linux"))]
     let stream = demarrer(flux)?;
 
@@ -1346,6 +1374,9 @@ where
 }
 
 // ======================================================================= tests
+
+#[cfg(target_os = "linux")]
+mod pulse;
 
 #[cfg(all(test, target_os = "linux"))]
 mod essais_linux;

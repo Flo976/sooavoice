@@ -37,20 +37,22 @@ struct Son(Child);
 
 impl Son {
     fn jouer(sortie: &str, amplitude: f32) -> Self {
+        // 48 000 échantillons contiennent 440 périodes entières : la boucle n'a pas de saut.
+        let seconde: Vec<f32> = (0..48_000).map(|i| (2.0 * std::f32::consts::PI * LA * i as f32 / 48_000.0).sin() * amplitude).collect();
+        Self::en_boucle(sortie, 50, &seconde)
+    }
+
+    /// `avance_ms` : ce que le serveur garde d'avance, donc le retard qu'il supporte sans trou à la source.
+    fn en_boucle(sortie: &str, avance_ms: u32, sons: &[f32]) -> Self {
+        let avance = format!("--latency-msec={avance_ms}");
         let mut p = Command::new("pacat")
-            .args(["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=50", "-d", sortie])
+            .args(["--playback", "--raw", "--format=float32le", "--rate=48000", "--channels=2", &avance, "-d", sortie])
             .stdin(Stdio::piped())
             .spawn()
             .expect("pacat");
         let mut vers = p.stdin.take().unwrap();
-        // 48 000 échantillons contiennent 440 périodes entières : la boucle n'a pas de saut.
-        let seconde: Vec<u8> = (0..48_000)
-            .flat_map(|i| {
-                let v = (2.0 * std::f32::consts::PI * LA * i as f32 / 48_000.0).sin() * amplitude;
-                [v.to_le_bytes(), v.to_le_bytes()].concat()
-            })
-            .collect();
-        std::thread::spawn(move || while std::io::Write::write_all(&mut vers, &seconde).is_ok() {});
+        let octets: Vec<u8> = sons.iter().flat_map(|v| [v.to_le_bytes(), v.to_le_bytes()].concat()).collect();
+        std::thread::spawn(move || while std::io::Write::write_all(&mut vers, &octets).is_ok() {});
         std::thread::sleep(Duration::from_millis(700));
         Self(p)
     }
@@ -369,6 +371,77 @@ fn source_a_gros_blocs_sans_perte() {
     e.fermer();
     verifier_amplitude(&x, 0.1);
     assert!((x.len() as f32 / 16_000.0 - duree).abs() < 0.2, "son perdu");
+}
+
+/// Bruit que rien ne répète, pour situer chaque morceau de l'enregistrement dans ce qui a été joué. Assez
+/// grave pour qu'un décalage de moins d'un échantillon ne compte pas.
+fn bruit(n: usize) -> Vec<f32> {
+    let (mut g, mut u, mut v) = (0x2545_f491_u32, 0f32, 0f32);
+    (0..n)
+        .map(|_| {
+            g ^= g << 13;
+            g ^= g >> 17;
+            g ^= g << 5;
+            u += 0.1 * (g as f32 / u32::MAX as f32 - 0.5 - u);
+            v += 0.1 * (u - v);
+            v
+        })
+        .collect()
+}
+
+/// Ressemblance de deux morceaux : 1, le même son.
+fn ressemblance(a: &[f32], b: &[f32]) -> f32 {
+    let p = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f32>();
+    p(a, b) / (p(a, a) * p(b, b)).sqrt().max(1e-9)
+}
+
+/// Serveur de son arrêté par moments, comme sur un PC chargé : le son arrive en retard, mais entier et à
+/// sa place. Avec une file de la taille d'un bloc, une réunion perdait la moitié du son du PC.
+fn enregistre_entier_malgre_un_retard(source: CaptureSource) {
+    let joue = bruit(48_000 * 40);
+    let attendu = StreamResampler::new(48_000).unwrap().process(&joue).unwrap();
+    let pid = String::from_utf8(Command::new("pidof").args(["pulseaudio", "pipewire-pulse"]).output().unwrap().stdout).unwrap();
+    let pid = pid.split_whitespace().next().expect("serveur de son").to_string();
+    let signal_au_serveur = |s: &str| assert!(Command::new("kill").args([s, &pid]).status().unwrap().success());
+    let mut e = Ecoute::new(source);
+    e.ouverte();
+    let _son = Son::en_boucle("bac", 2_000, &joue);
+    e.capter(Duration::from_secs(1));
+    for ms in [60, 120, 200, 400, 900, 60, 120, 200] {
+        signal_au_serveur("-STOP");
+        std::thread::sleep(Duration::from_millis(ms));
+        signal_au_serveur("-CONT");
+        std::thread::sleep(Duration::from_millis(1_000));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let x = signal(&e.blocs.try_iter().collect::<Vec<_>>());
+    let vus = e.fermer();
+    // Place du premier morceau dans ce qui a été joué, puis chaque morceau au même écart.
+    let n = 800;
+    let (ecart, r) = (0..attendu.len() - n)
+        .map(|d| (d, ressemblance(&x[..n], &attendu[d..d + n])))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    let morceaux: Vec<f32> = x.chunks_exact(n).zip(attendu[ecart..].chunks_exact(n)).map(|(a, b)| ressemblance(a, b)).collect();
+    let intacts = morceaux.iter().filter(|r| **r > 0.95).count();
+    println!("{:.1} s, début reconnu à {r:.3}, {intacts} morceaux intacts sur {}", x.len() as f32 / 16_000.0, morceaux.len());
+    assert!(r > 0.95, "début introuvable");
+    assert!(x.len() > 16_000 * 11 && intacts == morceaux.len(), "son perdu : {morceaux:.2?} {vus:?}");
+}
+
+#[test]
+#[ignore = "demande scripts/linux/bac.sh --son"]
+fn son_du_pc_entier_malgre_un_retard() {
+    dans_le_bac();
+    enregistre_entier_malgre_un_retard(CaptureSource::Loopback(None));
+}
+
+#[test]
+#[ignore = "demande scripts/linux/bac.sh --son"]
+fn micro_entier_malgre_un_retard() {
+    dans_le_bac();
+    let _m = Module::new(&["module-remap-source", "master=bac.monitor", "source_name=micro"]);
+    enregistre_entier_malgre_un_retard(CaptureSource::Microphone(Some(DeviceId("pulseaudio:micro".into()))));
 }
 
 /// PulseAudio seulement (PipeWire réveille la source). Une source suspendue ne donne aucun son : le fil audio doit rendre la main, puis reprendre seul.

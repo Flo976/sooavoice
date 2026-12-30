@@ -88,6 +88,9 @@ bzip2 = "0.6"
 sooavoice-linux = { path = "crates/sooavoice-linux", features = ["application"] }
 # Son du PC par la source « .monitor » de la sortie.
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
+# Enregistrement sans perte (src/audio/pulse.rs) : la version que cpal emploie déjà.
+pulseaudio = "0.3.2"
+pollster = "0.4"
 # Bouton flottant et bulles (même version que wry, tao et tray-icon).
 gtk = "0.18"
 secret-service = { version = "6", features = ["crypto-rust"] }

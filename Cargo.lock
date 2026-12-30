@@ -3524,6 +3524,8 @@ dependencies = [
  "gtk",
  "hound",
  "libc",
+ "pollster",
+ "pulseaudio",
  "rubato",
  "rusqlite",
  "secret-service",
