@@ -42,7 +42,8 @@ macOS les demande ; elles se règlent dans **Réglages Système › Confidential
 | Surveillance de l'entrée | savoir si vous avez tapé entre-temps | « Fafao » (effacer) et la frappe en direct sont refusés |
 | Enregistrement du son du système | entendre les autres en réunion | seule votre voix est transcrite |
 
-Après un changement, quittez puis rouvrez Sooavoice. **Après une nouvelle version**, macOS peut oublier ces accords
+La première réunion fait apparaître la demande pour le son du système : répondez-y, sinon les autres ne sont pas
+enregistrés. Après un changement, quittez puis rouvrez Sooavoice. **Après une nouvelle version**, macOS peut oublier ces accords
 alors que la case semble cochée : retirez Sooavoice de la liste avec le bouton « − », puis ajoutez-la de nouveau.
 
 ## Utiliser
@@ -56,6 +57,7 @@ alors que la case semble cochée : retirez Sooavoice de la liste avec le bouton 
 - Absents sur Mac : mode pilote, lecture à voix haute, touche à maintenir pour parler, relance après un plantage.
 - Une application lente peut coller l'ancien contenu du presse-papiers : macOS ne dit pas quand elle l'a lu.
 - Rien ne s'écrit quand une application protège la saisie (mot de passe, « Saisie clavier sécurisée » du Terminal).
+- Dans l'application, « Alt » désigne la touche Option.
 - Une nouvelle version est annoncée, pas installée : le bouton ouvre la page de téléchargement.
 
 ## Essai de dix minutes
@@ -90,4 +92,6 @@ cargo build --release --locked --no-default-features --features metal
 scripts/mac/paquet.sh target/release SORTIE
 ```
 
-Le flux `.github/workflows/mac.yml` fait de même sur une machine de GitHub, puis lance `scripts/mac/essai-complet.sh`.
+Le flux `.github/workflows/mac.yml` fait de même sur une machine de GitHub, puis lance
+`scripts/mac/essai-complet.sh`. Cette machine n'a ni vrai micro ni vraie carte graphique : la dictée à la voix, la
+vitesse sur Metal et le son du système en réunion restent à essayer sur un vrai Mac.

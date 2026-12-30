@@ -35,6 +35,7 @@ install -m 644 "$depot/res/dictionnaire/README_dict_fr.txt" "$L/dictionnaire-fra
 install -m 644 "$depot/assets/fonts/LICENSE-Inter.txt" "$L/police-Inter.txt"
 install -m 644 "$depot/assets/fonts/LICENSE-JetBrainsMono.txt" "$L/police-JetBrainsMono.txt"
 install -m 644 "$depot/LICENSE.md" "$L/Sooavoice.md"
+install -m 644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$L/rust.html"
 python3 -I "$ici/licences-rust.py" "$depot" "$L/code-compile.txt"
 
 # Tout ce qui se charge est dans le paquet ou dans macOS, et vise arm64 et une version admise.
