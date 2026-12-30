@@ -35,7 +35,19 @@ fn main() {
         // À côté du programme.
         Ok("linux") => println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN"),
         // Contents/MacOS/sooavoice → Contents/Frameworks.
-        Ok("macos") => println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks"),
+        Ok("macos") => {
+            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+            // ggml-metal emploie `@available`, donc `__isPlatformVersionAtLeast`, que Rust 1.89 ne fournit
+            // pas : elle est dans la bibliothèque de base de clang. Absente hors d'un Mac (contrôle des types).
+            if let Ok(o) = std::process::Command::new("clang").arg("--print-runtime-dir").output()
+                && let Ok(dir) = String::from_utf8(o.stdout)
+            {
+                let base = Path::new(dir.trim()).join("libclang_rt.osx.a");
+                if base.is_file() {
+                    println!("cargo:rustc-link-arg={}", base.display());
+                }
+            }
+        }
         _ => {}
     }
 }
