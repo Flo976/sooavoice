@@ -62,7 +62,14 @@ pub fn models_dir() -> PathBuf {
 }
 
 /// Comment obtenir les modèles, à la suite d'un message.
-pub const OBTENIR_LES_MODELES: &str = if cfg!(windows) { "lancer scripts\\fetch-models.ps1" } else { "commande « sooavoice modeles »" };
+pub const OBTENIR_LES_MODELES: &str = if cfg!(windows) {
+    "lancer scripts\\fetch-models.ps1"
+} else if cfg!(target_os = "macos") {
+    // Le programme n'est pas dans le PATH.
+    "dans le Terminal, « /Applications/Sooavoice.app/Contents/MacOS/sooavoice modeles »"
+} else {
+    "commande « sooavoice modeles »"
+};
 
 /// Interface de calcul de la carte graphique.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

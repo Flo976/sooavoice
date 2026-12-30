@@ -76,6 +76,7 @@ pub mod textes {
     //! - `MICRO_DEFAUT` : Suit « Micro : » ou le nom du micro.
     //! - `AJOUTER_UNE_TOUCHE` : Raccourci saisi sans touche de modification.
     //! - `FRAPPE_REFUSEE` : Suivi de la raison, entre parenthèses.
+    //! - `DOCUMENTS` : Où est le dossier « Sooavoice » des réunions et des rapports.
     //! - `SANS_NAVIGATEUR` : Le navigateur embarqué manque.
     pub use super::systeme::textes::*;
 }

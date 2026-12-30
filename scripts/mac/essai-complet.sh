@@ -172,6 +172,35 @@ if autorise accessibilite; then
         photo 20-refusee; non_verifie "réunion et question ouverte : la réunion ne démarre pas sur cette machine"; journal | tail -5
         "$O" quitter "$p"; arretee "quitter, sans réunion"
     fi
+
+    note "== Réunion menée jusqu'au compte rendu"
+    lancer compte-rendu; attendre 10 a_un_bouton; modele_pret "compte rendu" 60
+    n=$(compter 'réunion démarrée (micro'); f=$(compter 'transcription finale de la réunion prête'); "$O" touche ctrl+alt+maj+r
+    if attendre 15 plus_que 'réunion démarrée (micro' "$n"; then
+        say -v Thomas "Bonjour, la réunion de demain matin commence à neuf heures."; sleep 6; photo 24-reunion-en-cours 0
+        verifier "réunion : son de l'ordinateur ouvert, ou bulle qui dit qu'il manque" oui \
+            "$(journal | tail -40 | grep -q "capture ouverte piste=\"son\|son de l'ordinateur : pas encore enregistré\|son de l'ordinateur : capture impossible" && echo oui || echo non)"
+        "$O" touche ctrl+alt+maj+r
+        verifier "réunion : transcription finale" oui "$(oui attendre 240 plus_que 'transcription finale de la réunion prête' "$f")"; photo 25-noms 4
+        find "$HOME/Sooavoice" -type f | tee "$A/compte-rendu.txt"
+        verifier "réunion : compte rendu écrit dans ~/Sooavoice" oui "$(oui grep -q '/Sooavoice/R.*\.md$' "$A/compte-rendu.txt")"
+        verifier "réunion : rien dans Documents" non "$(oui test -e "$HOME/Documents/Sooavoice")"
+    else non_verifie "compte rendu : la réunion ne démarre pas sur cette machine"; fi
+    kill -TERM "$p"; arretee "signal d'arrêt, noms à donner"
+
+    note "== Signal d'arrêt avec une question ouverte"
+    lancer signal; attendre 10 a_un_bouton; modele_pret signal 60
+    n=$(compter 'réunion démarrée (micro'); "$O" touche ctrl+alt+maj+r
+    if attendre 15 plus_que 'réunion démarrée (micro' "$n"; then
+        sleep 5; clic_droit; attendre 5 menu_ouvert
+        m=$("$O" messages | wc -l); "$O" touche q; ! menu_ouvert || "$O" touche retour
+        verifier "signal : question affichée" oui "$(oui attendre 8 un_message_de_plus "$m")"
+        kill -TERM "$p"; arretee "signal d'arrêt, question ouverte"
+        verifier "signal : question retirée de l'écran" "$m" "$("$O" messages | wc -l)"
+    else
+        non_verifie "signal d'arrêt, question ouverte : la réunion ne démarre pas sur cette machine"
+        kill -TERM "$p"; arretee "signal d'arrêt, sans réunion"
+    fi
 else
     non_verifie "frappe, raccourcis, bouton, AX, réunion : l'accessibilité n'est pas accordée à ce terminal"
     kill -TERM "$p"; arretee "signal d'arrêt"
@@ -200,11 +229,13 @@ fi
 
 note "== Application téléchargée (marque de quarantaine), par la voie normale"
 xattr -w com.apple.quarantine "0181;$(printf %x "$(date +%s)");Safari;" "$APP"
-n=$(compter 'prêt (écoute'); open "$APP" >/dev/null 2>&1 & o=$!
-sleep 8; photo 40-quarantaine 0
+n=$(compter 'prêt (écoute'); r=$("$O" refus | wc -l); open "$APP" >/dev/null 2>&1 & o=$!
+refus_affiche() { [ "$("$O" refus | wc -l)" -gt "$r" ]; }
+attendre 20 refus_affiche; photo 40-quarantaine 2; "$O" refus
 # macOS crée le processus, puis le retient tant que son message (« non ouverte ») est à l'écran.
 if plus_que 'prêt (écoute' "$n"; then note "quarantaine : macOS a laissé démarrer l'application (déjà ouverte sur cette machine)"
-else verifier "quarantaine : macOS refuse l'ouverture, comme le dit docs/MAC.md" oui "$([[ $(spctl --status 2>&1) == *enabled* ]] && echo oui || echo non)"; fi
+elif refus_affiche; then verifier "quarantaine : macOS affiche son message et n'ouvre pas, comme le dit docs/MAC.md" oui oui
+else non_verifie "quarantaine : l'application n'a pas démarré, mais aucun message de macOS n'a été vu"; fi
 kill "$o" 2>/dev/null; p=$(processus); [ -z "$p" ] || kill -9 "$p"
 
 journal >"$A/journal.txt"; cp "$D/config.toml" "$A/" 2>/dev/null

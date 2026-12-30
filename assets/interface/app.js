@@ -180,7 +180,7 @@ function nomMicro() {
 function situation() {
   if (E.reunion.etat === "pause") return ["w", "Réunion en pause", "Réunion en pause", "La dictée est suspendue. Elle reprendra ensuite.", "o rec"];
   if (enReunion()) return ["d", "Réunion en cours", "Réunion en cours", "La dictée est suspendue. Elle reprendra ensuite.", "o rec"];
-  if (E.moteur.etat === "panne") return ["d", "Transcription impossible", "Transcription impossible", "Réessayez. Si cela continue, redémarrez l'ordinateur.", "d"];
+  if (E.moteur.etat === "panne") return ["d", "Transcription impossible", "Transcription impossible", ailleurs() ? "Si les modèles manquent, téléchargez-les, puis réessayez." : "Réessayez. Si cela continue, redémarrez l'ordinateur.", "d"];
   if (E.moteur.etat === "demarrage" && !E.malgache_charge) return ["", "Démarrage…", "Sooavoice démarre", "Encore quelques secondes avant la première phrase.", "o"];
   if (sansMicro()) return ["d", "Aucun micro trouvé", "Aucun micro trouvé", "Branchez un micro pour dicter.", "d"];
   const lent = secours() ? " lent" : "";
@@ -854,10 +854,10 @@ PAGES.rapport = () => {
     el("textarea", { class: "f", id: "faisiez", rows: "3", maxlength: "600", "aria-label": "Que faisiez-vous ? (facultatif)", placeholder: "Par exemple : je réduisais la fenêtre de réunion." }),
     el("p", { class: "sp" }, "Ce que vous écrivez ici est ajouté au fichier tel quel."),
     el("div", { class: "creer" }, bouton("Créer le fichier", () => agir("rapport_creer", document.getElementById("faisiez").value), "pr", { disabled: !pret }),
-      el("span", { class: "sp" }, "Un seul fichier .zip, dans vos Documents.")),
+      el("span", { class: "sp" }, "Un seul fichier .zip, dans " + (E.systeme === "mac" ? "votre dossier personnel." : "vos Documents."))),
     // Toujours là : le texte tapé au-dessus garde sa place, et l'arrivée du fichier est annoncée.
     el("div", { role: "status" }, L.rapport_fichier && el("div", { class: "note" },
-      el("div", { class: "l" }, el("b", {}, "Le fichier est prêt"), "Envoyez ce fichier à la personne qui vous aide : « " + L.rapport_fichier + " ». Il est dans Documents, Sooavoice, Rapports."),
+      el("div", { class: "l" }, el("b", {}, "Le fichier est prêt"), "Envoyez ce fichier à la personne qui vous aide : « " + L.rapport_fichier + " ». Il est dans " + (E.systeme === "mac" ? "votre dossier personnel" : "Documents") + ", Sooavoice, Rapports."),
       bouton("Ouvrir le dossier", ouvrir("dossier_rapports")))),
     el("h2", { class: "sec", id: i }, "Ce que contient le fichier"),
     pret ? el("pre", { class: "rapport mono", tabindex: "0", role: "region", "aria-labelledby": i }, L.rapport)

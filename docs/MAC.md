@@ -42,6 +42,9 @@ macOS les demande ; elles se règlent dans **Réglages Système › Confidential
 | Surveillance de l'entrée | savoir si vous avez tapé entre-temps | « Fafao » (effacer) et la frappe en direct sont refusés |
 | Enregistrement du son du système | entendre les autres en réunion | seule votre voix est transcrite |
 
+Les réunions et les rapports vont dans `~/Sooavoice`, dans votre dossier personnel. Si vous choisissez un dossier dans
+Documents, macOS demande aussi un accord pour y écrire.
+
 La première réunion fait apparaître la demande pour le son du système : répondez-y, sinon les autres ne sont pas
 enregistrés. Après un changement, quittez puis rouvrez Sooavoice. **Après une nouvelle version**, macOS peut oublier ces accords
 alors que la case semble cochée : retirez Sooavoice de la liste avec le bouton « − », puis ajoutez-la de nouveau.
@@ -64,7 +67,8 @@ alors que la case semble cochée : retirez Sooavoice de la liste avec le bouton 
 
 Pour une personne qui prête son Mac. Notez pour chaque ligne : oui, non, ou ce qui s'est passé.
 
-1. L'application s'ouvre par la voie décrite plus haut. Combien d'étapes, quels messages ?
+1. L'application s'ouvre par la voie décrite plus haut. Combien d'étapes, quels messages ? Combien de secondes avant
+   la première fenêtre, puis à l'ouverture suivante ?
 2. Ouvrez TextEdit, un document vide. **Ctrl+Option+Espace**, puis dites : « Bonjour, ceci est un essai. » La phrase
    s'écrit-elle ? En combien de secondes après la pause ?
 3. Dites une phrase avec des accents : « L'été dernier, la forêt était très sèche. » Est-elle exacte ?
@@ -72,16 +76,20 @@ Pour une personne qui prête son Mac. Notez pour chaque ligne : oui, non, ou ce 
 5. Cliquez dans le texte, puis sur le bouton flottant. Le curseur reste-t-il dans TextEdit ?
 6. Clic droit sur le bouton : le menu s'ouvre-t-il ? Glissez le bouton ailleurs : y reste-t-il ?
 7. Lancez une vidéo qui parle, puis **Ctrl+Option+Maj+R**. Parlez aussi. Arrêtez après une minute : le compte rendu
-   contient-il votre voix et celle de la vidéo ?
+   contient-il votre voix et celle de la vidéo ? Est-il bien dans `~/Sooavoice/Réunions` ?
 8. Pendant une seconde réunion, choisissez **Quitter** dans le menu du bouton : une question doit s'afficher. Sans y
    répondre, demandez la fermeture de la session (menu Pomme). La session se ferme-t-elle ? Au retour, la réunion est-elle proposée ?
 9. Clavier français : les raccourcis marchent-ils avec les touches écrites ici ?
 10. Créez un rapport, sans texte dicté ni son, et joignez-le à vos réponses :
     `/Applications/Sooavoice.app/Contents/MacOS/sooavoice rapport`
 
-Pour tout retirer : quittez Sooavoice, mettez l'application à la corbeille, puis supprimez
-`~/Library/Application Support/Sooavoice` (modèles, réglages, historique) et, si vous n'en voulez plus,
-`~/Documents/Sooavoice` (réunions, rapports).
+Pour tout retirer :
+
+1. Dans les réglages de Sooavoice, coupez l'ouverture avec la session, puis quittez et mettez l'application à la corbeille.
+2. Supprimez `~/Library/Application Support/Sooavoice` (modèles, réglages, historique) et, si vous n'en voulez plus,
+   `~/Sooavoice` (réunions, rapports).
+3. Dans **Trousseaux d'accès**, supprimez l'élément `com.sooatek.sooavoice` (clé des voix mémorisées), s'il existe.
+4. Dans **Confidentialité et sécurité**, retirez Sooavoice de chaque liste d'autorisations avec le bouton « − ».
 
 ## Fabriquer le paquet
 

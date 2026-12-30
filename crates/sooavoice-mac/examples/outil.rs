@@ -55,13 +55,9 @@ mod mac {
             ["fenetres", pid] => fenetres(n(pid)? as i64),
             ["devant"] => devant(),
             // Les messages du système, dont les questions de Sooavoice, sont montrés par ce programme de macOS.
-            ["messages"] => {
-                let l = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str("com.apple.UserNotificationCenter"));
-                for a in l.iter() {
-                    fenetres(a.processIdentifier().into())?;
-                }
-                Ok(true)
-            }
+            ["messages"] => fenetres_du_paquet("com.apple.UserNotificationCenter"),
+            // Celui qui dit qu'une application téléchargée n'est pas ouverte.
+            ["refus"] => fenetres_du_paquet("com.apple.coreservices.uiagent"),
             ["presse-papiers"] => aller_retour(),
             ["quitter", pid] => {
                 let a = NSRunningApplication::runningApplicationWithProcessIdentifier(n(pid)? as i32).ok_or("processus absent")?;
@@ -176,6 +172,13 @@ mod mac {
     }
 
     /// Une ligne par fenêtre à l'écran : numéro, niveau, x, y, largeur, hauteur.
+    fn fenetres_du_paquet(paquet: &str) -> R {
+        for a in NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(paquet)).iter() {
+            fenetres(a.processIdentifier().into())?;
+        }
+        Ok(true)
+    }
+
     fn fenetres(pid: i64) -> R {
         let Some(l) = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0) else { return Err("liste refusée".into()) };
         // SAFETY : cette fonction rend un tableau de dictionnaires à clés CFString ; clés constantes.

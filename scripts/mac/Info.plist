@@ -21,6 +21,7 @@
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSHumanReadableCopyright</key><string>© Sooatek. Licence PolyForm Noncommercial 1.0.0</string>
 	<key>NSMicrophoneUsageDescription</key><string>Sooavoice écoute votre micro pour écrire ce que vous dites. Le son reste sur ce Mac.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>Sooavoice range les réunions et les rapports dans le dossier que vous avez choisi.</string>
 	<key>NSAudioCaptureUsageDescription</key><string>Pendant une réunion, Sooavoice enregistre le son de l'ordinateur pour transcrire les autres participants. Le son reste sur ce Mac.</string>
 </dict>
 </plist>

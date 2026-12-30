@@ -1248,6 +1248,20 @@ fn resultat_label(r: &reecriture::Resultat) -> String {
     }
 }
 
+/// Fichier posé à la première demande « sooavoice basculer » : sous Wayland, un raccourci du bureau y est lié.
+#[cfg(not(windows))]
+const BASCULER_LIE: &str = "raccourci-du-bureau";
+
+/// Un raccourci du bureau est lié à « sooavoice basculer » : plus la peine de le demander à chaque lancement.
+#[cfg(not(windows))]
+fn raccourci_du_bureau(data_dir: &std::path::Path) -> bool {
+    #[cfg(target_os = "linux")]
+    let wayland = foreground::sous_wayland();
+    #[cfg(not(target_os = "linux"))]
+    let wayland = false;
+    wayland && data_dir.join(BASCULER_LIE).exists()
+}
+
 /// Boucle du thread `sv-output` : se termine quand le moteur ferme son canal.
 /// Entre deux phrases, la minuterie du mode « correction auto » est sondée (`AutoCorrection`).
 /// Les textes provisoires de la frappe en direct passent après les phrases finales en attente, qui
@@ -2375,8 +2389,11 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
         msgwin.on_second_instance(Box::new(move || s.send(AppEvent::SecondInstance)));
         #[cfg(not(windows))]
         {
-            let s = sink.clone();
-            msgwin.on_basculer(Box::new(move || s.send(AppEvent::Hotkey(HotkeyAction::ToggleListening))));
+            let (s, marque) = (sink.clone(), data_dir.join(BASCULER_LIE));
+            msgwin.on_basculer(Box::new(move || {
+                let _ = std::fs::write(&marque, "");
+                s.send(AppEvent::Hotkey(HotkeyAction::ToggleListening))
+            }));
         }
     }
 
@@ -2401,9 +2418,28 @@ pub fn run(autostart_flag: bool, after_crash: Option<u32>, ouvrir: bool) -> Resu
     // Dictée à distance : ce PC transcrit pour les appareils autorisés (aucun port ouvert sinon).
     crate::distant::lancer_service(engine.job_sender());
     let vad_path = model_path(&models_dir, &cfg.engine.vad_model);
-    let (audio, audio_unavailable) = match ouvrir_audio(vad_path.clone(), &cfg, seg_tx.clone(), sink.clone(), &apercu) {
-        Ok(a) => (Some(a), None),
-        Err(e) => {
+    // Sur Mac, ouvrir ce modèle fait compiler les programmes de la carte graphique au premier lancement (18 s
+    // mesurées) : hors de ce fil, que la fenêtre attend. La première écoute l'ouvre (`retry_audio`).
+    #[cfg(target_os = "macos")]
+    let en_attente = vad_path.is_file();
+    #[cfg(target_os = "macos")]
+    if en_attente {
+        let (vad, cadres) = (vad_path.clone(), cfg.vad.context_frames as usize);
+        let _ = std::thread::Builder::new().name("sv-metal".into()).spawn(move || {
+            let debut = Instant::now();
+            match crate::vad::WhisperSileroVad::new(&vad, cadres) {
+                Ok(_) => info!(ms = debut.elapsed().as_millis() as u64, "carte graphique prête"),
+                Err(e) => warn!("modèle VAD : {e:#}"),
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let en_attente = false;
+    let ouverture = (!en_attente).then(|| ouvrir_audio(vad_path.clone(), &cfg, seg_tx.clone(), sink.clone(), &apercu));
+    let (audio, audio_unavailable) = match ouverture {
+        None => (None, None),
+        Some(Ok(a)) => (Some(a), None),
+        Some(Err(e)) => {
             let msg = format!(
                 "modèle VAD introuvable ou invalide ({}) : {} ({e:#})",
                 vad_path.display(),
@@ -2906,10 +2942,12 @@ impl App {
             Err(e) => {
                 warn!("raccourcis globaux indisponibles : {e:#}");
                 #[cfg(not(windows))]
-                toast::show(
-                    &format!("Raccourcis clavier indisponibles : {e:#}. Pour dicter, cliquez sur le bouton flottant ou passez par la fenêtre de Sooavoice."),
-                    ToastKind::Warning,
-                );
+                if !raccourci_du_bureau(&self.data_dir) {
+                    toast::show(
+                        &format!("Raccourcis clavier indisponibles : {e:#}. Pour dicter, cliquez sur le bouton flottant ou passez par la fenêtre de Sooavoice."),
+                        ToastKind::Warning,
+                    );
+                }
             }
         }
         // Sans cette demande, macOS livre du silence au lieu du micro.
@@ -4229,6 +4267,9 @@ struct MeetingState {
     /// nouvelle réunion.
     mots: fin::Parcours,
     resumes: resume::Resumes,
+    /// Le son de l'ordinateur est arrivé au moins une fois pendant cette réunion.
+    #[cfg(target_os = "macos")]
+    son_du_pc: Arc<AtomicBool>,
 }
 
 impl MeetingState {
@@ -4419,6 +4460,8 @@ impl App {
                     Err(e) => error!("fenêtre réunion : {e:#}"),
                 }
                 info!(titre_caracteres = title.chars().count(), "réunion démarrée");
+                #[cfg(target_os = "macos")]
+                self.prevenir_sans_son_du_pc();
                 match meeting::diarize::sherpa_status() {
                     Ok(()) => toast::show(&format!("Réunion « {title} » : enregistrement et transcription en cours."), ToastKind::Info),
                     Err(e) => {
@@ -4533,6 +4576,21 @@ impl App {
         }
     }
 
+    /// Tant que l'on n'a pas répondu à la demande de macOS, seul le micro est enregistré, et rien ne le dit.
+    #[cfg(target_os = "macos")]
+    fn prevenir_sans_son_du_pc(&mut self) {
+        let arrive = Arc::new(AtomicBool::new(false));
+        self.meeting.son_du_pc = arrive.clone();
+        let sink = self.sink.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            if !arrive.load(Ordering::Relaxed) {
+                let texte = "pas encore enregistré. Répondez à la demande de macOS ; sans votre accord, seule votre voix est transcrite.";
+                sink.send(AppEvent::MeetingAudio(AudioOrigin::Loopback, AudioEvent::Warning(texte.into())));
+            }
+        });
+    }
+
     fn stop_meeting(&mut self) {
         let Some(live) = self.meeting.live.take() else { return };
         let title = live.title.clone();
@@ -4601,6 +4659,13 @@ impl App {
     }
 
     fn on_meeting_audio(&mut self, origin: AudioOrigin, ev: AudioEvent) {
+        #[cfg(target_os = "macos")]
+        if origin == AudioOrigin::Loopback {
+            self.meeting.son_du_pc.fetch_or(!matches!(ev, AudioEvent::Warning(_)), Ordering::Relaxed);
+            if self.meeting.live.is_none() {
+                return;
+            }
+        }
         let what = if origin == AudioOrigin::Microphone { "micro" } else { "son de l'ordinateur" };
         let notice = match ev {
             AudioEvent::Started(info) => {
@@ -4919,7 +4984,14 @@ impl App {
                 };
                 // La fenêtre qui s'ouvre dit déjà que le compte rendu est prêt.
                 if !self.apres_les_noms(fin, dossier, res.suite) {
-                    toast::show(&format!("Compte rendu enregistré (Documents › Sooavoice › Réunions).{voix}"), ToastKind::Info);
+                    toast::show(&format!("Compte rendu enregistré ({} › Sooavoice › Réunions).{voix}", textes::DOCUMENTS), ToastKind::Info);
+                }
+            }
+            // Rien n'a jamais été écrit : le son est tout ce qui reste de la réunion.
+            None if cfg!(not(windows)) && self.meeting.folder.is_none() => {
+                self.meeting.interrompues = meeting::recorder::interrompues();
+                if !self.meeting.interrompues.is_empty() {
+                    toast::show("Le son de la réunion est gardé : réessayez depuis la page Réunions.", ToastKind::Info);
                 }
             }
             None => crate::meeting::recorder::delete_recording(&fin.recorded.dir),

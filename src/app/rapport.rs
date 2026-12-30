@@ -7,7 +7,16 @@ use super::*;
 use crate::rapport;
 use crate::ui::principale::{Evenement, pont};
 
-const NON_CREE: &str = "Le fichier n'a pas pu être créé. Vérifiez votre dossier Documents.";
+const NON_CREE: &str = if cfg!(target_os = "macos") {
+    "Le fichier n'a pas pu être créé. Vérifiez votre dossier personnel."
+} else {
+    "Le fichier n'a pas pu être créé. Vérifiez votre dossier Documents."
+};
+const CREE: &str = if cfg!(target_os = "macos") {
+    "Le rapport est dans votre dossier personnel, Sooavoice, Rapports. Rien n'est envoyé : envoyez ce fichier à la personne qui vous aide."
+} else {
+    "Le rapport est dans Documents, Sooavoice, Rapports. Rien n'est envoyé : envoyez ce fichier à la personne qui vous aide."
+};
 const EN_COURS: &str = "Un rapport est déjà en préparation.";
 
 impl App {
@@ -26,7 +35,7 @@ impl App {
             let (text, kind) = match r {
                 Ok(f) => {
                     montrer(&f);
-                    ("Le rapport est dans Documents, Sooavoice, Rapports. Rien n'est envoyé : envoyez ce fichier à la personne qui vous aide.", ToastKind::Info)
+                    (CREE, ToastKind::Info)
                 }
                 Err(e) => {
                     warn!("rapport de problème : {e:#}");

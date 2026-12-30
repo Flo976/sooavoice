@@ -609,6 +609,7 @@ pub mod textes {
     pub const ECRAN_VERROUILLE: &str = "écran verrouillé ou fenêtre de sécurité Windows";
     pub const FRAPPE_REFUSEE: &str = "Windows a refusé la frappe";
     pub const AUTRE_COMPTE: &str = "autre compte Windows ?";
+    pub const DOCUMENTS: &str = "Documents";
     pub const SANS_NAVIGATEUR: &str = "La grande fenêtre a besoin de Microsoft Edge WebView2, absent de ce PC. Les réglages courants sont dans le menu de l'icône (clic droit), sous « Réglages » ; les autres, dans config.toml.";
 }
 

@@ -580,6 +580,7 @@ pub mod textes {
     pub const ECRAN_VERROUILLE: &str = "écran verrouillé";
     pub const FRAPPE_REFUSEE: &str = "le système a refusé la frappe";
     pub const AUTRE_COMPTE: &str = "autre compte, ou trousseau changé ?";
+    pub const DOCUMENTS: &str = "Documents";
     pub const SANS_NAVIGATEUR: &str = "La grande fenêtre ne peut pas s'ouvrir sur ce poste. Les réglages sont dans config.toml.";
 }
 

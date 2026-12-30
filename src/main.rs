@@ -96,7 +96,8 @@ enum Cmd {
         action: distant::Action,
     },
     #[cfg_attr(windows, doc = "Rapport de problème dans un seul fichier .zip (Documents\\Sooavoice\\Rapports), même si l'application ne")]
-    #[cfg_attr(not(windows), doc = "Rapport de problème dans un seul fichier .zip (Documents/Sooavoice/Rapports), même si l'application ne")]
+    #[cfg_attr(target_os = "macos", doc = "Rapport de problème dans un seul fichier .zip (~/Sooavoice/Rapports), même si l'application ne")]
+    #[cfg_attr(target_os = "linux", doc = "Rapport de problème dans un seul fichier .zip (Documents/Sooavoice/Rapports), même si l'application ne")]
     /// démarre plus. Ni texte dicté, ni son, ni nom, ni adresse ; rien n'est envoyé
     Rapport {
         /// Dossier où créer le fichier
@@ -285,7 +286,8 @@ enum Cmd {
         #[arg(long, default_value = "Réunion")]
         titre: String,
         #[cfg_attr(windows, doc = "Dossier racine des transcriptions (défaut : Documents\\Sooavoice\\Réunions)")]
-        #[cfg_attr(not(windows), doc = "Dossier racine des transcriptions (défaut : Documents/Sooavoice/Réunions)")]
+        #[cfg_attr(target_os = "macos", doc = "Dossier racine des transcriptions (défaut : ~/Sooavoice/Réunions)")]
+        #[cfg_attr(target_os = "linux", doc = "Dossier racine des transcriptions (défaut : Documents/Sooavoice/Réunions)")]
         #[arg(long)]
         sortie: Option<PathBuf>,
         /// Référence (reference.json de reunion-montage) : WER et attribution des intervenants

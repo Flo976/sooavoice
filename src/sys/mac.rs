@@ -120,8 +120,10 @@ pub mod dossiers {
         local().unwrap_or_else(|_| PathBuf::from("."))
     }
 
+    /// Le dossier personnel, et non « Documents » : macOS demande un accord pour écrire dans celui-ci, et retient
+    /// le fil qui écrit tant que l'on n'a pas répondu. Refusé, le compte rendu d'une réunion serait perdu.
     pub fn documents() -> PathBuf {
-        maison().unwrap_or_default().join("Documents")
+        maison().unwrap_or_default()
     }
 }
 
@@ -160,5 +162,6 @@ pub mod textes {
     pub const ECRAN_VERROUILLE: &str = "écran verrouillé";
     pub const FRAPPE_REFUSEE: &str = "le système a refusé la frappe";
     pub const AUTRE_COMPTE: &str = "autre compte, ou trousseau changé ?";
+    pub const DOCUMENTS: &str = "dossier personnel";
     pub const SANS_NAVIGATEUR: &str = "La grande fenêtre ne peut pas s'ouvrir sur ce poste. Les réglages sont dans config.toml.";
 }
