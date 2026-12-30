@@ -12,34 +12,28 @@
 //!   sooavoice-relais essai-frappe        (tape une phrase d'essai dans la fenêtre active après 3 s)
 //!   sooavoice-relais oublier             (efface tous les appairages)
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod identity;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod inject;
-#[cfg(unix)]
-mod keymap;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod netif;
-#[cfg(unix)]
-mod portal;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod store;
-#[cfg(unix)]
-mod x11;
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 fn main() {
     eprintln!("sooavoice-relais ne fonctionne que sous Linux (le PC Windows utilise sooavoice.exe).");
     std::process::exit(2);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn main() {
     std::process::exit(unix_main::run());
 }
 
 /// Journal sur la sortie d'erreur (récupéré par journald sous systemd).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[macro_export]
 macro_rules! log {
     ($($t:tt)*) => {{
@@ -47,7 +41,7 @@ macro_rules! log {
     }};
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod unix_main {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
     use std::sync::Arc;
@@ -56,7 +50,9 @@ mod unix_main {
     use sooavoice_proto::net::{self, ServerEvent};
     use sooavoice_proto::{Handler, Outcome, PeerInfo, Request, Secret, DEFAULT_PORT};
 
-    use crate::{identity, inject, netif, portal, store};
+    use sooavoice_linux::portal;
+
+    use crate::{identity, inject, netif, store};
 
     pub fn now_str() -> String {
         // Heure locale sans dépendance : HH:MM:SS d'après localtime_r.
@@ -375,7 +371,7 @@ Configuration : ~/.config/sooavoice-relais/relais.json (droits 0600).";
             std::thread::Builder::new()
                 .name("portail".into())
                 .spawn(|| {
-                    if let Err(e) = portal::prepare() {
+                    if let Err(e) = portal::prepare(&inject::jeton()) {
                         log!("frappe Wayland indisponible pour l'instant : {e} (phrases au presse-papiers)");
                     }
                 })

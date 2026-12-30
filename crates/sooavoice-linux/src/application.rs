@@ -1,10 +1,17 @@
-//! Services de l'application : pas encore portés, tout est refusé.
+//! Services de l'application. Hors d'une session X11, tout est refusé.
+//!
+//! Aucune de ces fonctions ne doit tourner sur le fil principal quand la fenêtre visée appartient à
+//! Sooavoice : c'est ce fil qui répond alors au presse-papiers et à la lecture du champ.
 
 use std::time::Duration;
 
-fn pas_encore(quoi: &str) -> String {
-    format!("{quoi} : pas encore porté sur ce système")
-}
+pub mod champ;
+mod clavier;
+pub mod fenetres;
+pub mod presse_papiers;
+pub mod saisies;
+mod serveur;
+pub mod session_bureau;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Touche {
@@ -19,6 +26,7 @@ pub enum Touche {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fenetre {
     pub id: u64,
+    /// 0 : inconnu.
     pub pid: u32,
     pub classe: String,
     pub titre: String,
@@ -46,82 +54,78 @@ pub enum Session {
     Aucune(String),
 }
 
+/// Lue une fois, au premier appel. `Portail` : Wayland, où [`bureau`] ne rend encore rien.
 pub fn session() -> &'static Session {
     static SESSION: std::sync::OnceLock<Session> = std::sync::OnceLock::new();
-    SESSION.get_or_init(|| Session::Aucune(pas_encore("session graphique")))
+    SESSION.get_or_init(|| {
+        let present = |nom| std::env::var_os(nom).is_some_and(|v| !v.is_empty());
+        let genre = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+        if wayland(present("WAYLAND_DISPLAY"), &genre) {
+            return Session::Portail;
+        }
+        match clavier::x11() {
+            Ok(_) => Session::X11,
+            Err(e) => Session::Aucune(e.clone()),
+        }
+    })
+}
+
+/// WAYLAND_DISPLAY l'emporte : sous Wayland, DISPLAY existe aussi (XWayland), et XTEST n'atteindrait
+/// que les fenêtres de XWayland.
+fn wayland(affichage: bool, genre: &str) -> bool {
+    affichage || genre.eq_ignore_ascii_case("wayland")
 }
 
 /// None : aucune session où taper.
 pub fn bureau() -> Option<&'static dyn Bureau> {
-    None
-}
-
-pub mod presse_papiers {
-    use std::time::Instant;
-
-    /// Texte offert aux autres applications. Sans valeur tant que [`offrir`] n'est pas porté.
-    pub struct Offre(std::convert::Infallible);
-
-    pub fn offrir(_texte: &str) -> Result<Offre, String> {
-        Err(super::pas_encore("presse-papiers"))
-    }
-
-    impl Offre {
-        /// Vrai dès qu'une application a lu le texte ; faux si `fin` passe avant.
-        pub fn attendre_lecture(&self, _fin: Instant) -> bool {
-            match self.0 {}
-        }
-    }
-
-    /// Ok(None) : pas de texte.
-    pub fn lire() -> Result<Option<String>, String> {
-        Err(super::pas_encore("presse-papiers"))
-    }
-
-    /// Texte sélectionné à la souris (PRIMARY).
-    pub fn selection_primaire() -> Result<Option<String>, String> {
-        Err(super::pas_encore("capture de la sélection"))
+    match session() {
+        Session::X11 => clavier::x11().as_ref().ok().map(|b| b as &dyn Bureau),
+        _ => None,
     }
 }
 
-pub mod saisies {
-    /// Faux : les frappes ne sont pas suivies, donc rien n'est jamais effacé.
-    pub fn demarrer() -> bool {
-        false
-    }
+/// Faux : un caractère manque au clavier et il n'y a plus de touche libre pour lui (ou la disposition est
+/// illisible). Rien ne serait tapé : ce texte est à coller.
+pub fn tapable(texte: &str) -> bool {
+    matches!(session(), Session::X11) && clavier::x11().as_ref().is_ok_and(|b| b.tapable(texte))
+}
 
-    pub fn touches() -> u64 {
-        0
-    }
+/// Un de ces noms (classe de la fenêtre, nom du processus) est celui d'un terminal.
+pub fn est_terminal(noms: &[&str]) -> bool {
+    crate::x11::matches_any(crate::x11::TERMINALS, noms)
+}
 
-    pub fn clics() -> u64 {
-        0
+/// Un de ces noms est celui d'un bureau à distance : la frappe partirait sur une autre machine.
+pub fn est_bureau_distant(noms: &[&str]) -> bool {
+    crate::x11::matches_any(crate::x11::REMOTE_DESKTOPS, noms)
+}
+
+/// Un menu est ouvert : il recevrait les touches. None : illisible.
+pub fn menu_ouvert() -> Option<bool> {
+    match session() {
+        Session::X11 => clavier::x11().as_ref().ok()?.menu_ouvert(),
+        _ => None,
     }
 }
 
-/// Champ qui a le focus dans le bureau, par AT-SPI.
-pub mod champ {
-    /// None : nature inconnue, donc refus.
-    pub fn mot_de_passe() -> Option<bool> {
-        None
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wayland_l_emporte() {
+        assert!(wayland(true, "x11"), "XDG_SESSION_TYPE périmé");
+        assert!(wayland(false, "Wayland"));
+        assert!(!wayland(false, "x11"));
+        assert!(!wayland(false, ""));
     }
 
-    /// Au plus `n` caractères avant le curseur, et s'il y a une sélection. None : illisible.
-    pub fn avant_curseur(_n: usize) -> Option<(String, bool)> {
-        None
-    }
-}
-
-pub mod fenetres {
-    /// Fenêtres ouvertes, pour le titre de la réunion.
-    pub fn titres() -> Vec<super::Fenetre> {
-        Vec::new()
-    }
-}
-
-pub mod session_bureau {
-    /// `verrou` : écran verrouillé (vrai) ou rouvert. `fin` : la session se ferme.
-    pub fn suivre(_verrou: Box<dyn Fn(bool) + Send>, _fin: Box<dyn Fn() + Send>) -> Result<(), String> {
-        Err(super::pas_encore("suivi de la session"))
+    #[test]
+    fn programmes_a_part() {
+        assert!(est_terminal(&["XTerm", ""]));
+        assert!(est_terminal(&["", "wezterm-gui"]));
+        assert!(!est_terminal(&["Gedit", "gedit"]));
+        assert!(!est_terminal(&["", ""]));
+        assert!(est_bureau_distant(&["org.remmina.Remmina", "remmina"]));
     }
 }

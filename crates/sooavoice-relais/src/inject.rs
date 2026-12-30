@@ -35,8 +35,10 @@ use std::time::{Duration, Instant};
 use sooavoice_proto::erase::{plan, ContextBuffer, ErasePlan, EraseScope};
 use sooavoice_proto::{Outcome, Request};
 
-use crate::store::Config;
-use crate::{keymap, portal, x11};
+use sooavoice_linux::x11::{is_remote_desktop, is_terminal};
+use sooavoice_linux::{keymap, portal, x11};
+
+use crate::store::{self, Config};
 
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 
@@ -47,36 +49,6 @@ pub fn set_connected(on: bool) {
 const JOIN_WINDOW: Duration = Duration::from_secs(120);
 /// Marge entre la fin de notre frappe et ce que le serveur X compte comme dernière saisie.
 const IDLE_SLACK_MS: u128 = 400;
-
-/// Classes (WM_CLASS, instance ou classe, en minuscules) des terminaux.
-pub const TERMINALS: &[&str] = &[
-    "gnome-terminal-server", "gnome-terminal", "kgx", "org.gnome.console", "konsole", "xterm", "uxterm",
-    "alacritty", "kitty", "wezterm", "org.wezfurlong.wezterm", "wezterm-gui", "tilix", "com.gexperts.tilix",
-    "terminator", "xfce4-terminal", "urxvt", "rxvt", "st", "st-256color", "mate-terminal", "lxterminal",
-    "qterminal", "terminology", "guake", "tilda", "yakuake", "foot", "footclient", "ptyxis", "org.gnome.ptyxis",
-    "blackbox", "com.raggesilver.blackbox", "hyper", "tabby", "warp", "dev.warp.warp", "cool-retro-term",
-    "sakura", "deepin-terminal", "io.elementary.terminal", "eterm", "aterm", "termite", "ghostty",
-    "com.mitchellh.ghostty", "contour", "rio",
-];
-
-/// Fenêtres de bureau à distance (classe ou nom de processus).
-pub const REMOTE_DESKTOPS: &[&str] = &[
-    "nxplayer.bin", "nxrunner.bin", "nxplayer", "nxrunner", "nomachine", "remmina", "org.remmina.remmina",
-    "vncviewer", "tigervnc", "xtightvncviewer", "xfreerdp", "wlfreerdp", "rdesktop", "anydesk", "teamviewer",
-    "rustdesk", "vinagre", "krdc", "virt-viewer", "remote-viewer", "org.gnome.connections", "gnome-connections",
-];
-
-fn matches_any(list: &[&str], names: &[&str]) -> bool {
-    names.iter().any(|n| !n.is_empty() && list.iter().any(|l| n.eq_ignore_ascii_case(l)))
-}
-
-pub fn is_terminal(w: &x11::ActiveWin) -> bool {
-    matches_any(TERMINALS, &[&w.instance, &w.class])
-}
-
-pub fn is_remote_desktop(w: &x11::ActiveWin) -> bool {
-    matches_any(REMOTE_DESKTOPS, &[&w.instance, &w.class, &w.comm])
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionKind {
@@ -133,6 +105,11 @@ fn idle(kind: SessionKind) -> Option<u32> {
     }
 }
 
+/// Le jeton du portail est gardé avec la configuration du relais.
+pub fn jeton() -> portal::Jeton {
+    portal::Jeton { dossier: store::config_dir(), journal: |m| crate::log!("{m}") }
+}
+
 pub fn session_summary() -> String {
     let kind = session_kind();
     let win = match kind {
@@ -142,7 +119,7 @@ pub fn session_summary() -> String {
         },
         SessionKind::Wayland => format!(
             "frappe par le portail : {} ; inactivité (Mutter) : {} ; fenêtre active non lisible sous Wayland",
-            portal::summary(),
+            portal::summary(&jeton()),
             portal::idle_ms().map_or_else(|| "illisible".to_string(), |ms| format!("{ms} ms"))
         ),
         SessionKind::Unknown => String::new(),
@@ -601,7 +578,7 @@ fn type_text(kind: SessionKind, text: &str, delay_ms: u32) -> Result<(), String>
         let ks = keymap::Typable::from_keysyms(syms)
             .keysyms(text)
             .map_err(|c| format!("« {c} » absent de la disposition"))?;
-        return portal::send(&portal::taps(&ks), Duration::from_millis(delay_ms as u64));
+        return portal::send(&jeton(), &portal::taps(&ks), Duration::from_millis(delay_ms as u64));
     }
     let n = text.chars().count() as u64;
     let timeout = Duration::from_millis(3000 + n * (delay_ms as u64 + 8));
@@ -615,7 +592,7 @@ fn type_text(kind: SessionKind, text: &str, delay_ms: u32) -> Result<(), String>
 fn key(kind: SessionKind, combo: &str) -> Result<(), String> {
     if kind == SessionKind::Wayland {
         let ev = portal::combo_events(combo).ok_or_else(|| format!("combinaison inconnue : {combo}"))?;
-        return portal::send(&ev, Duration::ZERO);
+        return portal::send(&jeton(), &ev, Duration::ZERO);
     }
     run_with_timeout(Command::new("xdotool").args(["key", "--clearmodifiers", combo]), None, Duration::from_secs(3))
 }
@@ -625,7 +602,7 @@ fn key(kind: SessionKind, combo: &str) -> Result<(), String> {
 fn backspaces(kind: SessionKind, n: usize) -> Result<(), String> {
     if kind == SessionKind::Wayland {
         let ev = portal::taps(&vec![portal::XK_BACKSPACE; n]);
-        return portal::send(&ev, Duration::from_millis(MIN_TYPE_DELAY_MS as u64));
+        return portal::send(&jeton(), &ev, Duration::from_millis(MIN_TYPE_DELAY_MS as u64));
     }
     let mut cmd = Command::new("xdotool");
     cmd.args(["key", "--clearmodifiers", "--delay", &MIN_TYPE_DELAY_MS.to_string()]);

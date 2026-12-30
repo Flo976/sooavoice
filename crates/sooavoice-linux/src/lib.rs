@@ -5,6 +5,10 @@
 //! relais partage.
 #![cfg(target_os = "linux")]
 
+pub mod keymap;
+pub mod portal;
+pub mod x11;
+
 #[cfg(feature = "application")]
 mod application;
 #[cfg(feature = "application")]
