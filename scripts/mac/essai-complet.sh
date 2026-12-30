@@ -58,7 +58,8 @@ arretee() { # arretee NOM : attend la fin, sans reste
     verifier "$1 : l'application s'arrête" oui "$(oui attendre 40 fini "$p")"; note "$1 : arrêtée en $((SECONDS - t)) s"
     attendre 5 aucun_reste; verifier "$1 : aucun processus restant" "" "$(restes)"
 }
-autorise() { "$O" etat | grep -q "^$1 oui"; }
+autorise() { [[ $("$O" etat) == *"$1 oui"* ]]; }
+devant() { [[ $("$O" devant) == *"$1"* ]] && echo oui || echo non; }
 
 note "== Machine : macOS $(sw_vers -productVersion), $(uname -m)"
 "$O" etat | tee "$A/etat-outil.txt"
@@ -79,14 +80,14 @@ verifier "grande fenêtre affichée" oui "$(oui attendre 20 grande)"
 photo 01-depuis-le-dmg 4
 "$O" fenetres "$p" | tee "$A/fenetres-1.txt"
 "$O" quitter "$p"; arretee "quitter (Dock)"
-attendre 10 hdiutil detach -quiet "$M"; verifier "dmg : éjecté" 0 $?
+attendre 20 hdiutil detach -quiet "$M" || { lsof +f -- "$M" | tee "$A/dmg-occupe.txt"; false; }; verifier "dmg : éjecté" 0 $?
 
 note "== Installée dans Applications"
 [ ! -e "$APP" ] || { note "$APP existe déjà"; exit 1; }
 hdiutil attach -quiet -nobrowse -readonly -mountpoint "$M" "$dmg"; ditto "$M/Sooavoice.app" "$APP"; hdiutil detach -quiet "$M"
 X=$APP/Contents/MacOS/sooavoice
 "$X" --version; "$X" micros | tee "$A/micros.txt"
-"$X" modeles --correcteur petit >"$A/modeles.txt" 2>&1 </dev/null; verifier "modeles : téléchargés et vérifiés" 0 $?
+"$X" modeles --correcteur 2b >"$A/modeles.txt" 2>&1 </dev/null; verifier "modeles : téléchargés et vérifiés" 0 $?
 tail -3 "$A/modeles.txt"
 
 note "== Ouverte par le Finder"
@@ -109,10 +110,10 @@ if autorise accessibilite; then
     verifier "AX : application devant" oui "$(oui grep -q 'paquet com.apple.TextEdit' "$A/devant.txt")"
     verifier "AX : texte avant le curseur" oui "$(oui grep -q 'Texte de depart' "$A/devant.txt")"
     "$O" taper "Déjà l'été : ça coûte 3 €, « œuf » ✓ 👍"; sleep 1; "$O" devant | tee -a "$A/devant.txt"
-    verifier "frappe : accents, symboles, émoji" oui "$("$O" devant | grep -q "Texte de depart Déjà l'été : ça coûte 3 €, « œuf » ✓ 👍" && echo oui || echo non)"
+    verifier "frappe : accents, symboles, émoji" oui "$(devant "Texte de depart Déjà l'été : ça coûte 3 €, « œuf » ✓ 👍")"
     "$O" effacer 3; sleep 1
-    verifier "effacement : trois caractères" oui "$("$O" devant | grep -q '« œuf »"' && echo oui || echo non)"
-    "$O" coller " collé"; verifier "collage par Cmd+V" oui "$("$O" devant | grep -q 'œuf » collé"' && echo oui || echo non)"
+    verifier "effacement : trois caractères" oui "$(devant '« œuf » "')"
+    "$O" coller " collé"; verifier "collage par Cmd+V" oui "$(devant 'œuf »  collé"')"
     photo 10-textedit
 
     n=$(compter 'écoute activée'); "$O" touche ctrl+alt+espace; sleep 3
@@ -123,7 +124,7 @@ if autorise accessibilite; then
     if [ -n "${bh:-}" ]; then
         n=$(journal | wc -l); "$O" clic $((bx + bl / 2)) $((by + bh / 2)); sleep 3
         verifier "bouton : le clic arrive" oui "$([ "$(journal | wc -l)" -gt "$n" ] && echo oui || echo non)"
-        verifier "bouton : TextEdit garde le clavier" oui "$("$O" devant | grep -q 'paquet com.apple.TextEdit' && echo oui || echo non)"
+        verifier "bouton : TextEdit garde le clavier" oui "$(devant 'paquet com.apple.TextEdit')"
         photo 12-clic 0
         "$O" clic-droit $((bx + bl / 2)) $((by + bh / 2))
         verifier "bouton : menu du clic droit" oui "$(oui attendre 5 menu_ouvert)"; photo 13-menu
@@ -142,6 +143,12 @@ if autorise accessibilite && read -r bx by bl bh <<<"$(bouton)" && [ -n "${bh:-}
     "$O" clic-droit $((bx + bl / 2)) $((by + bh / 2)); attendre 5 menu_ouvert
     "$O" quitter "$p"; arretee "quitter, menu ouvert"
 else "$O" quitter "$p"; arretee "quitter"; fi
+if autorise accessibilite; then
+    n=$(compter 'prêt (écoute'); "$X" >"$A/sortie-3.txt" 2>&1 & prete "seconde fois" "$n"
+    attendre 10 eval '[ -n "$(bouton)" ]'; read -r bx by bl bh <<<"$(bouton)"
+    "$O" clic-droit $((bx + bl / 2)) $((by + bh / 2)); verifier "menu ouvert de nouveau" oui "$(oui attendre 5 menu_ouvert)"
+    kill -TERM "$p"; arretee "signal d'arrêt, menu ouvert"
+fi
 
 note "== Réunion, puis fin de session avec une question ouverte"
 n=$(compter 'prêt (écoute'); "$X" >"$A/sortie-2.txt" 2>&1 & prete réunion "$n"
@@ -171,7 +178,7 @@ verifier "llama-server : voit Metal" oui "$(oui grep -qi 'MTL\|Metal' "$A/llama.
 note "== Application téléchargée (marque de quarantaine), par la voie normale"
 xattr -w com.apple.quarantine "0181;$(printf %x "$(date +%s)");Safari;" "$APP"
 open "$APP" 2>&1 | tail -2 & sleep 8; photo 30-quarantaine 0
-note "quarantaine : application $([ -n "$(processus)" ] && echo "lancée" || echo "retenue par macOS")"
+note "quarantaine : application $([ -n "$(processus)" ] && echo "lancée" || echo "retenue par macOS") ; code qtn : $(xattr -p com.apple.quarantine "$APP") ; $(spctl --status 2>&1)"
 
 journal >"$A/journal.txt"; cp "$D/config.toml" "$A/" 2>/dev/null
 verifier "journal : aucune panique" "" "$(journal | grep -i panic)"

@@ -84,7 +84,7 @@ jobs:
           M="$HOME/Library/Application Support/Sooavoice/models"; mkdir -p "$M" target/Frameworks
           cargo build --release --locked --no-default-features --features metal
           cp target/release/*.dylib target/Frameworks/
-          target/release/sooavoice modeles --correcteur petit </dev/null | tail -5
+          target/release/sooavoice modeles --correcteur 2b </dev/null | tail -5
           say -v Thomas -o essai.wav --data-format=LEI16@16000 "Bonjour, la réunion de demain matin commence à neuf heures."
           export SOOAVOICE_ESSAI_LLAMA="$PWD/llama-essai" SOOAVOICE_TEST_WAV="$PWD/essai.wav"
           for t in essai_reel_du_service essai_reel_llama_cpu engine_real_models; do

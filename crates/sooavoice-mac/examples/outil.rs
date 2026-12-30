@@ -33,13 +33,14 @@ fn main() {
 #[cfg(target_os = "macos")]
 mod mac {
     use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-    use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType, CGPoint, CGRect};
+    use objc2_application_services::AXUIElement;
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect};
     use objc2_core_graphics::{
         CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, CGRectMakeWithDictionaryRepresentation,
         CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
     };
     use sooavoice_mac::{Autorisation, MainThreadMarker, accordee, champ, clavier, fenetre, presse_papiers, saisie_securisee, session, touches};
-    use std::time::Duration;
+    use std::{ptr::NonNull, time::Duration};
 
     type R = Result<bool, String>;
 
@@ -105,9 +106,32 @@ mod mac {
             let d = fenetre::details(f.pid);
             println!("programme {}\npaquet {}\nmenu {}", f.nom, d.paquet, d.menu_ouvert);
         }
+        // Les réponses brutes de macOS, pour comprendre une lecture refusée.
+        if let Some(a) = NSWorkspace::sharedWorkspace().frontmostApplication() {
+            // SAFETY : numéro de processus ; un numéro périmé donne des lectures refusées.
+            let (racine, app) = unsafe { (AXUIElement::new_system_wide(), AXUIElement::new_application(a.processIdentifier())) };
+            brut("système", &racine, "AXFocusedApplication");
+            brut("système", &racine, "AXFocusedUIElement");
+            brut("application", &app, "AXRole");
+            brut("application", &app, "AXFocusedWindow");
+            if let Some(e) = brut("application", &app, "AXFocusedUIElement") {
+                brut("élément", &e, "AXRole");
+                brut("élément", &e, "AXSelectedTextRange");
+            }
+        }
         println!("mot_de_passe {:?}", champ::mot_de_passe());
         println!("avant_curseur {:?}", champ::avant_curseur(200));
         Ok(true)
+    }
+
+    fn brut(quoi: &str, e: &AXUIElement, nom: &'static str) -> Option<CFRetained<AXUIElement>> {
+        let mut v: *const CFType = std::ptr::null();
+        // SAFETY : `v` reçoit un objet dont nous devenons propriétaires.
+        let r = unsafe { e.copy_attribute_value(&CFString::from_static_str(nom), NonNull::from(&mut v)) };
+        // SAFETY : rendu par une fonction « Copy ».
+        let v = NonNull::new(v.cast_mut()).map(|v| unsafe { CFRetained::from_raw(v) });
+        println!("ax {quoi} {nom} : code {}, {}", r.0, if v.is_some() { "valeur" } else { "rien" });
+        v?.downcast::<AXUIElement>().ok()
     }
 
     /// Un contenu ordinaire doit revenir entier après un texte de passage.
