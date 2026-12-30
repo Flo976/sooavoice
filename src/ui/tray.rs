@@ -438,6 +438,11 @@ pub struct Tray {
     /// Menu précédent, gardé vivant une génération (il peut être encore affiché).
     _previous: Option<Menu>,
     status: UiStatus,
+    #[cfg(target_os = "linux")]
+    menu: MenuState,
+    /// Menu ouvert par le bouton flottant, ou le dernier.
+    #[cfg(target_os = "linux")]
+    du_bouton: std::cell::RefCell<Option<Menu>>,
 }
 
 impl Tray {
@@ -469,7 +474,16 @@ impl Tray {
             }
         }));
 
-        Ok(Self { icon: tray, built, _previous: None, status: status.clone() })
+        Ok(Self {
+            icon: tray,
+            built,
+            _previous: None,
+            status: status.clone(),
+            #[cfg(target_os = "linux")]
+            menu: menu.clone(),
+            #[cfg(target_os = "linux")]
+            du_bouton: Default::default(),
+        })
     }
 
     pub fn set_status(&mut self, status: &UiStatus) {
@@ -485,6 +499,10 @@ impl Tray {
     }
 
     pub fn set_menu_state(&mut self, menu: &MenuState) {
+        #[cfg(target_os = "linux")]
+        {
+            self.menu = menu.clone();
+        }
         if !meme_structure(&lignes_d_ici(menu), &self.built.lignes) {
             match build_menu(menu) {
                 Ok(new) => {
@@ -524,7 +542,8 @@ impl Tray {
         }
     }
 
-    /// Affiche le menu à une position de l'écran, en points.
+    /// Affiche le menu à une position de l'écran, en points. Pas celui de l'icône : libdbusmenu le cache dès
+    /// qu'il lui est donné, et il se refermerait à chaque changement d'état.
     #[cfg(target_os = "linux")]
     pub fn show_menu_at(&self, _proprietaire: isize, x: i32, y: i32) {
         use gtk::gdk::{self, Gravity, Rectangle, Screen};
@@ -539,8 +558,15 @@ impl Tray {
         let brut: *mut gdk::ffi::GdkEvent = appui.to_glib_none().0;
         // SAFETY : évènement non nul, créé juste au-dessus avec le type ButtonPress, donc le champ `button`.
         unsafe { (*brut).button.time = (gtk::glib::monotonic_time() / 1000) as u32 };
-        let menu = self.built.menu.gtk_context_menu();
+        let menu = match build_menu(&self.menu) {
+            Ok(b) => b.menu,
+            Err(e) => return tracing::warn!("menu du bouton flottant : {e:#}"),
+        };
+        // Gardé tant qu'il peut être ouvert.
+        let precedent = self.du_bouton.replace(Some(menu.clone()));
+        let menu = menu.gtk_context_menu();
         menu.popup_at_rect(&racine, &Rectangle::new(x, y, 1, 1), Gravity::NorthWest, Gravity::NorthWest, Some(&appui));
+        drop(precedent);
     }
 
     #[cfg(target_os = "macos")]
