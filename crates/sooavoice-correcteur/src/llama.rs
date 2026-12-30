@@ -28,6 +28,9 @@ pub const DELAI_PHRASE: Duration = Duration::from_secs(4);
 pub const CONTEXTE: u32 = 4096;
 /// Entre deux regards sur la demande d'arrêt d'une requête arrêtable.
 const PAS_ARRET: Duration = Duration::from_millis(50);
+/// Priorité (`nice`) du serveur discret sous Linux et macOS : 0 est la normale, 19 la plus basse.
+#[cfg(unix)]
+const PRIORITE_REDUITE: libc::c_int = 10;
 /// Au-delà de ce nombre d'expressions, seules les plus proches de la phrase sont listées.
 const VOCAB_MAX_PROMPT: usize = 40;
 
@@ -140,7 +143,7 @@ impl Client {
     }
 
     /// Comme [`Client::lancer`], avec `apres_lancement` appelé sur le processus dès sa création,
-    /// avant l'attente du chargement (l'appli le place dans un job Windows : il ne survit pas à
+    /// avant l'attente du chargement (l'appli le lie à elle, sous Windows par un job : il ne survit pas à
     /// une fin brutale, même pendant le chargement du modèle).
     pub fn lancer_avec(cfg: &ConfigServeur, apres_lancement: impl FnOnce(&Child)) -> Result<Client> {
         let port = port_libre()?;
@@ -153,6 +156,8 @@ impl Client {
             .args(["-np", "1", "--cache-prompt", "--no-webui"])
             .args(["--reasoning", "off", "--reasoning-budget", "0"])
             .args(["--chat-template-kwargs", r#"{"enable_thinking":false}"#]);
+        #[cfg(target_os = "linux")]
+        cmd.args(["-t", &fils_du_poste().to_string()]);
         if cfg.sans_cache {
             cmd.args(["--cache-ram", "0", "--ctx-checkpoints", "2"]);
         }
@@ -176,6 +181,18 @@ impl Client {
             // CREATE_NO_WINDOW : aucune console ne s'ouvre ni ne prend le premier plan.
             // BELOW_NORMAL_PRIORITY_CLASS : serveur discret.
             cmd.creation_flags(0x0800_0000 | if cfg.discret { 0x4000 } else { 0 });
+        }
+        #[cfg(unix)]
+        if cfg.discret {
+            use std::os::unix::process::CommandExt;
+            // SAFETY : entre fork et exec, un seul appel système, sans mémoire ni verrou. Un refus
+            // laisse la priorité normale.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, PRIORITE_REDUITE);
+                    Ok(())
+                });
+            }
         }
         let debut = Instant::now();
         let enfant = cmd
@@ -414,6 +431,27 @@ fn reseau(e: std::io::Error, fin: Instant) -> Erreur {
     } else {
         Erreur::Reseau(e.to_string())
     }
+}
+
+/// Fils de calcul sous Linux. llama.cpp en prend un par cœur, et chacun attend tous les autres : un seul
+/// cœur pris par un autre programme le rend dix fois plus lent, ou plus (mesuré : 20 fils sur 20 cœurs, moins
+/// de 40 jetons en 60 s ; 10 ou 15 fils, 16 à 18 par seconde). On laisse donc des cœurs libres.
+#[cfg(any(target_os = "linux", test))]
+fn nombre_de_fils(logiques: usize, physiques: Option<usize>) -> usize {
+    (logiques * 3 / 4).min(physiques.unwrap_or(logiques)).clamp(1, 8)
+}
+
+#[cfg(target_os = "linux")]
+fn fils_du_poste() -> usize {
+    // Un cœur physique : l'ensemble des processeurs logiques qui le partagent.
+    let coeurs: std::collections::HashSet<String> = std::fs::read_dir("/sys/devices/system/cpu")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path().join("topology/thread_siblings_list")).ok())
+        .collect();
+    let logiques = std::thread::available_parallelism().map_or(4, |n| n.get());
+    nombre_de_fils(logiques, Some(coeurs.len()).filter(|n| *n > 0))
 }
 
 fn port_libre() -> Result<u16> {
@@ -683,6 +721,29 @@ pub fn corriger_une(source: &str, vocab: &Vocab, client: Option<&Client>) -> Det
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn des_coeurs_restent_libres() {
+        for (logiques, physiques, fils) in [(20, Some(20), 8), (8, Some(4), 4), (8, Some(8), 6), (4, Some(2), 2), (4, None, 3), (1, Some(1), 1)] {
+            assert_eq!(nombre_de_fils(logiques, physiques), fils, "{logiques} {physiques:?}");
+        }
+    }
+
+    /// Serveur discret : priorité réduite dès son lancement. Serveur ordinaire : celle de l'appelant.
+    #[cfg(unix)]
+    #[test]
+    fn priorite_du_serveur_discret() {
+        // SAFETY : lecture seule, d'un processus de ce test.
+        let priorite = |pid| unsafe { libc::getpriority(libc::PRIO_PROCESS, pid) };
+        let ici = priorite(0);
+        for (discret, attendue) in [(true, PRIORITE_REDUITE.max(ici)), (false, ici)] {
+            let mut vue = None;
+            // N'est pas un serveur : il s'arrête aussitôt et le lancement échoue.
+            let cfg = ConfigServeur { discret, ..ConfigServeur::new("/bin/cat", "absent.gguf") };
+            assert!(Client::lancer_avec(&cfg, |e| vue = Some(priorite(e.id()))).is_err());
+            assert_eq!(vue, Some(attendue));
+        }
+    }
 
     #[test]
     fn reponse_longueur_et_morceaux() {

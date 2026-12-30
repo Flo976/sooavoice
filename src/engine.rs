@@ -1,4 +1,4 @@
-//! Moteur de transcription : Whisper (whisper.cpp via whisper-rs), GPU CUDA si possible,
+//! Moteur de transcription : Whisper (whisper.cpp via whisper-rs), carte graphique (CUDA, Vulkan ou Metal) si possible,
 //! sinon modèle plus petit sur CPU (repli automatique, signalé à l'appelant).
 //!
 //! Deux niveaux :
@@ -55,14 +55,33 @@ const GPU_MARKER: &str = "gpu-en-cours";
 /// DLL cuBLAS chargée en différé (/DELAYLOAD, voir build.rs) : vérifiée avant toute utilisation du GPU.
 const CUBLAS_DLL: &str = "cublas64_13.dll";
 
-/// Dossier des modèles : %LOCALAPPDATA%\Sooavoice\models.
+/// Dossier des modèles : `Sooavoice/models` dans le dossier local de l'utilisateur (`sys::dossiers::local`).
 pub fn models_dir() -> PathBuf {
     let base = crate::sys::dossiers::local_ou_courant();
     base.join("Sooavoice").join("models")
 }
 
-/// Binaire compilé avec un backend GPU (CUDA ou Vulkan).
-const GPU_BUILD: bool = cfg!(any(feature = "cuda", feature = "vulkan"));
+/// Comment obtenir les modèles, à la suite d'un message.
+pub const OBTENIR_LES_MODELES: &str = if cfg!(windows) { "lancer scripts\\fetch-models.ps1" } else { "commande « sooavoice modeles »" };
+
+/// Interface de calcul de la carte graphique.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Api {
+    Cuda,
+    Vulkan,
+    Metal,
+}
+
+/// Celle de ce programme. None : compilé pour le processeur seul.
+const API: Option<Api> = if cfg!(feature = "vulkan") {
+    Some(Api::Vulkan)
+} else if cfg!(feature = "cuda") {
+    Some(Api::Cuda)
+} else if cfg!(feature = "metal") {
+    Some(Api::Metal)
+} else {
+    None
+};
 
 /// Backend effectivement utilisé (API du socle, CLI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +96,11 @@ pub enum Backend {
 impl Backend {
     pub fn label(self) -> &'static str {
         match self {
-            Backend::Gpu if cfg!(feature = "vulkan") => "GPU (Vulkan)",
-            Backend::Gpu => "GPU (CUDA)",
+            Backend::Gpu => match API {
+                Some(Api::Vulkan) => "GPU (Vulkan)",
+                Some(Api::Metal) => "GPU (Metal)",
+                _ => "GPU (CUDA)",
+            },
             Backend::Cpu => "CPU",
             Backend::CpuFallback => "CPU de secours",
         }
@@ -98,7 +120,7 @@ pub struct Device {
     pub total_bytes: u64,
 }
 
-/// Liste les périphériques ggml (backends compilés statiquement : CPU, CUDA...).
+/// Liste les périphériques ggml (backends compilés statiquement : CPU, CUDA, Vulkan, Metal...).
 pub fn list_devices() -> Vec<Device> {
     use whisper_rs::whisper_rs_sys as sys;
     let mut out = Vec::new();
@@ -137,7 +159,7 @@ pub fn list_devices() -> Vec<Device> {
 }
 
 /// Résultat de la sonde GPU.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GpuProbe {
     /// Rang parmi les GPU de ggml (`gpu_device` de whisper.cpp).
     pub index: i32,
@@ -151,39 +173,50 @@ pub struct GpuProbe {
 /// Circuit graphique intégré au processeur, d'après son nom (ggml ne donne pas son type) :
 /// « Intel(R) Graphics », « Intel(R) UHD Graphics 770 », « AMD Radeon(TM) Graphics »…
 fn integrated_gpu(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
+    let mut n = name.to_ascii_lowercase();
+    // Pilote libre de Linux : « AMD Radeon VII (RADV VEGA20) ». Le nom de la puce ne dit rien ici.
+    if let Some(i) = n.find(" (radv ") {
+        n.truncate(i);
+    }
     let dedicated = n.contains("arc") || n.contains(" rx ") || n.contains("rtx") || n.contains("gtx");
     // « AMD Radeon(TM) 880M Graphics », « AMD Radeon(TM) Graphics », « Radeon Vega 8 »…
     !dedicated && (n.contains("intel") || (n.contains("radeon") && n.ends_with("graphics")) || n.contains("vega"))
 }
 
-/// None si pas de GPU NVIDIA / pilote, ou binaire compilé sans CUDA.
+/// Carte à employer. None : pas de carte utilisable, pas de pilote, ou programme compilé sans carte.
 /// Écart à l'architecture : la sonde passe par ggml (cudaMemGetInfo) et non par NVML, ce qui
 /// évite une dépendance (nvml-wrapper) ; la VRAM libre lue est la même.
 pub fn probe_gpu() -> Option<GpuProbe> {
-    if !GPU_BUILD {
-        return None;
-    }
-    let mut gpus = list_devices().into_iter().filter(|d| d.is_gpu).enumerate().collect::<Vec<_>>();
+    let api = API?;
+    choisir_carte(api, list_devices(), std::env::var("SOOAVOICE_CARTE").ok().as_deref())
+}
+
+/// `voulue` (variable `SOOAVOICE_CARTE`) : bout du nom de la carte, quand il y en a plusieurs (« Intel »,
+/// « RX 7600 »…).
+fn choisir_carte(api: Api, peripheriques: Vec<Device>, voulue: Option<&str>) -> Option<GpuProbe> {
+    // Metal ne donne pas ce type : les Mac Apple Silicon partagent toute leur mémoire.
+    let partagee = |d: &Device| d.integrated || api == Api::Metal || integrated_gpu(&d.description);
+    let mut gpus = peripheriques.into_iter().filter(|d| d.is_gpu).enumerate().collect::<Vec<_>>();
     // Vulkan liste aussi le circuit graphique du processeur : une carte dédiée passe devant
     // (tri stable, l'ordre de ggml est gardé sinon). CUDA : la première carte.
-    if cfg!(feature = "vulkan") {
-        gpus.sort_by_key(|(_, d)| d.integrated || integrated_gpu(&d.description));
+    if api == Api::Vulkan {
+        gpus.sort_by_key(|(_, d)| partagee(d));
     }
-    // Plusieurs cartes : `SOOAVOICE_CARTE=<bout du nom>` choisit (« Intel », « RX 7600 »…).
-    if let Ok(want) = std::env::var("SOOAVOICE_CARTE")
-        && !want.trim().is_empty()
-    {
-        let want = want.trim().to_lowercase();
-        gpus.sort_by_key(|(_, d)| !d.description.to_lowercase().contains(&want));
+    if let Some(v) = voulue.map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()) {
+        gpus.sort_by_key(|(_, d)| !d.description.to_lowercase().contains(&v));
     }
     gpus.into_iter().next().map(|(i, d)| GpuProbe {
         index: i as i32,
-        integrated: d.integrated || integrated_gpu(&d.description),
+        integrated: partagee(&d),
         name: d.description,
         free_mb: d.free_bytes / MIB,
         total_mb: d.total_bytes / MIB,
     })
+}
+
+/// Mémoire libre (Mio) de la carte de ce nom, mesurée maintenant par ggml. None : illisible.
+pub fn memoire_libre(nom: &str) -> Option<u64> {
+    list_devices().into_iter().find(|d| d.is_gpu && d.description == nom).map(|d| d.free_bytes / MIB).filter(|l| *l > 0)
 }
 
 // ------------------------------------------------------------------ réglages de décodage
@@ -454,7 +487,7 @@ impl Engine {
 
 fn load_context(model: &Path, use_gpu: bool, flash_attn: bool) -> Result<WhisperContext> {
     if !model.exists() {
-        bail!("modèle introuvable : {} (lancer scripts\\fetch-models.ps1)", model.display());
+        bail!("modèle introuvable : {} ({OBTENIR_LES_MODELES})", model.display());
     }
     let mut params = WhisperContextParameters::default();
     let device = if use_gpu { probe_gpu().map_or(0, |g| g.index) } else { 0 };
@@ -484,9 +517,9 @@ pub fn vram_needed_mb(model_bytes: u64, min_free_vram_mb: u32) -> u64 {
 
 /// Vérifie qu'un GPU existe avec assez de VRAM libre pour le modèle.
 fn gpu_check(model: &Path, min_free_vram_mb: u32) -> std::result::Result<GpuProbe, String> {
-    if !GPU_BUILD {
+    let Some(api) = API else {
         return Err("binaire compilé sans GPU".into());
-    }
+    };
     if cfg!(feature = "cuda") && !cublas_available() {
         return Err(format!("{CUBLAS_DLL} introuvable à côté de l'exécutable (copier les DLL CUDA, voir scripts\\install.ps1)"));
     }
@@ -496,17 +529,22 @@ fn gpu_check(model: &Path, min_free_vram_mb: u32) -> std::result::Result<GpuProb
     let Some(gpu) = probe_gpu() else {
         return Err("aucun GPU utilisable détecté".into());
     };
-    let need = vram_needed_mb(size, min_free_vram_mb);
+    assez_de_memoire(api, &gpu, vram_needed_mb(size, min_free_vram_mb))?;
+    Ok(gpu)
+}
+
+fn assez_de_memoire(api: Api, gpu: &GpuProbe, need: u64) -> std::result::Result<(), String> {
     // Circuit graphique intégré (Vulkan) : il travaille dans la RAM du PC et n'annonce presque pas
-    // de mémoire à lui. On tente le chargement ; trop lent, le moteur repasse seul sur le CPU.
-    let shared = cfg!(feature = "vulkan") && gpu.integrated;
+    // de mémoire à lui. Metal : même mémoire que le processeur. On tente le chargement ; trop lent,
+    // le moteur repasse seul sur le CPU.
+    let shared = api != Api::Cuda && gpu.integrated;
     if !shared && gpu.free_mb < need {
         return Err(format!(
             "VRAM insuffisante sur {} : {} Mo libres, {} Mo nécessaires",
             gpu.name, gpu.free_mb, need
         ));
     }
-    Ok(gpu)
+    Ok(())
 }
 
 // ------------------------------------------------------------------ cœur de l'appli
@@ -793,11 +831,11 @@ impl Core {
         }
         if self.take_stale_markers() > 0 {
             // Une seule fois : le marqueur est retiré, le prochain démarrage retentera le GPU.
-            return Some(
-                "Sooavoice s'est arrêté pendant une transcription GPU (plantage CUDA, pilote réinitialisé \
+            let cause = if cfg!(windows) { "plantage CUDA" } else { "plantage" };
+            return Some(format!(
+                "Sooavoice s'est arrêté pendant une transcription GPU ({cause}, pilote réinitialisé \
                  ou arrêt forcé) : CPU par prudence"
-                    .into(),
-            );
+            ));
         }
         None
     }
@@ -1654,6 +1692,55 @@ mod tests {
 
     use super::*;
     use crate::types::Replacement;
+
+    fn appareil(nom: &str, integrated: bool, libre_mio: u64) -> Device {
+        Device { name: "x".into(), description: nom.into(), is_gpu: true, integrated, free_bytes: libre_mio * MIB, total_bytes: 16_000 * MIB }
+    }
+
+    fn processeur() -> Device {
+        Device { is_gpu: false, ..appareil("CPU", false, 32_000) }
+    }
+
+    #[test]
+    fn choix_de_la_carte() {
+        let choix = |api, l: Vec<Device>, voulue| choisir_carte(api, l, voulue).map(|g| (g.index, g.name, g.integrated));
+        let igpu = || appareil("Intel(R) Graphics (ADL GT2)", true, 12_000);
+        let rtx = || appareil("NVIDIA GeForce RTX 5070 Ti", false, 15_000);
+        let attendu = |i, nom: &str, integree| Some((i, nom.to_string(), integree));
+        // Vulkan : la carte dédiée d'abord. Le rang ne compte que les cartes, comme whisper.cpp.
+        assert_eq!(choix(Api::Vulkan, vec![processeur(), igpu(), rtx()], None), attendu(1, "NVIDIA GeForce RTX 5070 Ti", false));
+        assert_eq!(choix(Api::Vulkan, vec![igpu(), processeur()], None), attendu(0, "Intel(R) Graphics (ADL GT2)", true));
+        assert_eq!(choix(Api::Vulkan, vec![igpu(), rtx()], Some(" intel ")), attendu(0, "Intel(R) Graphics (ADL GT2)", true));
+        assert_eq!(choix(Api::Vulkan, vec![igpu(), rtx()], Some(" ")), attendu(1, "NVIDIA GeForce RTX 5070 Ti", false));
+        // CUDA : la première carte.
+        assert_eq!(choix(Api::Cuda, vec![rtx(), appareil("NVIDIA RTX A2000", false, 1)], None), attendu(0, "NVIDIA GeForce RTX 5070 Ti", false));
+        // Metal annonce une carte ordinaire, dont la mémoire est celle du Mac.
+        assert_eq!(choix(Api::Metal, vec![appareil("Apple M2", false, 5_000), processeur()], None), attendu(0, "Apple M2", true));
+        for api in [Api::Cuda, Api::Vulkan, Api::Metal] {
+            assert_eq!(choix(api, vec![processeur()], None), None);
+        }
+    }
+
+    /// Noms donnés par les pilotes libres de Linux.
+    #[test]
+    fn circuit_integre_nomme_par_mesa() {
+        assert!(integrated_gpu("AMD Radeon Graphics (RADV RENOIR)") && integrated_gpu("Intel(R) Iris(R) Xe Graphics (TGL GT2)"));
+        for dediee in ["AMD Radeon VII (RADV VEGA20)", "AMD Radeon Pro WX 9100 (RADV VEGA10)", "AMD Radeon RX 7600 (RADV NAVI33)", "Intel(R) Arc(tm) A770 Graphics (DG2)", "NVIDIA GeForce RTX 3060 (NVK GA106)"] {
+            assert!(!integrated_gpu(dediee), "{dediee}");
+        }
+    }
+
+    #[test]
+    fn memoire_partagee_non_comptee() {
+        let refus = |api, d: Device| assez_de_memoire(api, &choisir_carte(api, vec![d], None).unwrap(), 2_300).err();
+        assert_eq!(refus(Api::Vulkan, appareil("Intel(R) Graphics", true, 100)), None);
+        assert_eq!(refus(Api::Metal, appareil("Apple M1", false, 100)), None);
+        assert_eq!(refus(Api::Vulkan, appareil("AMD Radeon RX 7600", false, 8_000)), None);
+        for api in [Api::Cuda, Api::Vulkan] {
+            let r = refus(api, appareil("NVIDIA GeForce RTX 4060", false, 2_299)).unwrap();
+            assert!(r.starts_with("VRAM insuffisante") && r.contains("2299 Mo libres"), "{r}");
+        }
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("sooavoice-test-{name}-{}", std::process::id()));

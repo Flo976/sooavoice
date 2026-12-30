@@ -9,7 +9,7 @@
 
 use super::output;
 use super::resume::{self, Ecrit, Fiche};
-use crate::correct::{self, Integrite, Lanceur, LanceurLlama, MODELE_GRAND, MODELE_PETIT, Materiel, Palier, Peripherique, Plan, Serveur};
+use crate::correct::{self, Integrite, Lanceur, LanceurLlama, MODELE_GRAND, MODELE_PETIT, Materiel, Palier, Peripherique, Plan, Serveur, Systeme};
 use crate::types::CorrectorSettings;
 use sooavoice_correcteur::resume::{Erreur, Modele, Reglages, Resume, Suivi, rediger, redaction};
 use std::path::{Path, PathBuf};
@@ -114,6 +114,8 @@ pub enum Nouvelle {
 pub struct Place {
     /// Carte NVIDIA dédiée utilisable, et sa mémoire libre (Mio).
     pub carte: Option<u64>,
+    /// Mac : la carte est utilisable et travaille dans la mémoire vive.
+    pub partagee: bool,
     /// Mémoire vive libre (Mio).
     pub ram: u64,
 }
@@ -127,18 +129,20 @@ pub struct Choix {
 }
 
 /// Toujours le grand modèle, même plus lent : le petit écrit des phrases fausses (docs/MESURES.md). La
-/// carte seulement s'il y reste de la place après lui. None : pas assez de mémoire.
+/// carte NVIDIA seulement s'il y reste de la place après lui ; celle d'un Mac, dès que la mémoire vive
+/// suffit. None : pas assez de mémoire.
 pub fn choisir(p: &Place) -> Option<Choix> {
     if p.carte.is_some_and(|l| l >= correct::besoin_vram_mio(MODELE_GRAND) + MARGE_CARTE) {
         return Some(Choix { sur_carte: true, grand: true, contexte: CONTEXTE });
     }
     let contexte = if p.ram >= RAM_GRAND + RAM_CONTEXTE { CONTEXTE } else { CONTEXTE_PETIT };
-    (p.ram >= RAM_GRAND).then_some(Choix { sur_carte: false, grand: true, contexte })
+    (p.ram >= RAM_GRAND).then_some(Choix { sur_carte: p.partagee, grand: true, contexte })
 }
 
 /// Où sont llama-server et les modèles.
 #[derive(Debug, Clone)]
 pub struct Lieux {
+    pub systeme: Systeme,
     pub llama: PathBuf,
     pub modeles: PathBuf,
     pub reglages: CorrectorSettings,
@@ -146,13 +150,12 @@ pub struct Lieux {
 
 impl Lieux {
     pub fn reels(r: &CorrectorSettings) -> anyhow::Result<Self> {
-        let app = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).unwrap_or_default();
-        let llama = if r.dossier_llama.trim().is_empty() { app.join("llama") } else { PathBuf::from(r.dossier_llama.trim()) };
-        Ok(Self { llama, modeles: crate::config::models_dir()?, reglages: r.clone() })
+        let llama = correct::dossier_llama(r, &correct::dossier_app());
+        Ok(Self { systeme: Systeme::ICI, llama, modeles: crate::config::models_dir()?, reglages: r.clone() })
     }
 
     fn exe(&self, sur_carte: bool) -> PathBuf {
-        self.llama.join(if sur_carte { "vulkan" } else { "cpu" }).join("llama-server.exe")
+        correct::llama_server(self.systeme, &self.llama, sur_carte)
     }
 
     fn modele(&self, grand: bool) -> PathBuf {
@@ -161,7 +164,11 @@ impl Lieux {
 
     /// Le raccourci du menu Démarrer choisit le modèle d'après le poste : le grand, avec une carte NVIDIA.
     fn par_le_menu(&self) -> bool {
-        correct::choisir_palier(self.reglages.materiel, &correct::materiel_detecte()) == Palier::Nvidia
+        self.systeme == Systeme::Windows && self.palier(&correct::materiel_detecte()) == Palier::Nvidia
+    }
+
+    fn palier(&self, m: &Materiel) -> Palier {
+        correct::choisir_palier(self.systeme, self.reglages.materiel, m)
     }
 
     /// Ce qui manque pour rédiger, et comment l'obtenir. None : tout est là. Lit le disque.
@@ -225,28 +232,30 @@ impl Reel {
     fn place(&mut self) -> Place {
         let l = &self.lieux;
         let m = self.materiel.get_or_insert_with(correct::materiel_detecte);
-        let nvidia = correct::choisir_palier(l.reglages.materiel, m) == Palier::Nvidia && l.exe(true).is_file();
-        let carte = m.carte.as_ref().filter(|_| nvidia && self.carte_rendue.is_none_or(|t| t.elapsed() > APRES_CESSION));
+        let palier = l.palier(m);
+        let libre = l.exe(true).is_file() && self.carte_rendue.is_none_or(|t| t.elapsed() > APRES_CESSION);
+        let nvidia = m.carte.as_ref().filter(|_| libre && palier == Palier::Nvidia);
         Place {
-            carte: carte.and_then(|c| correct::vram_libre_nvidia(&c.nom)),
+            carte: nvidia.and_then(|c| correct::vram_libre(&c.nom)),
+            partagee: libre && l.systeme == Systeme::Mac && palier == Palier::Carte,
             ram: if l.exe(false).is_file() { crate::sys::processus::ram_libre() } else { 0 },
         }
     }
 
     fn plan(&self, c: Choix) -> Plan {
         let carte = self.materiel.as_ref().and_then(|m| m.carte.as_ref());
-        let force = self.lieux.reglages.carte.trim();
-        let peripherique = match (c.sur_carte, carte) {
-            (true, _) if !force.is_empty() => Peripherique::Force(force.into()),
-            (true, Some(x)) => Peripherique::Nomme(x.nom.clone()),
-            _ => Peripherique::Aucun,
-        };
+        let systeme = self.lieux.systeme;
         Plan {
-            palier: if c.sur_carte { Palier::Nvidia } else { Palier::Processeur },
+            systeme,
+            palier: match (c.sur_carte, systeme) {
+                (false, _) => Palier::Processeur,
+                (true, Systeme::Mac) => Palier::Carte,
+                (true, _) => Palier::Nvidia,
+            },
             exe: self.lieux.exe(c.sur_carte),
             modele: self.lieux.modele(c.grand),
             ngl: if c.sur_carte { 99 } else { 0 },
-            peripherique,
+            peripherique: Peripherique::choisir(systeme, c.sur_carte, &self.lieux.reglages.carte, carte),
             delai: Duration::ZERO,
         }
     }
@@ -709,24 +718,50 @@ mod tests {
 
     #[test]
     fn choix_du_modele_selon_la_place() {
-        let p = |carte: Option<u64>, ram| choisir(&Place { carte, ram });
+        let p = |carte: Option<u64>, ram| choisir(&Place { carte, partagee: false, ram });
         let c = |sur_carte, contexte| Some(Choix { sur_carte, grand: true, contexte });
         assert_eq!(p(Some(12_000), 16_000), c(true, CONTEXTE));
         // Carte occupée : le processeur.
         assert_eq!(p(Some(4_000), 16_000), c(false, CONTEXTE));
         assert_eq!(p(None, 6_500), c(false, CONTEXTE_PETIT));
         assert_eq!(p(Some(4_000), 4_500), None);
+        // Mac : la carte, selon la mémoire vive.
+        let mac = |ram| choisir(&Place { carte: None, partagee: true, ram });
+        assert_eq!((mac(16_000), mac(6_500), mac(4_500)), (c(true, CONTEXTE), c(true, CONTEXTE_PETIT), None));
+    }
+
+    /// Metal d'abord ; s'il a refusé, le même programme sans la carte.
+    #[test]
+    fn resume_sur_mac() {
+        let racine = std::env::temp_dir().join(format!("sooavoice-test-resume-mac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&racine);
+        std::fs::create_dir_all(&racine).unwrap();
+        std::fs::write(racine.join("llama-server"), "").unwrap();
+        let lieux = Lieux { systeme: Systeme::Mac, llama: racine.clone(), modeles: racine.clone(), reglages: CorrectorSettings::default() };
+        let mut r = Reel::nouveau(lieux);
+        r.materiel = Some(Materiel { carte: Some(correct::Carte { nom: "Apple M2".into(), integree: true }) });
+        let place = r.place();
+        assert!(place.partagee && place.carte.is_none(), "{place:?}");
+        let choix = |sur_carte| Choix { sur_carte, grand: true, contexte: CONTEXTE };
+        let p = r.plan(choix(true));
+        assert_eq!((p.palier, p.ngl, p.peripherique, p.exe), (Palier::Carte, 99, Peripherique::Aucun, racine.join("llama-server")));
+        r.carte_rendue = Some(Instant::now() + Duration::from_secs(600));
+        assert!(!r.place().partagee);
+        let p = r.plan(choix(false));
+        assert_eq!((p.palier, p.ngl, p.peripherique, p.exe), (Palier::Processeur, 0, Peripherique::Force("none".into()), racine.join("llama-server")));
+        let _ = std::fs::remove_dir_all(&racine);
     }
 
     #[test]
     fn ce_qui_manque_est_dit() {
         let racine = std::env::temp_dir().join(format!("sooavoice-test-resume-lieux-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&racine);
-        let mut l = Lieux { llama: racine.join("llama"), modeles: racine.join("modeles"), reglages: CorrectorSettings::default() };
+        let mut l = Lieux { systeme: Systeme::ICI, llama: racine.join("llama"), modeles: racine.join("modeles"), reglages: CorrectorSettings::default() };
         assert!(l.manque().unwrap().contains("Réinstallez"));
-        std::fs::create_dir_all(racine.join("llama/cpu")).unwrap();
+        let exe = correct::llama_server(l.systeme, &l.llama, false);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&l.modeles).unwrap();
-        std::fs::write(racine.join("llama/cpu/llama-server.exe"), "").unwrap();
+        std::fs::write(&exe, "").unwrap();
         assert!(l.manque().unwrap().contains(".gguf") || l.manque().unwrap().contains("télécharger"));
         // Le petit modèle ne suffit pas.
         std::fs::write(l.modeles.join(MODELE_PETIT), "").unwrap();
